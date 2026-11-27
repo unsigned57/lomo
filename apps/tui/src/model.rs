@@ -442,7 +442,21 @@ impl Pending {
         if let Some(token) = self.tokens.get(&req) {
             token.cancel();
         }
-        self.intents.remove(&req)
+        let cancelled = self.intents.remove(&req);
+        if self.tokens.len() > MAX_REVOKED_TOKENS {
+            let excess = self.tokens.len().saturating_sub(MAX_REVOKED_TOKENS);
+            let stale: Vec<Req> = self
+                .tokens
+                .keys()
+                .filter(|key| !self.intents.contains_key(key))
+                .take(excess)
+                .copied()
+                .collect();
+            for key in stale {
+                self.tokens.remove(&key);
+            }
+        }
+        cancelled
     }
     /// Revoke every intent matching `kind` — e.g. a newer tag refresh
     /// supersedes the pending dictionary load wholesale.
@@ -493,7 +507,15 @@ impl<T> DerivedCache<T> {
     pub(crate) fn borrow_mut(&self) -> std::cell::RefMut<'_, T> {
         self.0.borrow_mut()
     }
+    pub(crate) fn try_borrow_mut(
+        &self,
+    ) -> Result<std::cell::RefMut<'_, T>, std::cell::BorrowMutError> {
+        self.0.try_borrow_mut()
+    }
 }
+
+const MAX_REVOKED_TOKENS: usize = 2_048;
+const MAX_VIEW_HISTORY: usize = 16;
 impl<T: Default> Default for DerivedCache<T> {
     fn default() -> Self {
         Self::new(T::default())
@@ -641,9 +663,12 @@ impl FeedState {
     }
     #[must_use]
     pub fn selected_memo(&self) -> Option<&MemoCard> {
-        self.selected
-            .as_ref()
-            .and_then(|id| self.memos.iter().find(|memo| &memo.id == id))
+        let id = self.selected.as_ref()?;
+        let index = self.geometry.try_borrow_mut().map_or_else(
+            |_| self.memos.iter().position(|memo| &memo.id == id),
+            |mut geom| geom.index_of(&self.memos, id),
+        )?;
+        self.memos.get(index)
     }
     pub fn reconcile(&mut self) {
         if !self
@@ -1384,6 +1409,9 @@ impl AppModel {
         self.notice = Some(notice);
     }
     pub fn push_view(&mut self, next: View) {
+        if self.history.len() >= MAX_VIEW_HISTORY {
+            self.history.remove(0);
+        }
         self.history.push(std::mem::replace(&mut self.view, next));
     }
     /// Mint the next request identity. Call sites that issue a receipt-bearing

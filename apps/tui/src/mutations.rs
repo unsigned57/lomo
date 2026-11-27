@@ -24,15 +24,12 @@ fn history_rows(
     id: &lomo_workspace::MemoId,
 ) -> Result<RuntimeMessage, TuiError> {
     let page = runtime.session.list_history(id, None, 32)?;
+    let time_zone = runtime.config().time_zone;
     let mut revisions = Vec::new();
     for item in page.items {
         // Snapshots written before timestamps were recorded carry no creation time.
         let stamp = if item.created_at_ms > 0 {
-            let stamp = journal_stamp(
-                item.created_at_ms,
-                &runtime.config().time_zone,
-                DateFormat::YyyyMmDdHyphen,
-            )?;
+            let stamp = journal_stamp(item.created_at_ms, &time_zone, DateFormat::YyyyMmDdHyphen)?;
             format!(
                 "{} {}",
                 stamp.filename.trim_end_matches(".md"),

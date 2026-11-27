@@ -147,6 +147,7 @@ pub fn draw(frame: &mut Frame, model: &AppModel, s: &UiStrings) {
         InputMode::Setup(setup) => draw_setup(frame, inner, setup, s),
         InputMode::Confirm(confirmation) => draw_confirm(frame, inner, confirmation, s),
         InputMode::Message { lines, scroll, .. } => {
+            let max_source_lines = usize::from(inner.height).saturating_mul(4).max(64);
             let lines = lines
                 .iter()
                 .skip(visible_skip(
@@ -154,6 +155,7 @@ pub fn draw(frame: &mut Frame, model: &AppModel, s: &UiStrings) {
                     lines.len(),
                     usize::from(inner.height),
                 ))
+                .take(max_source_lines)
                 .map(|line| Line::raw(line.clone()))
                 .collect::<Vec<_>>();
             // `WordWrapper` leaks an unbreakable word past the right edge —

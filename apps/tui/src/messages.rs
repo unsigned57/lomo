@@ -901,13 +901,18 @@ fn apply_page(
                 retained.insert(&memo.id, (memo.revision, memo.fingerprint.as_str(), body));
             }
         }
+        let mut reused_ready = false;
         for card in &mut cards {
             if let Some(&(revision, fingerprint, body)) = retained.get(&card.id)
                 && card.revision == revision
                 && card.fingerprint == fingerprint
             {
                 card.body = BodyState::Ready(std::sync::Arc::clone(body));
+                reused_ready = true;
             }
+        }
+        if reused_ready {
+            feed.geometry.borrow_mut().needs_body_eviction = true;
         }
         if following_head
             && cards
@@ -1028,10 +1033,17 @@ fn hydrate(view: &mut View, replies: &[BodyReply]) {
                     .filter_map(|reply| slots.get(&reply.version.id).map(|&index| (index, reply)))
                     .collect()
             };
+            let mut landed_ready = false;
             for (index, reply) in landings {
                 if let Some(memo) = feed.memos.get_mut(index) {
                     land_body(memo, reply);
+                    if matches!(memo.body, BodyState::Ready(_)) {
+                        landed_ready = true;
+                    }
                 }
+            }
+            if landed_ready {
+                feed.geometry.borrow_mut().needs_body_eviction = true;
             }
         }
         View::Reader { memo, .. } => hydrate_memo(memo, replies),

@@ -421,16 +421,15 @@ pub fn bootstrap_model(runtime: &TuiRuntime, mut model: AppModel) -> Result<AppM
             ],
         ));
     }
-    let overdue = runtime
-        .session
-        .reminder_plan(Some(now_ms()?))?
-        .alarms
+    let alarms = runtime.session.reminder_plan(Some(now_ms()?))?.alarms;
+    let time_zone = runtime.config().time_zone;
+    let overdue = alarms
         .into_iter()
         .filter(|alarm| alarm.is_catch_up)
         .map(|alarm| {
             let stamp = lomo_application::calendar::journal_stamp(
                 alarm.trigger_at_utc_ms,
-                &runtime.config().time_zone,
+                &time_zone,
                 lomo_application::calendar::DateFormat::YyyyMmDdHyphen,
             )?;
             Ok(format!(

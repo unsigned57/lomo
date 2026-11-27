@@ -1,7 +1,5 @@
 //! Statistics: overview, period counts and an activity heatmap in the reading column's chrome.
 
-use std::collections::HashMap;
-
 use lomo_application::calendar::CivilDate;
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
@@ -278,7 +276,7 @@ fn paint_heatmap_cells(
     plan: &HeatmapPlan,
     scale: &[Color; 5],
 ) {
-    let counts = daily_map(stats);
+    let counts = DailyLookup::new(&stats.daily, plan.start, plan.today);
     let mut cursor = (plan.start.year(), plan.start.month(), plan.start.day());
     let mut current_month = 0_u8;
     for col in 0..plan.max_weeks {
@@ -319,7 +317,7 @@ fn paint_week_column(
     buf: &mut Buffer,
     inner: Rect,
     plan: &HeatmapPlan,
-    counts: &HashMap<(i32, u8, u8), u64>,
+    counts: &DailyLookup<'_>,
     week_start: (i32, u8, u8),
     col_x: u16,
     scale: &[Color; 5],
@@ -332,7 +330,7 @@ fn paint_week_column(
         if day > today {
             break;
         }
-        let count = counts.get(&day).copied().unwrap_or(0);
+        let count = counts.count_for(day);
         let row_y = plan.start_y.saturating_add(row);
         if col_x < inner.right()
             && row_y < inner.bottom()
@@ -486,10 +484,37 @@ fn paint_heatmap_legend(buf: &mut Buffer, inner: Rect, i18n: &UiStrings, scale: 
     );
 }
 
-fn daily_map(stats: &StatsView) -> HashMap<(i32, u8, u8), u64> {
-    stats
-        .daily
-        .iter()
-        .map(|point| ((point.year, point.month, point.day), point.count))
-        .collect()
+enum DailyLookup<'a> {
+    Sorted(&'a [crate::model::HeatPoint]),
+    Windowed(Vec<((i32, u8, u8), u64)>),
+}
+
+impl<'a> DailyLookup<'a> {
+    fn new(daily: &'a [crate::model::HeatPoint], start: CivilDate, today: CivilDate) -> Self {
+        if daily.is_sorted_by_key(|point| (point.year, point.month, point.day)) {
+            return Self::Sorted(daily);
+        }
+        let start_key = (start.year(), start.month(), start.day());
+        let today_key = (today.year(), today.month(), today.day());
+        let mut window: Vec<((i32, u8, u8), u64)> = daily
+            .iter()
+            .filter_map(|point| {
+                let key = (point.year, point.month, point.day);
+                (key >= start_key && key <= today_key).then_some((key, point.count))
+            })
+            .collect();
+        window.sort_by_key(|(key, _)| *key);
+        Self::Windowed(window)
+    }
+
+    fn count_for(&self, day: (i32, u8, u8)) -> u64 {
+        match self {
+            Self::Sorted(points) => points
+                .binary_search_by(|point| (point.year, point.month, point.day).cmp(&day))
+                .map_or(0, |idx| points.get(idx).map_or(0, |point| point.count)),
+            Self::Windowed(points) => points
+                .binary_search_by(|(key, _)| key.cmp(&day))
+                .map_or(0, |idx| points.get(idx).map_or(0, |(_, count)| *count)),
+        }
+    }
 }

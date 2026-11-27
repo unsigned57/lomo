@@ -20,11 +20,11 @@ use std::{collections::BTreeMap, sync::Arc};
 /// # Errors
 /// Invalid dates, projection identities or attachment paths.
 pub fn card(summary: MemoSummary, runtime: &TuiRuntime) -> Result<MemoCard, TuiError> {
-    let stamp = journal_stamp(
-        summary.created_at_ms,
-        &runtime.config().time_zone,
-        DateFormat::YyyyMmDdHyphen,
-    )?;
+    card_with_zone(summary, &runtime.config().time_zone)
+}
+
+fn card_with_zone(summary: MemoSummary, time_zone: &str) -> Result<MemoCard, TuiError> {
+    let stamp = journal_stamp(summary.created_at_ms, time_zone, DateFormat::YyyyMmDdHyphen)?;
     Ok(MemoCard {
         id: MemoId::parse(&summary.memo_id)?,
         date: stamp.filename.trim_end_matches(".md").to_owned(),
@@ -375,11 +375,12 @@ fn query_page_once(
                     .saturating_add(page.items_after),
             ),
         };
+        let time_zone = runtime.config().time_zone;
         Ok(PageSlice {
             cards: page
                 .items
                 .into_iter()
-                .map(|summary| card(summary, runtime))
+                .map(|summary| card_with_zone(summary, &time_zone))
                 .collect::<Result<_, _>>()?,
             next: page.next_cursor,
             prev: page.prev_cursor.clone(),
@@ -417,11 +418,12 @@ fn query_page_once(
         let SearchOutcome::Ready(page) = result else {
             return Err(TuiError::config("search superseded"));
         };
+        let time_zone = runtime.config().time_zone;
         let cards = page
             .items
             .into_iter()
             .map(|hit| {
-                let mut memo = card(hit.summary, runtime)?;
+                let mut memo = card_with_zone(hit.summary, &time_zone)?;
                 memo.excerpt = Some(hit.excerpt);
                 Ok(memo)
             })
@@ -474,14 +476,15 @@ pub fn load_feed(runtime: &TuiRuntime, kind: FeedKind) -> Result<FeedState, TuiE
 /// Review candidates are summary cards; bodies hydrate through the visible-window
 /// `Bodies` effect like every other feed, never eagerly per candidate.
 fn review_cards(runtime: &TuiRuntime) -> Result<Vec<MemoCard>, TuiError> {
-    let date = local_date(now_ms()?, &runtime.config().time_zone)?;
+    let time_zone = runtime.config().time_zone;
+    let date = local_date(now_ms()?, &time_zone)?;
     // The session returns projection summaries directly — a card needs nothing
     // beyond them, so no `projected_memos` hydration happens on this path.
     runtime
         .session
-        .review_candidates(&runtime.config().time_zone, date)?
+        .review_candidates(&time_zone, date)?
         .into_iter()
-        .map(|summary| card(summary, runtime))
+        .map(|summary| card_with_zone(summary, &time_zone))
         .collect()
 }
 
@@ -496,6 +499,7 @@ pub fn load_screen(runtime: &TuiRuntime, screen: Screen) -> Result<View, TuiErro
         Screen::Review => Ok(View::Feed(Box::new(load_feed(runtime, FeedKind::Review)?))),
         Screen::Trash => Ok(View::Feed(Box::new(load_feed(runtime, FeedKind::Trash)?))),
         Screen::Tasks => {
+            let date_format = runtime.config().date_format;
             let rows = runtime
                 .session
                 .list_tasks()?
@@ -505,7 +509,7 @@ pub fn load_screen(runtime: &TuiRuntime, screen: Screen) -> Result<View, TuiErro
                         memo_id: MemoId::parse(&task.memo_id)?,
                         line: task.line_index,
                         text: task.text,
-                        date: day_label(runtime, &task.source_path),
+                        date: day_label_with_format(date_format, &task.source_path),
                         done: task.done,
                     })
                 })
@@ -566,13 +570,13 @@ pub fn load_screen(runtime: &TuiRuntime, screen: Screen) -> Result<View, TuiErro
 /// Daily-note sources display as the same `YYYY-MM-DD` day label as memo cards. A source
 /// whose file stem is not a day key in the workspace date format is shown by its stem, since
 /// that stem is the only identity the task carries.
-fn day_label(runtime: &TuiRuntime, source_path: &str) -> String {
+fn day_label_with_format(date_format: DateFormat, source_path: &str) -> String {
     let stem = source_path
         .rsplit('/')
         .next()
         .unwrap_or(source_path)
         .trim_end_matches(".md");
-    parse_date_key_with_format(stem, runtime.config().date_format).map_or_else(
+    parse_date_key_with_format(stem, date_format).map_or_else(
         |_| stem.to_owned(),
         |date| format_date_key(date, DateFormat::YyyyMmDdHyphen),
     )
@@ -615,15 +619,16 @@ pub fn date_filter(
     req: crate::model::Req,
     text: &str,
 ) -> Result<RuntimeMessage, TuiError> {
-    let today = local_date(now_ms()?, &runtime.config().time_zone)?;
+    let time_zone = runtime.config().time_zone;
+    let today = local_date(now_ms()?, &time_zone)?;
     let (start, end) = match text.trim() {
         "today" | "今天" => (today, today),
         "yesterday" | "昨天" => {
-            let (start, _) = day_bounds(today, &runtime.config().time_zone)?;
+            let (start, _) = day_bounds(today, &time_zone)?;
             let previous = start
                 .checked_sub(1)
                 .ok_or_else(|| TuiError::config("date is outside the supported range"))?;
-            let date = local_date(previous, &runtime.config().time_zone)?;
+            let date = local_date(previous, &time_zone)?;
             (date, date)
         }
         "week" | "本周" => (today.iso_monday()?, today),
@@ -639,8 +644,8 @@ pub fn date_filter(
     if start > end {
         return Err(TuiError::config("date range starts after its end"));
     }
-    let (from, _) = day_bounds(start, &runtime.config().time_zone)?;
-    let (_, until) = day_bounds(end, &runtime.config().time_zone)?;
+    let (from, _) = day_bounds(start, &time_zone)?;
+    let (_, until) = day_bounds(end, &time_zone)?;
     let label = format!(
         "{}…{}",
         format_date_key(start, DateFormat::YyyyMmDdHyphen),

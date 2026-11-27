@@ -263,7 +263,7 @@ fn rendered_index(styled: &Line<'static>, width: usize, from: usize, to: usize) 
             }
             if offset >= from && grapheme != "\n" {
                 let text = printable(grapheme);
-                rendered += if UnicodeWidthStr::width(text.as_str()) > width {
+                rendered += if UnicodeWidthStr::width(text.as_ref()) > width {
                     1 // the `□` emitted for a grapheme wider than the row
                 } else {
                     text.graphemes(true).count()
@@ -369,16 +369,17 @@ fn materialize(derived: &Derived<'_>, around: usize) -> ReaderPage {
     let mut wi = 0usize;
     let mut shift = 0usize;
     let push_wrapped = |from: usize, to: usize, base: usize, rows: &mut Vec<VisualLine>| {
+        let slice_len = to.saturating_sub(from);
+        let vis_start = lo.saturating_sub(base).min(slice_len);
+        let vis_end = hi.saturating_sub(base).min(slice_len);
         for (offset, row) in derived
             .wrapped
-            .get(from..to)
+            .get(from + vis_start..from + vis_end)
             .unwrap_or(&[])
             .iter()
             .enumerate()
         {
-            if (lo.saturating_sub(base)..hi.saturating_sub(base)).contains(&offset) {
-                rows.push(derived.without_placeholders(row, from + offset, &suppressed));
-            }
+            rows.push(derived.without_placeholders(row, from + vis_start + offset, &suppressed));
         }
     };
     for block in &derived.blocks {

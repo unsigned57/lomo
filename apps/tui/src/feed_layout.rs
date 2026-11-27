@@ -7,11 +7,14 @@
 //! unchanged never re-wraps; movement, hydration and drawing all read the same
 //! window instead of three full-feed passes.
 use lomo_workspace::MemoId;
+use lru::LruCache;
 use ratatui::{
     style::{Color, Style},
     text::{Line, Span},
 };
-use std::{collections::HashMap, sync::Arc};
+use std::{num::NonZeroUsize, sync::Arc};
+
+const SLOT_CACHE_CAP: NonZeroUsize = NonZeroUsize::MIN.saturating_add(2_047);
 
 use crate::i18n::UiLanguage;
 use crate::layout::CARD_BODY_LINES;
@@ -123,10 +126,9 @@ struct CardSlot {
     rows: Arc<[(CardPosition, Line<'static>)]>,
 }
 
-/// Per-feed card-row memoization. The `memos` vector bounds the slot map —
-/// entries linger only while their key matches, and the epoch fields clear the
-/// whole map when the width or search mode changes.
-#[derive(Default)]
+/// Per-feed card-row memoization. `slots` is LRU-bounded to keep deep scrolls
+/// within a fixed memory ceiling, and the epoch fields clear it when width,
+/// search mode, or locale changes.
 pub struct Geometry {
     width: u16,
     searching: bool,
@@ -134,10 +136,25 @@ pub struct Geometry {
     /// Viewport height the last consumer asked for — the bare `feed_lines`
     /// surface materializes exactly this many rows plus lookahead.
     viewport_rows: u16,
-    slots: HashMap<MemoId, CardSlot>,
+    slots: LruCache<MemoId, CardSlot>,
     /// One-slot index memoization, verified before reuse — `memos` mutations
     /// that move a card fall back to a scan.
     index_hint: Option<(MemoId, usize)>,
+    pub(crate) needs_body_eviction: bool,
+}
+
+impl Default for Geometry {
+    fn default() -> Self {
+        Self {
+            width: 0,
+            searching: false,
+            language: None,
+            viewport_rows: 0,
+            slots: LruCache::new(SLOT_CACHE_CAP),
+            index_hint: None,
+            needs_body_eviction: true,
+        }
+    }
 }
 
 impl Geometry {
@@ -165,7 +182,7 @@ impl Geometry {
         let key = CardKey::of(memo, self.width, self.searching, language);
         let rows: Arc<[(CardPosition, Line<'static>)]> =
             Arc::from(card_rows(memo, self.width, self.searching));
-        self.slots.insert(
+        self.slots.put(
             memo.id.clone(),
             CardSlot {
                 key,

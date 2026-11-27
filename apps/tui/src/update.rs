@@ -328,7 +328,7 @@ fn begin_input(model: &mut AppModel, start: InputStart) -> Option<Effect> {
         InputStart::Tags => {
             picker(
                 model,
-                PickerKind::Tags(timeline_context(model).query.filters.tag_selection),
+                PickerKind::Tags(timeline_query(model).filters.tag_selection),
             );
             return Some(tag_request(model));
         }
@@ -382,6 +382,21 @@ fn open_search(model: &mut AppModel) -> Option<Effect> {
         text: TextBuffer::new(feed.query.text.clone()),
     };
     if load { reload_feed(model) } else { None }
+}
+
+fn timeline_query(model: &AppModel) -> crate::model::FeedQuery {
+    std::iter::once(&model.view)
+        .chain(model.history.iter().rev())
+        .find_map(|view| {
+            if let View::Feed(feed) = view
+                && feed.kind == FeedKind::Timeline
+            {
+                Some(feed.query.clone())
+            } else {
+                None
+            }
+        })
+        .unwrap_or_else(crate::model::FeedQuery::default)
 }
 
 fn timeline_context(model: &AppModel) -> FeedState {

@@ -196,18 +196,24 @@ pub fn hydrate_visible(model: &mut AppModel) -> Option<Effect> {
             // fetching and re-parsing the same bytes again.
             let window = feed_window(feed, layout.content.width, layout.content.height);
             let mut parked = model.body_cache.borrow_mut();
+            let mut hydrated_any = false;
             for memo in feed.memos.get_mut(window.cards.clone()).unwrap_or(&mut []) {
                 if memo.body.needs_load(&model.pending) {
                     if let Some((body, attachments)) = parked.take(&memo.version()) {
                         memo.body = BodyState::Ready(body);
                         memo.attachments = attachments;
+                        hydrated_any = true;
                         continue;
                     }
                     memo.body = BodyState::Loading { req };
                     versions.push(memo.version());
                 }
             }
-            evict_distant_bodies(feed, &window, &mut parked);
+            if feed.memos.len() > RESIDENT_BODY_CAP
+                && (hydrated_any || feed.geometry.borrow().needs_body_eviction)
+            {
+                evict_distant_bodies(feed, &window, &mut parked);
+            }
         }
         View::Reader { memo, .. } if memo.body.needs_load(&model.pending) => {
             if let Some((body, attachments)) = model.body_cache.borrow_mut().take(&memo.version()) {
@@ -253,6 +259,7 @@ fn evict_distant_bodies(
         .count();
     let excess = ready.saturating_sub(RESIDENT_BODY_CAP).min(EVICT_BATCH);
     if excess == 0 {
+        feed.geometry.borrow_mut().needs_body_eviction = false;
         return;
     }
     // Quickselect the `excess` farthest off-window residents — unordered among
@@ -272,6 +279,7 @@ fn evict_distant_bodies(
         });
         farthest.truncate(excess);
     }
+    let mut evicted = 0_usize;
     for index in farthest {
         let Some(memo) = feed.memos.get_mut(index) else {
             continue;
@@ -282,9 +290,12 @@ fn evict_distant_bodies(
                 std::sync::Arc::clone(body),
                 memo.attachments.clone(),
             );
+            evicted += 1;
         }
         memo.body = BodyState::Pending;
     }
+    feed.geometry.borrow_mut().needs_body_eviction =
+        ready.saturating_sub(evicted) > RESIDENT_BODY_CAP;
 }
 
 #[must_use]
@@ -313,22 +324,12 @@ pub fn first(model: &mut AppModel) {
 
 /// Move an input cursor by visual rows while preserving its display column.
 pub fn move_cursor(buffer: &mut crate::input::TextBuffer, width: u16, delta: i32) {
-    use unicode_segmentation::UnicodeSegmentation;
-    let (row, col) = crate::text_layout::cursor_position(buffer.before_cursor(), width);
-    let target = row.saturating_add_signed(delta as isize);
-    let positions = buffer
-        .text()
-        .grapheme_indices(true)
-        .map(|(byte, _)| byte)
-        .chain(std::iter::once(buffer.text().len()));
-    let best = positions
-        .filter_map(|byte| {
-            let prefix = buffer.text().get(..byte)?;
-            let (line, column) = crate::text_layout::cursor_position(prefix, width);
-            (line == target).then_some((column.abs_diff(col), byte))
-        })
-        .min_by_key(|(distance, _)| *distance);
-    if let Some((_, byte)) = best {
+    if let Some(byte) = crate::text_layout::move_cursor_row(
+        buffer.text(),
+        buffer.before_cursor().len(),
+        width,
+        delta,
+    ) {
         buffer.set_cursor(byte);
     }
 }

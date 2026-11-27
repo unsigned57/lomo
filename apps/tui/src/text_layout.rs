@@ -1,4 +1,6 @@
 //! Grapheme-aware soft wrapping and stable text anchors.
+use std::borrow::Cow;
+
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use unicode_segmentation::UnicodeSegmentation;
@@ -86,7 +88,7 @@ fn wrap_line(
                 continue;
             }
             let text = printable(grapheme);
-            let cells = UnicodeWidthStr::width(text.as_str());
+            let cells = UnicodeWidthStr::width(text.as_ref());
             let (wraps, placed) = grapheme_step(columns, cells, width);
             if wraps {
                 flush(&mut spans, anchor, out);
@@ -99,11 +101,7 @@ fn wrap_line(
             columns += placed;
             push_span(
                 &mut spans,
-                if cells > width {
-                    "□".to_owned()
-                } else {
-                    text
-                },
+                if cells > width { "□" } else { text.as_ref() },
                 line.style.patch(span.style),
             );
             offset += 1;
@@ -126,20 +124,20 @@ fn wrap_line(
 /// The rendered text of one styled grapheme — tab expansion and control
 /// escaping included — so callers counting wrapped output see the same
 /// graphemes `wrap_line` emitted.
-pub(crate) fn printable(grapheme: &str) -> String {
+pub(crate) fn printable(grapheme: &str) -> Cow<'_, str> {
     if grapheme == "\t" {
-        "    ".to_owned()
+        Cow::Borrowed("    ")
     } else if grapheme.chars().any(char::is_control) {
-        grapheme.escape_default().to_string()
+        Cow::Owned(grapheme.escape_default().to_string())
     } else {
-        grapheme.to_owned()
+        Cow::Borrowed(grapheme)
     }
 }
-fn push_span(spans: &mut Vec<Span<'static>>, text: String, style: Style) {
+fn push_span(spans: &mut Vec<Span<'static>>, text: &str, style: Style) {
     if let Some(last) = spans.last_mut().filter(|last| last.style == style) {
-        last.content.to_mut().push_str(&text);
+        last.content.to_mut().push_str(text);
     } else {
-        spans.push(Span::styled(text, style));
+        spans.push(Span::styled(text.to_owned(), style));
     }
 }
 fn flush(spans: &mut Vec<Span<'static>>, anchor: TextAnchor, out: &mut Vec<VisualLine>) {
@@ -151,9 +149,8 @@ fn flush(spans: &mut Vec<Span<'static>>, anchor: TextAnchor, out: &mut Vec<Visua
 #[must_use]
 pub fn anchor_row(lines: &[VisualLine], anchor: TextAnchor) -> usize {
     lines
-        .iter()
-        .rposition(|line| line.anchor <= anchor)
-        .unwrap_or(0)
+        .partition_point(|line| line.anchor <= anchor)
+        .saturating_sub(1)
 }
 #[must_use]
 pub fn plain_lines(text: &str) -> Vec<Line<'static>> {
@@ -186,7 +183,7 @@ pub fn cursor_position(prefix: &str, width: u16) -> (usize, usize) {
             col = 0;
             continue;
         }
-        let cells = UnicodeWidthStr::width(printable(grapheme).as_str());
+        let cells = UnicodeWidthStr::width(printable(grapheme).as_ref());
         let (wraps, placed) = grapheme_step(col, cells, width);
         if wraps {
             row += 1;
@@ -199,4 +196,61 @@ pub fn cursor_position(prefix: &str, width: u16) -> (usize, usize) {
     } else {
         (row, col)
     }
+}
+
+/// Resolves the byte offset on `target` visual row closest in display column to `(row, col)`
+/// in a single O(G) pass over `text`.
+#[must_use]
+pub(crate) fn move_cursor_row(
+    text: &str,
+    cursor_byte: usize,
+    width: u16,
+    delta: i32,
+) -> Option<usize> {
+    let prefix = text.get(..cursor_byte).unwrap_or(text);
+    let (cur_row, cur_col) = cursor_position(prefix, width);
+    let target = cur_row.saturating_add_signed(delta as isize);
+    let width = usize::from(width.max(1));
+    let mut row = 0_usize;
+    let mut col = 0_usize;
+    let mut best: Option<(usize, usize)> = None;
+    for (byte, grapheme) in text.grapheme_indices(true) {
+        let (line, column) = if col == width {
+            (row + 1, 0)
+        } else {
+            (row, col)
+        };
+        if line == target {
+            let distance = column.abs_diff(cur_col);
+            if best.is_none_or(|(best_dist, _)| distance < best_dist) {
+                best = Some((distance, byte));
+            }
+        } else if line > target {
+            break;
+        }
+        if grapheme == "\n" {
+            row += 1;
+            col = 0;
+            continue;
+        }
+        let cells = UnicodeWidthStr::width(printable(grapheme).as_ref());
+        let (wraps, placed) = grapheme_step(col, cells, width);
+        if wraps {
+            row += 1;
+            col = 0;
+        }
+        col += placed;
+    }
+    let (end_line, end_col) = if col == width {
+        (row + 1, 0)
+    } else {
+        (row, col)
+    };
+    if end_line == target {
+        let distance = end_col.abs_diff(cur_col);
+        if best.is_none_or(|(best_dist, _)| distance < best_dist) {
+            best = Some((distance, text.len()));
+        }
+    }
+    best.map(|(_, byte)| byte)
 }
