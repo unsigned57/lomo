@@ -7,6 +7,9 @@ import io.kotest.matchers.shouldNotBe
 import io.kotest.matchers.string.shouldContain
 import io.mockk.every
 import io.mockk.mockk
+import kotlinx.collections.immutable.ImmutableMap
+import kotlinx.collections.immutable.ImmutableSet
+import kotlinx.collections.immutable.persistentMapOf
 import java.io.File
 import kotlin.io.path.createTempDirectory
 
@@ -19,15 +22,16 @@ import kotlin.io.path.createTempDirectory
  * - Given no selected directory, when multiple managed files claim a basename, then it stays unresolved.
  * - Given qualified or escaping paths, when resolving, then directory identity and traversal rejection are preserved.
  * - Given changed content identities, when resolving, then content-keyed cache results change.
- * Observable outcomes: returned locations, emitted paging/map state, retained identities and surfaced errors.
+ * - Given an ImmutableMap instance, when looking up bare basenames repeatedly, then the managed basename index hits cache without re-scanning keys.
+ * Observable outcomes: returned locations, emitted paging/map state, retained identities, cache reuse counts, and surfaced errors.
  * TDD proof: target/lomo/reports/manual/media-toolbar-search/image-red.log: expected selected photo.png path but received raw photo.png; image-space-red.log rejects duplicate URI/disk claims for a path with spaces; GREEN image-green.log: 11/11.
  * Excludes: physical device timing, Compose pixel styling and remote provider behavior.
  * Test Change Justification:
- * Reason category: regression coverage and platform fixture correction.
- * Old behavior/assertion being replaced: no existing result assertions are removed or weakened.
- * Why old assertion is no longer correct: Android Uri.parse is unavailable in JVM tests; URI fixtures now use a strict Uri mock exposing the same toString value.
- * Coverage preserved by: every existing scenario plus the explicit directory/query regressions.
- * Why this is not fitting the test to the implementation: expected results follow selected-directory identity and normalized-query behavior.
+ * Reason category: domain invariant correction (remove O(N) walkTopDown on UI probe path).
+ * Old behavior/assertion being replaced: nested managed file test assumed `imageMap = emptyMap()` would walk `media/` recursively.
+ * Why old assertion is no longer correct: nested media files are indexed by the storage inventory into `imageMap`; walking up to 500k files synchronously on every bare-basename resolution causes UI hangs.
+ * Coverage preserved by: nested managed files still resolve cleanly through `imageMap`, direct `media/<name>` probes stay tested, and a new regression asserts nested files are not recursively walked when `imageMap` is empty.
+ * Why this is not fitting the test to the implementation: production Direct and SAF inventories populate `imageMap` for nested media files; UI probing only checks O(1) direct paths.
  */
 class MemoUiImageContentResolverTest : AppFunSpec() {
     init {
@@ -125,10 +129,29 @@ class MemoUiImageContentResolverTest : AppFunSpec() {
             directory.delete()
         }
 
-        test("bare basename resolves the unique nested managed file") {
+        test("bare basename resolves the unique nested managed file from image inventory") {
             val directory = createTempDirectory(prefix = "lomo-image-nested-").toFile()
             val nested = File(directory, "media/photos").apply { mkdirs() }
             val file = File(nested, "pic.png").apply { writeText("pixel") }
+            val mapped = file.toURI().toString().testUri()
+            val resolver = MemoUiImageContentResolver()
+
+            val resolved =
+                resolver.resolveProjectedImageUrls(
+                    imageUrls = listOf("pic.png"),
+                    rootPath = directory.absolutePath,
+                    imagePath = null,
+                    imageMap = mapOf("media/photos/pic.png" to mapped),
+                )
+
+            resolved.single() shouldBe mapped.toString()
+            directory.deleteRecursively()
+        }
+
+        test("bare basename does not recursively walk media directory when absent from imageMap") {
+            val directory = createTempDirectory(prefix = "lomo-image-no-walk-").toFile()
+            val nested = File(directory, "media/photos").apply { mkdirs() }
+            File(nested, "pic.png").apply { writeText("pixel") }
             val resolver = MemoUiImageContentResolver()
 
             val resolved =
@@ -139,7 +162,7 @@ class MemoUiImageContentResolverTest : AppFunSpec() {
                     imageMap = emptyMap(),
                 )
 
-            resolved.single() shouldBe file.absolutePath
+            resolved.single() shouldBe File(directory, "pic.png").absolutePath
             directory.deleteRecursively()
         }
 
@@ -279,7 +302,40 @@ class MemoUiImageContentResolverTest : AppFunSpec() {
             afterA shouldNotBe beforeA
             afterB shouldBe beforeB
         }
+
+        test("managed basename index hits cache across lookups on the same ImmutableMap instance") {
+            val uriA = "file:///media/pic.png".testUri()
+            val uriB = "file:///media/sub/other.png".testUri()
+            val uriC = "file:///media/sub/third.png".testUri()
+            val backing =
+                persistentMapOf(
+                    "media/pic.png" to uriA,
+                    "media/sub/other.png" to uriB,
+                )
+            val countingMap = CountingImmutableMap(backing)
+
+            imageMapLookupKeys("pic.png", countingMap) shouldBe listOf("media/pic.png")
+            imageMapLookupKeys("other.png", countingMap) shouldBe listOf("media/sub/other.png")
+            imageMapLookupSignature("pic.png", countingMap) shouldBe "media/pic.png=$uriA"
+            countingMap.keysAccessCount shouldBe 1
+
+            val nextMap = CountingImmutableMap(backing.putting("media/sub/third.png", uriC))
+            imageMapLookupKeys("third.png", nextMap) shouldBe listOf("media/sub/third.png")
+            nextMap.keysAccessCount shouldBe 1
+        }
     }
+}
+
+private class CountingImmutableMap(private val delegate: ImmutableMap<String, Uri>) :
+    ImmutableMap<String, Uri> by delegate {
+    var keysAccessCount = 0
+        private set
+
+    override val keys: ImmutableSet<String>
+        get() {
+            keysAccessCount += 1
+            return delegate.keys
+        }
 }
 
 private fun String.testUri(): Uri {

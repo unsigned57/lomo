@@ -19,24 +19,17 @@ internal fun fileProbeTargets(
     if (isImageRootRelative && !imagePath.isNullOrBlank()) {
         usableFileBase(imagePath)?.let { targets += File(it, canonical) }
     } else if (isImageRootRelative) {
-        root?.let { targets += File(it, canonical) }
-        for (dir in MANAGED_ATTACHMENT_ROOTS) {
-            val managedDir = root?.let { File(it, dir) } ?: continue
-            managedDir
-                .walkTopDown()
-                .onEnter { entry -> entry == managedDir || entry.name !in MEDIA_LIFECYCLE_LANE_NAMES }
-                .filter { entry -> entry.name == canonical }
-                .forEach { entry -> targets += entry }
+        root?.let { base ->
+            targets += File(base, canonical)
+            for (dir in MANAGED_ATTACHMENT_ROOTS) {
+                targets += File(File(base, dir), canonical)
+            }
         }
     } else {
         root?.let { targets += File(it, canonical) }
     }
     return targets.toList()
 }
-
-/** Media lifecycle lanes the workspace owner enumerates out of attachment claims. */
-private val MEDIA_LIFECYCLE_LANE_NAMES =
-    setOf(".lomo-media-stage", ".lomo-media-trash", ".lomo-media-delete-intents")
 
 /** A non-content base path reduced to a usable `File` root, else null. */
 private fun usableFileBase(basePath: String?): File? {

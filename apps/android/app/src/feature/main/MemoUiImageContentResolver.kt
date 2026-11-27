@@ -167,7 +167,7 @@ internal class MemoUiImageContentResolver {
         // distinct locations claiming one basename fail closed — the first
         // candidate is never a default.
         val pooled = LinkedHashMap<String, Any>()
-        val lookupKeys = imageMapLookupKeys(normalizedImageUrl, imageMap.keys)
+        val lookupKeys = imageMapLookupKeys(normalizedImageUrl, imageMap)
         val selectedDirectoryKeys =
             if (isBareName && !selectedImagePath.isNullOrBlank()) {
                 lookupKeys.filter { PATH_SEPARATOR !in it }
