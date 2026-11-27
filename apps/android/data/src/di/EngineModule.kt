@@ -15,6 +15,7 @@ import com.lomo.data.engine.NativeEngineOpenRequest
 import com.lomo.data.engine.SessionNativeBridge
 import com.lomo.data.engine.WorkspaceCandidateProbe
 import com.lomo.data.engine.currentProcessName
+import com.lomo.data.repository.DataMemoryCacheTrimRepository
 import com.lomo.data.repository.StoreInvalidationBus
 import com.lomo.data.source.isContentStorageUri
 import com.lomo.domain.model.WorkspaceProcessDuty
@@ -22,6 +23,7 @@ import com.lomo.domain.repository.DirectorySettingsRepository
 import com.lomo.domain.repository.EngineReadinessRepository
 import com.lomo.domain.repository.MarkdownReminderRepository
 import com.lomo.domain.repository.MarkdownWorkspaceRepository
+import com.lomo.domain.repository.MemoryCacheTrimRepository
 import com.lomo.domain.repository.PreferencesRepository
 import com.lomo.domain.repository.WorkspaceCandidateValidator
 import com.lomo.nativebridge.eventSequenceRequiresFullInvalidate
@@ -133,6 +135,7 @@ val engineModule =
         single<EngineReadinessRepository> { get<ManagedEngineSession>() }
         single<SessionNativeBridge> { get<ManagedEngineSession>() }
         single<DataMemoPreviewCache> { get<ManagedEngineSession>().previewCache }
+        single<MemoryCacheTrimRepository> { DataMemoryCacheTrimRepository(get(), get(), get()) }
         // Task mutations acquire the shared lease in this adapter. Reminder plans are read-only;
         // the coordinator holds that same lease across planning and the canonical store update.
         single {

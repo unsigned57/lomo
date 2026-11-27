@@ -64,7 +64,7 @@ val appModule = module {
     single { AndroidDynamicShortcutPublisher(androidContext(), get()) }
     single { AndroidWidgetPreviewPublisher(androidContext(), get()) }
     single { AndroidExternalAppCommandStore(androidContext()) }
-    single { AppShutdownCoordinator(get(), get()) }
+    single { AppShutdownCoordinator(get(), get(), get()) }
     single { TrustedLaunchSecretStore.create(androidContext()) }
     single { TrustedLaunchIntents(androidContext(), get()) }
 

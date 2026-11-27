@@ -86,6 +86,12 @@ internal class DataMemoPreviewCache(
 
     private val inFlight = HashMap<RawPreviewCacheKey, PendingPreviewEntry>()
 
+    fun clear() {
+        synchronized(cacheLock) {
+            rawCache.clear()
+        }
+    }
+
     fun stats(): DataMemoPreviewCacheStats {
         val currentSize = synchronized(cacheLock) { rawCache.size }
         return DataMemoPreviewCacheStats(
