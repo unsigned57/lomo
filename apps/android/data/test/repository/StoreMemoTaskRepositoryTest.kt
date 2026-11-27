@@ -212,16 +212,65 @@ class StoreMemoTaskRepositoryTest :
                 session.lastToggle?.done shouldBe true
             }
         }
+
+        test("listTasks with limit routes to sessionListTasksLimited and rejects non-positive limits") {
+            runTest {
+                val session =
+                    RecordingTaskSessionBridge(
+                        tasks =
+                        listOf(
+                            SessionTaskItem(
+                                memoId = "m_eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+                                lineIndex = 0u,
+                                done = false,
+                                text = "first",
+                                sourcePath = "2026_09_14.md",
+                            ),
+                            SessionTaskItem(
+                                memoId = "m_ffffffffffffffffffffffffffffffff",
+                                lineIndex = 0u,
+                                done = false,
+                                text = "second",
+                                sourcePath = "2026_09_15.md",
+                            ),
+                        ),
+                    )
+                val repository =
+                    StoreMemoTaskRepository(
+                        session = session,
+                        writeLease = alwaysWritableWorkspaceMutationLease(),
+                        readiness = FakeEngineReadinessRepository(),
+                    )
+
+                val limited = repository.listTasks(limit = 1)
+                limited.map(MemoTask::text) shouldBe listOf("first")
+                session.lastRequestedLimit shouldBe 1u
+                session.limitedCallCount shouldBe 1
+                session.listCallCount shouldBe 0
+
+                io.kotest.assertions.throwables.shouldThrow<IllegalArgumentException> {
+                    repository.listTasks(limit = 0)
+                }
+            }
+        }
     })
 
 private class RecordingTaskSessionBridge(private val tasks: List<SessionTaskItem> = emptyList()) :
     SessionNativeBridge {
     var listCallCount = 0
+    var limitedCallCount = 0
+    var lastRequestedLimit: UInt? = null
     var lastToggle: SessionToggleTaskRequest? = null
 
     override fun sessionListTasks(): List<SessionTaskItem> {
         listCallCount += 1
         return tasks
+    }
+
+    override fun sessionListTasksLimited(limit: UInt): List<SessionTaskItem> {
+        limitedCallCount += 1
+        lastRequestedLimit = limit
+        return tasks.take(limit.toInt())
     }
 
     override fun sessionToggleTask(request: SessionToggleTaskRequest): StoreMemoCommit {

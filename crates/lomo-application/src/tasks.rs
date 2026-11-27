@@ -2,8 +2,8 @@
 
 use std::{collections::BTreeMap, sync::Arc};
 
-use lomo_core::{LomoError, OperationId};
-use lomo_store::{MemoFilters, MemoQuery, MemoSummary};
+use lomo_core::{LomoError, OperationId, PageSize};
+use lomo_store::{MemoFilters, MemoQuery, MemoSummary, PageCursor};
 use lomo_workspace::MemoId;
 use serde::{Deserialize, Serialize};
 
@@ -138,6 +138,33 @@ impl WorkspaceSession {
             .map_err(|error| storage("query_projection_poisoned", error.to_string()))?
             .record_tasks(walk.revision, memos, micros, memo_ids.len());
         Ok(items)
+    }
+
+    /// Aggregates up to `limit` checkbox tasks from active memos using a bounded page walk.
+    ///
+    /// Active tasks (`done == false`) are prioritized before completed tasks without hydrating or
+    /// caching the full workspace task projection.
+    ///
+    /// # Errors
+    /// Validation (`limit == 0`), projection access failures, or `stale_projection` when a commit
+    /// lands during the bounded walk.
+    pub fn list_tasks_limited(&self, limit: usize) -> Result<Vec<TaskItem>, LomoError> {
+        if limit == 0 {
+            return Err(validation(
+                "invalid_task_limit",
+                "task limit must be at least 1",
+            ));
+        }
+        let revision = self.with_store(|store| Ok(store.high_water_revision()))?;
+        let cached = self
+            .query_projection
+            .lock()
+            .map_err(|error| storage("query_projection_poisoned", error.to_string()))?
+            .tasks_at(revision);
+        if let Some(items) = cached {
+            return Ok(partition_tasks_with_limit(items, limit));
+        }
+        collect_limited_tasks(self, revision, limit)
     }
 
     /// Toggles a rendered task span through the same durable memo transaction as edits.
@@ -298,4 +325,176 @@ fn rewrite_task(body: &str, line_index: u32, done: bool) -> Result<String, LomoE
         "task_line_missing",
         "addressed line has no rendered task marker",
     ))
+}
+
+const LIMITED_TASK_PAGE_SIZE: u32 = 32;
+const LIMITED_TASK_SCAN_MULTIPLIER: usize = 16;
+const LIMITED_TASK_MIN_SCAN_CAP: usize = 256;
+
+struct LimitedTaskCollector {
+    limit: usize,
+    active: Vec<TaskItem>,
+    completed: Vec<TaskItem>,
+    scanned_memos: usize,
+    max_scanned_memos: usize,
+}
+
+impl LimitedTaskCollector {
+    fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            active: Vec::with_capacity(limit),
+            completed: Vec::with_capacity(limit),
+            scanned_memos: 0,
+            max_scanned_memos: limit
+                .saturating_mul(LIMITED_TASK_SCAN_MULTIPLIER)
+                .max(LIMITED_TASK_MIN_SCAN_CAP),
+        }
+    }
+
+    fn push(&mut self, items: &[TaskItem]) {
+        for item in items {
+            if !item.done {
+                if self.active.len() < self.limit {
+                    self.active.push(item.clone());
+                }
+            } else if self.completed.len() < self.limit {
+                self.completed.push(item.clone());
+            }
+        }
+    }
+
+    const fn is_active_satisfied(&self) -> bool {
+        self.active.len() >= self.limit
+    }
+
+    const fn should_stop(&self) -> bool {
+        self.active.len() >= self.limit
+            || (self.completed.len() >= self.limit && self.scanned_memos >= self.max_scanned_memos)
+    }
+
+    fn finish(mut self) -> Vec<TaskItem> {
+        let remaining = self.limit.saturating_sub(self.active.len());
+        self.active
+            .extend(self.completed.into_iter().take(remaining));
+        self.active
+    }
+}
+
+fn partition_tasks_with_limit(items: Vec<TaskItem>, limit: usize) -> Vec<TaskItem> {
+    let mut active = Vec::with_capacity(limit.min(items.len()));
+    let mut completed = Vec::with_capacity(limit.min(items.len()));
+    for item in items {
+        if !item.done {
+            if active.len() < limit {
+                active.push(item);
+                if active.len() == limit {
+                    return active;
+                }
+            }
+        } else if completed.len() < limit {
+            completed.push(item);
+        }
+    }
+    let remaining = limit.saturating_sub(active.len());
+    active.extend(completed.into_iter().take(remaining));
+    active
+}
+
+fn collect_limited_tasks(
+    session: &WorkspaceSession,
+    revision: u64,
+    limit: usize,
+) -> Result<Vec<TaskItem>, LomoError> {
+    let query = MemoQuery {
+        search_text: None,
+        filters: MemoFilters {
+            has_todo: Some(true),
+            ..MemoFilters::default()
+        },
+        sort: lomo_store::MemoSort::default(),
+    };
+    let previous: BTreeMap<_, _> = session
+        .query_projection
+        .lock()
+        .map_err(|error| storage("query_projection_poisoned", error.to_string()))?
+        .previous_task_memos()
+        .map(|memo| (memo.summary.memo_id.clone(), memo))
+        .collect();
+    let page_size = PageSize::new(LIMITED_TASK_PAGE_SIZE)?;
+    let mut cursor: Option<PageCursor> = None;
+    let mut collector = LimitedTaskCollector::new(limit);
+
+    loop {
+        let (page, next_cursor) = session.with_reader(|store| {
+            store.query_memo_walk_page(&query, cursor.as_ref(), page_size, revision)
+        })?;
+        if page.is_empty() {
+            break;
+        }
+        append_page_tasks(session, &page, &previous, &mut collector)?;
+        if collector.should_stop() {
+            break;
+        }
+        match next_cursor {
+            Some(next) => cursor = Some(next),
+            None => break,
+        }
+    }
+
+    let current_revision = session.with_store(|store| Ok(store.high_water_revision()))?;
+    if current_revision != revision {
+        return Err(validation(
+            "stale_projection",
+            "projection changed while deriving bounded task rows",
+        ));
+    }
+    Ok(collector.finish())
+}
+
+fn append_page_tasks(
+    session: &WorkspaceSession,
+    page: &[MemoSummary],
+    previous: &BTreeMap<String, Arc<TaskMemoProjection>>,
+    collector: &mut LimitedTaskCollector,
+) -> Result<(), LomoError> {
+    let memo_ids: Vec<String> = page
+        .iter()
+        .filter(|summary| {
+            !previous
+                .get(&summary.memo_id)
+                .is_some_and(|memo| memo.matches(summary))
+        })
+        .map(|summary| summary.memo_id.clone())
+        .collect();
+    let mut snapshots = if memo_ids.is_empty() {
+        BTreeMap::new()
+    } else {
+        session
+            .with_reader(|store| store.get_projected_memos(&memo_ids))?
+            .into_iter()
+            .map(|snapshot| (snapshot.summary.memo_id.clone(), snapshot))
+            .collect::<BTreeMap<_, _>>()
+    };
+
+    for summary in page {
+        collector.scanned_memos = collector.scanned_memos.saturating_add(1);
+        if let Some(memo) = previous
+            .get(&summary.memo_id)
+            .filter(|memo| memo.matches(summary))
+        {
+            collector.push(&memo.items);
+        } else {
+            let snapshot = snapshots
+                .remove(&summary.memo_id)
+                .ok_or_else(|| validation("memo_not_found", "task memo disappeared"))?;
+            verify_summary_version(summary, &snapshot.summary)?;
+            let parsed = parse_tasks(&summary.memo_id, &summary.source_path, &snapshot.body)?;
+            collector.push(&parsed);
+        }
+        if collector.is_active_satisfied() {
+            break;
+        }
+    }
+    Ok(())
 }

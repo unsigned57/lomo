@@ -28,6 +28,14 @@ internal fun buildWidgetProjectionUpdateIntent(context: Context, receiverClass: 
  * boundary. Mutations must route through [com.lomo.app.repository.AppWidgetRepository].
  */
 object WidgetUpdater {
+    fun hasBoundWidgets(context: Context): Boolean {
+        val appContext = context.applicationContext ?: context
+        val manager = AppWidgetManager.getInstance(appContext)
+        return LOMO_WIDGET_RECEIVERS.any { receiverClass ->
+            manager.getAppWidgetIds(ComponentName(appContext, receiverClass)).isNotEmpty()
+        }
+    }
+
     suspend fun updateAllWidgets(
         context: Context,
         dispatcherProvider: DispatcherProvider = DefaultDispatcherProvider(),

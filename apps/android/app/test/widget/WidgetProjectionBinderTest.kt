@@ -457,6 +457,7 @@ class WidgetProjectionBinderTest : AppFunSpec() {
                     snapshot.items.single().isPinned shouldBe true
                     snapshot.tasks.map { it.text to it.done } shouldBe
                         listOf("Active todo" to false, "Done item" to true)
+                    tasksRepo.lastRequestedLimit shouldBe WIDGET_TASK_LIMIT
                     snapshot.stats?.totalMemos shouldBe 12
                     snapshot.stats?.todayCount shouldBe 2
                     snapshot.stats?.thisWeekCount shouldBe 5
@@ -744,7 +745,12 @@ class WidgetProjectionBinderTest : AppFunSpec() {
     }
 
     private class FakeTaskRepository(var tasks: List<MemoTask> = emptyList()) : MemoTaskRepository {
-        override suspend fun listTasks(): List<MemoTask> = tasks
+        var lastRequestedLimit: Int? = null
+
+        override suspend fun listTasks(limit: Int?): List<MemoTask> {
+            lastRequestedLimit = limit
+            return if (limit != null) tasks.take(limit) else tasks
+        }
 
         override suspend fun toggleTask(task: MemoTask, done: Boolean) {
             tasks = tasks.map { existing ->
@@ -806,6 +812,8 @@ class WidgetProjectionBinderTest : AppFunSpec() {
         var updated: Int = 0
             private set
         var onUpdate: (suspend () -> Unit)? = null
+
+        override suspend fun hasBoundWidgets(): Boolean = true
 
         override suspend fun updateAllWidgets() {
             onUpdate?.invoke()

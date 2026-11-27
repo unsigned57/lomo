@@ -8,6 +8,8 @@ class FakeAppWidgetRepository(context: Context = mockk()) : AppWidgetRepository(
     var updateAllWidgetsCalled = false
         private set
 
+    override suspend fun hasBoundWidgets(): Boolean = true
+
     override suspend fun updateAllWidgets() {
         updateAllWidgetsCalled = true
     }

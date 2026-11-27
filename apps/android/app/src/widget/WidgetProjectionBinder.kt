@@ -121,6 +121,9 @@ internal class WidgetProjectionBinder(
 
                         else -> WidgetSnapshotAvailability.READY
                     }
+                if (availability == WidgetSnapshotAvailability.READY && !appWidgetRepository.hasBoundWidgets()) {
+                    return@withLock
+                }
                 val payload =
                     when (availability) {
                         WidgetSnapshotAvailability.UNAVAILABLE -> WidgetSnapshotPayload.Empty
@@ -241,7 +244,7 @@ internal class WidgetProjectionBinder(
         }
 
     private suspend fun snapshotTasks(): List<WidgetGlanceTaskItem> {
-        val allTasks = sources.taskRepository.listTasks()
+        val allTasks = sources.taskRepository.listTasks(limit = WIDGET_TASK_LIMIT)
         val active = allTasks.filterNot { it.done }
         val completed = allTasks.filter { it.done }
         return (active + completed)

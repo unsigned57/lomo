@@ -747,18 +747,23 @@ impl LomoEngine {
     ///
     /// Session or projection failures.
     pub fn session_list_tasks(&self) -> Result<Vec<SessionTaskItem>, EngineError> {
-        with_session(self, WorkspaceSession::list_tasks).map(|items| {
-            items
-                .into_iter()
-                .map(|item| SessionTaskItem {
-                    memo_id: item.memo_id,
-                    line_index: item.line_index,
-                    done: item.done,
-                    text: item.text,
-                    source_path: item.source_path,
-                })
-                .collect()
-        })
+        with_session(self, WorkspaceSession::list_tasks)
+            .map(|items| items.into_iter().map(map_task_item).collect())
+    }
+
+    /// Aggregates up to `limit` Markdown task-list items from active memos (active items first).
+    ///
+    /// # Errors
+    ///
+    /// Validation (`limit == 0`), session, or projection failures.
+    pub fn session_list_tasks_limited(
+        &self,
+        limit: u32,
+    ) -> Result<Vec<SessionTaskItem>, EngineError> {
+        let limit = usize::try_from(limit)
+            .map_err(|error| session_err("invalid_task_limit", &error.to_string()))?;
+        with_session(self, |session| session.list_tasks_limited(limit))
+            .map(|items| items.into_iter().map(map_task_item).collect())
     }
 
     /// Toggles one task marker through the shared write transaction.
@@ -1861,6 +1866,16 @@ fn lomo_from_engine(error: EngineError) -> LomoError {
                 Ok(error) | Err(error) => error,
             }
         }
+    }
+}
+
+fn map_task_item(item: lomo_application::TaskItem) -> SessionTaskItem {
+    SessionTaskItem {
+        memo_id: item.memo_id,
+        line_index: item.line_index,
+        done: item.done,
+        text: item.text,
+        source_path: item.source_path,
     }
 }
 

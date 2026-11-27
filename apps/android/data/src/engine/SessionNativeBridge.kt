@@ -59,6 +59,8 @@ internal interface SessionNativeBridge {
 
     fun sessionListTasks(): List<SessionTaskItem> = error("session tasks are not expected")
 
+    fun sessionListTasksLimited(limit: UInt): List<SessionTaskItem> = error("session tasks limited are not expected")
+
     fun sessionToggleTask(request: SessionToggleTaskRequest): StoreMemoCommit =
         error("session toggle task is not expected")
 

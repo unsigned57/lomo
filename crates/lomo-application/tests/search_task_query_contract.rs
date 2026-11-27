@@ -1688,4 +1688,75 @@ mod tests {
         }
         assert_eq!(seen.len(), 3);
     }
+
+    #[test]
+    fn list_tasks_limited_rejects_zero_and_prioritizes_active_within_bounded_walk() {
+        let ctx = open_session();
+        let err = ctx
+            .session
+            .list_tasks_limited(0)
+            .expect_err("zero task limit must fail closed");
+        assert_eq!(err.code(), "invalid_task_limit");
+
+        create(
+            &ctx,
+            "done-1",
+            "2026_09_10.md",
+            "10:00:00",
+            "- [x] completed old",
+            None,
+        );
+        create(
+            &ctx,
+            "active-1",
+            "2026_09_11.md",
+            "10:00:00",
+            "- [ ] active older",
+            None,
+        );
+        create(
+            &ctx,
+            "active-2",
+            "2026_09_12.md",
+            "10:00:00",
+            "- [ ] active newer",
+            None,
+        );
+        create(
+            &ctx,
+            "active-3",
+            "2026_09_13.md",
+            "10:00:00",
+            "- [ ] active newest",
+            None,
+        );
+
+        let limited_active = ctx.session.list_tasks_limited(2).expect("limited active");
+        assert_eq!(
+            limited_active
+                .iter()
+                .map(|task| (task.text.as_str(), task.done))
+                .collect::<Vec<_>>(),
+            vec![("active newest", false), ("active newer", false)]
+        );
+        let stats = ctx.session.projection_query_stats().expect("stats");
+        assert_eq!(
+            stats.task_builds, 0,
+            "bounded walk must not build or populate the full-workspace task cache"
+        );
+
+        let limited_with_done = ctx.session.list_tasks_limited(4).expect("limited mixed");
+        assert_eq!(
+            limited_with_done
+                .iter()
+                .map(|task| (task.text.as_str(), task.done))
+                .collect::<Vec<_>>(),
+            vec![
+                ("active newest", false),
+                ("active newer", false),
+                ("active older", false),
+                ("completed old", true),
+            ]
+        );
+    }
 }

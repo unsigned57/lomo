@@ -30,16 +30,25 @@ internal class StoreMemoTaskRepository(
      * does not admit reads (no workspace selected, non-admitting recovery, shutdown) legitimately
      * has no readable tasks and resolves to empty.
      */
-    override suspend fun listTasks(): List<MemoTask> = withContext(dispatcherProvider.io) {
-        val mount =
-            readiness.mount.first { candidate ->
-                candidate.admitsProjectionReads || candidate.settledWithoutProjectionReads()
+    override suspend fun listTasks(limit: Int?): List<MemoTask> {
+        require(limit == null || limit > 0) { "task limit must be positive" }
+        return withContext(dispatcherProvider.io) {
+            val mount =
+                readiness.mount.first { candidate ->
+                    candidate.admitsProjectionReads || candidate.settledWithoutProjectionReads()
+                }
+            if (!mount.admitsProjectionReads) {
+                return@withContext emptyList()
             }
-        if (!mount.admitsProjectionReads) {
-            return@withContext emptyList()
-        }
-        withEngineFailureConversion {
-            session.sessionListTasks().map { item -> item.toDomainTask() }
+            withEngineFailureConversion {
+                val items =
+                    if (limit != null) {
+                        session.sessionListTasksLimited(limit.toUInt())
+                    } else {
+                        session.sessionListTasks()
+                    }
+                items.map { item -> item.toDomainTask() }
+            }
         }
     }
 

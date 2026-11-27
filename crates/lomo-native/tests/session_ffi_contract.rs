@@ -1089,6 +1089,16 @@ mod tests {
         assert_eq!(task.line_index, 0);
         assert!(!task.done);
         assert_eq!(task.text, "buy milk");
+
+        let limited = session
+            .engine
+            .session_list_tasks_limited(1)
+            .test_ok("list tasks limited");
+        assert_eq!(limited.len(), 1);
+        assert_eq!(
+            limited.first().test_ok("limited task item").text,
+            "buy milk"
+        );
     }
 
     #[test]

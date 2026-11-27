@@ -292,6 +292,9 @@ internal abstract class ManagedEngineCapabilities :
     override fun sessionListTasks(): List<com.lomo.nativebridge.SessionTaskItem> =
         withProjectionAdapter { adapter -> adapter.sessionListTasks() }
 
+    override fun sessionListTasksLimited(limit: UInt): List<com.lomo.nativebridge.SessionTaskItem> =
+        withProjectionAdapter { adapter -> adapter.sessionListTasksLimited(limit) }
+
     override fun sessionToggleTask(
         request: com.lomo.nativebridge.SessionToggleTaskRequest,
     ): com.lomo.nativebridge.StoreMemoCommit =

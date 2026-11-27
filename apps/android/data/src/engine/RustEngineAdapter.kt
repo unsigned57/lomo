@@ -249,6 +249,9 @@ internal class RustEngineAdapter private constructor(
 
     override fun sessionListTasks(): List<com.lomo.nativebridge.SessionTaskItem> = native.sessionListTasks()
 
+    override fun sessionListTasksLimited(limit: UInt): List<com.lomo.nativebridge.SessionTaskItem> =
+        native.sessionListTasksLimited(limit)
+
     override fun sessionToggleTask(
         request: com.lomo.nativebridge.SessionToggleTaskRequest,
     ): com.lomo.nativebridge.StoreMemoCommit {

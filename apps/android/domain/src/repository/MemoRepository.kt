@@ -135,7 +135,7 @@ interface MemoTrashRepository {
 }
 
 interface MemoTaskRepository {
-    suspend fun listTasks(): List<MemoTask>
+    suspend fun listTasks(limit: Int? = null): List<MemoTask>
 
     suspend fun toggleTask(task: MemoTask, done: Boolean)
 }

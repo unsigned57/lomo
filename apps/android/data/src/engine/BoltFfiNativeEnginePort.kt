@@ -272,6 +272,9 @@ internal class BoltFfiNativeEnginePort(engine: LomoEngine) :
     override fun sessionListTasks(): List<com.lomo.nativebridge.SessionTaskItem> =
         withReadLease { engine -> engine.sessionListTasks() }
 
+    override fun sessionListTasksLimited(limit: UInt): List<com.lomo.nativebridge.SessionTaskItem> =
+        withReadLease { engine -> engine.sessionListTasksLimited(limit) }
+
     override fun sessionToggleTask(
         request: com.lomo.nativebridge.SessionToggleTaskRequest,
     ): com.lomo.nativebridge.StoreMemoCommit = withReadLease { engine -> engine.sessionToggleTask(request) }
