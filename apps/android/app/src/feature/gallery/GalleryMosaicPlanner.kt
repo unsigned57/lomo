@@ -102,19 +102,35 @@ private val galleryLandscapeSizeCandidates =
         GalleryMosaicSize(GALLERY_SPAN_12, GALLERY_SPAN_6),
     )
 
+private data class GalleryMosaicLookaheadCandidate(
+    val remainingIndex: Int,
+    val tileIndex: Int,
+    val tile: GalleryMosaicPlanningTile,
+)
+
 fun planGalleryMosaicLayout(
     memos: List<GalleryLayoutInput>,
     aspectByMemoId: Map<String, Float>,
 ): List<GalleryMosaicLayout> {
-    val remainingTiles =
-        memos
-            .mapIndexed { index, memo ->
-                memo.toGalleryMosaicPlanningTile(aspectByMemoId, index)
-            }.toMutableList()
+    val allTiles =
+        memos.mapIndexed { index, memo ->
+            memo.toGalleryMosaicPlanningTile(aspectByMemoId, index)
+        }
+    val placed = BooleanArray(allTiles.size)
+    var headIndex = 0
+    var remainingCount = allTiles.size
     val layouts = mutableListOf<GalleryMosaicLayout>()
 
-    while (remainingTiles.isNotEmpty()) {
-        val layout = planGalleryMosaicBand(remainingTiles)
+    while (remainingCount > 0) {
+        val (layout, nextHead, nextRemaining) =
+            planGalleryMosaicBand(
+                allTiles = allTiles,
+                placed = placed,
+                startHeadIndex = headIndex,
+                startRemainingCount = remainingCount,
+            )
+        headIndex = nextHead
+        remainingCount = nextRemaining
         if (layout.tiles.isNotEmpty()) {
             layouts += layout
         }
@@ -123,14 +139,46 @@ fun planGalleryMosaicLayout(
     return layouts
 }
 
-private fun planGalleryMosaicBand(remainingTiles: MutableList<GalleryMosaicPlanningTile>): GalleryMosaicLayout {
+private data class BandPlanResult(val layout: GalleryMosaicLayout, val nextHeadIndex: Int, val nextRemainingCount: Int)
+
+private fun planGalleryMosaicBand(
+    allTiles: List<GalleryMosaicPlanningTile>,
+    placed: BooleanArray,
+    startHeadIndex: Int,
+    startRemainingCount: Int,
+): BandPlanResult {
     val occupancy = GalleryMosaicOccupancy(GALLERY_MOSAIC_COLUMN_COUNT)
     val plannedTiles = mutableListOf<GalleryMosaicTile>()
+    val lookahead = ArrayList<GalleryMosaicLookaheadCandidate>(GALLERY_LOOKAHEAD_TILE_COUNT)
+    var headIndex = startHeadIndex
+    var remainingCount = startRemainingCount
 
-    while (remainingTiles.isNotEmpty() && plannedTiles.size < GALLERY_MAX_BAND_TILE_COUNT) {
+    while (headIndex < allTiles.size && remainingCount > 0 && plannedTiles.size < GALLERY_MAX_BAND_TILE_COUNT) {
+        val limit =
+            if (allTiles[headIndex].requiresAspectProtectedPlacement) {
+                GALLERY_SINGLE_STEP
+            } else {
+                GALLERY_LOOKAHEAD_TILE_COUNT
+            }
+        lookahead.clear()
+        var scan = headIndex
+        var remainingIdx = 0
+        while (scan < allTiles.size && lookahead.size < limit) {
+            if (!placed[scan]) {
+                lookahead +=
+                    GalleryMosaicLookaheadCandidate(
+                        remainingIndex = remainingIdx,
+                        tileIndex = scan,
+                        tile = allTiles[scan],
+                    )
+                remainingIdx++
+            }
+            scan++
+        }
         val placement =
             occupancy.bestPlacement(
-                remainingTiles = remainingTiles,
+                lookahead = lookahead,
+                remainingCount = remainingCount,
                 plannedTiles = plannedTiles,
             ) ?: break
         occupancy.place(
@@ -138,7 +186,11 @@ private fun planGalleryMosaicBand(remainingTiles: MutableList<GalleryMosaicPlann
             row = placement.row,
             size = placement.size,
         )
-        remainingTiles.removeAt(placement.remainingIndex)
+        placed[placement.tileIndex] = true
+        remainingCount--
+        while (headIndex < allTiles.size && placed[headIndex]) {
+            headIndex++
+        }
         plannedTiles +=
             placement.tile.toGalleryMosaicTile(
                 column = placement.column,
@@ -148,14 +200,20 @@ private fun planGalleryMosaicBand(remainingTiles: MutableList<GalleryMosaicPlann
             )
     }
 
-    return GalleryMosaicLayout(
-        tiles = plannedTiles.toPersistentList(),
-        rowCount = occupancy.rowCount,
+    return BandPlanResult(
+        layout =
+        GalleryMosaicLayout(
+            tiles = plannedTiles.toPersistentList(),
+            rowCount = occupancy.rowCount,
+        ),
+        nextHeadIndex = headIndex,
+        nextRemainingCount = remainingCount,
     )
 }
 
 private fun GalleryMosaicOccupancy.bestPlacement(
-    remainingTiles: List<GalleryMosaicPlanningTile>,
+    lookahead: List<GalleryMosaicLookaheadCandidate>,
+    remainingCount: Int,
     plannedTiles: List<GalleryMosaicTile>,
 ): GalleryMosaicPlacement? {
     val currentSealedRows = metrics().sealedRowCount
@@ -164,31 +222,25 @@ private fun GalleryMosaicOccupancy.bestPlacement(
             .thenBy { placement -> placement.row }
             .thenBy { placement -> placement.column }
             .thenBy { placement -> placement.remainingIndex }
-    val lookaheadTileCount =
-        if (remainingTiles.firstOrNull()?.requiresAspectProtectedPlacement == true) {
-            GALLERY_SINGLE_STEP
-        } else {
-            GALLERY_LOOKAHEAD_TILE_COUNT
-        }
+    val completesCurrentBand =
+        remainingCount == GALLERY_SINGLE_STEP ||
+            plannedTiles.size + GALLERY_SINGLE_STEP >= GALLERY_MAX_BAND_TILE_COUNT
 
-    return remainingTiles
+    return lookahead
         .asSequence()
-        .take(lookaheadTileCount)
-        .flatMapIndexed { remainingIndex, tile ->
-            val completesCurrentBand =
-                remainingTiles.size == GALLERY_SINGLE_STEP ||
-                    plannedTiles.size + GALLERY_SINGLE_STEP >= GALLERY_MAX_BAND_TILE_COUNT
-            tile
+        .flatMap { candidate ->
+            candidate.tile
                 .sizeCandidates()
                 .asSequence()
                 .flatMap { size ->
                     placements(
                         size = size,
                         allowUnreadableOpenGaps = completesCurrentBand,
-                    ).asSequence().map { candidate ->
-                        candidate.toGalleryMosaicPlacement(
-                            tile = tile,
-                            remainingIndex = remainingIndex,
+                    ).asSequence().map { occ ->
+                        occ.toGalleryMosaicPlacement(
+                            tile = candidate.tile,
+                            tileIndex = candidate.tileIndex,
+                            remainingIndex = candidate.remainingIndex,
                             size = size,
                             currentSealedRows = currentSealedRows,
                             plannedTiles = plannedTiles,
@@ -200,6 +252,7 @@ private fun GalleryMosaicOccupancy.bestPlacement(
 
 private fun GalleryMosaicOccupancyPlacement.toGalleryMosaicPlacement(
     tile: GalleryMosaicPlanningTile,
+    tileIndex: Int,
     remainingIndex: Int,
     size: GalleryMosaicSize,
     currentSealedRows: Int,
@@ -225,6 +278,7 @@ private fun GalleryMosaicOccupancyPlacement.toGalleryMosaicPlacement(
 
     return GalleryMosaicPlacement(
         tile = tile,
+        tileIndex = tileIndex,
         remainingIndex = remainingIndex,
         column = column,
         row = row,
@@ -520,6 +574,7 @@ private data class GalleryMosaicSize(val columnSpan: Int, val rowSpan: Int)
 
 private data class GalleryMosaicPlacement(
     val tile: GalleryMosaicPlanningTile,
+    val tileIndex: Int,
     val remainingIndex: Int,
     val column: Int,
     val row: Int,

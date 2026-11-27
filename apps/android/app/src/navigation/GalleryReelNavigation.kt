@@ -40,11 +40,12 @@ internal fun rememberGalleryReelNavigationAction(
             if (initialItem != null) {
                 val clampedImageIndex = imageIndex.coerceIn(0, initialItem.imageUrls.lastIndex)
                 val memoIds = items.map(GalleryUiItem::memoId)
+                val memoIdSet = memoIds.toHashSet()
                 val payloadKey =
                     GalleryReelPayloadStore.put(
                         GalleryReelPayloadStore.Payload(
                             memoIds = memoIds,
-                            aspectByMemoId = aspectByMemoId.filterKeys { key -> key in memoIds },
+                            aspectByMemoId = aspectByMemoId.filterKeys { key -> key in memoIdSet },
                         ),
                     )
                 navController.navigate(

@@ -33,6 +33,7 @@ package com.lomo.app.feature.image
 
 import android.content.Context
 import coil3.size.Dimension
+import coil3.size.Scale
 import coil3.size.Size
 import com.lomo.app.testing.AppFunSpec
 import io.kotest.matchers.shouldBe
@@ -50,6 +51,21 @@ class LomoImageRequestTest : AppFunSpec() {
             request.memoryCacheKey shouldBe url
             request.placeholderMemoryCacheKey?.key shouldBe url
             request.data shouldBe url
+        }
+
+        test("gallery background requests a bounded decoded image separately from the original") {
+            runTest {
+                val context = mockk<Context>(relaxed = true)
+                val url = "content://images/photo"
+
+                val request = galleryBackgroundImageRequest(context, url)
+
+                request.data shouldBe url
+                request.memoryCacheKey shouldBe "$url|gallery-background"
+                request.placeholderMemoryCacheKey?.key shouldBe url
+                request.sizeResolver.size() shouldBe Size(Dimension.Pixels(512), Dimension.Pixels(512))
+                request.scale shouldBe Scale.FIT
+            }
         }
 
         test("createImagePreloadRequest uses shared keys and explicit feed-rendered size") {

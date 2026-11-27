@@ -32,7 +32,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
 import com.lomo.app.R
 import com.lomo.app.benchmark.BenchmarkAnchorContract
-import com.lomo.app.feature.image.lomoSharedKeyImageRequest
+import com.lomo.app.feature.image.galleryBackgroundImageRequest
 import com.lomo.app.feature.image.rememberImageChromeTapInteractions
 import com.lomo.app.feature.memo.MemoMenuSelection
 import com.lomo.app.feature.memo.memoMenuSelection
@@ -275,7 +275,7 @@ private fun BoxScope.GalleryReelContent(
 private fun GalleryReelBackground(imageUrl: String) {
     val context = LocalContext.current
     val model = remember(imageUrl, context) {
-        lomoSharedKeyImageRequest(context = context, url = imageUrl)
+        galleryBackgroundImageRequest(context = context, url = imageUrl)
     }
     RetainedAsyncImage(
         model = model,
@@ -442,13 +442,14 @@ private fun GalleryReelScreenEffects(
             }
     }
 
-    LaunchedEffect(request.entries, viewerMode, activeMemoId) {
+    val requestMemoIds = remember(request.entries) { request.entries.map(GalleryReelEntry::memoId) }
+    LaunchedEffect(requestMemoIds, viewerMode, activeMemoId) {
         when (
             val resolution =
                 resolveGalleryReelActiveMemo(
                     viewerMode = viewerMode,
                     activeMemoId = activeMemoId,
-                    requestMemoIds = request.entries.map(GalleryReelEntry::memoId),
+                    requestMemoIds = requestMemoIds,
                 )
         ) {
             GalleryReelActiveMemoResolution.KeepActiveMemo -> Unit
