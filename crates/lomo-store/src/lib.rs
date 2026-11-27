@@ -28,9 +28,9 @@ mod transaction;
 
 pub use archive::{
     ARCHIVE_MANIFEST_ENTRY, ARCHIVE_MANIFEST_SCHEMA_V2, ArchiveEntryKind, ArchiveExportResult,
-    ArchiveInspectResult, ArchiveManifestEntry, ArchiveManifestV2, MAX_COMPRESSION_RATIO,
-    MAX_ENTRY_UNCOMPRESSED_BYTES, archive_activate, archive_activate_with_rename, archive_export,
-    archive_import, archive_inspect,
+    ArchiveExporter, ArchiveInspectResult, ArchiveManifestEntry, ArchiveManifestV2,
+    MAX_COMPRESSION_RATIO, MAX_ENTRY_UNCOMPRESSED_BYTES, archive_activate,
+    archive_activate_with_rename, archive_export, archive_import, archive_inspect,
 };
 pub use content_facts::{
     BODY_PREVIEW_MAX_CHARS, ContentFacts, aggregate_memo_digest, body_preview, count_characters,

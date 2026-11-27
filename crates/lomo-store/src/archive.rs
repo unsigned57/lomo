@@ -4,9 +4,9 @@
 //! on zip-slip, duplicate entries, compression bombs, checksum mismatch, or unsupported versions.
 //! Activate is an atomic generation switch only after full green inspect/import.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::{self, File};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use lomo_core::LomoError;
@@ -185,8 +185,16 @@ fn copy_file_to_zip(
     zip: &mut ZipWriter<File>,
     absolute: &Path,
     relative: &str,
-) -> Result<(), LomoError> {
-    let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+    kind: &ArchiveEntryKind,
+) -> Result<(String, u64), LomoError> {
+    // Photos and audio are often already compressed. Store media verbatim so
+    // a highly compressible recording also round-trips under the import ratio guard.
+    let compression = if *kind == ArchiveEntryKind::Media {
+        CompressionMethod::Stored
+    } else {
+        CompressionMethod::Deflated
+    };
+    let options = SimpleFileOptions::default().compression_method(compression);
     zip.start_file(relative, options).map_err(|error| {
         storage(
             "archive_zip_start_failed",
@@ -200,6 +208,8 @@ fn copy_file_to_zip(
         )
     })?;
     let mut buffer = [0_u8; STREAM_CHUNK];
+    let mut digest = Sha256::new();
+    let mut size = 0_u64;
     loop {
         let read = input.read(&mut buffer).map_err(|error| {
             storage(
@@ -216,6 +226,9 @@ fn copy_file_to_zip(
                 "archive copy chunk bounds violated",
             ));
         };
+        digest.update(chunk);
+        size += u64::try_from(read)
+            .map_err(|error| validation("archive_entry_size_invalid", &error.to_string()))?;
         zip.write_all(chunk).map_err(|error| {
             storage(
                 "archive_zip_write_failed",
@@ -223,7 +236,7 @@ fn copy_file_to_zip(
             )
         })?;
     }
-    Ok(())
+    Ok((lomo_core::hex_encode(&digest.finalize()), size))
 }
 
 /// Exports a workspace to a plaintext ZIP archive with `ArchiveManifestV2`.
@@ -241,59 +254,130 @@ pub fn archive_export(
             "workspace root must be an existing directory",
         ));
     }
-    if let Some(parent) = archive_path.parent() {
+    let mut files = Vec::new();
+    walk_files(workspace_root, &mut files)?;
+    files.sort();
+
+    let mut exporter = ArchiveExporter::begin(archive_path)?;
+    for absolute in &files {
+        exporter.append(&relative_to(workspace_root, absolute)?, absolute)?;
+    }
+    exporter.finish()
+}
+
+/// Builds a private archive incrementally and publishes it only after all entries are verified.
+pub struct ArchiveExporter {
+    zip: ZipWriter<File>,
+    pending: tempfile::NamedTempFile,
+    archive_path: PathBuf,
+    entries: BTreeMap<String, ArchiveManifestEntry>,
+}
+
+impl ArchiveExporter {
+    /// Creates a temporary archive alongside the designated output path.
+    ///
+    /// # Errors
+    ///
+    /// Returns storage errors if the parent or temporary file cannot be opened.
+    pub fn begin(archive_path: &Path) -> Result<Self, LomoError> {
+        let parent = archive_path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty());
+        let parent = parent.map_or_else(|| Path::new("."), |parent| parent);
         fs::create_dir_all(parent).map_err(|error| {
             storage(
                 "archive_parent_create_failed",
                 &format!("cannot create archive parent: {error}"),
             )
         })?;
+        let pending = tempfile::NamedTempFile::new_in(parent).map_err(|error| {
+            storage(
+                "archive_create_failed",
+                &format!("cannot create archive: {error}"),
+            )
+        })?;
+        let file = pending.reopen().map_err(|error| {
+            storage(
+                "archive_create_failed",
+                &format!("cannot open archive: {error}"),
+            )
+        })?;
+        Ok(Self {
+            zip: ZipWriter::new(file),
+            pending,
+            archive_path: archive_path.to_path_buf(),
+            entries: BTreeMap::new(),
+        })
     }
 
-    let mut files = Vec::new();
-    walk_files(workspace_root, &mut files)?;
-    files.sort();
+    /// The archive's portable-file filter, applied before opening any source.
+    #[must_use]
+    pub fn includes(relative: &str) -> bool {
+        should_include(relative)
+    }
 
-    let file = File::create(archive_path).map_err(|error| {
-        storage(
-            "archive_create_failed",
-            &format!("cannot create archive: {error}"),
-        )
-    })?;
-    let mut zip = ZipWriter::new(file);
-    let mut manifest_entries = Vec::new();
-    for absolute in &files {
-        let relative = relative_to(workspace_root, absolute)?;
-        if !should_include(&relative) {
-            continue;
+    /// Appends one source and verifies that repeated archive paths claim identical bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns layout, collision, and storage errors.
+    pub fn append(&mut self, relative: &str, source: &Path) -> Result<(), LomoError> {
+        if !Self::includes(relative) {
+            return Ok(());
         }
-        let kind = classify_relative(&relative)?;
-        let (digest, size) = stream_sha256_and_size(absolute)?;
-        copy_file_to_zip(&mut zip, absolute, &relative)?;
-        manifest_entries.push(ArchiveManifestEntry {
-            path: relative,
-            kind,
-            size,
-            digest,
-        });
+        WorkspaceRelativePath::parse(relative)?;
+        if let Some(existing) = self.entries.get(relative) {
+            let (digest, size) = stream_sha256_and_size(source)?;
+            if existing.digest == digest && existing.size == size {
+                return Ok(());
+            }
+            return Err(crate::error::conflict(
+                "archive_media_path_collision",
+                &format!("different media share archive path {relative}"),
+            ));
+        }
+        let kind = classify_relative(relative)?;
+        let (digest, size) = copy_file_to_zip(&mut self.zip, source, relative, &kind)?;
+        self.entries.insert(
+            relative.to_owned(),
+            ArchiveManifestEntry {
+                path: relative.to_owned(),
+                kind,
+                size,
+                digest,
+            },
+        );
+        Ok(())
     }
 
-    let manifest = ArchiveManifestV2 {
-        schema_version: ARCHIVE_MANIFEST_SCHEMA_V2,
-        entries: manifest_entries,
-    };
-    let full_manifest = write_manifest_entry(&mut zip, &manifest)?;
-    zip.finish().map_err(|error| {
-        storage(
-            "archive_zip_finish_failed",
-            &format!("cannot finish archive: {error}"),
-        )
-    })?;
-
-    Ok(ArchiveExportResult {
-        archive_path: archive_path.to_path_buf(),
-        manifest: full_manifest,
-    })
+    /// Finishes the v2 manifest and atomically installs the complete archive.
+    ///
+    /// # Errors
+    ///
+    /// Returns storage errors if the ZIP cannot be finalized or installed.
+    pub fn finish(mut self) -> Result<ArchiveExportResult, LomoError> {
+        let manifest = ArchiveManifestV2 {
+            schema_version: ARCHIVE_MANIFEST_SCHEMA_V2,
+            entries: self.entries.into_values().collect(),
+        };
+        let full_manifest = write_manifest_entry(&mut self.zip, &manifest)?;
+        drop(self.zip.finish().map_err(|error| {
+            storage(
+                "archive_zip_finish_failed",
+                &format!("cannot finish archive: {error}"),
+            )
+        })?);
+        drop(self.pending.persist(&self.archive_path).map_err(|error| {
+            storage(
+                "archive_install_failed",
+                &format!("cannot install archive: {error}"),
+            )
+        })?);
+        Ok(ArchiveExportResult {
+            archive_path: self.archive_path,
+            manifest: full_manifest,
+        })
+    }
 }
 
 fn write_manifest_entry(
@@ -524,6 +608,25 @@ fn read_le_array4(buf: &[u8], offset: usize) -> Result<[u8; 4], LomoError> {
     }
 }
 
+const MAX_CENTRAL_DIRECTORY_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_ZIP_ENTRY_NAME_BYTES: usize = 64 * 1024;
+
+fn read_le_array8(buf: &[u8], offset: usize) -> Result<[u8; 8], LomoError> {
+    let Some(slice) = buf.get(offset..offset + 8) else {
+        return Err(corruption(
+            "archive_not_zip",
+            "truncated zip field (8 bytes)",
+        ));
+    };
+    match <[u8; 8]>::try_from(slice) {
+        Ok(array) => Ok(array),
+        Err(_error) => Err(corruption(
+            "archive_not_zip",
+            "truncated zip field (8 bytes)",
+        )),
+    }
+}
+
 /// Scans central-directory file names for duplicates.
 ///
 /// The `zip` crate collapses same-name central records into one `IndexMap` entry (last wins), so
@@ -539,7 +642,7 @@ fn reject_duplicate_central_directory_names(archive_path: &Path) -> Result<(), L
     if total_entries == 0 || cd_size == 0 {
         return Ok(());
     }
-    if cd_size > 64 * 1024 * 1024 {
+    if cd_size > MAX_CENTRAL_DIRECTORY_BYTES {
         return Err(resource_limit(
             "archive_central_directory_too_large",
             "central directory exceeds safety limit",
@@ -551,17 +654,11 @@ fn reject_duplicate_central_directory_names(archive_path: &Path) -> Result<(), L
             &format!("cannot seek to central directory: {error}"),
         )
     })?;
-    let mut cd = vec![0_u8; usize::try_from(cd_size).unwrap_or(0)];
-    file.read_exact(&mut cd).map_err(|error| {
-        corruption(
-            "archive_not_zip",
-            &format!("cannot read central directory: {error}"),
-        )
-    })?;
-    scan_central_directory_names_for_duplicates(&cd, total_entries)
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    scan_central_directory_names_for_duplicates(&mut reader, cd_size, total_entries)
 }
 
-fn read_central_directory_locator(file: &mut File) -> Result<(u16, u64, u64), LomoError> {
+fn read_central_directory_locator(file: &mut File) -> Result<(u64, u64, u64), LomoError> {
     let len = file.seek(SeekFrom::End(0)).map_err(|error| {
         storage(
             "archive_seek_failed",
@@ -598,50 +695,142 @@ fn read_central_directory_locator(file: &mut File) -> Result<(u16, u64, u64), Lo
         .get(eocd_rel..eocd_rel + 22)
         .ok_or_else(|| corruption("archive_not_zip", "truncated EOCD"))?;
     let total_entries = u16::from_le_bytes(read_le_array2(eocd, 10)?);
-    let cd_size = u64::from(u32::from_le_bytes(read_le_array4(eocd, 12)?));
-    let cd_offset = u64::from(u32::from_le_bytes(read_le_array4(eocd, 16)?));
-    Ok((total_entries, cd_size, cd_offset))
+    let cd_size = u32::from_le_bytes(read_le_array4(eocd, 12)?);
+    let cd_offset = u32::from_le_bytes(read_le_array4(eocd, 16)?);
+    if total_entries != u16::MAX && cd_size != u32::MAX && cd_offset != u32::MAX {
+        return Ok((
+            u64::from(total_entries),
+            u64::from(cd_size),
+            u64::from(cd_offset),
+        ));
+    }
+
+    let eocd_abs = len
+        .saturating_sub(search)
+        .saturating_add(u64::try_from(eocd_rel).unwrap_or(0));
+    read_zip64_locator(file, eocd_abs)
+}
+
+fn read_zip64_locator(file: &mut File, eocd_abs: u64) -> Result<(u64, u64, u64), LomoError> {
+    if eocd_abs < 20 {
+        return Err(corruption(
+            "archive_not_zip",
+            "missing ZIP64 EOCD locator before sentinel EOCD",
+        ));
+    }
+    file.seek(SeekFrom::Start(eocd_abs - 20)).map_err(|error| {
+        storage(
+            "archive_seek_failed",
+            &format!("cannot seek to ZIP64 EOCD locator: {error}"),
+        )
+    })?;
+    let mut locator = [0_u8; 20];
+    file.read_exact(&mut locator).map_err(|error| {
+        corruption(
+            "archive_not_zip",
+            &format!("cannot read ZIP64 EOCD locator: {error}"),
+        )
+    })?;
+    if locator.get(..4) != Some(&[0x50, 0x4b, 0x06, 0x07]) {
+        return Err(corruption(
+            "archive_not_zip",
+            "invalid ZIP64 EOCD locator signature",
+        ));
+    }
+    let zip64_eocd_offset = u64::from_le_bytes(read_le_array8(&locator, 8)?);
+    file.seek(SeekFrom::Start(zip64_eocd_offset))
+        .map_err(|error| {
+            storage(
+                "archive_seek_failed",
+                &format!("cannot seek to ZIP64 EOCD: {error}"),
+            )
+        })?;
+    let mut z64 = [0_u8; 56];
+    file.read_exact(&mut z64).map_err(|error| {
+        corruption(
+            "archive_not_zip",
+            &format!("cannot read ZIP64 EOCD record: {error}"),
+        )
+    })?;
+    if z64.get(..4) != Some(&[0x50, 0x4b, 0x06, 0x06]) {
+        return Err(corruption(
+            "archive_not_zip",
+            "invalid ZIP64 EOCD signature",
+        ));
+    }
+    let total_entries_64 = u64::from_le_bytes(read_le_array8(&z64, 32)?);
+    let cd_size_64 = u64::from_le_bytes(read_le_array8(&z64, 40)?);
+    let cd_offset_64 = u64::from_le_bytes(read_le_array8(&z64, 48)?);
+    Ok((total_entries_64, cd_size_64, cd_offset_64))
 }
 
 fn scan_central_directory_names_for_duplicates(
-    cd: &[u8],
-    total_entries: u16,
+    reader: &mut BufReader<File>,
+    cd_size: u64,
+    total_entries: u64,
 ) -> Result<(), LomoError> {
-    let mut seen = BTreeSet::new();
-    let mut cursor = 0_usize;
-    let mut parsed = 0_u16;
-    while cursor + 46 <= cd.len() && parsed < total_entries {
-        if cd.get(cursor..cursor + 4) != Some(&[0x50, 0x4b, 0x01, 0x02]) {
+    let mut seen = HashSet::new();
+    let mut name_buf = Vec::new();
+    let mut header = [0_u8; 46];
+    let mut bytes_read = 0_u64;
+    let mut parsed = 0_u64;
+    while bytes_read + 46 <= cd_size && parsed < total_entries {
+        reader.read_exact(&mut header).map_err(|error| {
+            corruption(
+                "archive_not_zip",
+                &format!("cannot read central directory header: {error}"),
+            )
+        })?;
+        if header.get(..4) != Some(&[0x50, 0x4b, 0x01, 0x02]) {
             return Err(corruption(
                 "archive_not_zip",
                 "invalid central directory header signature",
             ));
         }
-        let name_len = u16::from_le_bytes(read_le_array2(cd, cursor + 28)?) as usize;
-        let extra_len = u16::from_le_bytes(read_le_array2(cd, cursor + 30)?) as usize;
-        let comment_len = u16::from_le_bytes(read_le_array2(cd, cursor + 32)?) as usize;
-        let name_start = cursor + 46;
-        let name_end = name_start.saturating_add(name_len);
-        if name_end > cd.len() {
+        let name_len = usize::from(u16::from_le_bytes(read_le_array2(&header, 28)?));
+        let extra_len = usize::from(u16::from_le_bytes(read_le_array2(&header, 30)?));
+        let comment_len = usize::from(u16::from_le_bytes(read_le_array2(&header, 32)?));
+        if name_len > MAX_ZIP_ENTRY_NAME_BYTES {
+            return Err(resource_limit(
+                "archive_entry_name_invalid",
+                "central directory entry name exceeds limit",
+            ));
+        }
+        let entry_tail_bytes =
+            u64::try_from(name_len + extra_len + comment_len).unwrap_or(u64::MAX);
+        if bytes_read + 46 + entry_tail_bytes > cd_size {
             return Err(corruption(
                 "archive_not_zip",
                 "central directory name out of bounds",
             ));
         }
-        let raw_name = cd
-            .get(name_start..name_end)
-            .ok_or_else(|| corruption("archive_not_zip", "central directory name slice"))?;
-        let name = String::from_utf8_lossy(raw_name).replace('\\', "/");
+        name_buf.resize(name_len, 0);
+        reader.read_exact(&mut name_buf).map_err(|error| {
+            corruption(
+                "archive_not_zip",
+                &format!("cannot read central directory name: {error}"),
+            )
+        })?;
+        let name = String::from_utf8_lossy(&name_buf).replace('\\', "/");
         if !name.is_empty() && !name.ends_with('/') && !seen.insert(name) {
             return Err(validation(
                 "archive_duplicate_entry",
                 "archive contains duplicate entry paths",
             ));
         }
-        cursor = name_end
-            .saturating_add(extra_len)
-            .saturating_add(comment_len);
-        parsed = parsed.saturating_add(1);
+        let skip = i64::try_from(extra_len + comment_len).map_err(|_overflow| {
+            corruption("archive_not_zip", "central directory skip overflow")
+        })?;
+        if skip > 0 {
+            reader.seek_relative(skip).map_err(|error| {
+                corruption(
+                    "archive_not_zip",
+                    &format!("cannot skip central directory extra/comment: {error}"),
+                )
+            })?;
+        }
+        bytes_read += 46 + entry_tail_bytes;
+        parsed += 1;
     }
     Ok(())
 }

@@ -843,4 +843,132 @@ mod tests {
         );
         assert!(!staging.exists());
     }
+
+    fn build_test_zip64(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        fn local_hdr(name: &[u8], data: &[u8], crc: u32) -> Vec<u8> {
+            let mut out = Vec::new();
+            out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+            out.extend_from_slice(&45u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&u32::try_from(data.len()).expect("len").to_le_bytes());
+            out.extend_from_slice(&u32::try_from(data.len()).expect("len").to_le_bytes());
+            out.extend_from_slice(&u16::try_from(name.len()).expect("nlen").to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(name);
+            out.extend_from_slice(data);
+            out
+        }
+        fn cd_hdr(name: &[u8], data: &[u8], crc: u32, offset: u32) -> Vec<u8> {
+            let mut out = Vec::new();
+            out.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+            out.extend_from_slice(&45u16.to_le_bytes());
+            out.extend_from_slice(&45u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&u32::try_from(data.len()).expect("len").to_le_bytes());
+            out.extend_from_slice(&u32::try_from(data.len()).expect("len").to_le_bytes());
+            out.extend_from_slice(&u16::try_from(name.len()).expect("nlen").to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&offset.to_le_bytes());
+            out.extend_from_slice(name);
+            out
+        }
+
+        let mut out = Vec::new();
+        let mut cds = Vec::new();
+        for (name, data) in entries {
+            let offset = u32::try_from(out.len()).expect("offset");
+            let crc = crc32fast_simple(data);
+            out.extend_from_slice(&local_hdr(name.as_bytes(), data, crc));
+            cds.push(cd_hdr(name.as_bytes(), data, crc, offset));
+        }
+        let cd_offset = u64::try_from(out.len()).expect("cd_offset");
+        let mut cd_size = 0_u64;
+        for cd in cds {
+            cd_size += u64::try_from(cd.len()).expect("cd len");
+            out.extend_from_slice(&cd);
+        }
+        let zip64_eocd_offset = u64::try_from(out.len()).expect("z64_offset");
+        let total = u64::try_from(entries.len()).expect("count");
+        out.extend_from_slice(&0x0606_4b50u32.to_le_bytes());
+        out.extend_from_slice(&44u64.to_le_bytes());
+        out.extend_from_slice(&45u16.to_le_bytes());
+        out.extend_from_slice(&45u16.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&total.to_le_bytes());
+        out.extend_from_slice(&total.to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_offset.to_le_bytes());
+        out.extend_from_slice(&0x0706_4b50u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&zip64_eocd_offset.to_le_bytes());
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&u16::MAX.to_le_bytes());
+        out.extend_from_slice(&u16::MAX.to_le_bytes());
+        out.extend_from_slice(&u32::MAX.to_le_bytes());
+        out.extend_from_slice(&u32::MAX.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn zip64_eocd_archives_validate_and_reject_duplicates() {
+        let tmp = tempdir().expect("tmp");
+        let note_body = b"# zip64\n";
+        let manifest = ArchiveManifestV2 {
+            schema_version: ARCHIVE_MANIFEST_SCHEMA_V2,
+            entries: vec![ArchiveManifestEntry {
+                path: "2026_07_21.md".into(),
+                kind: lomo_store::ArchiveEntryKind::Markdown,
+                size: u64::try_from(note_body.len()).expect("len"),
+                digest: hex_sha256(note_body),
+            }],
+        };
+        let manifest_bytes = serde_json::to_vec(&manifest).expect("manifest");
+
+        let valid_zip = tmp.path().join("valid64.zip");
+        fs::write(
+            &valid_zip,
+            build_test_zip64(&[
+                ("2026_07_21.md", note_body),
+                (ARCHIVE_MANIFEST_ENTRY, &manifest_bytes),
+            ]),
+        )
+        .expect("write valid64");
+        let inspected =
+            archive_inspect(&valid_zip, &tmp.path().join("staging-ok")).expect("valid zip64");
+        assert_eq!(
+            inspected.manifest.schema_version,
+            ARCHIVE_MANIFEST_SCHEMA_V2
+        );
+
+        let dup_zip = tmp.path().join("dup64.zip");
+        fs::write(
+            &dup_zip,
+            build_test_zip64(&[
+                ("2026_07_21.md", note_body),
+                ("2026_07_21.md", b"# dup\n"),
+                (ARCHIVE_MANIFEST_ENTRY, &manifest_bytes),
+            ]),
+        )
+        .expect("write dup64");
+        let err =
+            archive_inspect(&dup_zip, &tmp.path().join("staging-dup")).expect_err("dup zip64");
+        assert_eq!(err.code(), "archive_duplicate_entry");
+    }
 }

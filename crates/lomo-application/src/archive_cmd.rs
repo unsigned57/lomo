@@ -7,7 +7,7 @@ use std::{
 
 use lomo_core::LomoError;
 use lomo_store::{
-    ArchiveExportResult, RebuildResult, archive_activate, archive_export, archive_import,
+    ArchiveExportResult, ArchiveExporter, RebuildResult, archive_activate, archive_import,
 };
 
 use crate::{csprng::generate_hex_token, error::validation, session::WorkspaceSession};
@@ -44,32 +44,17 @@ impl WorkspaceSession {
             .join("exports")
             .join(export_file_name(file_name_hint)?);
         let _held = self.write_behind.exclusive()?;
-        let snapshot = self
-            .config
-            .exchange_dir
-            .join(format!("archive-snapshot-{}", generate_hex_token(8)?));
-        std::fs::create_dir_all(&snapshot).map_err(|error| {
-            crate::error::storage("archive_snapshot_create_failed", error.to_string())
-        })?;
-        let result = (|| {
-            self.snapshot_archive_root(&snapshot, ArchiveRoot::Workspace)?;
-            for capability in media_capabilities {
-                self.snapshot_archive_root(&snapshot, ArchiveRoot::Media(capability))?;
-            }
-            archive_export(&snapshot, &archive_path)
-        })();
-        let cleanup = std::fs::remove_dir_all(&snapshot).map_err(|error| {
-            crate::error::storage("archive_snapshot_cleanup_failed", error.to_string())
-        });
-        match (result, cleanup) {
-            (Ok(exported), Ok(())) => Ok(exported),
-            (Err(error), _) | (Ok(_), Err(error)) => Err(error),
+        let mut archive = ArchiveExporter::begin(&archive_path)?;
+        self.append_archive_root(&mut archive, ArchiveRoot::Workspace)?;
+        for capability in media_capabilities {
+            self.append_archive_root(&mut archive, ArchiveRoot::Media(capability))?;
         }
+        archive.finish()
     }
 
-    fn snapshot_archive_root(
+    fn append_archive_root(
         &self,
-        snapshot: &Path,
+        archive: &mut ArchiveExporter,
         root: ArchiveRoot<'_>,
     ) -> Result<(), LomoError> {
         let capability = match root {
@@ -86,10 +71,11 @@ impl WorkspaceSession {
                     "export listing contains a root file",
                 ));
             };
-            if matches!(root, ArchiveRoot::Media(_))
-                && (path.as_str().starts_with(".lomo/")
-                    || lomo_workspace::attachment_media_class(path.as_str())
-                        == lomo_workspace::MediaClass::File)
+            if !ArchiveExporter::includes(path.as_str())
+                || (matches!(root, ArchiveRoot::Media(_))
+                    && (path.as_str().starts_with(".lomo/")
+                        || lomo_workspace::attachment_media_class(path.as_str())
+                            == lomo_workspace::MediaClass::File))
             {
                 continue;
             }
@@ -109,29 +95,12 @@ impl WorkspaceSession {
                 ));
             };
             let source = self.config.exchange_dir.join(artifact.token().as_str());
-            let target = snapshot.join(path.as_str());
-            if target.exists() {
-                let (existing, _) = lomo_media::ContentDigest::stream_from_path(&target)?;
-                let (incoming, _) = lomo_media::ContentDigest::stream_from_path(&source)?;
-                std::fs::remove_file(&source).map_err(|error| {
-                    crate::error::storage("archive_snapshot_cleanup_failed", error.to_string())
-                })?;
-                if existing != incoming {
-                    return Err(crate::error::conflict(
-                        "archive_media_path_collision",
-                        format!("different media share archive path {}", path.as_str()),
-                    ));
-                }
-                continue;
-            }
-            if let Some(parent) = target.parent() {
-                std::fs::create_dir_all(parent).map_err(|error| {
-                    crate::error::storage("archive_snapshot_create_failed", error.to_string())
-                })?;
-            }
-            std::fs::rename(source, target).map_err(|error| {
-                crate::error::storage("archive_snapshot_write_failed", error.to_string())
-            })?;
+            let appended = archive.append(path.as_str(), &source);
+            let cleanup = std::fs::remove_file(&source).map_err(|error| {
+                crate::error::storage("archive_exchange_cleanup_failed", error.to_string())
+            });
+            appended?;
+            cleanup?;
         }
         let after = crate::rebuild::list_document_listing(&config, &self.executor)?;
         if evidence.listing_digest() != after.listing_digest() {
