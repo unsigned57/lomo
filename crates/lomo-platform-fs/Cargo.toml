@@ -9,6 +9,7 @@ publish = false
 [dependencies]
 lomo-core = { path = "../lomo-core" }
 getrandom.workspace = true
+lru.workspace = true
 sha2.workspace = true
 
 [target.'cfg(unix)'.dependencies]

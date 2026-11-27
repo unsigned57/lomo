@@ -166,7 +166,23 @@ pub fn inspect_document(
     metadata_for_token(&node, target.clone(), &handle)
 }
 
-/// Reads source bytes in a single streaming operation with authoritative evidence.
+/// Opens a file under the pinned root for either document reads or exchange streaming.
+///
+/// # Errors
+/// Permission on symlink escape, storage on absent or non-regular file.
+pub fn open_document_file(root: &Root, rel: &RelativeWorkspacePath) -> Result<File, LomoError> {
+    let path = rel.as_str();
+    let node = open_node_at(root, path)?;
+    if node.kind()? != NodeKind::File {
+        return Err(storage(
+            "document_not_found",
+            &format!("path '{path}' is not a regular file"),
+        ));
+    }
+    Ok(node.into_file())
+}
+
+/// Reads one document as bytes with evidence computed from those exact bytes.
 ///
 /// # Errors
 /// Permission on symlink escape, storage on absent file or read failure.
@@ -174,15 +190,8 @@ pub fn read_document_stream(
     root: &Root,
     rel: &RelativeWorkspacePath,
 ) -> Result<(DocumentMetadata, Vec<u8>), LomoError> {
-    let handle_str = rel.as_str().to_owned();
-    let node = open_node_at(root, &handle_str)?;
-    if node.kind()? != NodeKind::File {
-        return Err(storage(
-            "document_not_found",
-            &format!("path '{handle_str}' is not a regular file"),
-        ));
-    }
-    let mut file = node.into_file();
+    let handle_str = rel.as_str();
+    let mut file = open_document_file(root, rel)?;
     let mut content = Vec::new();
     std::io::copy(&mut file, &mut content).map_err(|err| {
         storage(
@@ -190,10 +199,17 @@ pub fn read_document_stream(
             &format!("failed to read file bytes for '{handle_str}': {err}"),
         )
     })?;
+    let length = u64::try_from(content.len()).map_err(|err| {
+        storage(
+            "file_length_overflow",
+            &format!("file length exceeds u64: {err}"),
+        )
+    })?;
     let metadata = metadata_for_file(
         WorkspaceTarget::Relative(rel.clone()),
-        &handle_str,
-        &content,
+        handle_str,
+        length,
+        compute_sha256_bytes(&content)?,
     )?;
     Ok((metadata, content))
 }
@@ -220,15 +236,7 @@ fn metadata_for(
         NodeKind::File => {
             let mut file = node.into_file();
             let (length, digest) = stream_sha256(&mut file)?;
-            let fp = digest.as_str().to_owned();
-            let evidence = ActionEvidence::verified(length, digest, &fp)?;
-            DocumentMetadata::new_with_handle(
-                target,
-                doc_handle,
-                DocumentKind::File,
-                Some(mime_for(handle_str)),
-                evidence,
-            )
+            metadata_for_file(target, handle_str, length, digest)
         }
         NodeKind::Other => Err(storage(
             "unsupported_document_kind",
@@ -276,18 +284,12 @@ fn metadata_for_token(
     }
 }
 
-fn metadata_for_file(
+pub fn metadata_for_file(
     target: WorkspaceTarget,
     handle_str: &str,
-    content: &[u8],
+    length: u64,
+    digest: Sha256Digest,
 ) -> Result<DocumentMetadata, LomoError> {
-    let length = u64::try_from(content.len()).map_err(|err| {
-        storage(
-            "file_length_overflow",
-            &format!("file length exceeds u64: {err}"),
-        )
-    })?;
-    let digest = compute_sha256_bytes(content)?;
     let fp = digest.as_str().to_owned();
     let evidence = ActionEvidence::verified(length, digest, &fp)?;
     let doc_handle = DocumentHandle::parse(handle_str)?;

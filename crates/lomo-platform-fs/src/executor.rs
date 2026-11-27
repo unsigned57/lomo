@@ -1,5 +1,5 @@
-use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, RwLock};
+use std::num::NonZeroUsize;
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use lomo_core::{
@@ -28,12 +28,17 @@ use crate::sys;
 /// temporary file. A non-cooperating writer can still race between this
 /// comparison and the atomic rename. Directory deletion requires an empty
 /// directory: each child needs its own verified action.
+const MAX_REPLAY_WITNESSES: NonZeroUsize = match NonZeroUsize::new(4_096) {
+    Some(cap) => cap,
+    None => unreachable!(),
+};
+
 #[derive(Debug)]
 pub struct FsPlatformActionExecutor {
     registry: RootRegistry,
     directory_pages: Mutex<DirectoryPages>,
     exchange: ExchangeDirectory,
-    witnesses: RwLock<BTreeMap<ActionId, (PlatformAction, PlatformActionOutput)>>,
+    witnesses: Mutex<lru::LruCache<ActionId, (PlatformAction, PlatformActionOutput)>>,
 }
 
 impl FsPlatformActionExecutor {
@@ -47,7 +52,7 @@ impl FsPlatformActionExecutor {
             registry: RootRegistry::new(),
             directory_pages: Mutex::new(DirectoryPages::default()),
             exchange: ExchangeDirectory::new(exchange_dir)?,
-            witnesses: RwLock::new(BTreeMap::new()),
+            witnesses: Mutex::new(lru::LruCache::new(MAX_REPLAY_WITNESSES)),
         })
     }
 
@@ -94,15 +99,16 @@ impl FsPlatformActionExecutor {
                 | PlatformAction::Move { .. }
                 | PlatformAction::Delete { .. }
         ) {
-            self.witnesses
-                .write()
+            let _evicted = self
+                .witnesses
+                .lock()
                 .map_err(|_error| {
                     internal(
                         "witness_lock_poisoned",
                         "platform replay witness lock is poisoned",
                     )
                 })?
-                .insert(action.id().clone(), (action.clone(), output.clone()));
+                .put(action.id().clone(), (action.clone(), output.clone()));
         }
         Ok(())
     }
@@ -113,7 +119,7 @@ impl FsPlatformActionExecutor {
     ) -> Result<Option<PlatformActionOutput>, LomoError> {
         let saved = self
             .witnesses
-            .read()
+            .lock()
             .map_err(|_error| {
                 internal(
                     "witness_lock_poisoned",
@@ -451,22 +457,27 @@ impl FsPlatformActionExecutor {
             Err(e) => return ActionOutcome::Failed(e),
         };
 
-        let (source_metadata, content) = match sys::read_document_stream(bound.root(), path) {
-            Ok(pair) => pair,
-            Err(err) => return ActionOutcome::Failed(err),
+        let mut source = match sys::open_document_file(bound.root(), path) {
+            Ok(source) => source,
+            Err(error) => return ActionOutcome::Failed(error),
         };
-
-        if matches!(expected_source, ExpectedFingerprint::Match(expected_evidence) if source_metadata.evidence() != expected_evidence)
-        {
-            return ActionOutcome::Failed(conflict(
-                "platform_postcondition_mismatch",
-                "Source fingerprint does not match the expected postcondition",
-            ));
-        }
-
-        let artifact = match self.exchange.write_content(exchange_token, &content) {
-            Ok(a) => a,
-            Err(err) => return ActionOutcome::Failed(err),
+        let (artifact, source_metadata) = match self.exchange.write_stream(exchange_token, &mut source, |artifact| {
+            let metadata = sys::metadata_for_file(
+                WorkspaceTarget::Relative(path.clone()),
+                path.as_str(),
+                artifact.length(),
+                artifact.digest().clone(),
+            )?;
+            if matches!(expected_source, ExpectedFingerprint::Match(expected) if metadata.evidence() != expected) {
+                return Err(conflict(
+                    "platform_postcondition_mismatch",
+                    "Source fingerprint does not match the expected postcondition",
+                ));
+            }
+            Ok(metadata)
+        }) {
+            Ok(verified) => verified,
+            Err(error) => return ActionOutcome::Failed(error),
         };
 
         let output = PlatformActionOutput::ReadToExchange {

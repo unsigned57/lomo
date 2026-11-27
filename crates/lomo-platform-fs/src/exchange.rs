@@ -1,5 +1,5 @@
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 use lomo_core::{ExchangeArtifact, ExchangeToken, LomoError, Sha256Digest};
@@ -55,6 +55,17 @@ impl ExchangeDirectory {
         token: &ExchangeToken,
         content: &[u8],
     ) -> Result<ExchangeArtifact, LomoError> {
+        self.write_stream(token, &mut io::Cursor::new(content), |_| Ok(()))
+            .map(|(artifact, ())| artifact)
+    }
+
+    /// Streams and verifies one source before publishing its exchange token.
+    pub(crate) fn write_stream<T>(
+        &self,
+        token: &ExchangeToken,
+        source: &mut impl Read,
+        verify: impl FnOnce(&ExchangeArtifact) -> Result<T, LomoError>,
+    ) -> Result<(ExchangeArtifact, T), LomoError> {
         let target_file = self.file_path(token);
         let nonce = generate_random_nonce()?;
         let temp_file = self
@@ -71,23 +82,41 @@ impl ExchangeDirectory {
                     &format!("failed to create temp exchange file: {err}"),
                 )
             })?;
-
-        if let Err(err) = file.write_all(content) {
-            let msg = remove_temp_file_on_error(
-                &temp_file,
-                &format!("failed to write exchange bytes: {err}"),
-            );
-            return Err(storage("exchange_write_failed", &msg));
-        }
-
-        if let Err(err) = file.sync_all() {
-            let msg = remove_temp_file_on_error(
-                &temp_file,
-                &format!("failed to fsync temp exchange file: {err}"),
-            );
-            return Err(storage("exchange_fsync_failed", &msg));
-        }
+        let prepared = (|| {
+            let mut writer = ExchangeStreamWriter {
+                file: &mut file,
+                digest: Sha256::new(),
+            };
+            let length = io::copy(source, &mut writer).map_err(|err| {
+                storage(
+                    "exchange_write_failed",
+                    &format!("failed to stream exchange bytes: {err}"),
+                )
+            })?;
+            let digest = Sha256Digest::parse(&lomo_core::hex_encode(&writer.digest.finalize()))?;
+            let artifact = ExchangeArtifact::new(token.as_str(), length, digest)?;
+            let verified = verify(&artifact)?;
+            file.sync_all().map_err(|err| {
+                storage(
+                    "exchange_fsync_failed",
+                    &format!("failed to fsync temp exchange file: {err}"),
+                )
+            })?;
+            Ok((artifact, verified))
+        })();
         drop(file);
+        let (artifact, verified) = match prepared {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                fs::remove_file(&temp_file).map_err(|cleanup| {
+                    storage(
+                        "exchange_cleanup_failed",
+                        &format!("{error}; failed to remove staging file: {cleanup}"),
+                    )
+                })?;
+                return Err(error);
+            }
+        };
 
         if let Err(err) = fs::rename(&temp_file, &target_file) {
             let msg = remove_temp_file_on_error(
@@ -110,14 +139,7 @@ impl ExchangeDirectory {
             )
         })?;
 
-        let length = u64::try_from(content.len()).map_err(|err| {
-            storage(
-                "file_length_overflow",
-                &format!("exchange content length exceeds u64: {err}"),
-            )
-        })?;
-        let digest = compute_sha256(content)?;
-        ExchangeArtifact::new(token.as_str(), length, digest)
+        Ok((artifact, verified))
     }
 
     /// Reads and digests an exchange artifact.
@@ -128,7 +150,7 @@ impl ExchangeDirectory {
     pub fn read_artifact(&self, artifact: &ExchangeArtifact) -> Result<Vec<u8>, LomoError> {
         let path = self.file_path(artifact.token());
         let buffer = fs::read(&path).map_err(|err| {
-            if err.kind() == std::io::ErrorKind::NotFound {
+            if err.kind() == io::ErrorKind::NotFound {
                 storage(
                     "exchange_artifact_missing",
                     &format!("exchange artifact '{}' does not exist", path.display()),
@@ -168,6 +190,23 @@ impl ExchangeDirectory {
         }
 
         Ok(buffer)
+    }
+}
+
+struct ExchangeStreamWriter<'a> {
+    file: &'a mut fs::File,
+    digest: Sha256,
+}
+
+impl Write for ExchangeStreamWriter<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.file.write_all(bytes)?;
+        self.digest.update(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
     }
 }
 
