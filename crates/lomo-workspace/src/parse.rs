@@ -296,7 +296,30 @@ fn project_document_facts(
     render: &RenderDocumentV1,
     memos: &mut [WorkspaceMemo],
 ) -> Result<(), LomoError> {
+    let mut sorted_facts: Vec<_> = render.semantic_facts().iter().collect();
+    sorted_facts.sort_by_key(|fact| fact.source_span().start());
+
+    let mut fact_cursor = 0usize;
     for memo in memos {
+        let memo_span = memo.memo_span();
+        while let Some(fact) = sorted_facts.get(fact_cursor) {
+            if fact.source_span().start() < memo_span.start() {
+                fact_cursor += 1;
+            } else {
+                break;
+            }
+        }
+        let mut memo_facts_end = fact_cursor;
+        while let Some(fact) = sorted_facts.get(memo_facts_end) {
+            if fact.source_span().start() < memo_span.end() {
+                memo_facts_end += 1;
+            } else {
+                break;
+            }
+        }
+        let memo_facts = sorted_facts.get(fact_cursor..memo_facts_end).unwrap_or(&[]);
+        fact_cursor = memo_facts_end;
+
         let mut tags = Vec::new();
         let mut attachments = Vec::new();
         let mut reminders = Vec::new();
@@ -305,9 +328,9 @@ fn project_document_facts(
         // duplicated ids keep their tokens as evidence but fall back to fingerprint+ordinal
         // identity rather than guessing one owner.
         let mut embedded_counts: BTreeMap<String, usize> = BTreeMap::new();
-        for fact in render.semantic_facts() {
+        for &fact in memo_facts {
             if fact.kind() == SemanticFactKind::Reminder
-                && span_contains(memo.memo_span(), fact.source_span())
+                && span_contains(memo_span, fact.source_span())
                 && let Some(id) = crate::render::reminder_token_facts(fact.value())?.embedded_id
             {
                 *embedded_counts.entry(id).or_default() += 1;
@@ -315,8 +338,8 @@ fn project_document_facts(
         }
         let mut has_todo = false;
         let mut has_url = false;
-        for fact in render.semantic_facts() {
-            if !span_contains(memo.memo_span(), fact.source_span()) {
+        for &fact in memo_facts {
+            if !span_contains(memo_span, fact.source_span()) {
                 continue;
             }
             match fact.kind() {

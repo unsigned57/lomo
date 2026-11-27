@@ -104,6 +104,12 @@ fn classify_text(
     source_len: usize,
     text_spans: &LinkTextSpans,
 ) -> Result<Vec<RenderInline>, LomoError> {
+    if !text.contains(':') {
+        return Ok(vec![RenderInline::Text {
+            source_span: span,
+            text: text.to_owned(),
+        }]);
+    }
     let mut finder = linkify::LinkFinder::new();
     finder.kinds(&[linkify::LinkKind::Url]);
     let mut ranges: Vec<_> = finder
