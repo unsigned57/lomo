@@ -15,17 +15,23 @@ internal data class VisibleTagRow(val node: TagNode, val level: Int)
 
 internal fun buildTagTree(tags: List<SidebarTag>, rootOrder: List<String> = emptyList()): List<TagNode> {
     val rootNodes = mutableListOf<MutableTagNode>()
-    val tagMap = tags.associate { it.name to it.count }
+    val rootByName = HashMap<String, MutableTagNode>()
+    val tagMap = HashMap<String, Int>(tags.size)
+    tags.forEach { tag -> tagMap[tag.name] = tag.count }
 
     tags.sortedBy { it.name }.forEach { tag ->
-        insertTagPath(rootNodes, tag, tagMap)
+        insertTagPath(rootNodes, rootByName, tag, tagMap)
     }
 
     val nodes = rootNodes.map { it.toImmutable() }
     if (rootOrder.isEmpty()) return nodes
 
-    val orderIndex = rootOrder.withIndex().associate { (index, name) -> name to index }
-    return nodes.sortedBy { node -> orderIndex[node.name] ?: (rootOrder.size + nodes.indexOf(node)) }
+    val orderIndex = HashMap<String, Int>(rootOrder.size)
+    rootOrder.forEachIndexed { index, name -> orderIndex[name] = index }
+    return nodes
+        .withIndex()
+        .sortedBy { (index, node) -> orderIndex[node.name] ?: (rootOrder.size + index) }
+        .map { it.value }
 }
 
 internal fun visibleTagRows(tagTree: List<TagNode>, expandedNodePaths: Set<String>): List<VisibleTagRow> = buildList {
@@ -61,29 +67,42 @@ internal fun applyReorderableTagMove(tagTree: SnapshotStateList<TagNode>, fromKe
     return true
 }
 
-private fun insertTagPath(rootNodes: MutableList<MutableTagNode>, tag: SidebarTag, tagMap: Map<String, Int>) {
+private fun insertTagPath(
+    rootNodes: MutableList<MutableTagNode>,
+    rootByName: HashMap<String, MutableTagNode>,
+    tag: SidebarTag,
+    tagMap: Map<String, Int>,
+) {
     val parts = tag.name.split("/")
 
-    fun insertAt(levelNodes: MutableList<MutableTagNode>, index: Int, currentPath: String) {
+    fun insertAt(
+        levelNodes: MutableList<MutableTagNode>,
+        levelByName: HashMap<String, MutableTagNode>,
+        index: Int,
+        currentPath: String,
+    ) {
         if (index >= parts.size) return
         val part = parts[index]
         val path = if (index == 0) part else "$currentPath/$part"
 
-        val existingNode = levelNodes.firstOrNull { it.name == part }
+        val existingNode = levelByName[part]
         val node =
             existingNode ?: MutableTagNode(
                 name = part,
                 fullPath = path,
                 count = resolveTagNodeCount(path, tag, tagMap),
-            ).also(levelNodes::add)
+            ).also { created ->
+                levelNodes.add(created)
+                levelByName[part] = created
+            }
 
         if (path == tag.name) {
             node.count = tag.count
         }
-        insertAt(levelNodes = node.children, index = index + 1, currentPath = path)
+        insertAt(levelNodes = node.children, levelByName = node.childrenByName, index = index + 1, currentPath = path)
     }
 
-    insertAt(levelNodes = rootNodes, index = 0, currentPath = "")
+    insertAt(levelNodes = rootNodes, levelByName = rootByName, index = 0, currentPath = "")
 }
 
 private fun resolveTagNodeCount(currentPath: String, tag: SidebarTag, tagMap: Map<String, Int>): Int? =
@@ -94,6 +113,7 @@ private class MutableTagNode(
     val fullPath: String,
     var count: Int? = null,
     val children: MutableList<MutableTagNode> = mutableListOf(),
+    val childrenByName: HashMap<String, MutableTagNode> = HashMap(),
 ) {
     fun toImmutable(): TagNode = TagNode(name, fullPath, count, children.map { it.toImmutable() })
 }

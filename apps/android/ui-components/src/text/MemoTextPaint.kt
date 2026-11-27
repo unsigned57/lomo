@@ -50,17 +50,12 @@ internal fun collectMemoSpanTypefaceKeys(
         ),
     )
     if (annotatedText.spanStyles.isEmpty() || annotatedText.isEmpty()) return@buildSet
-    val boundaries = collectSpanBoundaryOffsets(annotatedText)
-    for (index in 0 until boundaries.lastIndex) {
-        val segStart = boundaries[index]
-        val segEnd = boundaries[index + 1]
-        if (segStart >= segEnd) continue
-        val span = annotatedText.resolveSpanStyle(segStart)
+    forEachMetricSpanSegment(annotatedText) { _, _, spanFontFamily, spanFontWeight, spanFontStyle, _ ->
         add(
             MemoSpanTypefaceKey(
-                fontFamily = span.fontFamily ?: baseStyle.fontFamily,
-                fontWeight = span.fontWeight ?: baseWeight,
-                fontStyle = span.fontStyle ?: baseFontStyle,
+                fontFamily = spanFontFamily ?: baseStyle.fontFamily,
+                fontWeight = spanFontWeight ?: baseWeight,
+                fontStyle = spanFontStyle ?: baseFontStyle,
             ),
         )
     }

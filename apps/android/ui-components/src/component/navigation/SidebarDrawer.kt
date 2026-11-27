@@ -25,6 +25,8 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.snapshots.SnapshotStateList
@@ -116,8 +118,12 @@ fun SidebarDrawer(
                 toKey = to.key,
             )
         }
-    val expandedNodePaths = expandedNodes.filterValues { it }.keys
-    val visibleTagRows = visibleTagRows(reorderableTree, expandedNodePaths)
+    val visibleTagRows by remember(reorderableTree, expandedNodes) {
+        derivedStateOf {
+            val expandedNodePaths = expandedNodes.filterValues { it }.keys
+            visibleTagRows(reorderableTree, expandedNodePaths)
+        }
+    }
 
     Column(
         modifier = modifier.fillMaxHeight(),

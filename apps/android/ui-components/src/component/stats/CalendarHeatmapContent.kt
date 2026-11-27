@@ -25,6 +25,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -37,6 +38,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.unit.dp
 import com.lomo.domain.model.CalendarHeatmapThresholds
 import com.lomo.ui.generated.resources.Res
@@ -163,10 +165,24 @@ private fun HeatmapScrollableCanvas(
             )
         }
 
+    var viewportWidthPx by remember { mutableIntStateOf(0) }
+    val minSpacingPx = with(density) { StatsChartTokens.MonthLabelMinimumSpacing.toPx() }
+    val monthLabelPlacements =
+        remember(layout.monthLabels, layout.weekWidth, layout.totalWidth, minSpacingPx, textPaint.textSize) {
+            resolveMonthLabelPlacements(
+                labels = layout.monthLabels,
+                weekWidth = layout.weekWidth,
+                totalWidth = layout.totalWidth,
+                minimumSpacingPx = minSpacingPx,
+                textWidth = { text -> textPaint.measureText(text) },
+            )
+        }
+
     Box(
         modifier =
         Modifier
             .fillMaxWidth()
+            .onSizeChanged { size -> viewportWidthPx = size.width }
             .horizontalScroll(horizontalScrollState),
     ) {
         Box(
@@ -176,8 +192,39 @@ private fun HeatmapScrollableCanvas(
                 .height(with(density) { layout.totalHeight.toDp() }),
         ) {
             Canvas(modifier = Modifier.fillMaxSize().then(gestureModifier)) {
-                drawHeatmapMonthLabels(layout, textPaint)
-                drawHeatmapCells(layout, colors, selectedDate, thresholds)
+                val weekWidth = layout.weekWidth
+                val totalWeeks =
+                    if (weekWidth > 0f) (layout.totalWidth / weekWidth).toInt().coerceAtLeast(1) else 0
+                val scrollStartPx = horizontalScrollState.value.toFloat()
+                val visibleEndPx =
+                    if (viewportWidthPx > 0) scrollStartPx + viewportWidthPx.toFloat() else size.width
+                val firstVisibleWeek =
+                    if (viewportWidthPx > 0 && weekWidth > 0f) {
+                        ((scrollStartPx / weekWidth).toInt() - 2).coerceAtLeast(0)
+                    } else {
+                        0
+                    }
+                val lastVisibleWeek =
+                    if (viewportWidthPx > 0 && weekWidth > 0f) {
+                        ((visibleEndPx / weekWidth).toInt() + 2).coerceAtMost((totalWeeks - 1).coerceAtLeast(0))
+                    } else {
+                        (totalWeeks - 1).coerceAtLeast(0)
+                    }
+                drawHeatmapMonthLabels(
+                    layout = layout,
+                    placements = monthLabelPlacements,
+                    textPaint = textPaint,
+                    visibleStartPx = scrollStartPx - weekWidth,
+                    visibleEndPx = visibleEndPx + weekWidth,
+                )
+                drawHeatmapCells(
+                    layout = layout,
+                    colors = colors,
+                    selectedDate = selectedDate,
+                    thresholds = thresholds,
+                    firstVisibleWeek = firstVisibleWeek,
+                    lastVisibleWeek = lastVisibleWeek,
+                )
             }
         }
     }
@@ -250,19 +297,21 @@ private fun HeatmapSelectionPopup(
 
 private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawHeatmapMonthLabels(
     layout: HeatmapLayout,
+    placements: List<ResolvedMonthLabelPlacement>,
     textPaint: Paint,
+    visibleStartPx: Float,
+    visibleEndPx: Float,
 ) {
-    resolveMonthLabelPlacements(
-        labels = layout.monthLabels,
-        weekWidth = layout.weekWidth,
-        totalWidth = size.width,
-        minimumSpacingPx = StatsChartTokens.MonthLabelMinimumSpacing.toPx(),
-        textWidth = { text -> textPaint.measureText(text) },
-    ).forEach { label ->
+    val baselineY = layout.monthLabelHeightPx - StatsChartTokens.MonthLabelBaselineInset.toPx()
+    val firstIndex = placements.indexOfFirst { it.drawX + it.widthPx >= visibleStartPx }
+    if (firstIndex < 0) return
+    for (index in firstIndex until placements.size) {
+        val label = placements[index]
+        if (label.drawX > visibleEndPx) break
         drawContext.canvas.nativeCanvas.drawText(
             label.text,
             label.drawX,
-            layout.monthLabelHeightPx - StatsChartTokens.MonthLabelBaselineInset.toPx(),
+            baselineY,
             textPaint,
         )
     }
@@ -302,31 +351,60 @@ private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawHeatmapCells(
     colors: HeatmapColors,
     selectedDate: LocalDate?,
     thresholds: CalendarHeatmapThresholds,
+    firstVisibleWeek: Int,
+    lastVisibleWeek: Int,
 ) {
-    layout.heatmapCells.forEach { cell ->
+    val cells = layout.heatmapCells
+    if (cells.isEmpty() || lastVisibleWeek < firstVisibleWeek) return
+    val cellSize = Size(layout.cellSizePx, layout.cellSizePx)
+    val cornerRadius = CornerRadius(layout.cornerRadiusPx)
+    val selectionStroke =
+        if (selectedDate != null) {
+            androidx.compose.ui.graphics.drawscope.Stroke(
+                width = StatsChartTokens.SelectionStrokeWidth.toPx(),
+            )
+        } else {
+            null
+        }
+    var index = firstHeatmapCellIndexForWeek(cells, firstVisibleWeek)
+    while (index < cells.size) {
+        val cell = cells[index]
+        if (cell.week > lastVisibleWeek) break
         val left = cell.week * layout.weekWidth
         val top = layout.monthLabelHeightPx + cell.day * layout.weekWidth
 
         drawRoundRect(
             color = resolveHeatmapColor(cell.count, colors, thresholds),
             topLeft = Offset(left, top),
-            size = Size(layout.cellSizePx, layout.cellSizePx),
-            cornerRadius = CornerRadius(layout.cornerRadiusPx),
+            size = cellSize,
+            cornerRadius = cornerRadius,
         )
 
-        if (cell.date == selectedDate) {
+        if (cell.date == selectedDate && selectionStroke != null) {
             drawRoundRect(
                 color = colors.level4,
                 topLeft = Offset(left, top),
-                size = Size(layout.cellSizePx, layout.cellSizePx),
-                cornerRadius = CornerRadius(layout.cornerRadiusPx),
-                style =
-                androidx.compose.ui.graphics.drawscope.Stroke(
-                    width = StatsChartTokens.SelectionStrokeWidth.toPx(),
-                ),
+                size = cellSize,
+                cornerRadius = cornerRadius,
+                style = selectionStroke,
             )
         }
+        index++
     }
+}
+
+private fun firstHeatmapCellIndexForWeek(cells: List<HeatmapCell>, targetWeek: Int): Int {
+    var low = 0
+    var high = cells.size
+    while (low < high) {
+        val mid = (low + high) ushr 1
+        if (cells[mid].week < targetWeek) {
+            low = mid + 1
+        } else {
+            high = mid
+        }
+    }
+    return low
 }
 
 private fun resolveHeatmapColor(count: Int, colors: HeatmapColors, thresholds: CalendarHeatmapThresholds): Color =

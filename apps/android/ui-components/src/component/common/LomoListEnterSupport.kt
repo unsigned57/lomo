@@ -6,6 +6,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.collections.immutable.ImmutableSet
+import kotlinx.collections.immutable.persistentSetOf
 import kotlinx.collections.immutable.toImmutableSet
 
 object LomoListEnterSupport
@@ -25,6 +26,12 @@ fun <T> resolveEnteringIds(
     itemKey: (T) -> String,
     isProvisional: (T) -> Boolean,
 ): LomoListEnterDetection {
+    if (allItems.isEmpty() || (enterState.pendingEnter == null && enterState.activeEnters.isEmpty())) {
+        return LomoListEnterDetection(
+            enteringIds = persistentSetOf(),
+            heldIds = persistentSetOf(),
+        )
+    }
     val keys = allItems.map(itemKey).toSet()
     val heldIds =
         when (val pending = enterState.pendingEnter) {
