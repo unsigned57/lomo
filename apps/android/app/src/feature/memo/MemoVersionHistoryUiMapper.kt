@@ -42,6 +42,22 @@ internal class MemoVersionHistoryUiMapper(
         cachedModels.keys.retainAll(revisionIds)
 
         return revisions.map { revision ->
+            val existing = cachedModels[revision.revisionId]
+            if (existing != null &&
+                existing.revision == revision &&
+                existing.rootPath == rootPath &&
+                existing.imagePath == imagePath
+            ) {
+                val cachedSignature =
+                    buildImageMapDependencySignatureForPaths(
+                        imagePaths = existing.imagePaths,
+                        imageMap = imageMap,
+                    )
+                if (cachedSignature == existing.imageDependencySignature) {
+                    return@map existing.model
+                }
+            }
+
             val displayContent = revision.memoContent.ifBlank { revision.summary }
             // behavior-contract: loop-io-ok: history page is bounded; each body renders alone
             val sourcePreview =
@@ -60,60 +76,53 @@ internal class MemoVersionHistoryUiMapper(
 
                     is MemoVersionPreview.Unavailable -> emptySet()
                 }
-            val cacheKey =
-                MemoVersionHistoryUiCacheKey(
-                    revision = revision,
-                    rootPath = rootPath,
-                    imagePath = imagePath,
-                    imageDependencySignature =
-                    buildImageMapDependencySignatureForPaths(
-                        imagePaths = imagePaths,
-                        imageMap = imageMap,
-                    ),
+            val imageSignature =
+                buildImageMapDependencySignatureForPaths(
+                    imagePaths = imagePaths,
+                    imageMap = imageMap,
                 )
-            val cachedModel = cachedModels[revision.revisionId]
-            if (cachedModel?.key == cacheKey) {
-                cachedModel.model
-            } else {
-                val processedContent = displayContent
-                val preview =
-                    when (sourcePreview) {
-                        is MemoVersionPreview.Rendered ->
-                            MemoVersionPreview.Rendered(
-                                imageContentResolver.resolveRenderDocumentImages(
-                                    document = sourcePreview.document,
-                                    rootPath = rootPath,
-                                    imagePath = imagePath,
-                                    imageMap = imageMap,
-                                ),
-                            )
-
-                        is MemoVersionPreview.Unavailable -> sourcePreview
-                    }
-                MemoVersionHistoryUiModel(
-                    revision = revision,
-                    processedContent = processedContent,
-                    preview = preview,
-                ).also { model ->
-                    cachedModels[revision.revisionId] =
-                        CachedMemoVersionHistoryUiModel(
-                            key = cacheKey,
-                            model = model,
+            val preview =
+                when (sourcePreview) {
+                    is MemoVersionPreview.Rendered ->
+                        MemoVersionPreview.Rendered(
+                            imageContentResolver.resolveRenderDocumentImages(
+                                document = sourcePreview.document,
+                                rootPath = rootPath,
+                                imagePath = imagePath,
+                                imageMap = imageMap,
+                            ),
                         )
+
+                    is MemoVersionPreview.Unavailable -> sourcePreview
                 }
+            MemoVersionHistoryUiModel(
+                revision = revision,
+                processedContent = displayContent,
+                preview = preview,
+            ).also { model ->
+                cachedModels[revision.revisionId] =
+                    CachedMemoVersionHistoryUiModel(
+                        revision = revision,
+                        rootPath = rootPath,
+                        imagePath = imagePath,
+                        imagePaths = imagePaths,
+                        imageDependencySignature = imageSignature,
+                        model = model,
+                    )
             }
         }
+    }
+
+    fun clear() {
+        cachedModels.clear()
     }
 }
 
 private data class CachedMemoVersionHistoryUiModel(
-    val key: MemoVersionHistoryUiCacheKey,
-    val model: MemoVersionHistoryUiModel,
-)
-
-private data class MemoVersionHistoryUiCacheKey(
     val revision: MemoRevision,
     val rootPath: String?,
     val imagePath: String?,
+    val imagePaths: Set<String>,
     val imageDependencySignature: String,
+    val model: MemoVersionHistoryUiModel,
 )

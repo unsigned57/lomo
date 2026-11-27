@@ -20,6 +20,7 @@ import com.lomo.app.feature.memo.MemoEditorSessionState
 import com.lomo.app.feature.memo.existingMemoEditorSurface
 import com.lomo.app.feature.memo.rememberMemoEditorController
 import com.lomo.app.util.injectedKoinViewModel
+import kotlinx.collections.immutable.ImmutableMap
 import kotlinx.collections.immutable.toImmutableMap
 
 /**
@@ -138,7 +139,9 @@ private fun collectSearchScreenUiSnapshot(
         inputToolbarToolOrder = appPreferences.inputToolbarToolOrder,
         rootDirectory = rootDirectory,
         imageDirectory = imageDirectory,
-        imageMap = remember(imageMap) { imageMap.toImmutableMap() },
+        imageMap = remember(imageMap) {
+            (imageMap as? ImmutableMap<String, android.net.Uri>) ?: imageMap.toImmutableMap()
+        },
         errorMessage = errorMessage,
     )
 }

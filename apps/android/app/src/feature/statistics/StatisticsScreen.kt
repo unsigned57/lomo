@@ -313,9 +313,11 @@ private fun StatisticsActivitySection(
             Box(modifier = Modifier.padding(AppSpacing.Medium)) {
                 CalendarHeatmap(
                     memoCountByDate =
-                    stats.memoCountByDate
-                        .filterKeys { !it.isAfter(today) }
-                        .toImmutableMap(),
+                    remember(stats.memoCountByDate, today) {
+                        stats.memoCountByDate
+                            .filterKeys { !it.isAfter(today) }
+                            .toImmutableMap()
+                    },
                     today = today,
                     thresholds = calendarHeatmapThresholds,
                     yearBackgroundColor = MaterialTheme.colorScheme.surfaceContainerLow,
@@ -465,9 +467,11 @@ private fun StatisticsTagsSection(stats: MemoStatistics) {
             Box(modifier = Modifier.padding(AppSpacing.Medium)) {
                 TagDistributionChart(
                     slices =
-                    stats.tagCounts
-                        .map { tagCount -> ChartTagSlice(name = tagCount.name, count = tagCount.count) }
-                        .toImmutableList(),
+                    remember(stats.tagCounts) {
+                        stats.tagCounts
+                            .map { tagCount -> ChartTagSlice(name = tagCount.name, count = tagCount.count) }
+                            .toImmutableList()
+                    },
                     modifier = Modifier.fillMaxWidth(),
                 )
             }

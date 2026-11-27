@@ -100,6 +100,25 @@ class MemoVersionHistoryUiMapperTest : AppFunSpec() {
                     MemoVersionPreview.Rendered(com.lomo.app.testing.fakes.emptyRenderDocument("b")),
                 )
         }
+
+        test("clear drops cached rendered revision documents so subsequent map re-renders") {
+            var renderCount = 0
+            val countingMapper =
+                MemoVersionHistoryUiMapper(
+                    FakeMarkdownWorkspaceRepository(
+                        onRender = { renderCount += 1 },
+                    ),
+                )
+            val revisions = listOf(rev("r1", "cached body"))
+
+            countingMapper.mapToUiModels(revisions, null, null, emptyMap())
+            countingMapper.mapToUiModels(revisions, null, null, emptyMap())
+            renderCount shouldBe 1
+
+            countingMapper.clear()
+            countingMapper.mapToUiModels(revisions, null, null, emptyMap())
+            renderCount shouldBe 2
+        }
     }
 }
 

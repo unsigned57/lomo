@@ -56,6 +56,7 @@ import com.lomo.ui.icon.LomoIcon
 import com.lomo.ui.icon.LomoIcons
 import com.lomo.ui.theme.AppShapes
 import com.lomo.ui.theme.AppSpacing
+import kotlinx.collections.immutable.ImmutableMap
 import kotlinx.collections.immutable.toImmutableMap
 
 private val TAG_FILTER_ICON_BADGE_SIZE = 32.dp
@@ -102,7 +103,8 @@ fun TagFilterScreen(
     val rootDirectory by viewModel.rootDir.collectAsStateWithLifecycle()
     val imageDirectory by viewModel.imageDir.collectAsStateWithLifecycle()
     val imageMap by viewModel.imageMap.collectAsStateWithLifecycle()
-    val stableImageMap = remember(imageMap) { imageMap.toImmutableMap() }
+    val stableImageMap =
+        remember(imageMap) { (imageMap as? ImmutableMap<String, android.net.Uri>) ?: imageMap.toImmutableMap() }
     val errorMessage by viewModel.errorMessage.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
     val haptic = com.lomo.ui.util.LocalAppHapticFeedback.current

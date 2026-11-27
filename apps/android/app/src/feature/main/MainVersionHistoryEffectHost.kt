@@ -1,6 +1,7 @@
 package com.lomo.app.feature.main
 
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -23,7 +24,8 @@ internal fun MainVersionHistoryEffectHost(bindings: MainVersionHistoryEffectBind
     val rootDirectory by bindings.rootDirectoryFlow.collectAsStateWithLifecycle()
     val imageDirectory by bindings.imageDirectoryFlow.collectAsStateWithLifecycle()
     val imageMap by bindings.imageMapFlow.collectAsStateWithLifecycle()
-    val stableImageMap = remember(imageMap) { imageMap.toImmutableMap() }
+    val stableImageMap =
+        remember(imageMap) { (imageMap as? ImmutableMap<String, android.net.Uri>) ?: imageMap.toImmutableMap() }
 
     VersionHistoryOverlay(
         state = versionHistoryState,
@@ -51,6 +53,17 @@ internal fun VersionHistoryOverlay(
     val dispatcherProvider =
         org.koin.compose.koinInject<com.lomo.domain.usecase.DispatcherProvider>()
     val mapper = remember(markdownWorkspaceRepository) { MemoVersionHistoryUiMapper(markdownWorkspaceRepository) }
+    val isHidden = state is MainVersionHistoryState.Hidden
+    LaunchedEffect(isHidden, mapper) {
+        if (isHidden) {
+            mapper.clear()
+        }
+    }
+    DisposableEffect(mapper) {
+        onDispose {
+            mapper.clear()
+        }
+    }
     when (state) {
         is MainVersionHistoryState.Loading -> {
             com.lomo.app.feature.memo.MemoVersionHistorySheet(

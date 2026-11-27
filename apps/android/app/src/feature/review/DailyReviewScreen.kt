@@ -61,6 +61,7 @@ import com.lomo.ui.icon.LomoIcons
 import com.lomo.ui.theme.AppSpacing
 import com.lomo.ui.util.LocalAppHapticFeedback
 import kotlinx.collections.immutable.ImmutableList
+import kotlinx.collections.immutable.ImmutableMap
 import kotlinx.collections.immutable.toImmutableList
 import kotlinx.collections.immutable.toImmutableMap
 
@@ -93,7 +94,8 @@ fun DailyReviewScreen(
     val rootDirectory by viewModel.rootDirectory.collectAsStateWithLifecycle()
     val imageDirectory by viewModel.imageDirectory.collectAsStateWithLifecycle()
     val imageMap by viewModel.imageMap.collectAsStateWithLifecycle()
-    val stableImageMap = remember(imageMap) { imageMap.toImmutableMap() }
+    val stableImageMap =
+        remember(imageMap) { (imageMap as? ImmutableMap<String, android.net.Uri>) ?: imageMap.toImmutableMap() }
     val errorMessage by viewModel.errorMessage.collectAsStateWithLifecycle()
     val restoredPageIndex by viewModel.restoredPageIndex.collectAsStateWithLifecycle()
     val haptic = LocalAppHapticFeedback.current

@@ -8,6 +8,9 @@ import com.lomo.domain.model.MediaImageDescriptor
 import com.lomo.domain.repository.MediaRepository
 import com.lomo.domain.usecase.DefaultDispatcherProvider
 import com.lomo.domain.usecase.DispatcherProvider
+import kotlinx.collections.immutable.ImmutableMap
+import kotlinx.collections.immutable.persistentMapOf
+import kotlinx.collections.immutable.toImmutableMap
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.StateFlow
@@ -37,21 +40,23 @@ open class ImageMapProvider(
             )
 
     open val imageMap: StateFlow<Map<String, Uri>> =
-        state.map { snapshot ->
+        state.map<ImageLocationSnapshot, ImmutableMap<String, Uri>> { snapshot ->
             when (snapshot) {
                 // Unobserved directories have no verified display locations. The persistent
                 // failure remains in state for UI reporting; it is never an empty success.
-                ImageLocationSnapshot.Loading, is ImageLocationSnapshot.Unavailable -> emptyMap()
+                ImageLocationSnapshot.Loading, is ImageLocationSnapshot.Unavailable -> persistentMapOf()
 
                 is ImageLocationSnapshot.Ready ->
-                    snapshot.entries
-                        .mapKeys { (entryId, _) -> entryId.raw }
-                        .mapValues { (_, descriptor) -> descriptor.toContentKeyedUri() }
+                    buildMap(snapshot.entries.size) {
+                        snapshot.entries.forEach { (entryId, descriptor) ->
+                            put(entryId.raw, descriptor.toContentKeyedUri())
+                        }
+                    }.toImmutableMap()
             }
         }.stateIn(
             scope = scope,
             started = appWhileSubscribed(),
-            initialValue = emptyMap(),
+            initialValue = persistentMapOf(),
         )
 }
 

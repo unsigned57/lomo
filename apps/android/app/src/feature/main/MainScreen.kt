@@ -14,6 +14,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -50,11 +51,14 @@ import com.lomo.domain.model.MemoRevision
 import com.lomo.domain.model.QuickBallConfig
 import com.lomo.domain.model.RecoveryDiagnosticReport
 import kotlinx.collections.immutable.ImmutableList
+import kotlinx.collections.immutable.ImmutableMap
 import kotlinx.collections.immutable.persistentListOf
 import kotlinx.collections.immutable.toImmutableList
 import kotlinx.collections.immutable.toImmutableMap
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import timber.log.Timber
@@ -90,23 +94,18 @@ internal fun MainScreen(
             sidebarBindings = sidebarViewModel.hostBindings,
             mainFlows = mainBindings.snapshotFlows,
         )
+    val resolvedPagedUiMemos: LazyPagingItems<MemoUiModel> =
+        pagedUiMemos ?: viewModel.pagedUiMemos.collectAsLazyPagingItems()
     val hostState = rememberMainScreenHostState()
     RecoveryDiagnosticExportEffect(
         diagnosticBindings = mainBindings.diagnosticExport,
         snackbarHostState = hostState.snackbarHostState,
     )
-    val resolvedPagedUiMemos: LazyPagingItems<MemoUiModel> =
-        pagedUiMemos ?: viewModel.pagedUiMemos.collectAsLazyPagingItems()
-    val loadedSnapshotItems = resolvedPagedUiMemos.itemSnapshotList.items
-    LaunchedEffect(loadedSnapshotItems) {
-        val tailMemos =
-            loadedSnapshotItems
-                .drop(DEFAULT_MAIN_LIST_PAGE_SIZE)
-                .map(MemoUiModel::memo)
-        if (tailMemos.isNotEmpty()) {
-            viewModel.prefetchVisiblePreviews(tailMemos)
-        }
-    }
+    MainScreenVisiblePreviewPrefetchEffect(
+        listState = hostState.listState,
+        pagedUiMemos = resolvedPagedUiMemos,
+        onPrefetchPreviews = viewModel::prefetchVisiblePreviews,
+    )
     val unknownErrorMessage = stringResource(R.string.error_unknown)
     val memoNotFoundMessage = stringResource(R.string.main_list_focus_memo_missing)
     val isRefreshing by viewModel.isRefreshing.collectAsStateWithLifecycle()
@@ -229,6 +228,41 @@ private fun RecoveryDiagnosticExportEffect(
         pendingReport = event.payload
         launcher.launch(event.payload.fileName)
         diagnosticBindings.onConsumeDiagnosticExport(event.id)
+    }
+}
+
+@Composable
+private fun MainScreenVisiblePreviewPrefetchEffect(
+    listState: androidx.compose.foundation.lazy.LazyListState,
+    pagedUiMemos: LazyPagingItems<MemoUiModel>,
+    onPrefetchPreviews: suspend (List<Memo>) -> Unit,
+) {
+    val latestOnPrefetch by rememberUpdatedState(onPrefetchPreviews)
+    LaunchedEffect(listState, pagedUiMemos) {
+        snapshotFlow {
+            val layoutInfo = listState.layoutInfo
+            val first = listState.firstVisibleItemIndex
+            val count = layoutInfo.visibleItemsInfo.size
+            Triple(first, count, pagedUiMemos.itemCount)
+        }.distinctUntilChanged()
+            .collectLatest { (firstVisible, visibleCount, _) ->
+                val snapshot = pagedUiMemos.itemSnapshotList
+                val snapshotSize = snapshot.size
+                if (snapshotSize == 0) return@collectLatest
+                val windowStart = firstVisible.coerceIn(0, snapshotSize - 1)
+                val windowEnd =
+                    (firstVisible + maxOf(visibleCount, DEFAULT_MAIN_LIST_PAGE_SIZE) + 16)
+                        .coerceAtMost(snapshotSize)
+                val windowMemos =
+                    buildList {
+                        for (index in windowStart until windowEnd) {
+                            snapshot.getOrNull(index)?.let { add(it.memo) }
+                        }
+                    }
+                if (windowMemos.isNotEmpty()) {
+                    latestOnPrefetch(windowMemos)
+                }
+            }
     }
 }
 
@@ -620,7 +654,8 @@ internal fun MainScreenInteractionBindings(
     val imageDirectory by versionMediaFlows.imageDirectory.collectAsStateWithLifecycle()
     val imageMap by versionMediaFlows.imageMap.collectAsStateWithLifecycle()
     val voiceDirectory by versionMediaFlows.voiceDirectory.collectAsStateWithLifecycle()
-    val stableImageMap = remember(imageMap) { imageMap.toImmutableMap() }
+    val stableImageMap =
+        remember(imageMap) { (imageMap as? ImmutableMap<String, android.net.Uri>) ?: imageMap.toImmutableMap() }
     val inputHints = rememberInputHints(showInputHints = showInputHints)
 
     val interactionCallbacks =
