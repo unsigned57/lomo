@@ -80,7 +80,6 @@
     <string name="settings_color_role_secondary">Secondary</string>
     <string name="settings_color_role_tertiary">Tertiary</string>
     <string name="settings_color_role_container">Container</string>
-    <string name="settings_color_presets_title">Curated palettes</string>
     <string name="settings_color_contrast_title">Contrast</string>
     <string name="settings_color_contrast_standard">Standard</string>
     <string name="settings_color_contrast_medium">Medium</string>

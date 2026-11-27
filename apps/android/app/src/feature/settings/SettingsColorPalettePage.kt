@@ -102,7 +102,6 @@ private data class ColorPaletteEditorSnapshot(
 private data class ColorPaletteActions(
     val onTogglePreviewDark: () -> Unit,
     val onSelectDynamic: () -> Unit,
-    val onSelectPreset: (com.lomo.domain.model.ColorPresetId) -> Unit,
     val onHueChange: (Float) -> Unit,
     val onSaturationChange: (Float) -> Unit,
     val onLightnessChange: (Float) -> Unit,
@@ -230,10 +229,6 @@ private fun rememberColorPaletteActions(
         onShowCustomPreview(false)
         onUpdateColorSource(ColorSource.DynamicWallpaper)
     },
-    onSelectPreset = { preset ->
-        onShowCustomPreview(false)
-        onUpdateColorSource(ColorSource.Preset(preset))
-    },
     onHueChange = {
         onHexSyncedSeed(null)
         onHue(it)
@@ -301,13 +296,6 @@ private fun ColorPaletteSettingsBody(
                 },
             )
         }
-        CuratedPresetsCard(
-            selectedPreset = if (!editor.showCustomPreview) (uiState.colorSource as? ColorSource.Preset)?.id else null,
-            isDarkPreview = editor.previewIsDark,
-            contrastLevel = uiState.contrastLevel,
-            pureBlackDark = uiState.pureBlackDark,
-            onSelectPreset = actions.onSelectPreset,
-        )
         CustomSeedCard(
             hue = editor.hue,
             onHueChange = actions.onHueChange,

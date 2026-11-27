@@ -81,7 +81,6 @@
     <string name="settings_color_role_secondary">辅色</string>
     <string name="settings_color_role_tertiary">强调</string>
     <string name="settings_color_role_container">容器</string>
-    <string name="settings_color_presets_title">精选主题色</string>
     <string name="settings_color_contrast_title">对比度</string>
     <string name="settings_color_contrast_standard">标准</string>
     <string name="settings_color_contrast_medium">中等</string>
