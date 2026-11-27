@@ -12,8 +12,8 @@ use crate::schema::{
     MIGRATE_V6_TO_V7_DDL, MIGRATE_V7_TO_V8_DDL, MIGRATE_V8_TO_V9_DDL, MIGRATE_V9_TO_V10_DDL,
     MIGRATE_V10_TO_V11_DDL, MIGRATE_V11_TO_V12_DDL, MIGRATE_V12_TO_V13_DDL, MIGRATE_V13_TO_V14_DDL,
     MIGRATE_V14_TO_V15_DDL, MIGRATE_V16_TO_V17_DDL, MIGRATE_V17_TO_V18_DDL, MIGRATE_V18_TO_V19_DDL,
-    MIGRATE_V19_TO_V20_DDL, MIGRATE_V21_TO_V22_DDL, SEARCH_CHANGELOG_DDL, STORE_SCHEMA_VERSION,
-    schema_v1_ddl,
+    MIGRATE_V19_TO_V20_DDL, MIGRATE_V21_TO_V22_DDL, MIGRATE_V22_TO_V23_DDL,
+    MIGRATE_V22_TO_V23_REVISION_DDL, SEARCH_CHANGELOG_DDL, STORE_SCHEMA_VERSION, schema_v1_ddl,
 };
 
 /// Ordered migrations through the last schema using external FTS content.
@@ -232,13 +232,30 @@ pub fn admit_schema(
         if user_version <= EXTERNAL_CONTENT_SCHEMA_VERSION {
             drop_legacy_search_content(&transaction)?;
         }
-        transaction
-            .execute_batch(MIGRATE_V21_TO_V22_DDL)
+        if user_version < 22 {
+            transaction
+                .execute_batch(MIGRATE_V21_TO_V22_DDL)
+                .map_err(|err| from_sqlite(&err))?;
+            transaction
+                .execute_batch(SEARCH_CHANGELOG_DDL)
+                .map_err(|err| from_sqlite(&err))?;
+            mint_search_generation(&transaction)?;
+        }
+        let has_revision_index: bool = transaction
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='revision_index')",
+                [],
+                |row| row.get(0),
+            )
             .map_err(|err| from_sqlite(&err))?;
+        if has_revision_index {
+            transaction
+                .execute_batch(MIGRATE_V22_TO_V23_REVISION_DDL)
+                .map_err(|err| from_sqlite(&err))?;
+        }
         transaction
-            .execute_batch(SEARCH_CHANGELOG_DDL)
+            .execute_batch(MIGRATE_V22_TO_V23_DDL)
             .map_err(|err| from_sqlite(&err))?;
-        mint_search_generation(&transaction)?;
         transaction
             .pragma_update(None, "user_version", STORE_SCHEMA_VERSION)
             .map_err(|err| from_sqlite(&err))?;
@@ -447,6 +464,18 @@ fn configure_connection(connection: &Connection) -> Result<(), lomo_core::LomoEr
         .map_err(|err| from_sqlite(&err))?;
     connection
         .pragma_update(None, "journal_size_limit", RETAINED_WAL_BYTES)
+        .map_err(|err| from_sqlite(&err))?;
+    connection
+        .pragma_update(None, "synchronous", "NORMAL")
+        .map_err(|err| from_sqlite(&err))?;
+    connection
+        .pragma_update(None, "temp_store", "MEMORY")
+        .map_err(|err| from_sqlite(&err))?;
+    connection
+        .pragma_update(None, "cache_size", -16_384_i32)
+        .map_err(|err| from_sqlite(&err))?;
+    connection
+        .pragma_update(None, "mmap_size", 67_108_864_i64)
         .map_err(|err| from_sqlite(&err))?;
     Ok(())
 }

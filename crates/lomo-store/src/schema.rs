@@ -1,7 +1,7 @@
 //! Schema constants and DDL for the rebuildable `SQLite` projection.
 
 /// Durable `SQLite` schema version (`PRAGMA user_version` and owner identity).
-pub const STORE_SCHEMA_VERSION: u32 = 22;
+pub const STORE_SCHEMA_VERSION: u32 = 23;
 
 pub const EXTERNAL_CONTENT_SCHEMA_VERSION: u32 = 20;
 
@@ -251,6 +251,8 @@ INSERT INTO {store_meta}(key, value) VALUES
     ) + INCREMENTAL_STATS_DDL
         + MIGRATE_V16_TO_V17_DDL
         + SEARCH_CHANGELOG_DDL
+        + MIGRATE_V22_TO_V23_REVISION_DDL
+        + MIGRATE_V22_TO_V23_DDL
 }
 
 /// Additive v1 -> v2 migration for durable SAF projection mutation replay.
@@ -514,4 +516,18 @@ DROP TRIGGER IF EXISTS memo_fts_delete;
 DROP TABLE IF EXISTS memo_fts;
 INSERT OR REPLACE INTO store_meta(key, value) VALUES ('tokenizer_version', '2');
 PRAGMA user_version = 22;
+";
+
+/// Optional v22 -> v23 index on `revision_index` when the table is present.
+pub const MIGRATE_V22_TO_V23_REVISION_DDL: &str = r"
+CREATE INDEX IF NOT EXISTS idx_revision_memo_rev ON revision_index(memo_id, revision DESC, history_record_id ASC);
+";
+
+/// Additive v22 -> v23 migration: covering & reverse-lookup indexes for 50-year query scales.
+pub const MIGRATE_V22_TO_V23_DDL: &str = r"
+CREATE INDEX IF NOT EXISTS idx_memo_tag_tag_id ON memo_tag(tag_id, memo_id);
+CREATE INDEX IF NOT EXISTS idx_memo_source_fingerprint ON memo(source_path, file_fingerprint) WHERE pending_operation_id IS NULL;
+CREATE INDEX IF NOT EXISTS idx_memo_active_todo ON memo(is_pinned DESC, created_at_ms DESC, memo_id DESC) WHERE is_trashed = 0 AND has_todo = 1;
+CREATE INDEX IF NOT EXISTS idx_memo_stats_cover ON memo(is_trashed, memo_id, created_at_ms, word_count, char_count);
+PRAGMA user_version = 23;
 ";

@@ -8,7 +8,7 @@ use tantivy::schema::{
 
 use super::tokenizer::{
     CharabiaTantivyTokenizer, CjkBigramTantivyTokenizer, WhitespaceLowerTokenizer,
-    extract_pinyin_full_tokens, extract_pinyin_initial_tokens,
+    extract_pinyin_full_and_initial_tokens,
 };
 
 /// Schema format version stamped inside the Tantivy watermark document.
@@ -157,11 +157,12 @@ pub fn build_memo_document(
     doc.add_text(fields.body_zh, &row.body);
     doc.add_text(fields.body_cjk_bigram, &row.body);
 
-    let full_pinyin = extract_pinyin_full_tokens(&row.body).join(" ");
+    let (full_tokens, initial_tokens) = extract_pinyin_full_and_initial_tokens(&row.body);
+    let full_pinyin = full_tokens.join(" ");
     if !full_pinyin.is_empty() {
         doc.add_text(fields.pinyin_full, &full_pinyin);
     }
-    let initial_pinyin = extract_pinyin_initial_tokens(&row.body).join(" ");
+    let initial_pinyin = initial_tokens.join(" ");
     if !initial_pinyin.is_empty() {
         doc.add_text(fields.pinyin_initials, &initial_pinyin);
     }

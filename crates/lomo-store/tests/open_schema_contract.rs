@@ -27,10 +27,10 @@
 //! Observable outcomes: `OpenInfo` fields and structured open errors.
 //! TDD proof: RED on 2026-08-17 because schema v3 had no durable complete SAF body column.
 //! Excludes: tokenizer, query, transactions, rebuild (later packages).
-//! Test Change Justification: the live schema advances to v11 so reconcile-scoping derived
-//! tables (`file_listing`, `history_attachment_ref`, `purged_memo`) are created atomically on
-//! upgrade; fixtures that fake an older schema must drop those objects first, and old
-//! projection rows must survive the atomic upgrade.
+//! Test Change Justification: the live schema advances to v23 so reconcile-scoping derived
+//! tables (`file_listing`, `history_attachment_ref`, `purged_memo`) and v23 covering indexes are
+//! created atomically on upgrade; fixtures that fake an older schema must drop those objects first,
+//! and old projection rows must survive the atomic upgrade.
 
 mod support;
 
@@ -52,7 +52,7 @@ mod tests {
     fn remove_v16_triggers(connection: &Connection) {
         use_external_content_fts(connection);
         connection.execute_batch("DROP TRIGGER memo_stats_insert; DROP TRIGGER memo_stats_delete;
-            DROP TRIGGER memo_stats_update; DROP TRIGGER tag_stats_insert; DROP TRIGGER tag_stats_delete; DROP INDEX idx_memo_pending_operation; DROP INDEX idx_memo_reminders; DROP INDEX idx_memo_gallery; DROP INDEX idx_memo_empty_time_part; ALTER TABLE memo DROP COLUMN image_urls_json; ALTER TABLE memo DROP COLUMN time_part;")
+            DROP TRIGGER memo_stats_update; DROP TRIGGER tag_stats_insert; DROP TRIGGER tag_stats_delete; DROP INDEX idx_memo_pending_operation; DROP INDEX idx_memo_reminders; DROP INDEX idx_memo_gallery; DROP INDEX idx_memo_empty_time_part; DROP INDEX IF EXISTS idx_memo_tag_tag_id; DROP INDEX IF EXISTS idx_revision_memo_rev; DROP INDEX IF EXISTS idx_memo_source_fingerprint; DROP INDEX IF EXISTS idx_memo_active_todo; DROP INDEX IF EXISTS idx_memo_stats_cover; ALTER TABLE memo DROP COLUMN image_urls_json; ALTER TABLE memo DROP COLUMN time_part;")
             .expect("historical schemas have no v16 triggers or v18 columns");
     }
 

@@ -82,7 +82,7 @@ mod tests {
     use lomo_store::{
         MemoCommand, MemoCommandKind, MemoFilters, MemoQuery, RebuildPhase,
         SafPermanentDeleteTarget, SafProjectionMutation, SafProjectionMutationKind,
-        SafProjectionRebuild, ScannedHistoryProjection, ScannedMemoProjection,
+        SafProjectionRebuild, ScannedHistoryProjection, ScannedListingRow, ScannedMemoProjection,
         ScannedTrashProjection, Store, WorkspaceLayout, WriteGate, ensure_writable,
         fingerprint_content, project_reminder_references, rebuild_scanned_projection, run_rebuild,
         write_gate_for_checkpoint,
@@ -801,6 +801,77 @@ mod tests {
                 .file_fingerprint,
             final_fingerprint
         );
+    }
+
+    #[test]
+    fn ordered_listing_diff_admits_additions_changes_and_removals_across_the_baseline() {
+        let root = tempdir().expect("projection root");
+        let mut rebuild = SafProjectionRebuild::begin(root.path()).expect("begin");
+        let baseline = [
+            ("1980/old.md", "old"),
+            ("2026/changed.md", "before"),
+            ("2026/unchanged.md", "stable"),
+            ("2050/removed.md", "gone"),
+        ];
+        let rows: Vec<_> = baseline
+            .iter()
+            .map(|(path, digest)| ScannedListingRow {
+                path: (*path).to_owned(),
+                digest: (*digest).to_owned(),
+            })
+            .collect();
+        rebuild.append_listing_page(&rows).expect("seed listing");
+        rebuild.finish().expect("commit baseline");
+        let store = Store::open_projection(root.path()).expect("open");
+        assert_eq!(
+            store.workspace_listing_digest().expect("digest"),
+            Some(fingerprint_content(
+                "1980/old.md\0old\n2026/changed.md\0before\n2026/unchanged.md\0stable\n2050/removed.md\0gone\n"
+            ))
+        );
+
+        let result = store
+            .diff_workspace_listing([
+                ("1978/new.md", "first"),
+                ("1980/old.md", "old"),
+                ("2026/changed.md", "after"),
+                ("2026/unchanged.md", "stable"),
+                ("2076/new.md", "last"),
+            ])
+            .expect("diff");
+
+        assert!(result.has_baseline);
+        assert_eq!(result.removed, ["2050/removed.md"]);
+        assert_eq!(
+            result
+                .upserts
+                .iter()
+                .map(|row| (row.path.as_str(), row.digest.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("1978/new.md", "first"),
+                ("2026/changed.md", "after"),
+                ("2076/new.md", "last")
+            ]
+        );
+    }
+
+    #[test]
+    fn an_ambiguous_listing_cannot_certify_a_diff() {
+        let root = tempdir().expect("projection root");
+        let store = Store::open_projection(root.path()).expect("open baseline");
+        for paths in [
+            [("b.md", "one"), ("a.md", "two")],
+            [("a.md", "one"), ("a.md", "two")],
+        ] {
+            assert_eq!(
+                store
+                    .diff_workspace_listing(paths)
+                    .expect_err("reject invalid order")
+                    .code(),
+                "invalid_workspace_listing_order"
+            );
+        }
     }
 
     #[test]
@@ -1899,5 +1970,67 @@ mod tests {
                 .expect("memo");
             assert!(memo.is_trashed, "{id} must be trashed after resume");
         }
+    }
+
+    #[test]
+    fn apply_scanned_incremental_only_records_changed_memos_in_search_changelog() {
+        let projection_root = tempdir().expect("projection root");
+        let make_memo = |id: &str, body: &str, ts: i64| ScannedMemoProjection {
+            memo_id: id.to_owned(),
+            source_path: format!("{id}.md"),
+            time_part: "10:00:00".to_owned(),
+            file_fingerprint: fingerprint_content(body),
+            chronology_epoch_ms: ts,
+            body: body.to_owned(),
+            tags: Vec::new(),
+            attachment_paths: Vec::new(),
+            has_todo: false,
+            has_url: false,
+            reminders: Vec::new(),
+        };
+        let m1 = make_memo("inc-m1", "alpha unchanged initially", 1_700_000_001_000);
+        let m2 = make_memo("inc-m2", "beta untouched", 1_700_000_002_000);
+        let m3 = make_memo("inc-m3", "gamma untouched", 1_700_000_003_000);
+        rebuild_scanned_projection(projection_root.path(), &[m1, m2, m3]).expect("seed");
+
+        let mut store = Store::open_projection(projection_root.path()).expect("open");
+        store.warmup_search_index().expect("warmup");
+        let db_path = store.open_info().database_path;
+        let baseline_seq: i64 = {
+            let conn = rusqlite::Connection::open(&db_path).expect("inspect db");
+            conn.query_row(
+                "SELECT COALESCE(MAX(seq), 0) FROM search_changelog",
+                [],
+                |row| row.get(0),
+            )
+            .expect("baseline seq")
+        };
+
+        let updated_m1 = make_memo("inc-m1", "alpha updated content", 1_700_000_011_000);
+        let result = store
+            .apply_scanned_incremental(&lomo_store::ScannedIncrementalFacts {
+                listing_upserts: vec![ScannedListingRow {
+                    path: updated_m1.source_path.clone(),
+                    digest: updated_m1.file_fingerprint.clone(),
+                }],
+                memo_removes: vec!["inc-m1".to_owned()],
+                memo_upserts: vec![updated_m1],
+                ..lomo_store::ScannedIncrementalFacts::default()
+            })
+            .expect("apply incremental");
+        assert!(result.rewritten);
+
+        let conn = rusqlite::Connection::open(&db_path).expect("inspect db after");
+        let mut stmt = conn
+            .prepare(
+                "SELECT DISTINCT memo_id FROM search_changelog WHERE seq > ?1 ORDER BY memo_id",
+            )
+            .expect("prepare");
+        let dirty: Vec<String> = stmt
+            .query_map([baseline_seq], |row| row.get::<_, String>(0))
+            .expect("query")
+            .map(|r| r.expect("row"))
+            .collect();
+        assert_eq!(dirty, vec!["inc-m1".to_owned()]);
     }
 }

@@ -1843,13 +1843,8 @@ pub fn query_stats(connection: &Connection) -> Result<StoreStats, lomo_core::Lom
 pub fn query_sidebar_projection(
     connection: &Connection,
 ) -> Result<SidebarProjection, lomo_core::LomoError> {
-    let memo_count = connection
-        .query_row(
-            "SELECT COUNT(*) FROM memo m WHERE m.is_trashed = 0",
-            [],
-            |row| row.get(0),
-        )
-        .map_err(|err| from_sqlite(&err))?;
+    let stats = query_stats(connection)?;
+    let memo_count = stats.memo_count.saturating_sub(stats.trashed_count);
 
     let mut date_statement = connection
         .prepare(
@@ -2112,32 +2107,36 @@ pub fn list_projected_attachment_refs(
     Ok(out)
 }
 
-/// Verified listing snapshot committed with the last projection update, keyed by path.
-///
-/// The reconcile engine diffs a fresh listing against this map to scope work to changed paths.
-/// An empty map is itself evidence: the last committed projection predates snapshot persistence
-/// (or saw an empty workspace), so the caller must decide admission, not this query.
-///
-/// # Errors
-///
-/// Storage errors when the projection cannot be read.
-pub fn workspace_listing_snapshot(
+/// Reads one verified fingerprint per durable document for synchronization.
+pub fn sync_document_fingerprints(
     connection: &Connection,
-) -> Result<BTreeMap<String, String>, lomo_core::LomoError> {
+) -> Result<Vec<(String, String)>, lomo_core::LomoError> {
     let mut statement = connection
-        .prepare("SELECT path, digest FROM file_listing")
-        .map_err(|err| from_sqlite(&err))?;
+        .prepare(
+            "SELECT source_path,MIN(file_fingerprint),MAX(file_fingerprint) FROM memo \
+             WHERE pending_operation_id IS NULL GROUP BY source_path ORDER BY source_path",
+        )
+        .map_err(|error| from_sqlite(&error))?;
     let rows = statement
         .query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
         })
-        .map_err(|err| from_sqlite(&err))?;
-    let mut out = BTreeMap::new();
-    for row in rows {
-        let (path, digest) = row.map_err(|err| from_sqlite(&err))?;
-        out.insert(path, digest);
-    }
-    Ok(out)
+        .map_err(|error| from_sqlite(&error))?;
+    rows.map(|row| {
+        let (path, first, last) = row.map_err(|error| from_sqlite(&error))?;
+        if first != last {
+            return Err(corruption(
+                "inconsistent_source_document_fingerprint",
+                "sync source rows disagree",
+            ));
+        }
+        Ok((path, first))
+    })
+    .collect()
 }
 
 /// Resolves the memo owning a durable history record by its content-addressed record id.

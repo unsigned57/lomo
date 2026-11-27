@@ -14,7 +14,8 @@
 //! retained projection is never re-read or re-decoded; only a changed token pays the full
 //! fail-closed decode.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
 
 use lomo_core::{LomoError, OperationId};
 use lomo_media::{ReferenceSource, StageLedger};
@@ -43,6 +44,7 @@ pub struct AttachmentObservation {
 #[derive(Clone, Debug, Default)]
 pub struct AttachmentIndex {
     observations: Vec<AttachmentObservation>,
+    first_by_path: HashMap<String, usize>,
     paths: BTreeSet<String>,
     digests: BTreeSet<String>,
 }
@@ -73,9 +75,8 @@ impl AttachmentIndex {
     #[must_use]
     pub fn protection_for(&self, relative_path: &str) -> Option<&AttachmentObservation> {
         let canonical = canonical_attachment_path(relative_path)?;
-        self.observations
-            .iter()
-            .find(|item| item.relative_path == canonical)
+        let &index = self.first_by_path.get(&canonical)?;
+        self.observations.get(index)
     }
 
     fn observe(&mut self, relative_path: &str, source: ReferenceSource, owner_key: String) {
@@ -84,7 +85,10 @@ impl AttachmentIndex {
         let Some(relative_path) = canonical_attachment_path(relative_path) else {
             return;
         };
-        self.paths.insert(relative_path.clone());
+        if self.paths.insert(relative_path.clone()) {
+            self.first_by_path
+                .insert(relative_path.clone(), self.observations.len());
+        }
         self.observations.push(AttachmentObservation {
             relative_path,
             source,
@@ -120,7 +124,7 @@ pub struct AttachmentIndexStats {
 /// Stamp-keyed memoized attachment index behind the session lock.
 pub(crate) struct AttachmentIndexCache {
     /// Last build's unified stamp and its index; `None` until the first build lands.
-    pub current: Option<(IndexStamp, AttachmentIndex)>,
+    pub current: Option<(IndexStamp, Arc<AttachmentIndex>)>,
     /// Build/hit counters since session open.
     pub stats: AttachmentIndexStats,
 }
@@ -239,6 +243,10 @@ impl WorkspaceSession {
     /// Stamp-sampling, projection, journal, draft, or stage-ledger read failures. A corrupt or
     /// incomplete projection surfaces as an error rather than a silently empty keep-set.
     pub fn attachment_index(&self) -> Result<AttachmentIndex, LomoError> {
+        Ok((*self.attachment_index_arc()?).clone())
+    }
+
+    pub(crate) fn attachment_index_arc(&self) -> Result<Arc<AttachmentIndex>, LomoError> {
         let stamp = self.current_index_stamp()?;
         let hit = {
             let mut cache = self
@@ -246,7 +254,7 @@ impl WorkspaceSession {
                 .lock()
                 .map_err(|error| storage("attachment_index_cache_poisoned", error.to_string()))?;
             let hit = match &cache.current {
-                Some((cached_stamp, index)) if *cached_stamp == stamp => Some(index.clone()),
+                Some((cached_stamp, index)) if *cached_stamp == stamp => Some(Arc::clone(index)),
                 _ => None,
             };
             if hit.is_some() {
@@ -258,14 +266,14 @@ impl WorkspaceSession {
         if let Some(index) = hit {
             return Ok(index);
         }
-        let index = self.collect_attachment_index(&[])?;
+        let index = Arc::new(self.collect_attachment_index(&[])?);
         {
             let mut cache = self
                 .attachment_index_cache
                 .lock()
                 .map_err(|error| storage("attachment_index_cache_poisoned", error.to_string()))?;
             cache.stats.builds += 1;
-            cache.current = Some((stamp, index.clone()));
+            cache.current = Some((stamp, Arc::clone(&index)));
             drop(cache);
         }
         Ok(index)
@@ -333,7 +341,7 @@ impl WorkspaceSession {
     /// # Errors
     /// Projection failures.
     pub fn attachment_is_protected(&self, relative_path: &str) -> Result<bool, LomoError> {
-        Ok(self.attachment_index()?.protects_path(relative_path))
+        Ok(self.attachment_index_arc()?.protects_path(relative_path))
     }
 
     fn collect_projected_refs(&self, index: &mut AttachmentIndex) -> Result<(), LomoError> {

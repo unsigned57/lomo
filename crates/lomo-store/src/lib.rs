@@ -33,8 +33,8 @@ pub use archive::{
     archive_activate_with_rename, archive_export, archive_import, archive_inspect,
 };
 pub use content_facts::{
-    BODY_PREVIEW_MAX_CHARS, ContentFacts, aggregate_memo_digest, body_preview, count_characters,
-    count_words, fingerprint_content, merge_tags, project_content_facts,
+    BODY_PREVIEW_MAX_CHARS, ContentFacts, ProjectionDigest, aggregate_memo_digest, body_preview,
+    count_characters, count_words, fingerprint_content, merge_tags, project_content_facts,
     project_reminder_references,
 };
 // Attachment-destination canonicalization is owned by `lomo_workspace`; re-export the authority
@@ -73,7 +73,7 @@ pub use query::{
     memo_source_path, memos_matching_window, pinned_memo_timestamps, purged_memo_ids, query_count,
     query_gallery_page, query_memo_statistics_rows, query_memos, query_memos_starting_at,
     query_memos_with_boundary, query_reminder_projections, query_sidebar_projection, query_stats,
-    source_document_fingerprint, trashed_memo_ids, workspace_listing_snapshot,
+    source_document_fingerprint, trashed_memo_ids,
 };
 pub use reader::StoreReader;
 use std::collections::{BTreeMap, BTreeSet};
@@ -85,8 +85,8 @@ pub use rebuild::{
     SafProjectionCommitResult, SafProjectionMutation, SafProjectionMutationKind,
     SafProjectionRebuild, ScannedHistoryProjection, ScannedIncrementalFacts, ScannedListingRow,
     ScannedMemoHistoryReplace, ScannedMemoProjection, ScannedPinProjection, ScannedRowImage,
-    ScannedTrashProjection, ensure_writable, rebuild_scanned_projection, run_rebuild,
-    write_gate_for_checkpoint,
+    ScannedTrashProjection, WorkspaceListingDelta, ensure_writable, rebuild_scanned_projection,
+    run_rebuild, write_gate_for_checkpoint,
 };
 pub use reminder::{
     PlannedAlarm, REMINDER_ROLLING_WINDOW, ReminderCommand, ReminderCommandResult, ReminderPlan,
@@ -261,12 +261,15 @@ impl Store {
         read_meta_optional(&self.opened.connection, "workspace_listing_digest")
     }
 
-    /// Verified listing rows committed with the last projection update.
+    /// Compares a complete, path-ordered observation with the committed listing.
     ///
     /// # Errors
-    /// Propagates SQLite read failures.
-    pub fn workspace_listing_snapshot(&self) -> Result<BTreeMap<String, String>, LomoError> {
-        workspace_listing_snapshot(&self.opened.connection)
+    /// Returns SQLite failures or rejects out-of-order or duplicate paths.
+    pub fn diff_workspace_listing<'a>(
+        &self,
+        current: impl IntoIterator<Item = (&'a str, &'a str)>,
+    ) -> Result<WorkspaceListingDelta, LomoError> {
+        rebuild::diff_workspace_listing(&self.opened.connection, current)
     }
 
     /// Accumulates reconcile telemetry counters in `store_meta`.
@@ -622,6 +625,11 @@ impl Store {
     pub fn compact_synced_search_changelog(&self) -> Result<bool, LomoError> {
         self.search
             .compact_pending_changelog(&self.opened.connection)
+    }
+
+    /// Drops any retained mmap'd Tantivy search index handles to shed working-set memory.
+    pub fn evict_search_index(&self) {
+        self.search.evict_loaded();
     }
 
     /// Current lazy search index diagnostics without forcing initialization.
@@ -1054,37 +1062,6 @@ impl Store {
                 rewritten: true,
             },
         ))
-    }
-
-    /// Returns a non-rewriting rebuild result when live memo, pin, history, and purge facts
-    /// already match the scanned inventory.
-    ///
-    /// `image` is the predicted committed row image — lane-aware `memo` rows plus
-    /// `memo_trash` attestations — so lifecycle membership and record-decided content are
-    /// part of the certification vector: a live row never certifies a trash claim and a
-    /// rewritten record never hides behind a stable claimed fingerprint.
-    ///
-    /// `None` means the projection diverges and a rewrite is required. Compare failures are
-    /// returned to the caller so session rebuild can fail-open into a full rewrite.
-    ///
-    /// # Errors
-    ///
-    /// Propagates SQLite read failures while inspecting the live projection.
-    pub fn reconcile_scanned_projection(
-        &self,
-        image: &mut ScannedRowImage,
-        pins: &[ScannedPinProjection],
-        history: &[ScannedHistoryProjection],
-        purged: &BTreeSet<String>,
-    ) -> Result<Option<RebuildResult>, LomoError> {
-        rebuild::try_reconcile_scanned(
-            &self.opened.connection,
-            image,
-            self.high_water_revision,
-            Some(pins),
-            Some(history),
-            Some(purged),
-        )
     }
 }
 

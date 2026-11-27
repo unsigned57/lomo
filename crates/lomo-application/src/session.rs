@@ -7,8 +7,8 @@ use std::sync::{
 
 use lomo_core::{LomoError, OperationId, PageSize, PlatformActionExecutor, RelativeWorkspacePath};
 use lomo_store::{
-    DocumentPublication, MemoFilters, MemoPage, MemoQuery, MemoQueryBoundary, MemoQueryStart,
-    MemoSnapshot, MemoWindowSides, PageCursor, ProjectionClock, ReaderPoolOptions, RebuildResult,
+    DocumentPublication, MemoPage, MemoQuery, MemoQueryBoundary, MemoQueryStart, MemoSnapshot,
+    MemoWindowSides, PageCursor, ProjectionClock, ReaderPoolOptions, RebuildResult,
     SafProjectionMutation, SafProjectionMutationKind, SearchCoordinator, SearchIndexStats,
     SidebarProjection, Store, StoreReader, StoreReaderPool, StoreSearchMode,
 };
@@ -841,35 +841,21 @@ impl WorkspaceSession {
     /// Projection, source-read and stale-source failures are surfaced before remote publication.
     pub fn snapshot_sync_documents(&self) -> Result<crate::SessionSyncSnapshot, LomoError> {
         let _held = self.write_behind.exclusive()?;
-        let query = MemoQuery {
-            filters: MemoFilters {
-                include_trash: true,
-                ..MemoFilters::default()
-            },
-            search_text: None,
-            sort: lomo_store::MemoSort::default(),
-        };
-        let walk = crate::paging::collect_summaries(self, &query, crate::paging::NEVER_CANCELLED)?;
-        let mut documents = std::collections::BTreeMap::new();
-        for memo in walk.items.iter() {
-            if let Some(previous) =
-                documents.insert(memo.source_path.clone(), memo.file_fingerprint.clone())
-                && previous != memo.file_fingerprint
-            {
-                return Err(crate::error::corruption(
-                    "inconsistent_source_document_fingerprint",
-                    "sync source rows disagree",
-                ));
-            }
-        }
-        let paths = documents
-            .keys()
-            .map(|path| RelativeWorkspacePath::parse(path))
-            .collect::<Result<Vec<_>, _>>()?;
-        for chunk in paths.chunks(crate::workspace_io::MAX_WORKSPACE_READ_BATCH) {
-            for (path, source) in chunk.iter().zip(self.io().require_batch(chunk)?) {
+        let documents = self
+            .with_reader(StoreReader::sync_document_fingerprints)?
+            .into_iter()
+            .map(|(path, fingerprint)| {
+                Ok(crate::SyncDocumentFact {
+                    path: RelativeWorkspacePath::parse(&path)?,
+                    fingerprint: lomo_workspace::SourceFingerprint::parse(&fingerprint)?,
+                })
+            })
+            .collect::<Result<Vec<_>, LomoError>>()?;
+        for chunk in documents.chunks(crate::workspace_io::MAX_WORKSPACE_READ_BATCH) {
+            let paths: Vec<_> = chunk.iter().map(|document| document.path.clone()).collect();
+            for (document, source) in chunk.iter().zip(self.io().require_batch(&paths)?) {
                 let digest = lomo_workspace::SourceFingerprint::of_bytes(&source.bytes);
-                if documents.get(path.as_str()).map(String::as_str) != Some(digest.as_str()) {
+                if document.fingerprint != digest {
                     return Err(crate::error::conflict(
                         "sync_snapshot_fingerprint_mismatch",
                         "sync source changed since projection publication",
@@ -879,15 +865,7 @@ impl WorkspaceSession {
         }
         Ok(crate::SessionSyncSnapshot {
             generation: self.config.workspace_generation.clone(),
-            documents: documents
-                .into_iter()
-                .map(|(path, fingerprint)| {
-                    Ok(crate::SyncDocumentFact {
-                        path: RelativeWorkspacePath::parse(&path)?,
-                        fingerprint: lomo_workspace::SourceFingerprint::parse(&fingerprint)?,
-                    })
-                })
-                .collect::<Result<Vec<_>, LomoError>>()?,
+            documents,
         })
     }
 
@@ -1235,27 +1213,16 @@ impl WorkspaceSession {
                 return self.record_mount(result);
             }
         }
-        let inventory = crate::rebuild::scan_projection_inventory_from_listing(
-            &self.config,
-            &self.executor,
-            listing,
-        )?;
-        let reconciled = {
-            let guard = self
-                .store
-                .lock()
-                .map_err(|error| storage("store_lock_poisoned", error.to_string()))?;
-            match guard.as_ref() {
-                Some(store) => inventory.try_reconcile(store)?,
-                None => None,
-            }
+        let staged =
+            crate::rebuild::stage_projection_from_listing(&self.config, &self.executor, listing)?;
+        let reconciled = match self.with_store(|store| staged.try_reconcile(store)) {
+            Ok(reconciled) => reconciled,
+            Err(error) => return Err(staged.abort_after(error)),
         };
         if let Some(result) = reconciled {
+            let listing_rows = staged.discard()?;
             self.with_store_mut(|store| {
-                crate::rebuild_incremental::align_listing_snapshot(
-                    store,
-                    inventory.listing_rows(),
-                )?;
+                crate::rebuild_incremental::align_listing_snapshot(store, &listing_rows)?;
                 store.record_reconcile_telemetry(false, skipped_sync)
             })?;
             return self.record_mount(result);
@@ -1272,7 +1239,7 @@ impl WorkspaceSession {
                 .map_err(|error| storage("store_lock_poisoned", error.to_string()))?;
             *guard = None;
         }
-        let result = crate::rebuild::materialize_scanned_projection(&self.config, &inventory);
+        let result = staged.finish();
         let reopened = Store::open_projection(&self.config.cache_dir).map_err(|error| {
             storage(
                 "projection_reopen_failed",

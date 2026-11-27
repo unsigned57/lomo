@@ -642,6 +642,7 @@ struct SegmentPageCollector {
     boundary_key: Option<RankedDocKey>,
     mode: CollectMode,
     bound_key: Option<RankedDocKey>,
+    bound_prefix: Option<NumericPrefix>,
     limit: usize,
     memo_id_col: StrColumn,
     is_pinned_col: Column<u64>,
@@ -671,11 +672,18 @@ impl Collector for SearchPageCollector {
         let is_pinned_col = fast.u64(FIELD_IS_PINNED)?;
         let created_at_col = fast.i64(FIELD_CREATED_AT_MS)?;
         let updated_at_col = fast.i64(FIELD_UPDATED_AT_MS)?;
+        let bound_prefix = self.bound_key.as_ref().map(|bound| NumericPrefix {
+            rank: bound.rank,
+            is_pinned: bound.is_pinned,
+            primary_ms: bound.primary_ms,
+            secondary_ms: bound.secondary_ms,
+        });
         Ok(SegmentPageCollector {
             evaluator: self.evaluator.clone(),
             boundary_key: self.boundary_key.clone(),
             mode: self.mode,
             bound_key: self.bound_key.clone(),
+            bound_prefix,
             limit: self.limit,
             memo_id_col,
             is_pinned_col,
@@ -742,10 +750,9 @@ impl SegmentCollector for SegmentPageCollector {
             }
         };
 
-        // Deferred memo_id decode: when collecting a bounded Head page without review/boundary
-        // and the heap is already full, a strictly worse numeric prefix cannot displace worst.
-        if self.can_skip_for_head(prefix) {
-            self.total += 1;
+        // Deferred memo_id decode: numeric prefix alone resolves Head heap rejections as well as
+        // After/Before prefix bounds and heap rejections without touching the memo_id FST.
+        if self.try_skip_without_memo_id(prefix) {
             return;
         }
 
@@ -803,13 +810,60 @@ impl SegmentPageCollector {
             .build_non_review_prefix(score, is_pinned, created_at_ms, updated_at_ms)
     }
 
-    fn can_skip_for_head(&self, candidate: NumericPrefix) -> bool {
-        if self.mode != CollectMode::Head
-            || self.boundary_key.is_some()
-            || self.evaluator.field == MemoSortField::ReviewRandom
-            || self.evaluator.field == MemoSortField::ReviewMonth
-            || self.heap.len() < self.limit
-        {
+    fn try_skip_without_memo_id(&mut self, candidate: NumericPrefix) -> bool {
+        if self.boundary_key.is_some() || self.evaluator.is_review() {
+            return false;
+        }
+        match self.mode {
+            CollectMode::Head => {
+                if self.can_skip_for_heap(candidate, false) {
+                    self.total += 1;
+                    return true;
+                }
+                false
+            }
+            CollectMode::ExclusiveAfter | CollectMode::InclusiveAfter => {
+                let Some(bound) = self.bound_prefix else {
+                    return false;
+                };
+                match self.evaluator.cmp_numeric_prefix(candidate, bound) {
+                    Ordering::Less => {
+                        self.total += 1;
+                        self.before_bound += 1;
+                        true
+                    }
+                    Ordering::Greater if self.can_skip_for_heap(candidate, false) => {
+                        self.total += 1;
+                        true
+                    }
+                    Ordering::Equal | Ordering::Greater => false,
+                }
+            }
+            CollectMode::ExclusiveBefore => {
+                let Some(bound) = self.bound_prefix else {
+                    return false;
+                };
+                match self.evaluator.cmp_numeric_prefix(candidate, bound) {
+                    Ordering::Greater => {
+                        self.total += 1;
+                        true
+                    }
+                    Ordering::Less if self.can_skip_for_heap(candidate, true) => {
+                        self.total += 1;
+                        self.before_bound += 1;
+                        true
+                    }
+                    Ordering::Equal | Ordering::Less => false,
+                }
+            }
+        }
+    }
+
+    fn can_skip_for_heap(&self, candidate: NumericPrefix, invert: bool) -> bool {
+        if self.limit == 0 {
+            return true;
+        }
+        if self.heap.len() < self.limit {
             return false;
         }
         let Some(worst) = self.heap.peek() else {
@@ -821,7 +875,12 @@ impl SegmentPageCollector {
             primary_ms: worst.key.primary_ms,
             secondary_ms: worst.key.secondary_ms,
         };
-        self.evaluator.cmp_numeric_prefix(candidate, worst_prefix) == Ordering::Greater
+        let worse_order = if invert {
+            Ordering::Less
+        } else {
+            Ordering::Greater
+        };
+        self.evaluator.cmp_numeric_prefix(candidate, worst_prefix) == worse_order
     }
 
     fn decode_memo_id(&mut self, doc: DocId) -> Result<String, lomo_core::LomoError> {

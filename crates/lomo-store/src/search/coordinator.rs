@@ -35,6 +35,7 @@ use super::schema::{
 };
 
 const WRITER_HEAP_BYTES: usize = 15_000_000;
+const REBUILD_WRITER_HEAP_BYTES: usize = 32_000_000;
 const MERGE_MIN_NUM_SEGMENTS: usize = 4;
 const CHANGELOG_COMPACTION_THRESHOLD: u64 = 1_024;
 const SNAPSHOT_ALIGN_ATTEMPTS: usize = 3;
@@ -180,6 +181,12 @@ impl SearchCoordinator {
     #[must_use]
     pub fn has_pending_changelog_compaction(&self) -> bool {
         self.compaction_pending.load(Ordering::Acquire)
+    }
+
+    /// Drops any retained mmap'd Tantivy index/reader handles to release working-set RSS.
+    /// The next search or warmup transparently reopens the index from disk.
+    pub fn evict_loaded(&self) {
+        self.write_loaded(None);
     }
 
     /// Compacts consumed `search_changelog` entries using a writable `Store` connection when a
@@ -863,7 +870,7 @@ impl SearchCoordinator {
                 )
             })?;
         register_tokenizers(&index);
-        let writer = create_writer(&index)?;
+        let writer = create_writer_with_heap(&index, REBUILD_WRITER_HEAP_BYTES)?;
 
         stream_all_indexable_rows(connection, |row| {
             let _op = writer
@@ -1000,8 +1007,15 @@ fn generation_dir(workspace_root: &Path, generation: &str) -> PathBuf {
 }
 
 fn create_writer(index: &Index) -> Result<IndexWriter, lomo_core::LomoError> {
+    create_writer_with_heap(index, WRITER_HEAP_BYTES)
+}
+
+fn create_writer_with_heap(
+    index: &Index,
+    heap_bytes: usize,
+) -> Result<IndexWriter, lomo_core::LomoError> {
     let writer = index
-        .writer_with_num_threads(1, WRITER_HEAP_BYTES)
+        .writer_with_num_threads(1, heap_bytes)
         .map_err(|error| {
             storage(
                 "tantivy_writer_failed",

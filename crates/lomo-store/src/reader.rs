@@ -23,10 +23,7 @@ use crate::{
     list_projected_attachment_refs, query_count, query_gallery_page, query_memo_statistics_rows,
     query_memos_starting_at, query_sidebar_projection, query_stats, source_document_fingerprint,
 };
-use crate::{
-    history_record_owner, memo_source_path, purged_memo_ids, trashed_memo_ids,
-    workspace_listing_snapshot,
-};
+use crate::{history_record_owner, memo_source_path, purged_memo_ids, trashed_memo_ids};
 use lomo_core::{LomoError, PageSize};
 
 /// A read-only connection bound to one admitted projection.
@@ -95,6 +92,15 @@ impl StoreReader {
             .busy_timeout(std::time::Duration::from_millis(u64::from(
                 crate::BUSY_TIMEOUT_MS,
             )))
+            .map_err(|error| from_sqlite(&error))?;
+        connection
+            .pragma_update(None, "temp_store", "MEMORY")
+            .map_err(|error| from_sqlite(&error))?;
+        connection
+            .pragma_update(None, "cache_size", -4096_i32)
+            .map_err(|error| from_sqlite(&error))?;
+        connection
+            .pragma_update(None, "mmap_size", 67_108_864_i64)
             .map_err(|error| from_sqlite(&error))?;
 
         let user_version: i64 = connection
@@ -534,13 +540,12 @@ impl StoreReader {
         })
     }
 
-    /// Verified listing snapshot committed with the last projection update.
+    /// Unique durable source paths and their verified fingerprints in this snapshot.
     ///
     /// # Errors
-    ///
-    /// Returns projection storage errors.
-    pub fn workspace_listing_snapshot(&self) -> Result<BTreeMap<String, String>, LomoError> {
-        self.snapshot(|connection, _revision| workspace_listing_snapshot(connection))
+    /// Returns storage failures or corruption when rows for one document disagree.
+    pub fn sync_document_fingerprints(&self) -> Result<Vec<(String, String)>, LomoError> {
+        self.snapshot(|connection, _revision| crate::query::sync_document_fingerprints(connection))
     }
 
     /// Memo owning a durable history record id, when projected.

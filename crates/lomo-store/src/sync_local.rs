@@ -434,6 +434,9 @@ pub fn snapshot_sync_view(
     high_water_revision: u64,
 ) -> Result<SyncLocalSnapshot, LomoError> {
     let generation = lomo_workspace::load_workspace_generation(workspace_root)?;
+    let mut media_by_memo = load_all_media_paths(connection)?;
+    let mut file_fingerprints: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
     let mut stmt = connection
         .prepare(
             "SELECT memo_id, source_path, file_fingerprint, content_revision \
@@ -461,24 +464,34 @@ pub fn snapshot_sync_view(
                 "content_revision out of u64 in sync snapshot",
             )
         })?;
-        let media_paths = load_media_paths(connection, &memo_id)?;
-        let body_path = workspace_root.join(&source_path);
-        if body_path.exists() {
-            let body = std::fs::read_to_string(&body_path).map_err(|err| {
-                storage(
-                    "sync_snapshot_body_read_failed",
-                    &format!(
-                        "cannot read {} for sync snapshot: {err}",
-                        body_path.display()
-                    ),
-                )
-            })?;
-            let live = fingerprint_content(&body);
-            if live != fingerprint {
+        let media_paths = media_by_memo.remove(&memo_id).unwrap_or_else(Vec::new);
+        if let Some(live) = file_fingerprints.get(&source_path) {
+            if live != &fingerprint {
                 return Err(conflict(
                     "sync_snapshot_fingerprint_mismatch",
                     "projection file_fingerprint does not match live workspace bytes",
                 ));
+            }
+        } else {
+            let body_path = workspace_root.join(&source_path);
+            if body_path.exists() {
+                let body = std::fs::read_to_string(&body_path).map_err(|err| {
+                    storage(
+                        "sync_snapshot_body_read_failed",
+                        &format!(
+                            "cannot read {} for sync snapshot: {err}",
+                            body_path.display()
+                        ),
+                    )
+                })?;
+                let live = fingerprint_content(&body);
+                if live != fingerprint {
+                    return Err(conflict(
+                        "sync_snapshot_fingerprint_mismatch",
+                        "projection file_fingerprint does not match live workspace bytes",
+                    ));
+                }
+                file_fingerprints.insert(source_path.clone(), live);
             }
         }
         entries.push(SyncLocalPathFact {
@@ -497,20 +510,26 @@ pub fn snapshot_sync_view(
     })
 }
 
-fn load_media_paths(connection: &Connection, memo_id: &str) -> Result<Vec<String>, LomoError> {
+fn load_all_media_paths(
+    connection: &Connection,
+) -> Result<std::collections::HashMap<String, Vec<String>>, LomoError> {
     let mut stmt = connection
         .prepare(
-            "SELECT relative_path FROM attachment_ref WHERE memo_id = ?1 ORDER BY relative_path",
+            "SELECT memo_id, relative_path FROM attachment_ref ORDER BY memo_id, relative_path",
         )
         .map_err(|err| from_sqlite(&err))?;
     let rows = stmt
-        .query_map(params![memo_id], |row| row.get::<_, String>(0))
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
         .map_err(|err| from_sqlite(&err))?;
-    let mut paths = Vec::new();
+    let mut by_memo: std::collections::HashMap<String, Vec<String>> =
+        std::collections::HashMap::new();
     for row in rows {
-        paths.push(row.map_err(|err| from_sqlite(&err))?);
+        let (memo_id, path) = row.map_err(|err| from_sqlite(&err))?;
+        by_memo.entry(memo_id).or_default().push(path);
     }
-    Ok(paths)
+    Ok(by_memo)
 }
 
 /// Prepares a sync apply: platform actions carry expected fingerprints; commit mutations are

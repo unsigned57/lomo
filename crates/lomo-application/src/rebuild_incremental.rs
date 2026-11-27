@@ -13,7 +13,6 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    ops::Bound,
     sync::Arc,
 };
 
@@ -80,43 +79,31 @@ pub fn reconcile_scoped(
         return Ok(None);
     }
     let current = listing_token_map(listing);
-    let snapshot = store.workspace_listing_snapshot()?;
-
-    // The diff is the symmetric set difference between committed rows and live fingerprints.
-    // Upserts are restricted to watcher-attested coverage when the caller supplied one;
-    // removals are always processed — a committed path absent from a complete listing is
-    // proven gone without needing attestation — and purge tombstones are always covered
-    // because their rows are the suppression authority.
+    let changes = store.diff_workspace_listing(
+        current
+            .iter()
+            .map(|(path, token)| (path.as_str(), token.as_str())),
+    )?;
+    // An observed-path request constrains upserts; complete enumeration always proves
+    // removals, and a purge tombstone is always admitted as suppression authority.
     let covered = observed.map(|paths| {
-        let mut set = cover_observed(paths, &current);
-        set.extend(
-            current
-                .keys()
-                .filter(|path| path.starts_with(PURGE_RECORDS))
-                .cloned(),
-        );
-        set
+        paths
+            .iter()
+            .map(RelativeWorkspacePath::as_str)
+            .collect::<BTreeSet<_>>()
     });
-    let mut upsert_tokens: BTreeMap<String, String> = BTreeMap::new();
-    let mut removed_paths: Vec<String> = Vec::new();
-    for (path, token) in &current {
-        if let Some(set) = &covered
-            && !set.contains(path)
-        {
-            continue;
-        }
-        match snapshot.get(path) {
-            Some(old) if old == token => {}
-            _ => {
-                upsert_tokens.insert(path.clone(), token.clone());
-            }
-        }
-    }
-    for path in snapshot.keys() {
-        if !current.contains_key(path) {
-            removed_paths.push(path.clone());
-        }
-    }
+    let upsert_tokens: BTreeMap<_, _> = changes
+        .upserts
+        .into_iter()
+        .filter(|row| {
+            row.path.starts_with(PURGE_RECORDS)
+                || covered
+                    .as_ref()
+                    .is_none_or(|paths| is_observed(&row.path, paths))
+        })
+        .map(|row| (row.path, row.digest))
+        .collect();
+    let removed_paths = changes.removed;
     if upsert_tokens.is_empty() && removed_paths.is_empty() {
         // Nothing changed inside the attested set. Re-applying an empty fact set still lets the
         // store re-anchor the listing digest meta when a legacy commit lacked it.
@@ -124,7 +111,7 @@ pub fn reconcile_scoped(
             store.apply_scanned_incremental(&ScannedIncrementalFacts::default())?,
         ));
     }
-    if snapshot.is_empty() {
+    if !changes.has_baseline {
         // Without a committed baseline every deletion is unprovable; only a full scan tells
         // "added" apart from "was never tracked".
         return Ok(None);
@@ -166,54 +153,27 @@ pub fn align_listing_snapshot(
     store: &mut Store,
     rows: &[ScannedListingRow],
 ) -> Result<(), LomoError> {
-    let current: BTreeMap<String, String> = rows
-        .iter()
-        .map(|row| (row.path.clone(), row.digest.clone()))
-        .collect();
-    let snapshot = store.workspace_listing_snapshot()?;
-    let mut facts = ScannedIncrementalFacts::default();
-    for (path, token) in &current {
-        match snapshot.get(path) {
-            Some(old) if old == token => {}
-            _ => facts.listing_upserts.push(ScannedListingRow {
-                path: path.clone(),
-                digest: token.clone(),
-            }),
-        }
-    }
-    for path in snapshot.keys() {
-        if !current.contains_key(path) {
-            facts.listing_removes.push(path.clone());
-        }
-    }
+    let changes = store.diff_workspace_listing(
+        rows.iter()
+            .map(|row| (row.path.as_str(), row.digest.as_str())),
+    )?;
+    let facts = ScannedIncrementalFacts {
+        listing_upserts: changes.upserts,
+        listing_removes: changes.removed,
+        ..ScannedIncrementalFacts::default()
+    };
     // The commit recomputes the digest meta from the updated rows, so the stored baseline is
     // exactly the live listing again.
     store.apply_scanned_incremental(&facts)?;
     Ok(())
 }
 
-/// Expands watcher-reported paths to cover directory-level events: an observed directory path
-/// attests every currently listed path beneath it. Only live paths can carry an upsert, so
-/// attestation resolves against the current listing — removals are never gated by this set.
-fn cover_observed(
-    observed: &[RelativeWorkspacePath],
-    current: &BTreeMap<String, String>,
-) -> BTreeSet<String> {
-    let mut covered = BTreeSet::new();
-    for path in observed {
-        let path = path.as_str();
-        covered.insert(path.to_owned());
-        let prefix = format!("{path}/");
-        for (key, _) in
-            current.range::<str, _>((Bound::Included(prefix.as_str()), Bound::Unbounded))
-        {
-            if !key.starts_with(&prefix) {
-                break;
-            }
-            covered.insert(key.clone());
-        }
-    }
-    covered
+/// A directory event covers changed descendants without expanding the whole directory.
+fn is_observed(path: &str, observed: &BTreeSet<&str>) -> bool {
+    std::iter::successors(Some(path), |path| {
+        path.rsplit_once('/').map(|(parent, _)| parent)
+    })
+    .any(|path| observed.contains(path))
 }
 
 /// Strips a canonical record directory and `.rec` suffix. Anything nested deeper or lacking the
@@ -415,9 +375,18 @@ struct Gather<'a> {
     /// absorbs but never commits: a committed duplicate would leave the diff
     /// baseline and turn stale-invisible the moment the tip it shadows moves.
     absorbed_state_heads: BTreeSet<String>,
+    committed_trashed: Option<BTreeSet<String>>,
 }
 
 impl Gather<'_> {
+    fn committed_trashed(&mut self) -> Result<BTreeSet<String>, LomoError> {
+        if let Some(cached) = &self.committed_trashed {
+            return Ok(cached.clone());
+        }
+        let loaded = self.store.trashed_memo_ids()?;
+        self.committed_trashed = Some(loaded.clone());
+        Ok(loaded)
+    }
     /// Reads the file at `path` — every scoped read goes through here so the return contract
     /// stays in one place.
     fn read(&self, path: &str) -> Result<Vec<u8>, LomoError> {
@@ -435,9 +404,12 @@ impl Gather<'_> {
     }
 
     fn queue_trash_reads(&mut self, memo_id: &str) {
+        let trash_start = TRASH_RECORDS.to_owned();
+        let trash_end = ".trash0".to_owned();
         self.scope.trash_reads.extend(
             self.current
-                .keys()
+                .range(trash_start..trash_end)
+                .map(|(path, _)| path)
                 .filter(|path| trash_record_path_matches_identity(path, memo_id))
                 .cloned(),
         );
@@ -558,7 +530,7 @@ impl Gather<'_> {
     ///   document gets the same rescan so the delete+reinsert order the apply
     ///   already guarantees re-projects its document lane.
     fn disambiguate_trash_claims(&mut self) -> Result<(), LomoError> {
-        let committed_trashed = self.store.trashed_memo_ids()?;
+        let committed_trashed = self.committed_trashed()?;
         for path in self.scope.trash_reads.clone() {
             let projection = decode_trash_projection(&self.read(&path)?, &path)?;
             let memo_id = projection.memo.memo_id.clone();
@@ -617,22 +589,19 @@ impl Gather<'_> {
             .iter()
             .map(|path| RelativeWorkspacePath::parse(path))
             .collect::<Result<Vec<_>, _>>()?;
-        let mut scan_history_files = Vec::new();
-        let documents = scan_markdown_files(
-            config,
-            executor,
-            &paths,
-            self.current,
-            &mut scan_history_files,
-            &mut self.written_paths,
-        )?;
-        for revision in documents.initial_history {
-            let projection = crate::record_plan::history_projection(revision);
-            self.initial_history
-                .insert(projection.memo_id.clone(), projection);
-        }
+        let mut memos = Vec::new();
+        scan_markdown_files(config, executor, &paths, self.current, |document| {
+            self.written_paths.extend(document.written_paths);
+            for revision in document.initial_history {
+                let projection = crate::record_plan::history_projection(revision);
+                self.initial_history
+                    .insert(projection.memo_id.clone(), projection);
+            }
+            memos.extend(document.memos);
+            Ok(())
+        })?;
         let mut ids_by_path: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
-        for memo in &documents.memos {
+        for memo in &memos {
             ids_by_path
                 .entry(&memo.source_path)
                 .or_default()
@@ -649,7 +618,7 @@ impl Gather<'_> {
                 }
             }
         }
-        self.facts.memo_upserts.extend(documents.memos);
+        self.facts.memo_upserts.extend(memos);
         self.presence.observe_writes(&self.written_paths);
         for path in self.scope.docs_removed.clone() {
             for old_id in self.store.memo_ids_for_source_path(path.as_str())? {
@@ -907,7 +876,7 @@ impl Gather<'_> {
     /// re-inserted by `memo_upserts` after the removal lands; an identity no
     /// document re-emits stays retired, both byte-identical to the cold scan.
     fn trash(&mut self) -> Result<bool, LomoError> {
-        let committed_trashed = self.store.trashed_memo_ids()?;
+        let committed_trashed = self.committed_trashed()?;
         for path in self.scope.trash_reads.clone() {
             let projection = match self.decoded_trash.remove(&path) {
                 Some(projection) => projection,
@@ -1019,7 +988,7 @@ impl Gather<'_> {
                 revisions: vec![projection],
             });
         }
-        let committed_trashed = self.store.trashed_memo_ids()?;
+        let committed_trashed = self.committed_trashed()?;
         let committed_pins = self.store.pinned_memo_timestamps()?;
         // Every committed `memo_pin` row owes the durable re-walk a verdict — durable
         // attestation, not diff scope, decides whether a cache pin is stale evidence.
@@ -1170,6 +1139,7 @@ fn gather_facts(
         emitted_ids: BTreeSet::new(),
         decoded_trash: BTreeMap::new(),
         absorbed_state_heads: BTreeSet::new(),
+        committed_trashed: None,
     };
     // Phase order matters: purge fixes the suppression set, identities expand the document
     // scope, trash-claim disambiguation widens it once more for every live-document lane a

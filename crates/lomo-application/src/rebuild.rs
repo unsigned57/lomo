@@ -7,14 +7,13 @@ use lomo_core::{
     WorkspaceTarget,
 };
 use lomo_store::{
-    RebuildResult, SafProjectionRebuild, ScannedHistoryProjection, ScannedListingRow,
-    ScannedMemoProjection, ScannedPinProjection, ScannedRowImage, ScannedTrashProjection, Store,
-    aggregate_memo_digest, decode_purge_record,
+    ProjectionDigest, RebuildResult, SafProjectionRebuild, ScannedListingRow,
+    ScannedMemoProjection, ScannedPinProjection, ScannedTrashProjection, Store,
+    decode_purge_record,
 };
 use lomo_workspace::{
-    MemoIdentityMap, ReminderReference, SourceBytes, WorkspaceRelativePath,
-    canonical_attachment_keys, decode_trash_record, memo_identity_record_path,
-    parse_workspace_document, trash_record_relative_path,
+    MemoIdentityMap, ReminderReference, SourceBytes, WorkspaceRelativePath, decode_trash_record,
+    memo_identity_record_path, parse_workspace_document, trash_record_relative_path,
 };
 
 use lomo_workspace::layout::relative as lomo_rel;
@@ -23,160 +22,46 @@ use crate::{
     calendar::memo_chronology,
     config::WorkspaceSessionConfig,
     csprng::{generate_hex_token, mint_memo_id},
-    error::{corruption, storage, validation},
+    error::{corruption, storage},
     types::is_attachment_namespace,
     workspace_io::{FileSnapshot, MAX_WORKSPACE_READ_BATCH, WorkspaceIo, deadline},
 };
 
-/// Workspace facts already scanned for a projection rebuild or fingerprint reconcile.
-pub(crate) struct ProjectionInventory {
-    active_memos: Vec<ScannedMemoProjection>,
-    trash_memos: Vec<ScannedTrashProjection>,
-    history_revisions: Vec<ScannedHistoryProjection>,
-    pins: Vec<ScannedPinProjection>,
-    /// Identities a durable state head attested a pin verdict for — the materialize
-    /// path reports them to the rebuild so a stale projection-cache pin for an
-    /// attested identity can never outrank the durable verdict.
-    pin_attested_ids: BTreeSet<String>,
-    /// Every file row the scan committed: the provoking listing's fingerprints refreshed with
-    /// the post-write tokens of files the scan itself wrote — the committed snapshot must
-    /// describe the filesystem at scan completion, not at list time.
+/// Completed staging scan awaiting certification or atomic publication.
+pub(crate) struct StagedProjection {
+    build: SafProjectionRebuild,
     listing_rows: Vec<ScannedListingRow>,
-    /// Durable purge tombstone identities discovered with the trash scan.
+    pins: Vec<ScannedPinProjection>,
     purged_ids: BTreeSet<String>,
 }
 
-/// The predicted committed `memo` row for one inventory identity.
-struct PredictedMemoRow {
-    /// The surviving lane's `source_path`; a dual-lane record must claim it unchanged.
-    source_path: String,
-    /// Canonical `file_fingerprint` the merge arm commits for this identity.
-    fingerprint: String,
-    /// The committed `is_trashed` bit — lifecycle membership is part of the row image.
-    trashed: bool,
-    /// Canonical attachment keys the committed `attachment_ref` rows carry.
-    attachment_keys: Vec<String>,
+impl StagedProjection {
+    pub(crate) fn try_reconcile(&self, store: &Store) -> Result<Option<RebuildResult>, LomoError> {
+        self.build
+            .reconcile_live(store, &self.pins, &self.purged_ids)
+    }
+
+    pub(crate) fn discard(self) -> Result<Vec<ScannedListingRow>, LomoError> {
+        self.build.abort()?;
+        Ok(self.listing_rows)
+    }
+
+    pub(crate) fn abort_after(self, error: LomoError) -> LomoError {
+        rebuild_abort_error(self.build, error)
+    }
+
+    pub(crate) fn finish(self) -> Result<RebuildResult, LomoError> {
+        self.build.finish()
+    }
 }
 
-impl ProjectionInventory {
-    /// Builds the committed row image this inventory implies.
-    ///
-    /// A document block and a durable trash record naming one identity is a supported
-    /// state: `merge_trash_projection` commits it as one trashed `memo` row — whose
-    /// canonical fingerprint stays the surviving document's (or an already-committed
-    /// sibling's) attestation — plus one `memo_trash` row attesting the record itself.
-    /// This image applies exactly those rules, so the reconcile gate compares what the
-    /// materialize path commits rather than a flatter abstraction that must reject or
-    /// silently drop one lane.
-    ///
-    /// `Ok(None)` means the inventory names no certifiable image — a record claims a
-    /// `source_path` that disagrees with its identity's surviving document row — and the
-    /// caller must materialize so the merge surfaces `saf_trash_source_path_mismatch`.
-    ///
-    /// # Errors
-    /// Fails on a duplicate active identity or a record whose attestation cannot digest.
-    fn certification_image(&self) -> Result<Option<ScannedRowImage>, LomoError> {
-        let mut rows: BTreeMap<String, PredictedMemoRow> = BTreeMap::new();
-        let mut document_fingerprints: BTreeMap<String, String> = BTreeMap::new();
-        for memo in &self.active_memos {
-            document_fingerprints
-                .entry(memo.source_path.clone())
-                .or_insert_with(|| memo.file_fingerprint.clone());
-            let row = PredictedMemoRow {
-                source_path: memo.source_path.clone(),
-                fingerprint: memo.file_fingerprint.clone(),
-                trashed: memo.source_path.starts_with("trash/"),
-                attachment_keys: canonical_attachment_keys(&memo.attachment_paths),
-            };
-            if rows.insert(memo.memo_id.clone(), row).is_some() {
-                return Err(corruption(
-                    "rebuild_compare_failed",
-                    "a memo identity appears twice in the workspace scan",
-                ));
-            }
-        }
-        // A document-absent path's canonical fingerprint is its first record's claim:
-        // `sibling_document_fingerprint` hands a later record the already-committed
-        // sibling row's fingerprint, which is exactly that first claim.
-        let mut claimed_fingerprints: BTreeMap<String, String> = BTreeMap::new();
-        let mut trash_attestations = Vec::with_capacity(self.trash_memos.len());
-        for trash in &self.trash_memos {
-            trash_attestations.push((
-                trash.memo.memo_id.clone(),
-                trash.trashed_at_ms,
-                trash.attestation_digest()?,
-            ));
-            if let Some(row) = rows.get_mut(&trash.memo.memo_id) {
-                // Dual lane: the file attests content; the record owns the lane. The
-                // merge arm validates the claim against the surviving row's path, so a
-                // disagreeing record has no certifiable image — materialize reports it.
-                if row.source_path != trash.memo.source_path {
-                    return Ok(None);
-                }
-                row.trashed = true;
-                row.attachment_keys = canonical_attachment_keys(&trash.memo.attachment_paths);
-                continue;
-            }
-            let fingerprint = document_fingerprints
-                .get(&trash.memo.source_path)
-                .or_else(|| claimed_fingerprints.get(&trash.memo.source_path))
-                .cloned()
-                .unwrap_or_else(|| {
-                    claimed_fingerprints
-                        .entry(trash.memo.source_path.clone())
-                        .or_insert_with(|| trash.memo.file_fingerprint.clone())
-                        .clone()
-                });
-            rows.insert(
-                trash.memo.memo_id.clone(),
-                PredictedMemoRow {
-                    source_path: trash.memo.source_path.clone(),
-                    fingerprint,
-                    trashed: true,
-                    attachment_keys: canonical_attachment_keys(&trash.memo.attachment_paths),
-                },
-            );
-        }
-        let attachment_count = rows.values().try_fold(0_u64, |total, row| {
-            let count = u64::try_from(row.attachment_keys.len()).map_err(|_error| {
-                validation("attachment_count_overflow", "attachment count exceeds u64")
-            })?;
-            total.checked_add(count).ok_or_else(|| {
-                validation("attachment_count_overflow", "attachment count exceeds u64")
-            })
-        })?;
-        let memo_rows = rows
-            .into_iter()
-            .map(|(memo_id, row)| (memo_id, row.fingerprint, row.trashed))
-            .collect();
-        Ok(Some(ScannedRowImage {
-            memo_rows,
-            trash_attestations,
-            attachment_count,
-        }))
-    }
-
-    /// The `file_listing` rows this inventory commits — provoking-listing fingerprints
-    /// already refreshed with the post-write tokens of files the scan itself wrote.
-    pub(crate) fn listing_rows(&self) -> &[ScannedListingRow] {
-        &self.listing_rows
-    }
-
-    /// Returns a non-rewriting rebuild result when the live projection already matches this scan.
-    ///
-    /// The gate compares the predicted committed row image — lane-aware `memo` rows and
-    /// `memo_trash` attestations — so a record can neither certify a live row's state nor
-    /// hide a rewrite behind a stable claimed fingerprint.
-    pub(crate) fn try_reconcile(&self, store: &Store) -> Result<Option<RebuildResult>, LomoError> {
-        let Some(mut image) = self.certification_image()? else {
-            return Ok(None);
-        };
-        store.reconcile_scanned_projection(
-            &mut image,
-            &self.pins,
-            &self.history_revisions,
-            &self.purged_ids,
-        )
+fn rebuild_abort_error(build: SafProjectionRebuild, original: LomoError) -> LomoError {
+    match build.abort() {
+        Ok(()) => original,
+        Err(cleanup) => storage(
+            "projection_rebuild_abort_failed",
+            format!("{original}; {cleanup}"),
+        ),
     }
 }
 
@@ -257,7 +142,8 @@ pub fn rebuild_projection(
     config: &WorkspaceSessionConfig,
     executor: &Arc<dyn PlatformActionExecutor>,
 ) -> Result<RebuildResult, LomoError> {
-    materialize_scanned_projection(config, &scan_projection_inventory(config, executor)?)
+    let evidence = list_workspace_listing(config, executor)?;
+    stage_projection_from_listing(config, executor, evidence.admitted_listing()?)?.finish()
 }
 
 /// Lists workspace files with platform evidence. Content digests are present on Direct listings.
@@ -274,41 +160,31 @@ pub(crate) fn list_workspace_listing(
 /// The (path, listing fingerprint) map one enumeration produces — the same view
 /// `file_listing` rows, the workspace-listing digest, and the incremental differ all compare.
 pub(crate) fn listing_token_map(listing: &[DocumentMetadata]) -> BTreeMap<String, String> {
-    let mut map = BTreeMap::new();
-    for item in listing {
-        if item.kind() != DocumentKind::File {
-            continue;
-        }
-        let WorkspaceTarget::Relative(path) = item.target() else {
-            continue;
-        };
-        map.insert(
-            path.as_str().to_owned(),
-            item.evidence().fingerprint().to_owned(),
-        );
-    }
-    map
+    listing_tokens(listing)
+        .map(|(path, token)| (path.to_owned(), token.to_owned()))
+        .collect()
 }
 
-/// Aggregate digest over a (path, listing fingerprint) token map. `BTreeMap` iteration order
-/// is the sorted order the store's committed-row digest recomputes, so this value is exactly
-/// the `workspace_listing_digest` a commit of these rows produces.
-pub(crate) fn listing_token_digest(tokens: &BTreeMap<String, String>) -> String {
-    let pairs: Vec<(String, String)> = tokens
+fn listing_tokens(listing: &[DocumentMetadata]) -> impl Iterator<Item = (&str, &str)> {
+    listing
         .iter()
-        .map(|(path, digest)| (path.clone(), digest.clone()))
-        .collect();
-    aggregate_memo_digest(&pairs)
+        .filter_map(|item| match (item.kind(), item.target()) {
+            (DocumentKind::File, WorkspaceTarget::Relative(path)) => {
+                Some((path.as_str(), item.evidence().fingerprint()))
+            }
+            _ => None,
+        })
 }
 
 /// Aggregate digest over every listed file's evidence fingerprint.
-///
-/// `file_listing` rows and the `workspace_listing_digest` meta value share this function, so
-/// a snapshot written by a full materialize, an incremental apply, or a reconcile persist can
-/// never disagree about what "the same listing" means.
 #[must_use]
 pub(crate) fn listing_evidence_digest(listing: &[DocumentMetadata]) -> String {
-    listing_token_digest(&listing_token_map(listing))
+    let tokens: BTreeMap<_, _> = listing_tokens(listing).collect();
+    let mut digest = ProjectionDigest::default();
+    for (path, token) in tokens {
+        digest.update(path, token);
+    }
+    digest.finish()
 }
 
 fn listing_parent(path: &str) -> Result<WorkspaceTarget, LomoError> {
@@ -446,21 +322,38 @@ pub(crate) fn refresh_listing_tokens(
     Ok(refreshed)
 }
 
-/// Scans workspace Markdown and `.lomo` facts without replacing SQLite.
-pub(crate) fn scan_projection_inventory(
-    config: &WorkspaceSessionConfig,
-    executor: &Arc<dyn PlatformActionExecutor>,
-) -> Result<ProjectionInventory, LomoError> {
-    let evidence = list_recursive(config, executor, ListingScope::WorkspaceFacts)?;
-    let listing = evidence.admitted_listing()?;
-    scan_projection_inventory_from_listing(config, executor, listing)
-}
+const PROJECTION_PAGE_SIZE: usize = 256;
 
-pub(crate) fn scan_projection_inventory_from_listing(
+/// Scans workspace facts into a temporary projection while the live store remains readable.
+pub(crate) fn stage_projection_from_listing(
     config: &WorkspaceSessionConfig,
     executor: &Arc<dyn PlatformActionExecutor>,
     listing: &[DocumentMetadata],
-) -> Result<ProjectionInventory, LomoError> {
+) -> Result<StagedProjection, LomoError> {
+    let mut build = SafProjectionRebuild::begin(&config.cache_dir)?;
+    match stage_workspace_facts(config, executor, listing, &mut build) {
+        Ok(facts) => Ok(StagedProjection {
+            build,
+            listing_rows: facts.listing_rows,
+            pins: facts.pins,
+            purged_ids: facts.purged_ids,
+        }),
+        Err(error) => Err(rebuild_abort_error(build, error)),
+    }
+}
+
+struct StagedFacts {
+    listing_rows: Vec<ScannedListingRow>,
+    pins: Vec<ScannedPinProjection>,
+    purged_ids: BTreeSet<String>,
+}
+
+fn stage_workspace_facts(
+    config: &WorkspaceSessionConfig,
+    executor: &Arc<dyn PlatformActionExecutor>,
+    listing: &[DocumentMetadata],
+    build: &mut SafProjectionRebuild,
+) -> Result<StagedFacts, LomoError> {
     let all_files = listing_file_paths(listing);
     let mut listing_tokens = listing_token_map(listing);
 
@@ -486,35 +379,55 @@ pub(crate) fn scan_projection_inventory_from_listing(
         }
     }
 
-    let documents = scan_markdown_files(
+    let mut memo_page = Vec::with_capacity(PROJECTION_PAGE_SIZE);
+    let mut live_ids = BTreeSet::new();
+    let mut tips = Vec::new();
+    scan_markdown_files(
         config,
         executor,
         &markdown_files,
         &listing_tokens,
-        &mut history_files,
-        &mut written_paths,
+        |scanned| {
+            history_files.extend(scanned.history_files);
+            written_paths.extend(scanned.written_paths);
+            tips.extend(scanned.history_tips);
+            tips.extend(scanned.initial_history);
+            for memo in scanned.memos {
+                live_ids.insert(memo.memo_id.clone());
+                memo_page.push(memo);
+                if memo_page.len() == PROJECTION_PAGE_SIZE {
+                    build.append_page(&memo_page)?;
+                    memo_page.clear();
+                }
+            }
+            Ok(())
+        },
+    )?;
+    if !memo_page.is_empty() {
+        build.append_page(&memo_page)?;
+    }
+    drop(memo_page);
+
+    let purged_ids = scan_purged_ids(config, executor, &purge_files)?;
+    stage_trash_files(
+        config,
+        executor,
+        &trash_files,
+        &purged_ids,
+        &mut live_ids,
+        build,
     )?;
     history_files.sort_by(|left, right| left.as_str().cmp(right.as_str()));
     history_files.dedup();
-    let purged_ids = scan_purged_ids(config, executor, &purge_files)?;
-    let trash_memos = scan_trash_files(config, executor, &trash_files, &purged_ids)?;
     let history_revisions = crate::rebuild_records::history(
         &WorkspaceIo::physical(config, executor),
         &history_files,
-        documents
-            .history_tips
-            .into_iter()
-            .chain(documents.initial_history),
+        tips,
     )?;
-    let active_memos = documents.memos;
-    // Pin facts attach only to identities this scan projects a row for — document
-    // emissions plus trash claims that survived purge suppression. Anything else is a
-    // dead tip the projection can never carry.
-    let live_ids: BTreeSet<String> = active_memos
-        .iter()
-        .map(|memo| memo.memo_id.clone())
-        .chain(trash_memos.iter().map(|trash| trash.memo.memo_id.clone()))
-        .collect();
+    for chunk in history_revisions.chunks(PROJECTION_PAGE_SIZE) {
+        build.append_history_page(chunk)?;
+    }
+    drop(history_revisions);
     let pin_scan = crate::rebuild_records::pins(
         &WorkspaceIo::physical(config, executor),
         &state_files,
@@ -531,102 +444,52 @@ pub(crate) fn scan_projection_inventory_from_listing(
     for path in &pin_scan.absorbed_head_paths {
         listing_tokens.remove(path.as_str());
     }
-    let listing_rows = listing_tokens
+    let listing_rows: Vec<_> = listing_tokens
         .into_iter()
         .map(|(path, digest)| ScannedListingRow { path, digest })
         .collect();
-    Ok(ProjectionInventory {
-        active_memos,
-        trash_memos,
-        history_revisions,
-        pins: pin_scan.pins,
-        pin_attested_ids: pin_scan.attested_ids,
+    for chunk in listing_rows.chunks(PROJECTION_PAGE_SIZE) {
+        build.append_listing_page(chunk)?;
+    }
+    for chunk in pin_scan.pins.chunks(PROJECTION_PAGE_SIZE) {
+        build.append_pin_page(chunk)?;
+    }
+    build.append_pin_attestations(&pin_scan.attested_ids)?;
+    let purged_page: Vec<_> = purged_ids.iter().cloned().collect();
+    for chunk in purged_page.chunks(PROJECTION_PAGE_SIZE) {
+        build.append_purged_page(chunk)?;
+    }
+    Ok(StagedFacts {
         listing_rows,
+        pins: pin_scan.pins,
         purged_ids,
     })
 }
 
-/// Replaces the live projection from an already-scanned inventory.
-pub(crate) fn materialize_scanned_projection(
-    config: &WorkspaceSessionConfig,
-    inventory: &ProjectionInventory,
-) -> Result<RebuildResult, LomoError> {
-    let mut rebuild = SafProjectionRebuild::begin(&config.cache_dir)?;
-    for chunk in inventory.active_memos.chunks(256) {
-        rebuild.append_page(chunk)?;
-    }
-    for chunk in inventory.trash_memos.chunks(256) {
-        rebuild.append_trash_page(chunk)?;
-    }
-    for chunk in inventory.history_revisions.chunks(256) {
-        rebuild.append_history_page(chunk)?;
-    }
-    for chunk in inventory.pins.chunks(256) {
-        rebuild.append_pin_page(chunk)?;
-    }
-    rebuild.append_pin_attestations(&inventory.pin_attested_ids)?;
-    let purged_ids: Vec<String> = inventory.purged_ids.iter().cloned().collect();
-    for chunk in purged_ids.chunks(256) {
-        rebuild.append_purged_page(chunk)?;
-    }
-    for chunk in inventory.listing_rows.chunks(256) {
-        rebuild.append_listing_page(chunk)?;
-    }
-
-    rebuild.finish()
-}
-
-/// Parsed documents and the immutable history facts their scan already admitted.
-pub(crate) struct ScannedDocuments {
-    pub memos: Vec<ScannedMemoProjection>,
-    /// Canonical tip objects already admitted while ensuring each memo has history.
-    pub history_tips: Vec<lomo_workspace::HistoryRevisionV2>,
-    pub initial_history: Vec<lomo_workspace::HistoryRevisionV2>,
-}
-
-/// Parses one batch of documents and reconciles their identity records.
-///
-/// `history_files` accumulates history record paths the scan must still index (initial-history
-/// writes made here are pushed on by value). `initial_history` collects the committed revision
-/// for every memo that received a fresh initial history chain — a head-absent memo's chain
-/// is exactly that one revision — so a path-scoped caller can project it without re-reading the
-/// files it just wrote. `written_paths` collects every file the scan itself wrote — identity
-/// maps and initial history — so the caller can refresh their listing tokens after the listing
-/// snapshot that provoked this scan was taken.
+/// Parses documents and admits each completed document to the caller in scan order.
 pub(crate) fn scan_markdown_files(
     config: &WorkspaceSessionConfig,
     executor: &Arc<dyn PlatformActionExecutor>,
     markdown_files: &[RelativeWorkspacePath],
     listed_files: &BTreeMap<String, String>,
-    history_files: &mut Vec<RelativeWorkspacePath>,
-    written_paths: &mut Vec<RelativeWorkspacePath>,
-) -> Result<ScannedDocuments, LomoError> {
+    mut admit: impl FnMut(ScannedDocument) -> Result<(), LomoError>,
+) -> Result<(), LomoError> {
     let io = WorkspaceIo::physical(config, executor);
-    let mut documents = ScannedDocuments {
-        memos: Vec::new(),
-        history_tips: Vec::new(),
-        initial_history: Vec::new(),
-    };
     if !markdown_files.is_empty() {
         prepare_scan_directories(&io)?;
     }
     for chunk in markdown_files.chunks(MAX_WORKSPACE_READ_BATCH) {
         let snapshots = io.require_batch(chunk)?;
-        // Share one eight-lane budget between documents and memo chains. A large daily
-        // document uses the spare lanes instead of serialising every initial-history write.
+        // Share one eight-lane budget between documents and memo chains.
         let memo_lanes = MAX_WORKSPACE_READ_BATCH / chunk.len();
         let scanned = scan_batch(chunk.iter().zip(snapshots).collect(), |(path, snapshot)| {
             scan_document(&io, path, snapshot, listed_files, memo_lanes)
         })?;
-        for scanned in scanned {
-            documents.memos.extend(scanned.memos);
-            documents.history_tips.extend(scanned.history_tips);
-            history_files.extend(scanned.history_files);
-            documents.initial_history.extend(scanned.initial_history);
-            written_paths.extend(scanned.written_paths);
+        for document in scanned {
+            admit(document)?;
         }
     }
-    Ok(documents)
+    Ok(())
 }
 
 /// Join every bounded worker, including after failure, before admitting any batch facts.
@@ -637,24 +500,73 @@ fn scan_batch<T: Send, R: Send>(
     if items.len() <= 1 {
         return items.into_iter().map(scan).collect();
     }
+    let count = items.len();
+    let worker_count = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .clamp(1, count.min(8));
+    let slots: Vec<std::sync::Mutex<Option<T>>> = items
+        .into_iter()
+        .map(|item| std::sync::Mutex::new(Some(item)))
+        .collect();
+    let outputs: Vec<std::sync::Mutex<Option<Result<R, LomoError>>>> =
+        (0..count).map(|_| std::sync::Mutex::new(None)).collect();
+    let next_index = std::sync::atomic::AtomicUsize::new(0);
     std::thread::scope(|scope| {
         let scan = &scan;
-        let workers: Vec<_> = items
-            .into_iter()
-            .map(|item| std::thread::Builder::new().spawn_scoped(scope, move || scan(item)))
-            .collect();
-        workers
-            .into_iter()
-            .map(|worker| match worker {
+        let slots = &slots;
+        let outputs = &outputs;
+        let next_index = &next_index;
+        let mut handles = Vec::with_capacity(worker_count);
+        for _ in 0..worker_count {
+            let handle = std::thread::Builder::new().spawn_scoped(scope, move || {
+                loop {
+                    let index = next_index.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(slot) = slots.get(index) else {
+                        break;
+                    };
+                    let item = match slot.lock() {
+                        Ok(mut guard) => guard.take(),
+                        Err(poisoned) => poisoned.into_inner().take(),
+                    };
+                    let Some(item) = item else {
+                        continue;
+                    };
+                    let result = scan(item);
+                    if let Some(output_slot) = outputs.get(index) {
+                        let mut guard = match output_slot.lock() {
+                            Ok(guard) => guard,
+                            Err(poisoned) => poisoned.into_inner(),
+                        };
+                        *guard = Some(result);
+                    }
+                }
+            });
+            handles.push(handle);
+        }
+        for handle in handles {
+            match handle {
                 Ok(worker) => worker.join().map_err(|panic| {
                     storage("document_scan_panicked", format!("scan worker: {panic:?}"))
                 })?,
-                Err(error) => Err(storage("document_scan_spawn_failed", error.to_string())),
+                Err(error) => return Err(storage("document_scan_spawn_failed", error.to_string())),
+            }
+        }
+        outputs
+            .iter()
+            .map(|slot| {
+                let outcome = match slot.lock() {
+                    Ok(mut guard) => guard.take(),
+                    Err(poisoned) => poisoned.into_inner().take(),
+                };
+                outcome.unwrap_or_else(|| {
+                    Err(storage(
+                        "document_scan_missing_result",
+                        "scan worker produced no output",
+                    ))
+                })
             })
-            .collect::<Vec<_>>()
+            .collect()
     })
-    .into_iter()
-    .collect()
 }
 
 /// Shared parents must exist before independent writers can create children: SAF directory
@@ -681,12 +593,12 @@ fn prepare_scan_directories(io: &WorkspaceIo<'_>) -> Result<(), LomoError> {
 }
 
 #[derive(Default)]
-struct ScannedDocument {
-    memos: Vec<ScannedMemoProjection>,
+pub(crate) struct ScannedDocument {
+    pub(crate) memos: Vec<ScannedMemoProjection>,
     history_tips: Vec<lomo_workspace::HistoryRevisionV2>,
     history_files: Vec<RelativeWorkspacePath>,
-    initial_history: Vec<lomo_workspace::HistoryRevisionV2>,
-    written_paths: Vec<RelativeWorkspacePath>,
+    pub(crate) initial_history: Vec<lomo_workspace::HistoryRevisionV2>,
+    pub(crate) written_paths: Vec<RelativeWorkspacePath>,
 }
 
 fn scan_document(
@@ -926,24 +838,31 @@ pub(crate) fn decode_trash_projection(
     ScannedTrashProjection::from_record(&trash)
 }
 
-fn scan_trash_files(
+fn stage_trash_files(
     config: &WorkspaceSessionConfig,
     executor: &Arc<dyn PlatformActionExecutor>,
     trash_files: &[RelativeWorkspacePath],
     purged_ids: &BTreeSet<String>,
-) -> Result<Vec<ScannedTrashProjection>, LomoError> {
-    // Durable purge tombstones suppress resurrection: a permanently deleted memo id must never
-    // re-project from a stray, rewritten, or peer-redelivered trash record.
-    let mut trash_memos = Vec::new();
+    live_ids: &mut BTreeSet<String>,
+    build: &mut SafProjectionRebuild,
+) -> Result<(), LomoError> {
+    let mut page = Vec::with_capacity(PROJECTION_PAGE_SIZE);
     for trash_path in trash_files {
         let bytes = read_workspace_file(config, executor, trash_path)?;
         let trash = decode_trash_projection(&bytes, trash_path.as_str())?;
-        if purged_ids.contains(&trash.memo.memo_id) {
-            continue;
+        if !purged_ids.contains(&trash.memo.memo_id) {
+            live_ids.insert(trash.memo.memo_id.clone());
+            page.push(trash);
+            if page.len() == PROJECTION_PAGE_SIZE {
+                build.append_trash_page(&page)?;
+                page.clear();
+            }
         }
-        trash_memos.push(trash);
     }
-    Ok(trash_memos)
+    if !page.is_empty() {
+        build.append_trash_page(&page)?;
+    }
+    Ok(())
 }
 
 fn listing_file_paths(listing: &[DocumentMetadata]) -> Vec<RelativeWorkspacePath> {

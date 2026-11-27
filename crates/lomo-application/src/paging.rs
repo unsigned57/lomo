@@ -18,6 +18,7 @@ use lomo_store::{MemoQuery, MemoSummary, PageCursor, ReminderSessionInput};
 use crate::{
     error::{cancelled, storage, validation},
     session::WorkspaceSession,
+    statistics::{MemoStatistics, StatisticsSnapshot},
     tasks::{TaskItem, TaskMemoProjection},
 };
 
@@ -31,6 +32,9 @@ const SUMMARY_WALK_ENTRIES: NonZeroUsize = match NonZeroUsize::new(8) {
     Some(entries) => entries,
     None => unreachable!(),
 };
+
+/// Hard ceiling on total memo summaries retained across cached walks (~10 MiB max).
+const MAX_CACHED_SUMMARY_ROWS: usize = 16_384;
 
 /// Observable counters behind `WorkspaceSession::projection_query_stats` — the
 /// receipt a screen re-entry leaves when it reuses a cached walk or rebuilds
@@ -75,6 +79,7 @@ pub struct QueryProjection {
     summaries: lru::LruCache<(String, u64), Arc<[MemoSummary]>>,
     tasks: Option<(u64, Vec<Arc<TaskMemoProjection>>)>,
     reminder_sessions: Option<(u64, Arc<[ReminderSessionInput]>)>,
+    statistics: Option<(u64, StatisticsSnapshot, MemoStatistics)>,
     pub stats: ProjectionQueryStats,
 }
 
@@ -84,6 +89,7 @@ impl QueryProjection {
             summaries: lru::LruCache::new(SUMMARY_WALK_ENTRIES),
             tasks: None,
             reminder_sessions: None,
+            statistics: None,
             stats: ProjectionQueryStats::default(),
         }
     }
@@ -97,7 +103,49 @@ impl QueryProjection {
     fn record_summaries(&mut self, key: (String, u64), items: Arc<[MemoSummary]>, micros: u64) {
         self.stats.summary_walks += 1;
         self.stats.summary_walk_micros += micros;
+        let new_revision = key.1;
+        let stale_keys: Vec<(String, u64)> = self
+            .summaries
+            .iter()
+            .filter(|(cached_key, _)| cached_key.1 != new_revision)
+            .map(|(cached_key, _)| cached_key.clone())
+            .collect();
+        for stale_key in stale_keys {
+            let _evicted = self.summaries.pop(&stale_key);
+        }
+        if items.len() > MAX_CACHED_SUMMARY_ROWS {
+            return;
+        }
+        let mut total_rows: usize = self.summaries.iter().map(|(_, cached)| cached.len()).sum();
+        while total_rows.saturating_add(items.len()) > MAX_CACHED_SUMMARY_ROWS {
+            let Some((_, evicted)) = self.summaries.pop_lru() else {
+                break;
+            };
+            total_rows = total_rows.saturating_sub(evicted.len());
+        }
         let _evicted = self.summaries.put(key, items);
+    }
+
+    pub fn statistics_at(
+        &self,
+        revision: u64,
+        snapshot: &StatisticsSnapshot,
+    ) -> Option<MemoStatistics> {
+        let (cached_revision, cached_snapshot, stats) = self.statistics.as_ref()?;
+        if *cached_revision == revision && cached_snapshot == snapshot {
+            Some(stats.clone())
+        } else {
+            None
+        }
+    }
+
+    pub fn record_statistics(
+        &mut self,
+        revision: u64,
+        snapshot: StatisticsSnapshot,
+        stats: MemoStatistics,
+    ) {
+        self.statistics = Some((revision, snapshot, stats));
     }
 
     pub fn tasks_at(&mut self, revision: u64) -> Option<Vec<TaskItem>> {

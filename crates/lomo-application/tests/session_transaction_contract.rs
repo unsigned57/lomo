@@ -305,6 +305,67 @@ mod tests {
         actions: Mutex<Vec<String>>,
     }
 
+    struct InterruptedRebuild {
+        inner: Arc<FsPlatformActionExecutor>,
+        staged_projection: std::path::PathBuf,
+        saw_staging: AtomicBool,
+    }
+
+    impl PlatformActionExecutor for InterruptedRebuild {
+        fn execute(&self, batch: &PlatformActionBatch) -> Result<PlatformBatchResult, LomoError> {
+            if batch.actions().iter().any(|action| {
+                matches!(action, PlatformAction::Read { path, .. } if path.as_str() == "2026_11_30.md")
+            }) {
+                self.saw_staging.store(self.staged_projection.is_file(), Ordering::Relaxed);
+                return Err(lomo_application::error::storage("test_rebuild_interrupted", "interrupted document read"));
+            }
+            self.inner.execute(batch)
+        }
+    }
+
+    #[test]
+    fn an_interrupted_full_rebuild_discards_staging_and_preserves_the_live_projection() {
+        let context = setup_test_context();
+        let original = context
+            .session
+            .create_memo(create_request("before-failed-scan", "2026_11_01.md"))
+            .expect("seed live memo");
+        context
+            .session
+            .settle_workspace()
+            .expect("persist seeded memo");
+        fs::write(
+            context.workspace_path.join("2026_11_30.md"),
+            "- 09:00:00\npending sibling\n",
+        )
+        .expect("seed external memo");
+        let staged_projection = context
+            .config
+            .cache_dir
+            .join(lomo_store::SQLITE_DIR_NAME)
+            .join("store.saf.rebuild.db");
+        let probe = Arc::new(InterruptedRebuild {
+            inner: context.executor.clone(),
+            staged_projection,
+            saw_staging: AtomicBool::new(false),
+        });
+        let executor: Arc<dyn PlatformActionExecutor> = probe.clone();
+
+        let error = lomo_application::rebuild::rebuild_projection(&context.config, &executor)
+            .expect_err("source read was interrupted");
+
+        assert_eq!(error.code(), "test_rebuild_interrupted");
+        assert!(probe.saw_staging.load(Ordering::Relaxed));
+        assert!(!probe.staged_projection.exists());
+        assert!(
+            context
+                .session
+                .get_memo(&original.memo_id)
+                .expect("query live projection")
+                .is_some()
+        );
+    }
+
     impl WorkspaceActionWitness {
         fn take(&self) -> Vec<String> {
             std::mem::take(&mut *self.actions.lock().expect("action witness"))
@@ -1489,6 +1550,35 @@ mod tests {
     struct MarkdownReadCounter {
         inner: Arc<FsPlatformActionExecutor>,
         markdown_reads: Mutex<Vec<String>>,
+    }
+
+    #[test]
+    fn sync_snapshot_returns_one_verified_fact_per_document_and_rejects_external_edits() {
+        let context = setup_test_context();
+        let path = "2026_11_26.md";
+        let file = context.workspace_path.join(path);
+        let body = "- 09:00:00\nfirst #shared\n\n- 10:00:00\nsecond #shared\n";
+        fs::write(&file, body).expect("workspace document");
+        context.session.rebuild_projection().expect("admit source");
+
+        let snapshot = context
+            .session
+            .snapshot_sync_documents()
+            .expect("sync facts");
+        assert_eq!(snapshot.documents.len(), 1);
+        let fact = snapshot.documents.first().expect("source fact");
+        assert_eq!(fact.path.as_str(), path);
+        assert_eq!(
+            fact.fingerprint,
+            lomo_workspace::SourceFingerprint::of_bytes(body.as_bytes())
+        );
+
+        fs::write(&file, body.replace("first", "other")).expect("external same-length edit");
+        let error = context
+            .session
+            .snapshot_sync_documents()
+            .expect_err("reject stale source");
+        assert_eq!(error.code(), "sync_snapshot_fingerprint_mismatch");
     }
 
     impl PlatformActionExecutor for MarkdownReadCounter {

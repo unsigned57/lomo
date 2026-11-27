@@ -10,8 +10,8 @@ use rusqlite::{
 use serde::{Deserialize, Serialize};
 
 use crate::content_facts::{
-    aggregate_memo_digest, body_preview, count_characters, count_words, fingerprint_content,
-    project_content_facts, project_reminder_references,
+    ProjectionDigest, aggregate_memo_digest, body_preview, count_characters, count_words,
+    fingerprint_content, project_content_facts, project_reminder_references,
 };
 use crate::error::{busy, conflict, corruption, from_sqlite, storage, validation};
 use crate::lomo_format::{MemoCommandKind, WorkspaceLayout};
@@ -2285,6 +2285,58 @@ impl SafProjectionRebuild {
         Ok(())
     }
 
+    fn workspace_image(&self) -> Result<ScannedRowImage, lomo_core::LomoError> {
+        let mut image = ScannedRowImage::default();
+        for (memo_id, evidence) in &self.workspace_evidence {
+            image.memo_rows.push((
+                memo_id.clone(),
+                evidence.fingerprint.clone(),
+                evidence.trashed,
+            ));
+            if let Some((trashed_at_ms, digest)) = &evidence.trash_attestation {
+                image
+                    .trash_attestations
+                    .push((memo_id.clone(), *trashed_at_ms, digest.clone()));
+            }
+        }
+        image.attachment_count =
+            self.workspace_evidence
+                .values()
+                .try_fold(0_u64, |total, evidence| {
+                    total.checked_add(evidence.attachment_count).ok_or_else(|| {
+                        validation("attachment_count_overflow", "attachment count exceeds u64")
+                    })
+                })?;
+        Ok(image)
+    }
+
+    /// Compares the admitted workspace facts and staged history to a live store.
+    ///
+    /// # Errors
+    /// Returns validation or storage errors when either projection cannot be certified.
+    pub fn reconcile_live(
+        &self,
+        live: &crate::Store,
+        pins: &[ScannedPinProjection],
+        purged: &BTreeSet<String>,
+    ) -> Result<Option<RebuildResult>, lomo_core::LomoError> {
+        let connection = self.connection.as_ref().ok_or_else(|| {
+            validation(
+                "saf_projection_rebuild_closed",
+                "projection build is closed",
+            )
+        })?;
+        let mut image = self.workspace_image()?;
+        try_reconcile_scanned(
+            &live.opened.connection,
+            &mut image,
+            live.high_water_revision(),
+            Some(pins),
+            Some(connection),
+            Some(purged),
+        )
+    }
+
     /// Verifies and atomically publishes the completed projection.
     ///
     /// # Errors
@@ -2308,27 +2360,7 @@ impl SafProjectionRebuild {
         // them, and no separate post-promote write is needed on the live store.
         persist_listing_digest(&connection)?;
         ensure_quick_check(&connection, "SAF projection temp")?;
-        let mut image = ScannedRowImage::default();
-        for (memo_id, evidence) in &self.workspace_evidence {
-            image.memo_rows.push((
-                memo_id.clone(),
-                evidence.fingerprint.clone(),
-                evidence.trashed,
-            ));
-            if let Some((trashed_at_ms, digest)) = &evidence.trash_attestation {
-                image
-                    .trash_attestations
-                    .push((memo_id.clone(), *trashed_at_ms, digest.clone()));
-            }
-        }
-        image.attachment_count =
-            self.workspace_evidence
-                .values()
-                .try_fold(0_u64, |total, evidence| {
-                    total.checked_add(evidence.attachment_count).ok_or_else(|| {
-                        validation("attachment_count_overflow", "attachment count exceeds u64")
-                    })
-                })?;
+        let mut image = self.workspace_image()?;
         let memos_indexed = u64::try_from(self.workspace_evidence.len())
             .map_err(|_error| validation("memo_count_overflow", "memo count exceeds u64"))?;
         let evidence = compare_scanned_rows_to_store(&mut image, &connection)?;
@@ -2368,29 +2400,89 @@ impl SafProjectionRebuild {
     }
 }
 
-/// Recomputes `workspace_listing_digest` from the committed `file_listing` rows inside the
-/// caller's transaction — the digest meta is derived state and must land in the same commit
-/// as the rows it certifies.
-fn persist_listing_digest(connection: &Connection) -> Result<(), lomo_core::LomoError> {
-    let mut pairs = Vec::new();
-    {
-        let mut statement = connection
-            .prepare("SELECT path,digest FROM file_listing ORDER BY path")
-            .map_err(|error| from_sqlite(&error))?;
-        let rows = statement
-            .query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            })
-            .map_err(|error| from_sqlite(&error))?;
-        for row in rows {
-            pairs.push(row.map_err(|error| from_sqlite(&error))?);
-        }
+/// Changes between a complete observation and the last committed workspace listing.
+#[derive(Debug, Default)]
+pub struct WorkspaceListingDelta {
+    /// Whether previously committed listing rows were present.
+    pub has_baseline: bool,
+    pub upserts: Vec<ScannedListingRow>,
+    pub removed: Vec<String>,
+}
+
+fn visit_workspace_listing(
+    connection: &Connection,
+    mut visit: impl FnMut(String, String) -> Result<(), lomo_core::LomoError>,
+) -> Result<(), lomo_core::LomoError> {
+    let mut statement = connection
+        .prepare("SELECT path,digest FROM file_listing ORDER BY path")
+        .map_err(|error| from_sqlite(&error))?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .map_err(|error| from_sqlite(&error))?;
+    for row in rows {
+        let (path, digest) = row.map_err(|error| from_sqlite(&error))?;
+        visit(path, digest)?;
     }
-    crate::write_meta_string(
-        connection,
-        "workspace_listing_digest",
-        &aggregate_memo_digest(&pairs),
-    )
+    Ok(())
+}
+
+pub fn diff_workspace_listing<'a>(
+    connection: &Connection,
+    current: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> Result<WorkspaceListingDelta, lomo_core::LomoError> {
+    let mut incoming = current.into_iter().peekable();
+    let mut delta = WorkspaceListingDelta::default();
+    let mut previous = None;
+    let mut admit = |path: &'a str, digest: &'a str, same: bool| {
+        if previous.is_some_and(|last: &str| last >= path) {
+            return Err(validation(
+                "invalid_workspace_listing_order",
+                "complete workspace listing paths must be strictly increasing",
+            ));
+        }
+        previous = Some(path);
+        if !same {
+            delta.upserts.push(ScannedListingRow {
+                path: path.to_owned(),
+                digest: digest.to_owned(),
+            });
+        }
+        Ok(())
+    };
+    visit_workspace_listing(connection, |path, digest| {
+        delta.has_baseline = true;
+        while let Some(&(observed_path, observed_digest)) = incoming.peek() {
+            match observed_path.cmp(path.as_str()) {
+                std::cmp::Ordering::Less => {
+                    let _consumed = incoming.next();
+                    admit(observed_path, observed_digest, false)?;
+                }
+                std::cmp::Ordering::Equal => {
+                    let _consumed = incoming.next();
+                    return admit(observed_path, observed_digest, observed_digest == digest);
+                }
+                std::cmp::Ordering::Greater => break,
+            }
+        }
+        delta.removed.push(path);
+        Ok(())
+    })?;
+    for (path, digest) in incoming {
+        admit(path, digest, false)?;
+    }
+    Ok(delta)
+}
+
+/// Recomputes the listing digest inside the transaction that owns its rows.
+fn persist_listing_digest(connection: &Connection) -> Result<(), lomo_core::LomoError> {
+    let mut digest = ProjectionDigest::default();
+    visit_workspace_listing(connection, |path, fingerprint| {
+        digest.update(&path, &fingerprint);
+        Ok(())
+    })?;
+    crate::write_meta_string(connection, "workspace_listing_digest", &digest.finish())
 }
 
 fn merge_trash_projection(
@@ -2778,21 +2870,57 @@ pub fn apply_scanned_incremental(
     // Derived aggregate state mirrors exactly what a fresh materialize produces: lifecycle bits
     // follow membership tables plus the `trash/` source-path convention, `content_revision` is
     // the durable history ceiling, and orphan tag rows never survive a rebuild.
+    // Guard every UPDATE so unchanged rows do not fire stats/search_changelog triggers.
     transaction
         .execute_batch(
-            "UPDATE memo SET is_trashed = CASE WHEN EXISTS(\
+            "UPDATE memo SET is_trashed = 1 \
+             WHERE is_trashed = 0 AND (EXISTS(\
                  SELECT 1 FROM memo_trash WHERE memo_trash.memo_id = memo.memo_id\
-             ) OR source_path GLOB 'trash/*' THEN 1 ELSE 0 END;\
-             UPDATE memo SET is_pinned = CASE WHEN EXISTS(\
+             ) OR source_path GLOB 'trash/*');\
+             UPDATE memo SET is_trashed = 0 \
+             WHERE is_trashed = 1 AND NOT EXISTS(\
+                 SELECT 1 FROM memo_trash WHERE memo_trash.memo_id = memo.memo_id\
+             ) AND source_path NOT GLOB 'trash/*';\
+             UPDATE memo SET is_pinned = 1 \
+             WHERE is_pinned = 0 AND EXISTS(\
                  SELECT 1 FROM memo_pin WHERE memo_pin.memo_id = memo.memo_id\
-             ) THEN 1 ELSE 0 END;\
-             UPDATE memo SET content_revision = MAX(1, COALESCE((\
-                 SELECT MAX(revision) FROM revision_index \
-                 WHERE revision_index.memo_id = memo.memo_id\
-             ), 0));\
-             DELETE FROM tag WHERE id NOT IN (SELECT tag_id FROM memo_tag);",
+             );\
+             UPDATE memo SET is_pinned = 0 \
+             WHERE is_pinned = 1 AND NOT EXISTS(\
+                 SELECT 1 FROM memo_pin WHERE memo_pin.memo_id = memo.memo_id\
+             );\
+             DELETE FROM tag WHERE NOT EXISTS (SELECT 1 FROM memo_tag mt WHERE mt.tag_id = tag.id);",
         )
         .map_err(|error| from_sqlite(&error))?;
+
+    let mut revision_affected: BTreeSet<&str> = BTreeSet::new();
+    for memo in &facts.memo_upserts {
+        revision_affected.insert(memo.memo_id.as_str());
+    }
+    for trash in &facts.trash_upserts {
+        revision_affected.insert(trash.memo.memo_id.as_str());
+    }
+    for replace in &facts.history_replaces {
+        revision_affected.insert(replace.memo_id.as_str());
+    }
+    if !revision_affected.is_empty() {
+        let affected_json = serde_json::to_string(&revision_affected)
+            .map_err(|error| validation("invalid_revision_batch", &error.to_string()))?;
+        transaction
+            .execute(
+                "UPDATE memo SET content_revision = MAX(1, COALESCE((\
+                     SELECT MAX(revision) FROM revision_index \
+                     WHERE revision_index.memo_id = memo.memo_id\
+                 ), 0)) \
+                 WHERE memo_id IN (SELECT value FROM json_each(?1)) \
+                   AND content_revision != MAX(1, COALESCE((\
+                     SELECT MAX(revision) FROM revision_index \
+                     WHERE revision_index.memo_id = memo.memo_id\
+                 ), 0))",
+                params![affected_json],
+            )
+            .map_err(|error| from_sqlite(&error))?;
+    }
 
     // Post-apply self-certification: a merged trash row may only ever commit what a
     // cold scan of the same durable facts produces. The row must sit at the record's
@@ -3239,20 +3367,27 @@ fn collect_direct_workspace_rows(
     // `trash/{id}.md` optimization has been removed. A record for a file-covered identity only
     // claims the lane — the file's row (and its attachment refs) survives indexing — while a
     // record without a file attests the whole row.
+    let mut row_index_by_id: std::collections::HashMap<String, usize> = image
+        .memo_rows
+        .iter()
+        .enumerate()
+        .map(|(index, (memo_id, _, _))| (memo_id.clone(), index))
+        .collect();
     for record in list_trash_records(workspace_root)? {
         let projection = ScannedTrashProjection::from_record(&record)?;
-        if let Some(row) = image
-            .memo_rows
-            .iter_mut()
-            .find(|(memo_id, _, _)| memo_id == &record.memo_id)
+        if let Some(row) = row_index_by_id
+            .get(&record.memo_id)
+            .and_then(|&index| image.memo_rows.get_mut(index))
         {
             row.2 = true;
         } else {
+            let new_index = image.memo_rows.len();
             image.memo_rows.push((
                 record.memo_id.clone(),
                 record.source_fingerprint.clone(),
                 true,
             ));
+            row_index_by_id.insert(record.memo_id.clone(), new_index);
             image.attachment_count = image
                 .attachment_count
                 .checked_add(
@@ -3373,7 +3508,7 @@ pub fn try_reconcile_scanned(
     image: &mut ScannedRowImage,
     high_water_revision: u64,
     pins: Option<&[ScannedPinProjection]>,
-    history: Option<&[ScannedHistoryProjection]>,
+    history: Option<&Connection>,
     purged: Option<&BTreeSet<String>>,
 ) -> Result<Option<RebuildResult>, lomo_core::LomoError> {
     if high_water_revision == 0 {
@@ -3445,17 +3580,6 @@ fn projection_matches_rows(
     image: &mut ScannedRowImage,
 ) -> Result<Option<CompareEvidence>, lomo_core::LomoError> {
     image.memo_rows.sort();
-    let lane_aware_pairs: Vec<(String, String)> = image
-        .memo_rows
-        .iter()
-        .map(|(memo_id, fingerprint, trashed)| {
-            (
-                memo_id.clone(),
-                format!("{fingerprint}:{}", u8::from(*trashed)),
-            )
-        })
-        .collect();
-    let workspace_digest = aggregate_memo_digest(&lane_aware_pairs);
     let file_count = u64::try_from(image.memo_rows.len())
         .map_err(|_error| validation("memo_count_overflow", "memo count exceeds u64"))?;
     let memo_count: i64 = connection
@@ -3466,54 +3590,50 @@ fn projection_matches_rows(
     if store_count != file_count {
         return Ok(None);
     }
-    let mut store_rows = Vec::with_capacity(image.memo_rows.len());
+    let mut digest = ProjectionDigest::default();
     let mut statement = connection
         .prepare("SELECT memo_id,file_fingerprint,is_trashed FROM memo ORDER BY memo_id")
         .map_err(|error| from_sqlite(&error))?;
-    let rows = statement
-        .query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, i64>(2)? != 0,
-            ))
-        })
-        .map_err(|error| from_sqlite(&error))?;
-    for row in rows {
-        store_rows.push(row.map_err(|error| from_sqlite(&error))?);
+    let mut rows = statement.query([]).map_err(|error| from_sqlite(&error))?;
+    for (memo_id, fingerprint, trashed) in &image.memo_rows {
+        let Some(row) = rows.next().map_err(|error| from_sqlite(&error))? else {
+            return Ok(None);
+        };
+        let stored_id: String = row.get(0).map_err(|error| from_sqlite(&error))?;
+        let stored_fingerprint: String = row.get(1).map_err(|error| from_sqlite(&error))?;
+        let stored_trashed: i64 = row.get(2).map_err(|error| from_sqlite(&error))?;
+        if stored_id != *memo_id
+            || stored_fingerprint != *fingerprint
+            || (stored_trashed != 0) != *trashed
+        {
+            return Ok(None);
+        }
+        digest.update(memo_id, &format!("{fingerprint}:{}", u8::from(*trashed)));
     }
-    let store_digest = aggregate_memo_digest(
-        &store_rows
-            .iter()
-            .map(|(memo_id, fingerprint, trashed)| {
-                (
-                    memo_id.clone(),
-                    format!("{fingerprint}:{}", u8::from(*trashed)),
-                )
-            })
-            .collect::<Vec<_>>(),
-    );
-    if image.memo_rows != store_rows.as_slice() {
+    if rows.next().map_err(|error| from_sqlite(&error))?.is_some() {
         return Ok(None);
     }
     image.trash_attestations.sort();
-    let mut committed_attestations = Vec::with_capacity(image.trash_attestations.len());
     let mut statement = connection
         .prepare("SELECT memo_id,trashed_at_ms,record_digest FROM memo_trash ORDER BY memo_id")
         .map_err(|error| from_sqlite(&error))?;
-    let rows = statement
-        .query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, i64>(1)?,
-                row.get::<_, String>(2)?,
-            ))
-        })
-        .map_err(|error| from_sqlite(&error))?;
-    for row in rows {
-        committed_attestations.push(row.map_err(|error| from_sqlite(&error))?);
+    let mut rows = statement.query([]).map_err(|error| from_sqlite(&error))?;
+    for expected in &image.trash_attestations {
+        let Some(row) = rows.next().map_err(|error| from_sqlite(&error))? else {
+            return Ok(None);
+        };
+        let stored = (
+            row.get::<_, String>(0)
+                .map_err(|error| from_sqlite(&error))?,
+            row.get::<_, i64>(1).map_err(|error| from_sqlite(&error))?,
+            row.get::<_, String>(2)
+                .map_err(|error| from_sqlite(&error))?,
+        );
+        if &stored != expected {
+            return Ok(None);
+        }
     }
-    if committed_attestations != image.trash_attestations {
+    if rows.next().map_err(|error| from_sqlite(&error))?.is_some() {
         return Ok(None);
     }
     let store_attachments: i64 = connection
@@ -3524,11 +3644,12 @@ fn projection_matches_rows(
     if store_attachment_count != image.attachment_count {
         return Ok(None);
     }
+    let digest = digest.finish();
     Ok(Some(CompareEvidence {
         file_count,
         attachment_count: store_attachment_count,
-        workspace_digest,
-        store_digest,
+        workspace_digest: digest.clone(),
+        store_digest: digest,
     }))
 }
 
@@ -3571,44 +3692,49 @@ fn projection_matches_pins(
 }
 
 fn projection_matches_history(
-    connection: &Connection,
-    history: &[ScannedHistoryProjection],
+    live: &Connection,
+    staged: &Connection,
 ) -> Result<bool, lomo_core::LomoError> {
-    let mut expected = Vec::with_capacity(history.len());
-    for item in history {
-        let revision = i64::try_from(item.revision)
-            .map_err(|_error| validation("revision_overflow", "history revision exceeds i64"))?;
-        expected.push((
-            item.memo_id.clone(),
-            item.record_id.clone(),
-            revision,
-            item.created_at_ms,
-            item.file_fingerprint.clone(),
-        ));
-    }
-    expected.sort();
-    let mut statement = connection
-        .prepare(
-            "SELECT memo_id,history_record_id,revision,created_at_ms,file_fingerprint \
-             FROM revision_index ORDER BY memo_id,history_record_id",
-        )
+    const ORDERED_HISTORY: &str =
+        "SELECT memo_id,history_record_id,revision,created_at_ms,file_fingerprint
+                                  FROM revision_index ORDER BY memo_id,history_record_id";
+    let mut live_statement = live
+        .prepare(ORDERED_HISTORY)
         .map_err(|error| from_sqlite(&error))?;
-    let rows = statement
-        .query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, i64>(2)?,
-                row.get::<_, i64>(3)?,
-                row.get::<_, String>(4)?,
-            ))
-        })
+    let mut staged_statement = staged
+        .prepare(ORDERED_HISTORY)
         .map_err(|error| from_sqlite(&error))?;
-    let mut live = Vec::with_capacity(expected.len());
-    for row in rows {
-        live.push(row.map_err(|error| from_sqlite(&error))?);
+    let read = |row: &rusqlite::Row<'_>| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, i64>(2)?,
+            row.get::<_, i64>(3)?,
+            row.get::<_, String>(4)?,
+        ))
+    };
+    let mut actual = live_statement
+        .query_map([], read)
+        .map_err(|error| from_sqlite(&error))?;
+    let mut expected = staged_statement
+        .query_map([], read)
+        .map_err(|error| from_sqlite(&error))?;
+    loop {
+        match (
+            actual
+                .next()
+                .transpose()
+                .map_err(|error| from_sqlite(&error))?,
+            expected
+                .next()
+                .transpose()
+                .map_err(|error| from_sqlite(&error))?,
+        ) {
+            (None, None) => return Ok(true),
+            (Some(actual), Some(expected)) if actual == expected => {}
+            _ => return Ok(false),
+        }
     }
-    Ok(expected == live)
 }
 
 fn copy_saf_private_state(
@@ -3805,9 +3931,9 @@ fn finish_atomic_replace(
     remove_wal_shm(live_bak);
 
     let temp_ok = temp_db.exists() && db_quick_check_ok(temp_db)?;
-    let live_ok = live_db.exists() && db_quick_check_ok(live_db)?;
 
     if !temp_ok {
+        let live_ok = live_db.exists() && db_quick_check_ok(live_db)?;
         if live_ok {
             // Rename temp→live already happened (or temp was never needed): complete as success.
             drop(fs::remove_file(live_bak));

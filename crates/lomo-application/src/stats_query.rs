@@ -3,7 +3,7 @@
 use lomo_core::LomoError;
 
 use crate::{
-    error::validation,
+    error::{storage, validation},
     session::WorkspaceSession,
     statistics::{MemoStatistics, StatisticsMemoFact, StatisticsSnapshot, calculate_statistics},
 };
@@ -17,6 +17,15 @@ impl WorkspaceSession {
     /// # Errors
     /// Projection access, calendar, and overflow failures.
     pub fn statistics(&self, snapshot: &StatisticsSnapshot) -> Result<MemoStatistics, LomoError> {
+        let revision = self.with_store(|store| Ok(store.high_water_revision()))?;
+        let cached = self
+            .query_projection
+            .lock()
+            .map_err(|error| storage("query_projection_poisoned", error.to_string()))?
+            .statistics_at(revision, snapshot);
+        if let Some(cached) = cached {
+            return Ok(cached);
+        }
         let rows = self.with_reader(lomo_store::StoreReader::memo_statistics_rows)?;
         let mut facts = Vec::with_capacity(rows.len());
         for row in rows {
@@ -29,6 +38,13 @@ impl WorkspaceSession {
                 row.tags,
             ));
         }
-        Ok(calculate_statistics(snapshot, &facts)?)
+        let stats = calculate_statistics(snapshot, &facts)?;
+        if revision == self.with_store(|store| Ok(store.high_water_revision()))? {
+            self.query_projection
+                .lock()
+                .map_err(|error| storage("query_projection_poisoned", error.to_string()))?
+                .record_statistics(revision, snapshot.clone(), stats.clone());
+        }
+        Ok(stats)
     }
 }

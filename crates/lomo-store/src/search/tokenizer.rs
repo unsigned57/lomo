@@ -12,12 +12,14 @@ use tantivy::tokenizer::{Token as TantivyToken, TokenStream, Tokenizer as Tantiv
 use crate::schema::TOKENIZER_VERSION;
 
 const ALLOWED_LANGUAGES: &[Language] = &[Language::Cmn];
-const MAX_PINYIN_TOKENS_PER_FIELD: usize = 4_096;
+const MAX_PINYIN_TOKENS_PER_FIELD: usize = 1_024;
 const MAX_PINYIN_COMBOS_PER_UNIT: usize = 16;
 const MAX_CHAR_READINGS: usize = 4;
 const MAX_PINYIN_WORD_CHARS: usize = 8;
 const MAX_PINYIN_COMBO_RUN_CHARS: usize = 12;
 const MAX_PINYIN_RUN_CHARS: usize = 32;
+const MAX_PINYIN_INITIAL_WINDOW_CHARS: usize = 6;
+const MAX_PINYIN_INITIAL_WINDOW_COMBOS: usize = 4;
 
 /// Force Chinese segmentation on `Script::Cj` regardless of short-query heuristics.
 static CHARABIA_ZH_TOKENIZER: LazyLock<charabia::Tokenizer<'static>> = LazyLock::new(|| {
@@ -188,10 +190,38 @@ pub(crate) fn analyze_cjk_bigram_units(text: &str) -> Vec<PositionedUnit> {
 /// supporting Chinese heteronyms (`pinyin` crate with `heteronym` enabled).
 #[must_use]
 pub fn extract_pinyin_full_tokens(text: &str) -> Vec<String> {
+    let words = analyze_charabia_tokens(text);
+    let runs = collect_cjk_runs(text);
+    extract_pinyin_full_from_parts(&words, &runs)
+}
+
+/// Extracts bounded lowercase pinyin initial sequences (Charabia words + 2..=6 CJK sliding runs)
+/// supporting Chinese heteronyms.
+#[must_use]
+pub fn extract_pinyin_initial_tokens(text: &str) -> Vec<String> {
+    let words = analyze_charabia_tokens(text);
+    let runs = collect_cjk_runs(text);
+    extract_pinyin_initial_from_parts(&words, &runs)
+}
+
+/// Computes both full and initial pinyin token sets from a single Charabia + CJK-run pass.
+#[must_use]
+pub(crate) fn extract_pinyin_full_and_initial_tokens(text: &str) -> (Vec<String>, Vec<String>) {
+    let words = analyze_charabia_tokens(text);
+    let runs = collect_cjk_runs(text);
+    let full = extract_pinyin_full_from_parts(&words, &runs);
+    let initials = extract_pinyin_initial_from_parts(&words, &runs);
+    (full, initials)
+}
+
+fn extract_pinyin_full_from_parts(
+    words: &[AnalyzedToken],
+    runs: &[Vec<CjkCharUnit>],
+) -> Vec<String> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
 
-    for word in analyze_charabia_tokens(text) {
+    for word in words {
         if out.len() >= MAX_PINYIN_TOKENS_PER_FIELD {
             return out;
         }
@@ -204,7 +234,7 @@ pub fn extract_pinyin_full_tokens(text: &str) -> Vec<String> {
         }
     }
 
-    for run in collect_cjk_runs(text) {
+    for run in runs {
         if out.len() >= MAX_PINYIN_TOKENS_PER_FIELD {
             break;
         }
@@ -216,14 +246,14 @@ pub fn extract_pinyin_full_tokens(text: &str) -> Vec<String> {
     out
 }
 
-/// Extracts bounded lowercase pinyin initial sequences (Charabia words + 2..=8 CJK sliding runs)
-/// supporting Chinese heteronyms.
-#[must_use]
-pub fn extract_pinyin_initial_tokens(text: &str) -> Vec<String> {
+fn extract_pinyin_initial_from_parts(
+    words: &[AnalyzedToken],
+    runs: &[Vec<CjkCharUnit>],
+) -> Vec<String> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
 
-    for word in analyze_charabia_tokens(text) {
+    for word in words {
         if out.len() >= MAX_PINYIN_TOKENS_PER_FIELD {
             return out;
         }
@@ -236,7 +266,7 @@ pub fn extract_pinyin_initial_tokens(text: &str) -> Vec<String> {
         }
     }
 
-    for run in collect_cjk_runs(text) {
+    for run in runs {
         if out.len() >= MAX_PINYIN_TOKENS_PER_FIELD {
             break;
         }
@@ -339,16 +369,14 @@ impl TantivyTokenizer for WhitespaceLowerTokenizer {
 /// Materialized Tantivy [`TokenStream`] over pre-analyzed tokens.
 #[derive(Debug, Clone)]
 pub struct VecTokenStream {
-    tokens: Vec<TantivyToken>,
-    next_index: usize,
+    tokens: std::vec::IntoIter<TantivyToken>,
     current: TantivyToken,
 }
 
 impl VecTokenStream {
     fn new(tokens: Vec<TantivyToken>) -> Self {
         Self {
-            tokens,
-            next_index: 0,
+            tokens: tokens.into_iter(),
             current: TantivyToken::default(),
         }
     }
@@ -356,11 +384,10 @@ impl VecTokenStream {
 
 impl TokenStream for VecTokenStream {
     fn advance(&mut self) -> bool {
-        let Some(token) = self.tokens.get(self.next_index) else {
+        let Some(token) = self.tokens.next() else {
             return false;
         };
-        self.current = token.clone();
-        self.next_index += 1;
+        self.current = token;
         true
     }
 
@@ -648,12 +675,12 @@ fn push_primary_initial_run(chars: &[char], seen: &mut HashSet<String>, out: &mu
 }
 
 fn push_run_sliding_initials(chars: &[char], seen: &mut HashSet<String>, out: &mut Vec<String>) {
-    for window_len in 2..=MAX_PINYIN_WORD_CHARS {
+    for window_len in 2..=MAX_PINYIN_INITIAL_WINDOW_CHARS {
         for window in chars.windows(window_len) {
             if out.len() >= MAX_PINYIN_TOKENS_PER_FIELD {
                 return;
             }
-            push_initial_combos_for_slice(window, 8, seen, out);
+            push_initial_combos_for_slice(window, MAX_PINYIN_INITIAL_WINDOW_COMBOS, seen, out);
         }
     }
 }

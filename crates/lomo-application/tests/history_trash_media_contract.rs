@@ -43,7 +43,10 @@ mod tests {
         CreateMemoRequest, DeleteMemoRequest, PermanentDeleteManyRequest,
         PermanentDeleteManyTarget, RestoreMemoRequest, WorkspaceSession, WorkspaceSessionConfig,
     };
-    use lomo_core::{CapabilityToken, OperationId, RelativeWorkspacePath};
+    use lomo_core::{
+        CapabilityToken, LomoError, OperationId, PlatformAction, PlatformActionBatch,
+        PlatformActionExecutor, PlatformBatchResult, RelativeWorkspacePath,
+    };
     use lomo_media::{
         MediaSource, PromotePlan, stage_media, suggest_human_relative_path, write_bytes_for_tests,
     };
@@ -72,6 +75,15 @@ mod tests {
     }
 
     fn open_session() -> Ctx {
+        open_session_with_executor(|executor, _exchange| executor)
+    }
+
+    fn open_session_with_executor(
+        wrap: impl FnOnce(
+            Arc<FsPlatformActionExecutor>,
+            &std::path::Path,
+        ) -> Arc<dyn PlatformActionExecutor>,
+    ) -> Ctx {
         let workspace = tempdir().expect("ws");
         let state = tempdir().expect("st");
         let cache = tempdir().expect("ca");
@@ -82,7 +94,7 @@ mod tests {
         executor
             .bind_root(capability.clone(), workspace.path())
             .expect("bind");
-        let session_executor = Arc::clone(&executor);
+        let session_executor = wrap(Arc::clone(&executor), exchange.path());
         let session = WorkspaceSession::open(
             WorkspaceSessionConfig {
                 capability,
@@ -111,6 +123,67 @@ mod tests {
             _runtime: runtime,
             _exchange: exchange,
         }
+    }
+
+    struct ExportReadProbe {
+        inner: Arc<FsPlatformActionExecutor>,
+        exchange: std::path::PathBuf,
+    }
+
+    impl PlatformActionExecutor for ExportReadProbe {
+        fn execute(&self, batch: &PlatformActionBatch) -> Result<PlatformBatchResult, LomoError> {
+            if batch
+                .actions()
+                .iter()
+                .any(|action| matches!(action, PlatformAction::ReadToExchange { .. }))
+            {
+                let retained: Vec<_> = fs::read_dir(&self.exchange)
+                    .expect("exchange listing")
+                    .map(|entry| entry.expect("exchange entry").path())
+                    .filter(|path| path != &self.exchange.join("exports"))
+                    .filter(|path| {
+                        path.is_file()
+                            || fs::read_dir(path)
+                                .expect("temporary listing")
+                                .next()
+                                .is_some()
+                    })
+                    .collect();
+                if !retained.is_empty() {
+                    return Err(lomo_application::error::storage(
+                        "archive_probe_retained_sources",
+                        format!("source payloads retained across archive reads: {retained:?}"),
+                    ));
+                }
+            }
+            self.inner.execute(batch)
+        }
+    }
+
+    #[test]
+    fn archive_export_reclaims_each_media_payload_before_opening_the_next() {
+        let ctx = open_session_with_executor(|inner, exchange| {
+            Arc::new(ExportReadProbe {
+                inner,
+                exchange: exchange.to_path_buf(),
+            })
+        });
+        fs::write(ctx.workspace_path.join("photo.png"), PNG).expect("photo");
+        let recording = vec![0_u8; 1024 * 1024];
+        fs::write(ctx.workspace_path.join("recording.wav"), &recording).expect("audio");
+
+        let exported = ctx.session.export_archive(None, &[]).expect("export");
+        let output = tempdir().expect("restore parent");
+        let restored = output.path().join("restored");
+        lomo_store::archive_inspect(&exported.archive_path, &restored).expect("verify archive");
+        assert_eq!(
+            fs::read(restored.join("photo.png")).expect("restored image"),
+            PNG
+        );
+        assert_eq!(
+            fs::read(restored.join("recording.wav")).expect("restored audio"),
+            recording
+        );
     }
 
     #[test]
@@ -188,15 +261,21 @@ mod tests {
                 .any(|entry| entry.path == "secret.md")
         );
         fs::write(ctx.workspace_path.join("z.png"), PNG).expect("identical copy");
-        ctx.session
-            .export_archive(None, std::slice::from_ref(&capability))
+        let saved = ctx
+            .session
+            .export_archive(Some("keep"), std::slice::from_ref(&capability))
             .expect("identical media coalesce");
+        let before = fs::read(&saved.archive_path).expect("existing archive");
         fs::write(ctx.workspace_path.join("z.png"), b"different image").expect("collision");
         let error = ctx
             .session
-            .export_archive(None, &[capability])
+            .export_archive(Some("keep"), &[capability])
             .expect_err("reject collision");
         assert_eq!(error.code(), "archive_media_path_collision");
+        assert_eq!(
+            fs::read(&saved.archive_path).expect("previous archive still available"),
+            before
+        );
     }
 
     #[test]

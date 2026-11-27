@@ -219,15 +219,32 @@ fn last_block_boundary(head: &str) -> Option<usize> {
     })
 }
 
+/// Incremental digest for a sequence of sorted path/identity and fingerprint pairs.
+#[derive(Default)]
+pub struct ProjectionDigest(Sha256);
+
+impl ProjectionDigest {
+    /// Adds the next pair in canonical order.
+    pub fn update(&mut self, identity: &str, fingerprint: &str) {
+        self.0.update(identity.as_bytes());
+        self.0.update([0u8]);
+        self.0.update(fingerprint.as_bytes());
+        self.0.update(b"\n");
+    }
+
+    /// Returns the digest in the persisted hexadecimal format.
+    #[must_use]
+    pub fn finish(self) -> String {
+        lomo_core::hex_encode(&self.0.finalize())
+    }
+}
+
 /// Aggregate digest over sorted `(memo_id, fingerprint)` pairs for cutover compare.
 #[must_use]
 pub fn aggregate_memo_digest(pairs: &[(String, String)]) -> String {
-    let mut hasher = Sha256::new();
+    let mut digest = ProjectionDigest::default();
     for (memo_id, fingerprint) in pairs {
-        hasher.update(memo_id.as_bytes());
-        hasher.update([0u8]);
-        hasher.update(fingerprint.as_bytes());
-        hasher.update(b"\n");
+        digest.update(memo_id, fingerprint);
     }
-    lomo_core::hex_encode(&hasher.finalize())
+    digest.finish()
 }
