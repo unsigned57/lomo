@@ -171,23 +171,35 @@ pub fn stage_media(
 
     // The digest-derived name is only a claim about content: a torn file left by a crashed
     // or partial stage must prove its bytes before dedup may adopt it under this digest.
-    if staging_path.exists() {
-        let (existing_digest, existing_size) = ContentDigest::stream_from_path(&staging_path)?;
-        if existing_digest == digest && existing_size == size {
-            // Digest-dedup: the staged bytes are adopted and the source's own
-            // ownership tail runs — `StagedTemp` is consumed so hosts cannot
-            // double-stage it.
-            source.consume()?;
-            return build_staged(digest, size, mime, staging_path, human_name_hint);
+    match fs::metadata(&staging_path) {
+        Ok(metadata) => {
+            if metadata.is_file() && metadata.len() == size {
+                let (existing_digest, existing_size) =
+                    ContentDigest::stream_from_path(&staging_path)?;
+                if existing_digest == digest && existing_size == size {
+                    // Digest-dedup: the staged bytes are adopted and the source's own
+                    // ownership tail runs — `StagedTemp` is consumed so hosts cannot
+                    // double-stage it.
+                    source.consume()?;
+                    return build_staged(digest, size, mime, staging_path, human_name_hint);
+                }
+            }
+            // Replace the mismatched occupant: bytes under a digest-derived name must match the
+            // declared digest, so torn content is removed before the valid bytes are staged.
+            fs::remove_file(&staging_path).map_err(|error| {
+                storage(
+                    "media_stage_torn_replace_failed",
+                    &format!("failed to replace mismatched staged bytes: {error}"),
+                )
+            })?;
         }
-        // Replace the mismatched occupant: bytes under a digest-derived name must match the
-        // declared digest, so torn content is removed before the valid bytes are staged.
-        fs::remove_file(&staging_path).map_err(|error| {
-            storage(
-                "media_stage_torn_replace_failed",
-                &format!("failed to replace mismatched staged bytes: {error}"),
-            )
-        })?;
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(storage(
+                "media_stage_stat_failed",
+                &format!("failed to inspect existing staged file: {error}"),
+            ));
+        }
     }
 
     // Stage through a unique temp name so the digest-derived path never exposes partially
@@ -302,10 +314,20 @@ fn candidate_is_available_or_same(
     staged: &MediaStaged,
 ) -> Result<bool, LomoError> {
     let absolute = workspace_root.join(candidate.as_str());
-    if !absolute.exists() {
-        return Ok(true);
-    }
-    if !absolute.is_file() {
+    let metadata = match fs::metadata(&absolute) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+        Err(error) => {
+            return Err(storage(
+                "media_candidate_stat_failed",
+                &format!(
+                    "failed to inspect media candidate {}: {error}",
+                    candidate.as_str()
+                ),
+            ));
+        }
+    };
+    if !metadata.is_file() || metadata.len() != staged.size {
         return Ok(false);
     }
     let (digest, size) = ContentDigest::stream_from_path(&absolute)?;

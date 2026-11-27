@@ -347,4 +347,54 @@ mod tests {
         let err2 = allocate_recording_target(root.path(), "").expect_err("empty");
         assert_eq!(err2.code(), "invalid_recording_extension");
     }
+
+    #[test]
+    fn received_destination_short_circuits_on_size_mismatch_and_hashes_same_size_collision() {
+        let root = tempdir().expect("temp");
+        let staged = stage_received_bytes(root.path(), PNG_1X1, "photo.png");
+        let media_dir = root.path().join("media");
+        fs::create_dir_all(&media_dir).expect("create media dir");
+
+        // Same byte length as PNG_1X1, different bytes: must still hash and advance to _1.
+        let same_size_other = vec![b'X'; PNG_1X1.len()];
+        fs::write(media_dir.join("photo.png"), same_size_other).expect("same-size occupant");
+
+        // Huge sparse file at _1 (256 MiB): different size short-circuits without hashing 256 MiB.
+        let large_file = fs::File::create(media_dir.join("photo_1.png")).expect("large sparse");
+        large_file
+            .set_len(256 * 1024 * 1024)
+            .expect("extend sparse occupant");
+        drop(large_file);
+
+        let started = std::time::Instant::now();
+        let resolved =
+            resolve_received_final_relative_path(root.path(), &staged).expect("resolve suffix");
+        assert_eq!(resolved.as_str(), "media/photo_2.png");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "size-mismatched occupant should short-circuit without hashing 256 MiB"
+        );
+    }
+
+    #[test]
+    fn torn_staged_file_with_different_size_is_replaced_cleanly() {
+        let root = tempdir().expect("temp");
+        let stage_dir = root.path().join(STAGE_DIR_NAME);
+        fs::create_dir_all(&stage_dir).expect("stage dir");
+        let expected_digest = ContentDigest::of_slice(PNG_1X1);
+        let torn_path = stage_dir.join(format!("{}.png", expected_digest.as_str()));
+        fs::write(&torn_path, b"truncated").expect("write torn stage");
+
+        let staged = stage_media(
+            root.path(),
+            MediaSource::Bytes {
+                bytes: PNG_1X1.to_vec(),
+            },
+            "recovered.png",
+        )
+        .expect("restage over torn size mismatch");
+
+        assert_eq!(staged.staging_path, torn_path);
+        assert_eq!(fs::read(&torn_path).expect("repaired stage"), PNG_1X1);
+    }
 }
