@@ -231,6 +231,83 @@ impl BaselineHead {
     pub fn remove(&mut self, path: &str) {
         self.entries.retain(|entry| entry.path != path);
     }
+
+    /// Applies a batch of verified upserts and removals in O(N + B) using one path index
+    /// rather than scanning `entries` linearly per item.
+    pub(crate) fn apply_batch<'a, I>(&mut self, updates: I) -> bool
+    where
+        I: IntoIterator<Item = BaselineBatchOp<'a>>,
+    {
+        let mut index_by_path: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::with_capacity(self.entries.len());
+        for (index, entry) in self.entries.iter().enumerate() {
+            index_by_path.entry(entry.path.clone()).or_insert(index);
+        }
+        let mut removed = vec![false; self.entries.len()];
+        let mut any_removed = false;
+        let mut changed = false;
+
+        for update in updates {
+            match update {
+                BaselineBatchOp::Upsert {
+                    path,
+                    digest,
+                    remote_token,
+                } => {
+                    changed = true;
+                    if let Some(&idx) = index_by_path.get(path.as_str()) {
+                        if let Some(slot) = removed.get_mut(idx) {
+                            *slot = false;
+                        }
+                        if let Some(entry) = self.entries.get_mut(idx) {
+                            digest.as_str().clone_into(&mut entry.digest);
+                            entry.remote_token = remote_token;
+                        }
+                    } else {
+                        let new_idx = self.entries.len();
+                        let path_s = path.as_str().to_owned();
+                        index_by_path.insert(path_s.clone(), new_idx);
+                        self.entries.push(BaselineEntry {
+                            path: path_s,
+                            digest: digest.as_str().to_owned(),
+                            remote_token,
+                        });
+                        removed.push(false);
+                    }
+                }
+                BaselineBatchOp::Remove { path } => {
+                    changed = true;
+                    if let Some(&idx) = index_by_path.get(path)
+                        && let Some(slot) = removed.get_mut(idx)
+                        && !*slot
+                    {
+                        *slot = true;
+                        any_removed = true;
+                    }
+                }
+            }
+        }
+        if any_removed {
+            let mut idx = 0_usize;
+            self.entries.retain(|_| {
+                let keep = !removed.get(idx).copied().unwrap_or(false);
+                idx += 1;
+                keep
+            });
+        }
+        changed
+    }
+}
+
+pub enum BaselineBatchOp<'a> {
+    Upsert {
+        path: &'a SyncPath,
+        digest: &'a ContentDigest,
+        remote_token: String,
+    },
+    Remove {
+        path: &'a str,
+    },
 }
 
 /// Permanent tombstone bound to `RemoteDatasetId`.

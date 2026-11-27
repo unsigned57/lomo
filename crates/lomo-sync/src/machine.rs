@@ -3,7 +3,7 @@
 //! Pipeline: `RemoteSnapshot` → `ProviderNeutralIntent` → `PreparedRemoteBatch` →
 //! `PublishReceipt` → `VerifiedRemoteState`. Baseline advances only after verify success.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::conflict::{
     ConflictBodySource, ConflictPathStatus, ConflictSession, ConflictSessionState,
@@ -1599,26 +1599,29 @@ fn publish_and_verify(
     };
 
     let mut verify_expectations: Vec<VerifyExpectation> = Vec::new();
+    let mut expected_paths_seen: HashSet<String> = HashSet::new();
     if let Some(published) = receipt.as_ref() {
+        let intent_digests: HashMap<&str, &ContentDigest> = batch
+            .intents
+            .iter()
+            .filter_map(|intent| {
+                if let ProviderNeutralIntent::EnsurePresent { path, digest, .. } = intent {
+                    Some((path.as_str(), digest))
+                } else {
+                    None
+                }
+            })
+            .collect();
         for (path, status) in &published.path_results {
             let crate::pipeline::PathPublishStatus::Applied { new_token } = status else {
                 continue;
             };
             // Published paths verify against the intent digest (present) or expected absence
             // (delete), with the publish receipt's fresh token as the observed validator.
-            let expected_digest = batch.intents.iter().find_map(|intent| {
-                if let ProviderNeutralIntent::EnsurePresent {
-                    path: intent_path,
-                    digest,
-                    ..
-                } = intent
-                    && intent_path.as_str() == path.as_str()
-                {
-                    Some(digest.clone())
-                } else {
-                    None
-                }
-            });
+            let expected_digest = intent_digests
+                .get(path.as_str())
+                .map(|&digest| digest.clone());
+            expected_paths_seen.insert(path.as_str().to_owned());
             verify_expectations.push(VerifyExpectation {
                 path: path.clone(),
                 expected_digest,
@@ -1635,22 +1638,23 @@ fn publish_and_verify(
     //
     // Same-byte paths may establish baseline after verify of remote presence (no publish needed):
     // local digest == remote digest means the bytes exist on both sides already.
+    let local_by_path: HashMap<&str, &ContentDigest> = local_snap
+        .entries
+        .iter()
+        .map(|entry| (entry.path.as_str(), &entry.digest))
+        .collect();
     for entry in &remote_snap.entries {
-        if let Some(local_entry) = local_snap
-            .entries
-            .iter()
-            .find(|local| local.path.as_str() == entry.path.as_str())
+        if let Some(local_digest) = local_by_path.get(entry.path.as_str()).copied()
             && entry
                 .digest
                 .known()
-                .is_some_and(|digest| digest.as_str() == local_entry.digest.as_str())
-            && !verify_expectations
-                .iter()
-                .any(|expectation| expectation.path.as_str() == entry.path.as_str())
+                .is_some_and(|digest| digest.as_str() == local_digest.as_str())
+            && !expected_paths_seen.contains(entry.path.as_str())
         {
+            expected_paths_seen.insert(entry.path.as_str().to_owned());
             verify_expectations.push(VerifyExpectation {
                 path: entry.path.clone(),
-                expected_digest: Some(local_entry.digest.clone()),
+                expected_digest: Some(local_digest.clone()),
                 expected_token: entry.validator.strong_token().map(str::to_owned),
             });
         }
@@ -1690,30 +1694,28 @@ fn advance_baseline_after_verify(
     if !verified.all_verified() {
         return Ok(false);
     }
-    let mut baseline_advanced = false;
-    for result in &verified.results {
-        match result {
+    let baseline_advanced =
+        baseline.apply_batch(verified.results.iter().filter_map(|result| match result {
             VerifyStatus::Verified {
                 path,
                 digest,
                 remote_token,
-            } => {
-                if may_advance_baseline_for_path(conflict_session, path.as_str()) {
-                    baseline.upsert(path, digest, remote_token.clone());
-                    baseline_advanced = true;
+            } => may_advance_baseline_for_path(conflict_session, path.as_str()).then(|| {
+                crate::durable::BaselineBatchOp::Upsert {
+                    path,
+                    digest,
+                    remote_token: remote_token.clone(),
                 }
-            }
+            }),
             VerifyStatus::AbsentVerified { path } => {
-                if may_advance_baseline_for_path(conflict_session, path.as_str()) {
-                    baseline.remove(path.as_str());
-                    baseline_advanced = true;
-                }
+                may_advance_baseline_for_path(conflict_session, path.as_str()).then(|| {
+                    crate::durable::BaselineBatchOp::Remove {
+                        path: path.as_str(),
+                    }
+                })
             }
-            VerifyStatus::Failed { .. } => {
-                // all_verified() false path; unreachable here.
-            }
-        }
-    }
+            VerifyStatus::Failed { .. } => None,
+        }));
     // Fence + durable write only when at least one path actually advanced. Empty verify
     // results make `all_verified()` true vacuously — do not invent "established" baseline
     // (PreconditionFailed / no-op apply must leave is_established false).
@@ -2583,14 +2585,18 @@ fn count_u32(value: usize) -> Result<u32, LomoError> {
     })
 }
 
+const MAX_RESOLVED_OBJECT_CACHE_BYTES: usize = 32 * 1024 * 1024;
+
 /// Remote port wrapper that serves bodies resolved during the listing pre-pass.
 ///
 /// [`crate::ports::RemoteSyncPort::resolve_remote_object`] results are cached so the conflict
 /// materialize / local-pull `load_object` calls reuse the bytes already fetched instead of
-/// issuing a second GET per path.
+/// issuing a second GET per path, bounded by [`MAX_RESOLVED_OBJECT_CACHE_BYTES`].
 struct ResolvedObjectCache<'a> {
     inner: &'a dyn RemoteSyncPort,
     objects: BTreeMap<String, RemoteResolvedObject>,
+    insertion_order: std::collections::VecDeque<String>,
+    cached_bytes: usize,
 }
 
 impl<'a> ResolvedObjectCache<'a> {
@@ -2598,7 +2604,30 @@ impl<'a> ResolvedObjectCache<'a> {
         Self {
             inner,
             objects: BTreeMap::new(),
+            insertion_order: std::collections::VecDeque::new(),
+            cached_bytes: 0,
         }
+    }
+
+    fn insert_bounded(&mut self, path: String, object: RemoteResolvedObject) {
+        let len = object.body.len();
+        if len > MAX_RESOLVED_OBJECT_CACHE_BYTES {
+            return;
+        }
+        if let Some(previous) = self.objects.remove(&path) {
+            self.cached_bytes = self.cached_bytes.saturating_sub(previous.body.len());
+        }
+        while self.cached_bytes.saturating_add(len) > MAX_RESOLVED_OBJECT_CACHE_BYTES {
+            let Some(oldest) = self.insertion_order.pop_front() else {
+                break;
+            };
+            if let Some(evicted) = self.objects.remove(&oldest) {
+                self.cached_bytes = self.cached_bytes.saturating_sub(evicted.body.len());
+            }
+        }
+        self.cached_bytes = self.cached_bytes.saturating_add(len);
+        self.insertion_order.push_back(path.clone());
+        self.objects.insert(path, object);
     }
 }
 
@@ -2704,7 +2733,7 @@ where
             ));
         };
         entry.digest = RemoteDigestFact::Known(object.digest.clone());
-        cache.objects.insert(entry.path.as_str().to_owned(), object);
+        cache.insert_bounded(entry.path.as_str().to_owned(), object);
     }
     Ok(())
 }

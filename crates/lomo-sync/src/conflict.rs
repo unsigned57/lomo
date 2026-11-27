@@ -1494,27 +1494,28 @@ pub fn apply_resolved_conflicts_remote(
 
     let mut baseline_advanced = false;
     if verified.all_verified() {
-        for result in &verified.results {
-            match result {
+        baseline_advanced =
+            baseline.apply_batch(verified.results.iter().filter_map(|result| match result {
                 VerifyStatus::Verified {
                     path,
                     digest,
                     remote_token,
-                } => {
-                    if may_advance_baseline_for_path(Some(&session), path.as_str()) {
-                        baseline.upsert(path, digest, remote_token.clone());
-                        baseline_advanced = true;
+                } => may_advance_baseline_for_path(Some(&session), path.as_str()).then(|| {
+                    crate::durable::BaselineBatchOp::Upsert {
+                        path,
+                        digest,
+                        remote_token: remote_token.clone(),
                     }
-                }
+                }),
                 VerifyStatus::AbsentVerified { path } => {
-                    if may_advance_baseline_for_path(Some(&session), path.as_str()) {
-                        baseline.remove(path.as_str());
-                        baseline_advanced = true;
-                    }
+                    may_advance_baseline_for_path(Some(&session), path.as_str()).then(|| {
+                        crate::durable::BaselineBatchOp::Remove {
+                            path: path.as_str(),
+                        }
+                    })
                 }
-                VerifyStatus::Failed { .. } => {}
-            }
-        }
+                VerifyStatus::Failed { .. } => None,
+            }));
         if baseline_advanced {
             crate::durable::write_baseline(paths, &baseline)?;
         }
