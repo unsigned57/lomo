@@ -55,7 +55,8 @@ pub use lomo_workspace::{
     canonical_attachment_keys, canonical_attachment_path, is_external_attachment_destination,
 };
 pub use open::{
-    IntegrityWitness, OpenedStore, SQLITE_DIR_NAME, SQLITE_FILE_NAME, database_path, open_store,
+    IntegrityWitness, OpenIntegrityMode, OpenedStore, SQLITE_DIR_NAME, SQLITE_FILE_NAME,
+    database_path, open_store, open_store_with_integrity,
 };
 pub use publication::{DocumentPublication, ProjectionClock, RebuiltPublicationEvidence};
 pub use purge::{
@@ -221,8 +222,24 @@ impl Store {
             user_version: self.opened.user_version,
             busy_timeout_ms: self.opened.busy_timeout_ms,
             integrity_ok: self.opened.integrity_ok,
+            full_integrity_checked: self.opened.full_integrity_checked,
             database_path: self.opened.database_path.clone(),
         }
+    }
+
+    /// Runs an explicit full-database `PRAGMA quick_check` on demand.
+    ///
+    /// # Errors
+    ///
+    /// Returns `sqlite_integrity_failed` or SQLite storage errors when the database fails checks.
+    pub fn verify_integrity(&self) -> Result<(), LomoError> {
+        if !open::quick_integrity(&self.opened.connection)? {
+            return Err(error::corruption(
+                "sqlite_integrity_failed",
+                "PRAGMA quick_check did not return ok",
+            ));
+        }
+        Ok(())
     }
 
     /// Token binding this connection's open-time `quick_check` to the database file it verified.
@@ -1073,6 +1090,7 @@ pub struct OpenInfo {
     pub user_version: u32,
     pub busy_timeout_ms: u32,
     pub integrity_ok: bool,
+    pub full_integrity_checked: bool,
     pub database_path: PathBuf,
 }
 

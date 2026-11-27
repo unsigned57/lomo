@@ -52,6 +52,15 @@ pub const SQLITE_FILE_NAME: &str = "store.db";
 /// Relative directory inside `.lomo-sqlite/` holding derived Tantivy search generations.
 pub const SEARCH_DIR_NAME: &str = "search";
 
+/// Integrity verification depth enforced during [`open_store_with_integrity`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OpenIntegrityMode {
+    /// O(1) header/schema-root validation at open; full B-tree `PRAGMA quick_check` is deferred.
+    Fast,
+    /// Synchronous full-database `PRAGMA quick_check` before admitting the connection.
+    FullQuickCheck,
+}
+
 /// Opened store connection with observed pragma state (for contract assertions).
 #[derive(Debug)]
 pub struct OpenedStore {
@@ -62,8 +71,9 @@ pub struct OpenedStore {
     pub user_version: u32,
     pub busy_timeout_ms: u32,
     pub integrity_ok: bool,
+    pub full_integrity_checked: bool,
     /// Token captured at the verified open; propagates to pooled readers so one database
-    /// generation pays exactly one `quick_check`.
+    /// generation pays at most one open-time verification.
     pub integrity_witness: Option<IntegrityWitness>,
 }
 
@@ -116,7 +126,7 @@ pub fn search_dir(workspace_root: &Path) -> PathBuf {
     workspace_root.join(SQLITE_DIR_NAME).join(SEARCH_DIR_NAME)
 }
 
-/// Opens or creates the store database with the live schema contract.
+/// Opens or creates the store database with the live schema contract using [`OpenIntegrityMode::Fast`].
 ///
 /// # Errors
 ///
@@ -125,6 +135,21 @@ pub fn search_dir(workspace_root: &Path) -> PathBuf {
 /// - migration/storage errors when an older supported schema cannot be upgraded atomically.
 /// - storage/corruption errors for I/O or integrity failures.
 pub fn open_store(workspace_root: &Path) -> Result<OpenedStore, lomo_core::LomoError> {
+    open_store_with_integrity(workspace_root, OpenIntegrityMode::Fast)
+}
+
+/// Opens or creates the store database with an explicit [`OpenIntegrityMode`].
+///
+/// # Errors
+///
+/// - `unknown_schema_version` when `user_version` is higher than this crate's schema (fail closed;
+///   no destructive downgrade).
+/// - migration/storage errors when an older supported schema cannot be upgraded atomically.
+/// - storage/corruption errors for I/O or integrity failures.
+pub fn open_store_with_integrity(
+    workspace_root: &Path,
+    integrity_mode: OpenIntegrityMode,
+) -> Result<OpenedStore, lomo_core::LomoError> {
     let db_path = database_path(workspace_root);
     if let Some(parent) = db_path.parent() {
         std::fs::create_dir_all(parent).map_err(|err| {
@@ -162,13 +187,24 @@ pub fn open_store(workspace_root: &Path) -> Result<OpenedStore, lomo_core::LomoE
 
     sweep_stale_pending_creates(&connection)?;
 
-    let integrity = quick_integrity(&connection)?;
-    if !integrity {
-        return Err(corruption(
-            "sqlite_integrity_failed",
-            "PRAGMA quick_check did not return ok",
-        ));
-    }
+    let full_integrity_checked = match integrity_mode {
+        OpenIntegrityMode::Fast => {
+            // O(1) schema-root probe so corrupt headers/page-1 fail closed without an O(N) scan.
+            let _schema_entries: i64 = connection
+                .query_row("SELECT COUNT(*) FROM sqlite_master", [], |row| row.get(0))
+                .map_err(|err| from_sqlite(&err))?;
+            false
+        }
+        OpenIntegrityMode::FullQuickCheck => {
+            if !quick_integrity(&connection)? {
+                return Err(corruption(
+                    "sqlite_integrity_failed",
+                    "PRAGMA quick_check did not return ok",
+                ));
+            }
+            true
+        }
+    };
 
     let foreign_keys = read_foreign_keys(&connection)?;
     let journal_mode = read_journal_mode(&connection)?;
@@ -183,6 +219,7 @@ pub fn open_store(workspace_root: &Path) -> Result<OpenedStore, lomo_core::LomoE
         user_version: final_version,
         busy_timeout_ms: BUSY_TIMEOUT_MS,
         integrity_ok: true,
+        full_integrity_checked,
         integrity_witness,
     })
 }

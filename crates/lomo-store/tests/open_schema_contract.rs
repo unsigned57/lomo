@@ -45,7 +45,9 @@ mod tests {
     use super::support::use_external_content_fts;
 
     use lomo_core::ErrorCategory;
-    use lomo_store::{STORE_SCHEMA_VERSION, Store, open_store};
+    use lomo_store::{
+        OpenIntegrityMode, STORE_SCHEMA_VERSION, Store, open_store, open_store_with_integrity,
+    };
     use rusqlite::Connection;
     use tempfile::tempdir;
 
@@ -66,6 +68,7 @@ mod tests {
         assert_eq!(info.user_version, STORE_SCHEMA_VERSION);
         assert!(info.busy_timeout_ms >= 1000);
         assert!(info.integrity_ok);
+        assert!(!info.full_integrity_checked);
         assert!(info.database_path.ends_with("store.db"));
         assert!(
             info.database_path
@@ -770,5 +773,30 @@ mod tests {
             Some("keep-v19-digest")
         );
         assert!(!upgraded.has_empty_time_part().expect("no empty time_part"));
+    }
+
+    #[test]
+    fn fast_open_skips_synchronous_quick_check_while_explicit_verification_succeeds_and_corrupt_headers_fail()
+     {
+        let dir = tempdir().expect("tempdir");
+        let store = Store::open(dir.path()).expect("fast open");
+        assert!(store.open_info().integrity_ok);
+        assert!(!store.open_info().full_integrity_checked);
+        assert!(store.integrity_witness().is_some());
+        store.verify_integrity().expect("explicit quick_check");
+        drop(store);
+
+        let full = open_store_with_integrity(dir.path(), OpenIntegrityMode::FullQuickCheck)
+            .expect("explicit full quick_check open");
+        assert!(full.integrity_ok);
+        assert!(full.full_integrity_checked);
+        let db_path = full.database_path.clone();
+        drop(full);
+
+        std::fs::write(&db_path, b"not a valid sqlite database header").expect("corrupt db");
+        let Err(err) = Store::open(dir.path()) else {
+            panic!("corrupt header must fail closed");
+        };
+        assert_ne!(err.code(), "");
     }
 }
