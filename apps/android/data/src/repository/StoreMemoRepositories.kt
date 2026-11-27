@@ -71,6 +71,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
@@ -551,7 +552,9 @@ internal class StoreMemoStatisticsRepository(
      */
     private val sharedSidebarProjection: Flow<com.lomo.data.engine.store.StoreSidebarProjection> =
         combine(
-            invalidation.publications,
+            invalidation.publications.filter { publication ->
+                publication.scopes.isEmpty() || publication.scopes.any(SIDEBAR_INVALIDATION_SCOPES::contains)
+            },
             readiness.mount,
         ) { _, mount ->
             if (mount.admitsProjectionReads) {
@@ -575,10 +578,14 @@ internal class StoreMemoStatisticsRepository(
             loadMemoStatistics(zone = zone, today = today, admitsReads = readiness.mount.value.admitsProjectionReads)
         }
 
-    override fun observeMemoStatistics(zone: ZoneId, today: LocalDate): Flow<MemoStatistics> =
-        combine(invalidation.publications, readiness.mount) { _, mount ->
-            loadMemoStatistics(zone = zone, today = today, admitsReads = mount.admitsProjectionReads)
-        }.flowOn(dispatcherProvider.io)
+    override fun observeMemoStatistics(zone: ZoneId, today: LocalDate): Flow<MemoStatistics> = combine(
+        invalidation.publications.filter { publication ->
+            publication.scopes.isEmpty() || publication.scopes.any(STATS_INVALIDATION_SCOPES::contains)
+        },
+        readiness.mount,
+    ) { _, mount ->
+        loadMemoStatistics(zone = zone, today = today, admitsReads = mount.admitsProjectionReads)
+    }.flowOn(dispatcherProvider.io)
 
     override fun getMemoCountFlow(): Flow<Int> =
         activeSidebarProjection().map { it.memoCount }.flowOn(dispatcherProvider.io)
@@ -603,7 +610,26 @@ internal class StoreMemoStatisticsRepository(
         .map { projection -> projection.tagCounts.map { MemoTagCount(it.name, it.count) } }
         .flowOn(dispatcherProvider.io)
 
-    override fun getActiveDayCount(): Flow<Int> = getMemoCountByDateFlow().map { it.size }
+    override fun getActiveDayCount(): Flow<Int> =
+        activeSidebarProjection().map { it.dateCounts.size }.flowOn(dispatcherProvider.io)
+
+    private companion object {
+        val SIDEBAR_INVALIDATION_SCOPES =
+            setOf(
+                StoreInvalidationScope.MemoList,
+                StoreInvalidationScope.Trash,
+                StoreInvalidationScope.Tags,
+                StoreInvalidationScope.Stats,
+                StoreInvalidationScope.Full,
+            )
+        val STATS_INVALIDATION_SCOPES =
+            setOf(
+                StoreInvalidationScope.MemoList,
+                StoreInvalidationScope.Trash,
+                StoreInvalidationScope.Stats,
+                StoreInvalidationScope.Full,
+            )
+    }
 
     private fun activeSidebarProjection(): Flow<com.lomo.data.engine.store.StoreSidebarProjection> =
         sharedSidebarProjection
@@ -751,48 +777,52 @@ private fun EngineReadinessRepository.requireProjectionReadable() {
  * Version history is durable under `.lomo/history` (Rust). Kotlin journal/Room is deleted.
  * History listing is supplied by the application session; restore uses session restore revision.
  */
-internal class StoreMemoVersionRepository(private val port: StorePort, private val session: SessionNativeBridge) :
-    MemoVersionRepository {
-    override suspend fun listMemoRevisions(memo: Memo, cursor: MemoRevisionCursor?, limit: Int): MemoRevisionPage {
-        val cursorRevision = cursor?.run { revisionId.substringAfterLast(':').takeIf { it.all(Char::isDigit) } }
-        val page =
-            withEngineFailureConversion {
-                session.sessionListHistory(
-                    memo.id,
-                    cursorRevision,
-                    limit.coerceIn(1, 256).toUInt(),
+internal class StoreMemoVersionRepository(
+    private val port: StorePort,
+    private val session: SessionNativeBridge,
+    private val dispatcherProvider: DispatcherProvider = DefaultDispatcherProvider(),
+) : MemoVersionRepository {
+    override suspend fun listMemoRevisions(memo: Memo, cursor: MemoRevisionCursor?, limit: Int): MemoRevisionPage =
+        withContext(dispatcherProvider.io) {
+            val cursorRevision = cursor?.run { revisionId.substringAfterLast(':').takeIf { it.all(Char::isDigit) } }
+            val page =
+                withEngineFailureConversion {
+                    session.sessionListHistory(
+                        memo.id,
+                        cursorRevision,
+                        limit.coerceIn(1, 256).toUInt(),
+                    )
+                }
+            val currentRevision = port.getMemo(memo.id)?.run { summary.contentRevision }
+            val items = page.items.map { item ->
+                val revision = item.revision.toLong()
+                val id = "${memo.id}-r$revision"
+                MemoRevision(
+                    revisionId = id,
+                    parentRevisionId = if (revision > 1) "${memo.id}-r${revision - 1}" else null,
+                    memoId = memo.id,
+                    commitId = id,
+                    batchId = null,
+                    createdAt = item.createdAtMs,
+                    origin = MemoRevisionOrigin.LOCAL_EDIT,
+                    summary = item.content.lineSequence().firstOrNull().orEmpty(),
+                    lifecycleState =
+                    if (memo.isDeleted) {
+                        MemoRevisionLifecycleState.TRASHED
+                    } else {
+                        MemoRevisionLifecycleState.ACTIVE
+                    },
+                    memoContent = item.content,
+                    isCurrent = revision == currentRevision,
                 )
             }
-        val currentRevision = port.getMemo(memo.id)?.run { summary.contentRevision }
-        val items = page.items.map { item ->
-            val revision = item.revision.toLong()
-            val id = "${memo.id}-r$revision"
-            MemoRevision(
-                revisionId = id,
-                parentRevisionId = if (revision > 1) "${memo.id}-r${revision - 1}" else null,
-                memoId = memo.id,
-                commitId = id,
-                batchId = null,
-                createdAt = item.createdAtMs,
-                origin = MemoRevisionOrigin.LOCAL_EDIT,
-                summary = item.content.lineSequence().firstOrNull().orEmpty(),
-                lifecycleState =
-                if (memo.isDeleted) {
-                    MemoRevisionLifecycleState.TRASHED
-                } else {
-                    MemoRevisionLifecycleState.ACTIVE
+            MemoRevisionPage(
+                items = items,
+                nextCursor = page.nextCursor?.let {
+                    MemoRevisionCursor(items.lastOrNull()?.createdAt ?: 0L, "${memo.id}:cursor:$it")
                 },
-                memoContent = item.content,
-                isCurrent = revision == currentRevision,
             )
         }
-        return MemoRevisionPage(
-            items = items,
-            nextCursor = page.nextCursor?.let {
-                MemoRevisionCursor(items.lastOrNull()?.createdAt ?: 0L, "${memo.id}:cursor:$it")
-            },
-        )
-    }
 }
 
 class StoreWorkspaceStateResolver(

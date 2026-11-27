@@ -45,6 +45,7 @@ import java.io.File
 import java.io.IOException
 import java.io.InputStream
 import java.net.URI
+import java.nio.file.Files
 
 /**
  * Production media edge after P4-10A: Android URI/temp + path-only [MediaPort] owner.
@@ -186,7 +187,7 @@ constructor(
             StorageLocation(finalRelative)
         } finally {
             if (cleanupTemp) {
-                File(stageSourcePath).delete()
+                Files.deleteIfExists(File(stageSourcePath).toPath())
             }
         }
     }
@@ -587,28 +588,36 @@ constructor(
                 .takeIf { it.length in 1..8 && it.all { ch -> ch.isLetterOrDigit() } }
                 ?.let { ".$it" }
                 ?: ".bin"
-        val temp =
-            // behavior-contract: blocking-io-ok: media staging is invoked from Dispatchers.IO workers
-            File.createTempFile(prefix, ext, context.cacheDir)
-        input.use { stream ->
-            temp.outputStream().use { output ->
-                val buffer = ByteArray(COPY_BUFFER_BYTES)
-                var total = 0L
-                while (true) {
-                    val read = stream.read(buffer)
-                    if (read < 0) break
-                    total += read
-                    if (total > maxStageBytes) {
-                        temp.delete()
-                        throw IOException(
-                            "Media stage source exceeds maxStageBytes=$maxStageBytes ($diagnostic)",
-                        )
+        var temp: File? = null
+        var copied = false
+        try {
+            val file = input.use { stream ->
+                // behavior-contract: blocking-io-ok: media staging is invoked from Dispatchers.IO workers
+                val target = File.createTempFile(prefix, ext, context.cacheDir)
+                temp = target
+                target.outputStream().use { output ->
+                    val buffer = ByteArray(COPY_BUFFER_BYTES)
+                    var total = 0L
+                    while (true) {
+                        val read = stream.read(buffer)
+                        if (read < 0) break
+                        if (read == 0) throw IOException("Media stage source returned no bytes before EOF")
+                        total += read
+                        if (total > maxStageBytes) {
+                            throw IOException(
+                                "Media stage source exceeds maxStageBytes=$maxStageBytes ($diagnostic)",
+                            )
+                        }
+                        output.write(buffer, 0, read)
                     }
-                    output.write(buffer, 0, read)
                 }
+                target
             }
+            copied = true
+            return file
+        } finally {
+            if (!copied) temp?.let { Files.deleteIfExists(it.toPath()) }
         }
-        return temp
     }
 
     private fun fileLocationRaw(file: File): String = file.toPath().toUri().toASCIIString()

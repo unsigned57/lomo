@@ -750,23 +750,26 @@ internal class FakePlatformDocumentsGateway : PlatformDocumentsGateway {
         )
     }
 
-    override fun openReadByHandle(treeUri: String, path: String, documentHandle: String): PlatformReadHandle {
+    override fun <T> readStream(
+        treeUri: String,
+        path: String,
+        documentHandle: String?,
+        consume: DocumentStreamReader<T>,
+    ): T {
         readCount += 1
-        handleReadCount += 1
         readFailure?.invoke()
-        val node =
-            files.entries
-                .singleOrNull { (_, value) -> value.documentId == documentHandle }
-                ?.value
-                ?: throw PlatformActionAccessException(
-                    category = "storage",
-                    code = "document_not_found",
-                    diagnostic = "missing handle $documentHandle",
-                )
-        return PlatformReadHandle(
-            snapshot = node.toSnapshot(WorkspaceTarget.Relative(path)),
-            bytes = node.bytes.copyOf(),
+        val node = if (documentHandle == null) {
+            pathReadCount += 1
+            files[path]
+        } else {
+            handleReadCount += 1
+            files.values.singleOrNull { it.documentId == documentHandle }
+        } ?: throw PlatformActionAccessException(
+            category = "storage",
+            code = "document_not_found",
+            diagnostic = "missing source: ${documentHandle ?: path}",
         )
+        return node.bytes.inputStream().use { input -> consume(node.toSnapshot(WorkspaceTarget.Relative(path)), input) }
     }
 
     override fun writeFromExchange(

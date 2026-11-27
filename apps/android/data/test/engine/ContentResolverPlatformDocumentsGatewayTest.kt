@@ -223,10 +223,12 @@ class ContentResolverPlatformDocumentsGatewayTest : DataFunSpec() {
             val fixture = ResolverFixture(FILE_BYTES)
             fixture.stubHandleRead()
 
-            val handle = fixture.gateway.openReadByHandle(TREE_URI, "renamed.md", DOCUMENT_ID)
+            val (target, bytes) = fixture.gateway.readStream(TREE_URI, "renamed.md", DOCUMENT_ID) { snapshot, input ->
+                snapshot.target to input.readBytes()
+            }
 
-            handle.bytes shouldBe FILE_BYTES
-            handle.snapshot.target shouldBe WorkspaceTarget.Relative("renamed.md")
+            bytes shouldBe FILE_BYTES
+            target shouldBe WorkspaceTarget.Relative("renamed.md")
             fixture.parentQueryCount shouldBe 0
             fixture.inputStreamOpenCount shouldBe 1
         }

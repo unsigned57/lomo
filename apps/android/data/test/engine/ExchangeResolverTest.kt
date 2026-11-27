@@ -40,6 +40,9 @@ import com.lomo.data.testing.DataFunSpec
 import io.kotest.assertions.throwables.shouldThrow
 import io.kotest.matchers.shouldBe
 import io.kotest.matchers.string.shouldStartWith
+import java.io.ByteArrayInputStream
+import java.io.IOException
+import java.io.InputStream
 import java.security.MessageDigest
 
 class ExchangeResolverTest : DataFunSpec() {
@@ -82,6 +85,32 @@ class ExchangeResolverTest : DataFunSpec() {
                 artifact.token shouldBe "payload"
                 artifact.length shouldBe 4uL
                 artifact.digest shouldBe sha256Hex(byteArrayOf(1, 2, 3, 4))
+            } finally {
+                root.deleteRecursively()
+            }
+        }
+
+        test("given a stream that fails after one chunk then its existing exchange token remains usable") {
+            val root = kotlin.io.path.createTempDirectory("lomo-exchange").toFile()
+            try {
+                val resolver = ExchangeResolver(root)
+                val original = "original artifact".encodeToByteArray()
+                resolver.resolveFile("payload").writeBytes(original)
+                val firstChunk = ByteArrayInputStream(ByteArray(16 * 1024))
+                val source = object : InputStream() {
+                    override fun read(): Int = error("exchange should read in chunks")
+
+                    override fun read(bytes: ByteArray, offset: Int, length: Int): Int {
+                        val read = firstChunk.read(bytes, offset, length)
+                        if (read < 0) throw IOException("provider disconnected")
+                        return read
+                    }
+                }
+
+                shouldThrow<IOException> { resolver.writeStreaming("payload", source) {} }
+
+                resolver.resolveFile("payload").readBytes() shouldBe original
+                checkNotNull(root.list()).toList() shouldBe listOf("payload")
             } finally {
                 root.deleteRecursively()
             }

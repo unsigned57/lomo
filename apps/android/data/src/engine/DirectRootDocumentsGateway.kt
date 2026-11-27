@@ -17,6 +17,8 @@ import java.nio.file.NoSuchFileException
 import java.nio.file.Path
 import java.nio.file.SecureDirectoryStream
 import java.nio.file.attribute.BasicFileAttributeView
+import java.nio.file.attribute.BasicFileAttributes
+import java.time.Instant
 
 /**
  * File-root document operations bound to a registered Direct grant.
@@ -28,8 +30,71 @@ import java.nio.file.attribute.BasicFileAttributeView
  * Every operation is reachable only from the platform batch executor and the native job driver,
  * which block in a bounded poll loop by design; no path here runs on the main thread.
  */
+internal class DirectDirectoryListingCache(maxEntries: Int = MAX_CURSOR_LISTING_CACHE) {
+    private data class ListingCacheKey(val rootId: String, val relativePrefix: String)
+
+    data class CachedDirectoryListing(
+        val lastModified: Instant,
+        val fileKey: Any,
+        val sorted: List<Path>,
+        val names: List<String>,
+        val membershipFingerprint: String,
+    )
+
+    private val lock = Any()
+    private val entries =
+        object : LinkedHashMap<ListingCacheKey, CachedDirectoryListing>(maxEntries + 1, 0.75f, true) {
+            override fun removeEldestEntry(
+                eldest: MutableMap.MutableEntry<ListingCacheKey, CachedDirectoryListing>?,
+            ): Boolean = size > MAX_CURSOR_LISTING_CACHE
+        }
+
+    fun clear() {
+        synchronized(lock) {
+            entries.clear()
+        }
+    }
+
+    fun lookup(rootId: String, relativePrefix: String, dirAttrs: BasicFileAttributes?): CachedDirectoryListing? {
+        val fileKey = dirAttrs?.fileKey() ?: return null
+        val key = ListingCacheKey(rootId, relativePrefix)
+        return synchronized(lock) {
+            entries[key]?.takeIf { entry ->
+                entry.fileKey == fileKey && entry.lastModified == dirAttrs.lastModifiedTime().toInstant()
+            }
+        }
+    }
+
+    fun remember(
+        rootId: String,
+        relativePrefix: String,
+        dirAttrs: BasicFileAttributes?,
+        sorted: List<Path>,
+        names: List<String>,
+        membershipFingerprint: String,
+    ) {
+        val fileKey = dirAttrs?.fileKey() ?: return
+        val key = ListingCacheKey(rootId, relativePrefix)
+        synchronized(lock) {
+            entries[key] =
+                CachedDirectoryListing(
+                    lastModified = dirAttrs.lastModifiedTime().toInstant(),
+                    fileKey = fileKey,
+                    sorted = sorted,
+                    names = names,
+                    membershipFingerprint = membershipFingerprint,
+                )
+        }
+    }
+
+    private companion object {
+        const val MAX_CURSOR_LISTING_CACHE = 4
+    }
+}
+
 internal class DirectRootDocumentsGateway {
     private val access = DirectRootPathAccess()
+    val listingCache = DirectDirectoryListingCache()
 
     fun stat(
         grant: DirectCapabilityGrant,
@@ -113,8 +178,34 @@ internal class DirectRootDocumentsGateway {
         pageSize: UInt,
     ): PlatformMetadataPage {
         require(pageSize > 0u) { "page size must be non-zero" }
-        val sorted = enumerateSortedChildNames(stream) ?: return incompletePage
-        val names = sorted.map { entry -> entry.toString() }
+        val dirAttrs: BasicFileAttributes? =
+            try {
+                stream.getFileAttributeView(BasicFileAttributeView::class.java)?.readAttributes()
+            } catch (_: IOException) {
+                // behavior-contract: silent-result-ok: cache lookup degrades to uncached enumeration when attrs fail.
+                null
+            }
+        val cached = if (cursor != null) listingCache.lookup(rootId, relativePrefix, dirAttrs) else null
+        val sorted: List<Path>
+        val names: List<String>
+        val membership: String
+        if (cached != null) {
+            sorted = cached.sorted
+            names = cached.names
+            membership = cached.membershipFingerprint
+        } else {
+            sorted = enumerateSortedChildNames(stream) ?: return incompletePage
+            names = sorted.map { entry -> entry.toString() }
+            membership = DirectListPageCursor.membershipFingerprint(names)
+            listingCache.remember(
+                rootId = rootId,
+                relativePrefix = relativePrefix,
+                dirAttrs = dirAttrs,
+                sorted = sorted,
+                names = names,
+                membershipFingerprint = membership,
+            )
+        }
         val emitFrom =
             if (cursor == null) {
                 0
@@ -124,6 +215,7 @@ internal class DirectRootDocumentsGateway {
                     rootId = rootId,
                     directory = relativePrefix,
                     sortedChildNames = names,
+                    membership = membership,
                 ) + 1
             }
         val page = sorted.subList(emitFrom, minOf(emitFrom + pageSize.toInt(), sorted.size))
@@ -137,6 +229,7 @@ internal class DirectRootDocumentsGateway {
                     directory = relativePrefix,
                     sortedChildNames = names,
                     boundIndex = emitFrom + page.size - 1,
+                    membership = membership,
                 )
             } else {
                 null
@@ -211,51 +304,43 @@ internal class DirectRootDocumentsGateway {
         }
     }
 
-    fun openRead(grant: DirectCapabilityGrant, path: String): PlatformReadHandle {
-        access.resolveBeneath(grant, path).use { target ->
-            if (target == null || !target.existed) {
-                throw DirectRootAccessException(
-                    category = "storage",
-                    code = "document_not_found",
-                    diagnostic = "Target document is absent",
-                )
-            }
-            if (!target.attributes().isRegularFile) {
-                throw DirectRootAccessException(
-                    category = "validation",
-                    code = "document_not_file",
-                    diagnostic = "ReadToExchange requires a file target",
-                )
-            }
-            val bytes =
-                target.openChannel().use { channel ->
-                    // behavior-contract: full-load-ok: the read API hands the caller the whole
-                    // document; direct-root documents are bounded by the provider's own size
-                    Channels.newInputStream(channel).readBytes()
-                }
-            return PlatformReadHandle(
-                snapshot =
-                access.snapshot(
-                    target,
-                    WorkspaceTarget.Relative(path),
-                    bytes,
-                    SnapshotDigestMode.CONTENT,
-                ),
+    fun openRead(grant: DirectCapabilityGrant, path: String): PlatformReadHandle =
+        readStream(grant, path, documentHandle = null) { snapshot, input ->
+            // behavior-contract: full-load-ok: complete payload required for parse/hash
+            val bytes = input.readBytes()
+            PlatformReadHandle(
+                snapshot = snapshot.copy(digest = bytes.sha256Hex(), length = bytes.size.toULong()),
                 bytes = bytes,
             )
         }
-    }
 
-    fun openReadByHandle(grant: DirectCapabilityGrant, path: String, documentHandle: String): PlatformReadHandle {
-        val handle = openRead(grant, path)
-        if (handle.snapshot.documentId != documentHandle) {
+    fun <T> readStream(
+        grant: DirectCapabilityGrant,
+        path: String,
+        documentHandle: String?,
+        consume: DocumentStreamReader<T>,
+    ): T = access.resolveBeneath(grant, path).use { target ->
+        if (target == null || !target.existed) {
+            throw DirectRootAccessException(
+                category = "storage",
+                code = "document_not_found",
+                diagnostic = "Target document is absent",
+            )
+        }
+        if (!target.attributes().isRegularFile) throw documentReadRequiresFile()
+        val snapshot = access.snapshot(
+            target,
+            WorkspaceTarget.Relative(path),
+            digest = SnapshotDigestMode.METADATA_ONLY,
+        )
+        if (documentHandle != null && snapshot.documentId != documentHandle) {
             throw DirectRootAccessException(
                 category = "conflict",
                 code = "platform_postcondition_mismatch",
                 diagnostic = "Direct document handle does not match the bound path",
             )
         }
-        return handle
+        Channels.newInputStream(target.openChannel()).use { input -> consume(snapshot, input) }
     }
 
     /**

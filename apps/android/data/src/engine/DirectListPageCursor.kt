@@ -26,15 +26,23 @@ internal object DirectListPageCursor {
     private const val WIRE_PREFIX = "l1"
     private const val CONTEXT_HEX = 16
     private const val MEMBERSHIP_HEX = 32
+    private const val BYTE_MASK = 0xff
+    private const val LOW_NIBBLE_MASK = 0x0f
+    private const val HIGH_NIBBLE_SHIFT = 4
+    private const val HEX_DIGITS = "0123456789abcdef"
     private val WIRE = Regex("$WIRE_PREFIX\\.[0-9a-f]{$CONTEXT_HEX}\\.[0-9a-f]{$MEMBERSHIP_HEX}\\.[0-9]+")
 
     /**
      * Mints the cursor resuming after `sortedChildNames[boundIndex]`. Callers pass the sorted
      * index of the last emitted child — decimal on the wire, bounded by the set itself.
      */
-    fun mint(rootId: String, directory: String, sortedChildNames: List<String>, boundIndex: Int): String =
-        "$WIRE_PREFIX.${contextFingerprint(rootId, directory)}." +
-            "${membershipFingerprint(sortedChildNames)}.$boundIndex"
+    fun mint(
+        rootId: String,
+        directory: String,
+        sortedChildNames: List<String>,
+        boundIndex: Int,
+        membership: String = membershipFingerprint(sortedChildNames),
+    ): String = "$WIRE_PREFIX.${contextFingerprint(rootId, directory)}.$membership.$boundIndex"
 
     /**
      * Decodes [raw] and validates it against the listing context, returning the sorted-set
@@ -45,12 +53,18 @@ internal object DirectListPageCursor {
      * directory, or indexes past the pinned set; `stale_cursor` when the directory's name set
      * drifted since the cursor was minted.
      */
-    fun resolveBoundIndex(raw: String, rootId: String, directory: String, sortedChildNames: List<String>): Int {
+    fun resolveBoundIndex(
+        raw: String,
+        rootId: String,
+        directory: String,
+        sortedChildNames: List<String>,
+        membership: String = membershipFingerprint(sortedChildNames),
+    ): Int {
         val decoded = decode(raw)
         if (decoded.context != contextFingerprint(rootId, directory)) {
             throw invalidCursor("page cursor does not belong to this grant root and directory listing")
         }
-        if (decoded.membership != membershipFingerprint(sortedChildNames)) {
+        if (decoded.membership != membership) {
             throw DirectRootAccessException(
                 category = "validation",
                 code = "stale_cursor",
@@ -89,14 +103,30 @@ internal object DirectListPageCursor {
         .take(CONTEXT_HEX)
 
     /**
-     * Folds the sorted child-name set into staleness evidence. NUL cannot appear in a
-     * directory entry name, so the join is unambiguous.
+     * Folds the sorted child-name set into staleness evidence in one streaming pass without
+     * materializing a joined byte buffer. NUL cannot appear in a directory entry name.
      */
-    private fun membershipFingerprint(sortedChildNames: List<String>): String = sortedChildNames
-        .joinToString(separator = "\u0000")
-        .toByteArray(Charsets.UTF_8)
-        .sha256Hex()
-        .take(MEMBERSHIP_HEX)
+    fun membershipFingerprint(sortedChildNames: List<String>): String {
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+        for ((index, name) in sortedChildNames.withIndex()) {
+            if (index > 0) {
+                digest.update(0)
+            }
+            digest.update(name.toByteArray(Charsets.UTF_8))
+        }
+        val bytes = digest.digest()
+        val hex = StringBuilder(MEMBERSHIP_HEX)
+        var index = 0
+        while (hex.length < MEMBERSHIP_HEX && index < bytes.size) {
+            val value = bytes[index].toInt() and BYTE_MASK
+            hex.append(HEX_DIGITS[value ushr HIGH_NIBBLE_SHIFT])
+            if (hex.length < MEMBERSHIP_HEX) {
+                hex.append(HEX_DIGITS[value and LOW_NIBBLE_MASK])
+            }
+            index++
+        }
+        return hex.toString()
+    }
 
     private fun invalidCursor(diagnostic: String, cause: Throwable? = null): DirectRootAccessException =
         DirectRootAccessException(

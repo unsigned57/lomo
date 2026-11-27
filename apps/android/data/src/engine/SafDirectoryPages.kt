@@ -20,6 +20,12 @@ internal class SafDirectoryPages {
     private val snapshots = LinkedHashMap<String, Snapshot>()
     private var retainedBytes = 0L
 
+    @Synchronized
+    fun clear() {
+        snapshots.clear()
+        retainedBytes = 0L
+    }
+
     fun capture(rows: Sequence<PlatformDocumentSnapshot>): List<PlatformDocumentSnapshot> {
         var bytes = 0L
         return rows.onEach { row ->
@@ -115,7 +121,7 @@ internal class SafDirectoryPages {
             return value.toInt()
         }
 
-        private const val MAX_SNAPSHOT_BYTES = 16L * 1024 * 1024
+        private const val MAX_SNAPSHOT_BYTES = 32L * 1024 * 1024
         private const val MAX_RETAINED_BYTES = 64L * 1024 * 1024
         private const val MAX_SNAPSHOTS = 16
         private val CURSOR = Regex("s1\\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\\.[0-9]+")

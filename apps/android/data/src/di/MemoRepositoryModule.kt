@@ -117,6 +117,7 @@ val memoRepositoryModule =
             StoreMemoVersionRepository(
                 port = get(),
                 session = get<ManagedEngineSession>(),
+                dispatcherProvider = get(),
             )
         } bind MemoVersionRepository::class
 

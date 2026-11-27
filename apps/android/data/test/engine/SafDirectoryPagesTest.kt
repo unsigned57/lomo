@@ -43,7 +43,7 @@ class SafDirectoryPagesTest : DataFunSpec() {
 
         test("given oversized metadata when captured then no successful partial listing is published") {
             val pages = SafDirectoryPages()
-            val huge = snapshot(0).copy(documentId = "x".repeat(9 * 1024 * 1024))
+            val huge = snapshot(0).copy(documentId = "x".repeat(17 * 1024 * 1024))
             val failure = shouldThrow<PlatformActionAccessException> { pages.capture(sequenceOf(huge)) }
             failure.category shouldBe "resource_limit"
             failure.code shouldBe "directory_snapshot_too_large"

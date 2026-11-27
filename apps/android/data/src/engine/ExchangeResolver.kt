@@ -2,11 +2,14 @@ package com.lomo.data.engine
 
 import com.lomo.nativebridge.ExchangeArtifact
 import java.io.File
+import java.io.IOException
 import java.io.InputStream
 import java.nio.ByteBuffer
 import java.nio.charset.CharacterCodingException
 import java.nio.charset.CodingErrorAction
 import java.nio.charset.StandardCharsets
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 
 internal data class ExchangeArtifactReference(val token: String, val length: ULong, val digest: String)
@@ -104,26 +107,31 @@ internal class ExchangeResolver(exchangeRoot: File) {
         return content
     }
 
-    fun writeStreaming(token: String, source: InputStream): ExchangeArtifact {
+    fun writeStreaming(token: String, source: InputStream, verify: (ExchangeArtifact) -> Unit): ExchangeArtifact {
         val file = resolveFile(token)
-        file.parentFile?.mkdirs()
-        val digest = MessageDigest.getInstance("SHA-256")
-        var length = 0uL
-        file.outputStream().use { output ->
-            val buffer = ByteArray(STREAM_BUFFER_SIZE)
-            while (true) {
-                val read = source.read(buffer)
-                if (read <= 0) break
-                digest.update(buffer, 0, read)
-                output.write(buffer, 0, read)
-                length += read.toULong()
+        // behavior-contract: blocking-io-ok: runs on the platform action executor for ReadToExchange
+        val pending = Files.createTempFile(root.toPath(), ".exchange-write-", ".tmp")
+        try {
+            val digest = MessageDigest.getInstance("SHA-256")
+            var length = 0uL
+            Files.newOutputStream(pending).use { output ->
+                val buffer = ByteArray(STREAM_BUFFER_SIZE)
+                while (true) {
+                    val read = source.read(buffer)
+                    if (read < 0) break
+                    if (read == 0) throw IOException("Exchange source returned no bytes before EOF")
+                    digest.update(buffer, 0, read)
+                    output.write(buffer, 0, read)
+                    length += read.toULong()
+                }
             }
+            val artifact = ExchangeArtifact(token = token, length = length, digest = digest.finishSha256Hex())
+            verify(artifact)
+            Files.move(pending, file.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+            return artifact
+        } finally {
+            Files.deleteIfExists(pending)
         }
-        return ExchangeArtifact(
-            token = token,
-            length = length,
-            digest = digest.finishSha256Hex(),
-        )
     }
 
     private fun validateToken(token: String) {

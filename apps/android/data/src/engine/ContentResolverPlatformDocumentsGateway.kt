@@ -18,6 +18,7 @@ import java.io.FileNotFoundException
 import java.io.IOException
 import java.io.InputStream
 import java.security.MessageDigest
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
 
 /** Acquires a leased provider connection for a single SAF operation sequence. */
@@ -82,6 +83,11 @@ internal class ContentResolverPlatformDocumentsGateway(
         }
     }
 
+    fun clearCaches() {
+        state.listings.clear()
+        state.pages.clear()
+    }
+
     override fun stat(treeUri: String, target: WorkspaceTarget, digest: SnapshotDigestMode) =
         connectedReadOnly(treeUri) { it.stat(treeUri, target, digest) }
 
@@ -97,8 +103,12 @@ internal class ContentResolverPlatformDocumentsGateway(
 
     override fun openRead(treeUri: String, path: String) = connectedReadOnly(treeUri) { it.openRead(treeUri, path) }
 
-    override fun openReadByHandle(treeUri: String, path: String, documentHandle: String) =
-        connectedReadOnly(treeUri) { it.openReadByHandle(treeUri, path, documentHandle) }
+    override fun <T> readStream(
+        treeUri: String,
+        path: String,
+        documentHandle: String?,
+        consume: DocumentStreamReader<T>,
+    ): T = connectedReadOnly(treeUri) { it.readStream(treeUri, path, documentHandle, consume) }
 
     override fun writeFromExchange(
         treeUri: String,
@@ -147,42 +157,16 @@ private fun Exception.isTransientSafReadFailure(): Boolean = when (this) {
     else -> false
 }
 
-private class DocumentListingCache {
-    private val childListings = ConcurrentHashMap<ListingKey, ConcurrentHashMap<String, String>>()
-
-    fun snapshot(treeUri: String, parentDocId: String): Map<String, String>? =
-        childListings[ListingKey(treeUri, parentDocId)]
-
-    /** Record a create under [parentDocId] so the memo answers the new name without a re-list. */
-    fun noteChildAdded(treeUri: String, parentDocId: String, name: String, childDocId: String) {
-        childListings.computeIfPresent(ListingKey(treeUri, parentDocId)) { _, listing ->
-            listing.apply { put(name, childDocId) }
-        }
-    }
-
-    /** Record a removal under [parentDocId]; also drops the removed document's own listing. */
-    fun noteChildRemoved(treeUri: String, parentDocId: String, name: String, removedDocId: String) {
-        childListings.computeIfPresent(ListingKey(treeUri, parentDocId)) { _, listing ->
-            listing.apply { remove(name) }
-        }
-        childListings.keys.removeIf { it.treeUri == treeUri && it.parentDocId == removedDocId }
-    }
-
-    /** Record a rename/move: the child leaves one parent listing and enters another. */
-    fun noteChildMoved(treeUri: String, source: ListingChild, target: ListingChild) {
-        noteChildRemoved(treeUri, source.parentDocId, source.name, source.documentId)
-        noteChildAdded(treeUri, target.parentDocId, target.name, target.documentId)
-    }
-
-    fun rememberCompleteListing(treeUri: String, parentDocId: String, nameToDocumentId: Map<String, String>) {
-        childListings[ListingKey(treeUri, parentDocId)] = ConcurrentHashMap(nameToDocumentId)
-    }
+private sealed interface InFlightListingResult {
+    data class Ready(val names: Map<String, String>) : InFlightListingResult
+    data object Aborted : InFlightListingResult
 }
 
 private class SafDocumentState {
     val listings = DocumentListingCache()
     val pages = SafDirectoryPages()
     val twoPassTrees: MutableSet<String> = ConcurrentHashMap.newKeySet<String>()
+    val inFlightListings = ConcurrentHashMap<Pair<String, String>, CompletableFuture<InFlightListingResult>>()
 }
 
 private class SafDocumentOperations(
@@ -191,7 +175,7 @@ private class SafDocumentOperations(
     private val boundToProvider: Boolean,
 ) : PlatformDocumentsGateway {
     private val queries = DocumentSnapshotQueries(contentResolver)
-    private val paths = DocumentPathResolver(contentResolver, queries, state.listings)
+    private val paths = DocumentPathResolver(contentResolver, queries, state.listings, state.inFlightListings)
     private val writer = DocumentWriter(contentResolver, paths, queries, state.twoPassTrees, boundToProvider)
 
     private fun String.toProviderTreeUri(): Uri =
@@ -274,53 +258,43 @@ private class SafDocumentOperations(
     override fun ensureDirectory(treeUri: String, path: String): PlatformDocumentSnapshot =
         writer.ensureDirectory(treeUri, path)
 
-    override fun openRead(treeUri: String, path: String): PlatformReadHandle {
+    override fun openRead(treeUri: String, path: String): PlatformReadHandle =
+        readStream(treeUri, path, documentHandle = null) { snapshot, input ->
+            // behavior-contract: full-load-ok: complete payload required for parse/hash
+            val bytes = input.readBytes()
+            PlatformReadHandle(
+                snapshot = snapshot.copy(digest = bytes.sha256Hex(), length = bytes.size.toULong()),
+                bytes = bytes,
+            )
+        }
+
+    override fun <T> readStream(
+        treeUri: String,
+        path: String,
+        documentHandle: String?,
+        consume: DocumentStreamReader<T>,
+    ): T {
         val root = treeUri.toProviderTreeUri()
-        val (resolved, snapshot) =
+        val target = WorkspaceTarget.Relative(path)
+        val (uri, snapshot) = if (documentHandle == null) {
             paths.resolveObserved(root, treeUri, path) { document ->
                 queries.querySnapshot(
                     documentUri = document.uri,
-                    target = WorkspaceTarget.Relative(path),
+                    target = target,
                     documentId = document.documentId,
                     digestMode = SnapshotDigestMode.METADATA_ONLY,
-                )?.let { document to it }
+                )?.let { document.uri to it }
             } ?: errorNotFound("Missing document: $path")
-        val bytes =
-            contentResolver.openInputStream(resolved.uri)?.use { input ->
-                // behavior-contract: full-load-ok: complete payload required for parse/hash
-                input.readBytes()
-            }
-                ?: errorIo("openInputStream returned null for $path")
-        return PlatformReadHandle(
-            snapshot =
-            snapshot.copy(
-                digest = bytes.sha256Hex(),
-                length = bytes.size.toULong(),
-            ),
-            bytes = bytes,
-        )
-    }
-
-    override fun openReadByHandle(treeUri: String, path: String, documentHandle: String): PlatformReadHandle {
-        val root = treeUri.toProviderTreeUri()
-        val documentUri = DocumentsContract.buildDocumentUriUsingTree(root, documentHandle)
-        val snapshot =
-            queries.querySnapshot(
-                documentUri = documentUri,
-                target = WorkspaceTarget.Relative(path),
-                documentId = documentHandle,
-                digestMode = SnapshotDigestMode.METADATA_ONLY,
-            ) ?: errorNotFound("Missing document metadata for opaque handle")
-        val bytes =
-            contentResolver.openInputStream(documentUri)?.use { input ->
-                // behavior-contract: full-load-ok: complete payload required for parse/hash
-                input.readBytes()
-            }
-                ?: errorIo("openInputStream returned null for opaque document handle")
-        return PlatformReadHandle(
-            snapshot = snapshot.copy(digest = bytes.sha256Hex(), length = bytes.size.toULong()),
-            bytes = bytes,
-        )
+        } else {
+            val uri = DocumentsContract.buildDocumentUriUsingTree(root, documentHandle)
+            val snapshot = queries.querySnapshot(uri, target, documentHandle, SnapshotDigestMode.METADATA_ONLY)
+                ?: errorNotFound("Missing document metadata for opaque handle")
+            uri to snapshot
+        }
+        if (snapshot.kind != DocumentKind.FILE) throw documentReadRequiresFile()
+        val stream = contentResolver.openInputStream(uri)
+            ?: errorIo("openInputStream returned null for $path")
+        return stream.use { input -> consume(snapshot, input) }
     }
 
     override fun writeFromExchange(
@@ -371,6 +345,7 @@ private class DocumentPathResolver(
     private val contentResolver: ContentResolver,
     private val queries: DocumentSnapshotQueries,
     val listings: DocumentListingCache,
+    private val inFlightListings: ConcurrentHashMap<Pair<String, String>, CompletableFuture<InFlightListingResult>>,
 ) {
 
     /** Per-walk record of the directory hops the listing memo answered. */
@@ -531,10 +506,31 @@ private class DocumentPathResolver(
     }
 
     /**
-     * Live listing of one parent. The provider's answer is always memoized — live data is the
-     * freshest evidence for this parent whether or not the current walk trusted the memo.
+     * Live listing of one parent with single-flight coalescing across concurrent callers. The
+     * provider's answer is always memoized — live data is the freshest evidence for this parent
+     * whether or not the current walk trusted the memo.
      */
     private fun liveListing(root: Uri, treeUri: String, parentDocId: String): Map<String, String> {
+        val key = treeUri to parentDocId
+        val created = CompletableFuture<InFlightListingResult>()
+        val existing = inFlightListings.putIfAbsent(key, created)
+        if (existing != null) {
+            return when (val result = awaitListingResult(existing)) {
+                is InFlightListingResult.Ready -> result.names
+                InFlightListingResult.Aborted -> fetchLiveListing(root, treeUri, parentDocId)
+            }
+        }
+        return try {
+            val listing = fetchLiveListing(root, treeUri, parentDocId)
+            created.complete(InFlightListingResult.Ready(listing))
+            listing
+        } finally {
+            created.complete(InFlightListingResult.Aborted)
+            inFlightListings.remove(key, created)
+        }
+    }
+
+    private fun fetchLiveListing(root: Uri, treeUri: String, parentDocId: String): Map<String, String> {
         val childUri = DocumentsContract.buildChildDocumentsUriUsingTree(root, parentDocId)
         val listing = contentResolver.withCompleteDirectory(
             childUri,
@@ -561,7 +557,12 @@ private class DocumentPathResolver(
     )
 }
 
-private data class ListingChild(val parentDocId: String, val name: String, val documentId: String)
+private fun awaitListingResult(existing: CompletableFuture<InFlightListingResult>): InFlightListingResult = try {
+    existing.get()
+} catch (interrupted: InterruptedException) {
+    Thread.currentThread().interrupt()
+    throw interrupted
+}
 
 private data class ResolvedDocument(val documentId: String, val uri: Uri)
 
@@ -1204,8 +1205,6 @@ private fun errorPostcondition(message: String): Nothing = throw PlatformActionA
     code = "platform_postcondition_mismatch",
     diagnostic = message,
 )
-
-private data class ListingKey(val treeUri: String, val parentDocId: String)
 
 private sealed interface DocumentPresence {
     data class Present(val snapshot: PlatformDocumentSnapshot) : DocumentPresence

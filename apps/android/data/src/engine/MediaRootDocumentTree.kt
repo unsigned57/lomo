@@ -90,10 +90,11 @@ internal class MediaRootDocumentTree(
         return read.copy(snapshot = routed.logical(read.snapshot))
     }
 
-    override fun openReadByHandle(path: String, documentHandle: String): PlatformReadHandle {
+    override fun <T> readStream(path: String, documentHandle: String?, consume: DocumentStreamReader<T>): T {
         val routed = route(path)
-        val read = routed.tree.openReadByHandle(routed.path(), documentHandle)
-        return read.copy(snapshot = routed.logical(read.snapshot))
+        return routed.tree.readStream(routed.path(), documentHandle) { snapshot, input ->
+            consume(routed.logical(snapshot), input)
+        }
     }
 
     override fun writeFromExchange(

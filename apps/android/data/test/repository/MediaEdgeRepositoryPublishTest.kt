@@ -1,5 +1,8 @@
 package com.lomo.data.repository
 
+import android.content.ContentResolver
+import android.content.Context
+import android.net.Uri
 import app.cash.turbine.test
 import com.lomo.data.engine.media.MediaCommittedEntry
 import com.lomo.data.engine.media.MediaManifest
@@ -28,11 +31,14 @@ import com.lomo.domain.model.WorkspaceMount
 import com.lomo.domain.repository.MemoCreateDraftRepository
 import com.lomo.domain.repository.MemoEditDraftRepository
 import io.kotest.assertions.throwables.shouldNotThrowAny
+import io.kotest.assertions.throwables.shouldThrow
 import io.kotest.matchers.shouldBe
 import io.kotest.matchers.shouldNotBe
 import io.kotest.matchers.types.shouldBeInstanceOf
 import io.mockk.every
 import io.mockk.mockk
+import io.mockk.mockkStatic
+import io.mockk.unmockkStatic
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -40,7 +46,10 @@ import kotlinx.coroutines.flow.filterIsInstance
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.test.runTest
+import java.io.ByteArrayInputStream
 import java.io.File
+import java.io.IOException
+import java.io.InputStream
 import kotlin.io.path.createTempDirectory
 
 /*
@@ -96,6 +105,41 @@ import kotlin.io.path.createTempDirectory
  */
 class MediaEdgeRepositoryPublishTest : DataFunSpec() {
     init {
+        test("an interrupted image import releases its partial cache copy") {
+            runTest {
+                val cache = createTempDirectory("lomo-image-stage-").toFile()
+                mockkStatic(Uri::class)
+                try {
+                    val uriString = "content://photos/selected.jpg"
+                    val uri = mockk<Uri>()
+                    every { Uri.parse(uriString) } returns uri
+                    val context = mockk<Context>()
+                    val resolver = mockk<ContentResolver>()
+                    every { context.cacheDir } returns cache
+                    every { context.contentResolver } returns resolver
+                    val prefix = ByteArrayInputStream(byteArrayOf(1, 2, 3))
+                    every { resolver.openInputStream(uri) } returns object : InputStream() {
+                        override fun read(): Int = error("image staging should read in chunks")
+
+                        override fun read(bytes: ByteArray, offset: Int, length: Int): Int {
+                            val read = prefix.read(bytes, offset, length)
+                            if (read < 0) throw IOException("photo provider disconnected")
+                            return read
+                        }
+                    }
+                    val repository = mediaEdgeRepository(cache, context = context)
+
+                    shouldThrow<IOException> {
+                        repository.importImage(StorageLocation(uriString), DraftId("photo-draft"))
+                    }.message shouldBe "photo provider disconnected"
+                    checkNotNull(cache.list()).toList() shouldBe emptyList()
+                } finally {
+                    unmockkStatic(Uri::class)
+                    cache.deleteRecursively()
+                }
+            }
+        }
+
         test(
             "given inventory predates a new file when its commit receipt arrives then the file publishes without another scan",
         ) {
@@ -637,10 +681,11 @@ class MediaEdgeRepositoryPublishTest : DataFunSpec() {
         fileDataSource: FakeFileDataSource = FakeFileDataSource(),
         activeMount: StateFlow<WorkspaceMount> = MutableStateFlow(imageMount(directRoot?.let(::StorageLocation))),
         mediaStorage: com.lomo.data.source.MediaStorageDataSource = fileDataSource,
+        context: Context = mockk(),
     ): MediaEdgeRepository = MediaEdgeRepository(
         dependencies =
         MediaEdgeRepositoryDependencies(
-            context = mockk(),
+            context = context,
             workspaceConfigSource = fileDataSource,
             mediaStorageDataSource = mediaStorage,
             mediaPort = mediaPort,

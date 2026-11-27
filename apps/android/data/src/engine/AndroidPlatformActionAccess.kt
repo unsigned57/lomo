@@ -14,7 +14,6 @@ import com.lomo.nativebridge.PlatformActionOutput
 import com.lomo.nativebridge.VerifiedAbsence
 import com.lomo.nativebridge.WorkspaceTarget
 import com.lomo.nativebridge.WriteMode
-import java.io.ByteArrayInputStream
 
 /**
  * Executes one platform action against a capability-bound SAF tree or Direct root.
@@ -170,39 +169,21 @@ internal class AndroidPlatformActionAccess(
         validateWorkspacePath(action.path)
         // Validate exchange token before any SAF I/O.
         exchange.resolveFile(action.exchangeToken)
-        val handle =
-            action.documentHandle?.let { documentHandle ->
-                tree.openReadByHandle(action.path, documentHandle)
-            } ?: tree.openRead(action.path)
-        if (handle.snapshot.kind != DocumentKind.FILE) {
-            throw PlatformActionAccessException(
-                category = "validation",
-                code = "document_not_file",
-                diagnostic = "ReadToExchange requires a file target",
-            )
-        }
-        when (val expected = action.expectedSource) {
-            is ExpectedFingerprint.Absent -> Unit
-
-            is ExpectedFingerprint.Match -> {
-                if (handle.snapshot.toEvidence() != expected.evidence) {
-                    throw postconditionMismatch(
-                        "Source fingerprint does not match the expected postcondition",
-                    )
+        return tree.readStream(action.path, action.documentHandle) { snapshot, input ->
+            val artifact = exchange.writeStreaming(action.exchangeToken, input) { staged ->
+                val observed = snapshot.copy(digest = staged.digest, length = staged.length)
+                val expected = action.expectedSource
+                if (expected is ExpectedFingerprint.Match && observed.toEvidence() != expected.evidence) {
+                    throw postconditionMismatch("Source fingerprint does not match the expected postcondition")
                 }
             }
-        }
-        val artifact =
-            exchange.writeStreaming(
-                token = action.exchangeToken,
-                source = ByteArrayInputStream(handle.bytes),
+            ActionOutcome.Applied(
+                PlatformActionOutput.ReadToExchange(
+                    sourceMetadata = snapshot.copy(digest = artifact.digest, length = artifact.length).toMetadata(),
+                    artifact = artifact,
+                ),
             )
-        return ActionOutcome.Applied(
-            PlatformActionOutput.ReadToExchange(
-                sourceMetadata = handle.snapshot.toMetadata(),
-                artifact = artifact,
-            ),
-        )
+        }
     }
 
     /**
@@ -406,7 +387,7 @@ internal interface BoundDocumentTree {
 
     fun openRead(path: String): PlatformReadHandle
 
-    fun openReadByHandle(path: String, documentHandle: String): PlatformReadHandle
+    fun <T> readStream(path: String, documentHandle: String?, consume: DocumentStreamReader<T>): T
 
     fun writeFromExchange(
         path: String,
@@ -437,8 +418,8 @@ private class SafBoundDocumentTree(private val documents: PlatformDocumentsGatew
 
     override fun openRead(path: String): PlatformReadHandle = documents.openRead(treeUri, path)
 
-    override fun openReadByHandle(path: String, documentHandle: String): PlatformReadHandle =
-        documents.openReadByHandle(treeUri, path, documentHandle)
+    override fun <T> readStream(path: String, documentHandle: String?, consume: DocumentStreamReader<T>): T =
+        documents.readStream(treeUri, path, documentHandle, consume)
 
     override fun writeFromExchange(
         path: String,
@@ -495,8 +476,8 @@ private class DirectBoundDocumentTree(
 
     override fun openRead(path: String): PlatformReadHandle = documents.openRead(grant, path)
 
-    override fun openReadByHandle(path: String, documentHandle: String): PlatformReadHandle =
-        documents.openReadByHandle(grant, path, documentHandle)
+    override fun <T> readStream(path: String, documentHandle: String?, consume: DocumentStreamReader<T>): T =
+        documents.readStream(grant, path, documentHandle, consume)
 
     override fun writeFromExchange(
         path: String,

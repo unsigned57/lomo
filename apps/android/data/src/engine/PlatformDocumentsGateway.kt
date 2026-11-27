@@ -9,6 +9,7 @@ import com.lomo.nativebridge.DocumentKind
 import com.lomo.nativebridge.WorkspaceTarget
 import com.lomo.nativebridge.WriteMode
 import java.io.File
+import java.io.InputStream
 
 /**
  * Android document operations required by the platform-action protocol.
@@ -33,7 +34,8 @@ internal interface PlatformDocumentsGateway {
 
     fun openRead(treeUri: String, path: String): PlatformReadHandle
 
-    fun openReadByHandle(treeUri: String, path: String, documentHandle: String): PlatformReadHandle
+    /** Supplies metadata and a source stream scoped to the same provider connection. */
+    fun <T> readStream(treeUri: String, path: String, documentHandle: String?, consume: DocumentStreamReader<T>): T
 
     /**
      * Resolves the target once, runs [arbitrate] on that same live observation, and writes only
@@ -120,7 +122,15 @@ internal data class PlatformMetadataPage(
     val incomplete: Boolean = false,
 )
 
+internal typealias DocumentStreamReader<T> = (PlatformDocumentSnapshot, InputStream) -> T
+
 internal data class PlatformReadHandle(val snapshot: PlatformDocumentSnapshot, val bytes: ByteArray)
+
+internal fun documentReadRequiresFile(): PlatformActionAccessException = PlatformActionAccessException(
+    category = "validation",
+    code = "document_not_file",
+    diagnostic = "Read requires a file target",
+)
 
 /** Deterministic evidence fingerprint shared by gateway snapshots and action outputs. */
 internal object PlatformActionEvidence {
