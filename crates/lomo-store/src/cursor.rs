@@ -17,6 +17,38 @@ pub struct PageCursor {
     pub sort_memo_id: String,
     pub high_water_revision: u64,
     pub tokenizer_version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position: Option<PagePosition>,
+}
+
+/// Zero-based position of the cursor row in the query snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PagePosition {
+    pub ordinal: u64,
+    pub total: u64,
+}
+
+impl PagePosition {
+    pub(crate) fn continuation_ranks(
+        self,
+        backward: bool,
+        count: u64,
+        limit: u64,
+    ) -> Result<(u64, u64), lomo_core::LomoError> {
+        let (before, available) = if backward {
+            (self.ordinal.saturating_sub(count), self.ordinal)
+        } else {
+            let before = self.ordinal + 1;
+            (before, self.total - before)
+        };
+        if count != available.min(limit) {
+            return Err(validation(
+                "invalid_page_cursor",
+                "cursor position disagrees with its sort key",
+            ));
+        }
+        Ok((before, self.total - before - count))
+    }
 }
 
 impl PageCursor {
@@ -40,6 +72,7 @@ impl PageCursor {
             sort_memo_id,
             high_water_revision,
             tokenizer_version: TOKENIZER_VERSION,
+            position: None,
         }
     }
 
@@ -127,6 +160,15 @@ impl PageCursor {
             return Err(validation(
                 "stale_cursor",
                 "page cursor high_water_revision does not match store revision",
+            ));
+        }
+        if self
+            .position
+            .is_some_and(|position| position.ordinal >= position.total)
+        {
+            return Err(validation(
+                "invalid_page_cursor",
+                "page cursor position exceeds the query total",
             ));
         }
         Ok(())

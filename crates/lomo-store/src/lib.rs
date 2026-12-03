@@ -9,11 +9,16 @@
 #![deny(unsafe_code)]
 
 mod archive;
+mod content_db;
 mod content_facts;
+mod control_db;
 mod cursor;
 mod error;
 mod history_refs;
+mod layout_plan;
+mod listing_watermark;
 mod lomo_format;
+mod media_index;
 mod open;
 mod publication;
 mod purge;
@@ -21,30 +26,42 @@ mod query;
 mod reader;
 mod rebuild;
 mod reminder;
+mod saf_doc_cache;
 mod schema;
 pub mod search;
+mod statistics_projection;
+mod sync_db;
+mod sync_file_cache;
 mod sync_local;
+mod thumbnail_cache;
 mod transaction;
 
 pub use archive::{
-    ARCHIVE_MANIFEST_ENTRY, ARCHIVE_MANIFEST_SCHEMA_V2, ArchiveEntryKind, ArchiveExportResult,
-    ArchiveExporter, ArchiveInspectResult, ArchiveManifestEntry, ArchiveManifestV2,
-    MAX_COMPRESSION_RATIO, MAX_ENTRY_UNCOMPRESSED_BYTES, archive_activate,
-    archive_activate_with_rename, archive_export, archive_import, archive_inspect,
+    ARCHIVE_MANIFEST_ENTRY, ARCHIVE_MANIFEST_SCHEMA_V2, ArchiveEntryKind, ArchiveInspectResult,
+    ArchiveManifestEntry, ArchiveManifestV2, MAX_COMPRESSION_RATIO, MAX_ENTRY_UNCOMPRESSED_BYTES,
+    archive_activate, archive_activate_with_rename, archive_import, archive_inspect,
 };
 pub use content_facts::{
     BODY_PREVIEW_MAX_CHARS, ContentFacts, ProjectionDigest, aggregate_memo_digest, body_preview,
     count_characters, count_words, fingerprint_content, merge_tags, project_content_facts,
     project_reminder_references,
 };
+pub use control_db::{
+    AppendHistoryInput, CONTROL_DB_FILE_NAME, CONTROL_SCHEMA_VERSION, ControlHistoryEntry,
+    ControlMemoState, ControlStateChange, ControlStore, KEYFRAME_INTERVAL, LegacyImportSummary,
+    LegacyRecordSource, MAX_HISTORY_REVISIONS_PER_MEMO, WorkspaceLayoutMigrationAction,
+    WorkspaceLayoutMigrationFile,
+};
 // Attachment-destination canonicalization is owned by `lomo_workspace`; re-export the authority
 // so projection callers share one implementation.
-pub use cursor::{HistoryPageCursor, PageCursor, fingerprint_query};
+pub use cursor::{HistoryPageCursor, PageCursor, PagePosition, fingerprint_query};
 pub use history_refs::{
     DEFAULT_HISTORY_MEDIA_RETENTION_REVISIONS, HistoryAttachmentRef, HistoryRevisionBody,
     MemoHistoryPage, MemoHistoryRevision, list_history_attachment_refs,
     list_history_revision_bodies, list_memo_history,
 };
+pub use layout_plan::WorkspaceLayoutPlan;
+pub use listing_watermark::directory_listing_digest;
 pub use lomo_format::{
     BatchDeleteReminderSet, BatchDeleteTarget, LOMO_CODEC_SCHEMA, LOMO_MAGIC, LomoLayoutVersion,
     LomoPayload, LomoRecord, LomoRecordKind, MemoCommandKind, OperationIntent, OperationStatus,
@@ -55,8 +72,8 @@ pub use lomo_workspace::{
     canonical_attachment_keys, canonical_attachment_path, is_external_attachment_destination,
 };
 pub use open::{
-    IntegrityWitness, OpenIntegrityMode, OpenedStore, SQLITE_DIR_NAME, SQLITE_FILE_NAME,
-    database_path, open_store, open_store_with_integrity,
+    OpenIntegrityMode, OpenedStore, SQLITE_DIR_NAME, SQLITE_FILE_NAME, database_path, open_store,
+    open_store_with_integrity,
 };
 pub use publication::{DocumentPublication, ProjectionClock, RebuiltPublicationEvidence};
 pub use purge::{
@@ -64,9 +81,10 @@ pub use purge::{
     list_purged_memo_ids, purge_record_relative_path, read_purge_record, write_purge_record_atomic,
 };
 pub use query::{
-    GalleryPage, GalleryRow, MemoFilters, MemoPage, MemoPreviewSource, MemoQuery,
-    MemoQueryBoundary, MemoQueryStart, MemoReminderProjection, MemoSnapshot, MemoSort,
-    MemoSortField, MemoStatisticsRow, MemoSummary, MemoWindowSides, ProjectedAttachmentRef,
+    AttachmentBrowserPage, AttachmentBrowserRow, GalleryImageGeometry, GalleryPage, GalleryRow,
+    MemoCursorWindow, MemoFilters, MemoPage, MemoPreviewSource, MemoQuery, MemoQueryBoundary,
+    MemoQueryStart, MemoReminderProjection, MemoSnapshot, MemoSort, MemoSortField,
+    MemoStatisticsRow, MemoSummary, MemoWindowSides, ProjectedAttachmentRef,
     SIDEBAR_PROJECTION_SCHEMA, SidebarDateCount, SidebarProjection, SidebarTagCount, SortDirection,
     StoreStats, TagSelectionMode, active_memo_ids_for_source_path, get_memo,
     get_memo_preview_sources, get_memo_projection, get_projected_memo, get_projected_memos,
@@ -94,14 +112,24 @@ pub use reminder::{
     ReminderQuery, ReminderSessionInput, SnoozeStore, apply_reminder_command, query_reminder_plan,
     resolve_floating_local_to_utc_ms, session_base_trigger_utc_ms,
 };
+pub use saf_doc_cache::{
+    SafDocCacheEntry, SafDocCacheStore, clear_saf_doc_cache_for_tree, delete_saf_doc_cache_entry,
+    delete_saf_doc_cache_subtree, get_saf_doc_cache, get_saf_doc_cache_by_rel_path,
+    list_saf_doc_cache_children, upsert_saf_doc_cache_batch,
+};
 pub use schema::{BUSY_TIMEOUT_MS, STORE_SCHEMA_VERSION, TOKENIZER_VERSION, tables};
 pub use search::{
-    AnalyzedToken, MAX_PINYIN_QUERY_LEN, MAX_SEARCH_QUERY_BYTES, MAX_SUBSEQUENCE_LEN,
-    SearchChunkPlan, SearchCoordinator, SearchIndexStats, SearchPageRequest, SearchQueryPlan,
-    SearchSpanPlan, StoreSearchMode, analyze_charabia_tokens, analyze_cjk_bigrams,
-    extract_pinyin_full_tokens, extract_pinyin_initial_tokens, is_bounded_subsequence_token,
-    is_cjk, is_emoji_char, is_pinyin_query_token, normalize_cjk_char, source_path_raw_spans,
-    tokenizer_version,
+    AnalyzedToken, MAX_PINYIN_QUERY_LEN, MAX_SEARCH_QUERY_BYTES, SearchChunkPlan,
+    SearchCoordinator, SearchIndexStats, SearchPageRequest, SearchQueryPlan, SearchSpanPlan,
+    StoreSearchMode, analyze_charabia_tokens, analyze_cjk_bigrams, extract_pinyin_full_tokens,
+    extract_pinyin_initial_tokens, fuzzy_edit_distance, is_cjk, is_emoji_char,
+    is_pinyin_query_token, normalize_cjk_char, source_path_raw_spans, tokenizer_version,
+};
+pub use statistics_projection::StatisticsBucket;
+pub use sync_db::{
+    SYNC_DB_FILE_NAME, SyncBaselineRecord, SyncListingPages, SyncLocalInventory,
+    SyncPartitionState, SyncRemoteSeenSession, SyncScopeIngest, SyncScopeInventory, SyncScopedFact,
+    SyncScopedPath, SyncStateStore, SyncTombstoneRecord,
 };
 pub use sync_local::{
     LocalSyncCommitResult, LocalSyncMutation, LocalSyncMutationBatch, LocalSyncMutationResult,
@@ -127,7 +155,7 @@ use std::path::{Path, PathBuf};
 
 use rusqlite::{Error as SqliteError, params};
 
-use lomo_core::{ErrorCategory, LomoError, PageSize, RetryDisposition};
+use lomo_core::{ErrorCategory, LomoError, PageSize, RelativeWorkspacePath, RetryDisposition};
 
 use crate::error::from_sqlite;
 
@@ -138,6 +166,7 @@ pub struct Store {
     high_water_revision: u64,
     event_sequence: u64,
     search: Arc<SearchCoordinator>,
+    thumbnail_cache: Option<thumbnail_cache::ThumbnailCache>,
 }
 
 /// Committed operation records are replay guards, not an unbounded event log.
@@ -174,6 +203,7 @@ impl Store {
             high_water_revision,
             event_sequence,
             search,
+            thumbnail_cache: None,
         })
     }
 
@@ -204,6 +234,7 @@ impl Store {
             high_water_revision,
             event_sequence,
             search,
+            thumbnail_cache: None,
         })
     }
 
@@ -242,12 +273,22 @@ impl Store {
         Ok(())
     }
 
-    /// Token binding this connection's open-time `quick_check` to the database file it verified.
-    /// Reader pools inherit it so one database generation pays exactly one integrity scan; `None`
-    /// means token capture failed and every reader must verify directly.
-    #[must_use]
-    pub const fn integrity_witness(&self) -> Option<IntegrityWitness> {
-        self.opened.integrity_witness
+    /// Reads the last completed background integrity check of this projection.
+    /// # Errors
+    /// Returns a storage error or rejects malformed metadata.
+    pub fn last_integrity_check_ms(&self) -> Result<u64, LomoError> {
+        read_meta_u64_optional(&self.opened.connection, "last_integrity_check_ms")
+    }
+
+    /// Records a successful check of the same publication.
+    /// # Errors
+    /// Returns SQLite write failures.
+    pub fn record_integrity_check(&self, revision: u64, now_ms: u64) -> Result<bool, LomoError> {
+        if revision != self.high_water_revision() {
+            return Ok(false);
+        }
+        write_meta_u64(&self.opened.connection, "last_integrity_check_ms", now_ms)?;
+        Ok(true)
     }
 
     /// Current high-water core revision counter.
@@ -278,6 +319,46 @@ impl Store {
         read_meta_optional(&self.opened.connection, "workspace_listing_digest")
     }
 
+    /// Reads the host identity of the last verified workspace presentation.
+    ///
+    /// # Errors
+    /// Propagates SQLite read failures.
+    pub fn presentation_workspace(&self) -> Result<Option<String>, LomoError> {
+        read_meta_optional(&self.opened.connection, "presentation_workspace")
+    }
+
+    /// Clears the presentation binding before opening a different workspace.
+    ///
+    /// # Errors
+    /// Propagates SQLite write failures.
+    pub fn clear_presentation_workspace(&self) -> Result<(), LomoError> {
+        self.opened
+            .connection
+            .execute(
+                "DELETE FROM store_meta WHERE key = 'presentation_workspace'",
+                [],
+            )
+            .map_err(|error| from_sqlite(&error))?;
+        Ok(())
+    }
+
+    /// Binds a verified projection to its host workspace identity.
+    ///
+    /// # Errors
+    /// Propagates SQLite write failures.
+    pub fn bind_presentation_workspace(&self, identity: &str) -> Result<(), LomoError> {
+        self.opened
+            .connection
+            .execute(
+                "INSERT INTO store_meta(key, value) VALUES('presentation_workspace', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                 WHERE value != excluded.value",
+                rusqlite::params![identity],
+            )
+            .map_err(|error| from_sqlite(&error))?;
+        Ok(())
+    }
+
     /// Compares a complete, path-ordered observation with the committed listing.
     ///
     /// # Errors
@@ -287,6 +368,36 @@ impl Store {
         current: impl IntoIterator<Item = (&'a str, &'a str)>,
     ) -> Result<WorkspaceListingDelta, LomoError> {
         rebuild::diff_workspace_listing(&self.opened.connection, current)
+    }
+
+    /// Whether the committed listing contains each observed path and no portable trash records.
+    /// # Errors
+    /// Propagates errors reading the committed listing index.
+    pub fn can_reconcile_observed_journals(
+        &self,
+        paths: &[RelativeWorkspacePath],
+    ) -> Result<bool, LomoError> {
+        let connection = &self.opened.connection;
+        let trash: bool = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM file_listing WHERE path >= '.trash/' AND path < '.trash0')",
+            [],
+            |row| row.get(0),
+        ).map_err(|error| from_sqlite(&error))?;
+        if trash {
+            return Ok(false);
+        }
+        let mut query = connection
+            .prepare("SELECT EXISTS(SELECT 1 FROM file_listing WHERE path = ?1)")
+            .map_err(|error| from_sqlite(&error))?;
+        for path in paths {
+            let present: bool = query
+                .query_row([path.as_str()], |row| row.get(0))
+                .map_err(|error| from_sqlite(&error))?;
+            if !present {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// Accumulates reconcile telemetry counters in `store_meta`.
@@ -915,6 +1026,91 @@ impl Store {
         Ok(result)
     }
 
+    /// Reads one cached SAF document handle entry from `saf_doc_cache`.
+    ///
+    /// # Errors
+    ///
+    /// See [`get_saf_doc_cache`].
+    pub fn saf_doc_cache_get(
+        &self,
+        tree_uri: &str,
+        parent_doc_id: &str,
+        display_name: &str,
+    ) -> Result<Option<SafDocCacheEntry>, LomoError> {
+        get_saf_doc_cache(
+            &self.opened.connection,
+            tree_uri,
+            parent_doc_id,
+            display_name,
+        )
+    }
+
+    /// Lists cached SAF child handles under `(tree_uri, parent_doc_id)`.
+    ///
+    /// # Errors
+    ///
+    /// See [`list_saf_doc_cache_children`].
+    pub fn saf_doc_cache_list_children(
+        &self,
+        tree_uri: &str,
+        parent_doc_id: &str,
+    ) -> Result<Vec<SafDocCacheEntry>, LomoError> {
+        list_saf_doc_cache_children(&self.opened.connection, tree_uri, parent_doc_id)
+    }
+
+    /// Batch-upserts cached SAF child handles into `saf_doc_cache`.
+    ///
+    /// # Errors
+    ///
+    /// See [`upsert_saf_doc_cache_batch`].
+    pub fn saf_doc_cache_upsert_batch(
+        &mut self,
+        entries: &[SafDocCacheEntry],
+    ) -> Result<(), LomoError> {
+        upsert_saf_doc_cache_batch(&mut self.opened.connection, entries)
+    }
+
+    /// Deletes one cached SAF child handle entry.
+    ///
+    /// # Errors
+    ///
+    /// See [`delete_saf_doc_cache_entry`].
+    pub fn saf_doc_cache_delete_entry(
+        &self,
+        tree_uri: &str,
+        parent_doc_id: &str,
+        display_name: &str,
+    ) -> Result<(), LomoError> {
+        delete_saf_doc_cache_entry(
+            &self.opened.connection,
+            tree_uri,
+            parent_doc_id,
+            display_name,
+        )
+    }
+
+    /// Deletes cached SAF entries matching `document_id` or parented by `document_id`.
+    ///
+    /// # Errors
+    ///
+    /// See [`delete_saf_doc_cache_subtree`].
+    pub fn saf_doc_cache_delete_subtree(
+        &self,
+        tree_uri: &str,
+        document_id: &str,
+    ) -> Result<(), LomoError> {
+        delete_saf_doc_cache_subtree(&self.opened.connection, tree_uri, document_id)
+    }
+
+    /// Clears all cached SAF handles for `tree_uri`.
+    ///
+    /// # Errors
+    ///
+    /// See [`clear_saf_doc_cache_for_tree`].
+    pub fn saf_doc_cache_clear_tree(&self, tree_uri: &str) -> Result<(), LomoError> {
+        clear_saf_doc_cache_for_tree(&self.opened.connection, tree_uri)
+    }
+
     /// Aggregate stats.
     ///
     /// # Errors
@@ -1192,3 +1388,5 @@ fn store_validation(code: &str, diagnostic: &str) -> LomoError {
         Ok(error) | Err(error) => error,
     }
 }
+
+pub use media_index::{CachedImagePreview, ImagePreviewTier, MediaLocation};

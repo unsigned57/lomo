@@ -14,7 +14,9 @@ mod support;
 mod tests {
     use super::support::{indexed_store, publish_pin, seed_memo};
     use lomo_core::PageSize;
-    use lomo_store::{MemoFilters, MemoQuery, MemoSort, MemoSortField, SortDirection, Store};
+    use lomo_store::{
+        MemoFilters, MemoQuery, MemoQueryStart, MemoSort, MemoSortField, SortDirection, Store,
+    };
     use std::error::Error;
     use tempfile::TempDir;
 
@@ -168,7 +170,33 @@ mod tests {
             .query_memos(&spec, None, PageSize::new(20).expect("valid page size"))
             .expect("query");
         assert_eq!(first.items, again.items);
-        let expected = ["dec-a", "jan-a", "jan-b", "dec-b", "jan-c"];
+        let expected = ["jan-c", "dec-b", "jan-a", "jan-b", "dec-a"];
+        let size = PageSize::new(2).expect("page");
+        let head = store.query_memos(&spec, None, size).expect("head");
+        let middle = store
+            .query_memos(&spec, head.next_cursor.as_ref(), size)
+            .expect("wrap");
+        let tail = store
+            .query_memos(&spec, middle.next_cursor.as_ref(), size)
+            .expect("tail");
+        let back = store
+            .query_memos_starting_at(
+                &spec,
+                None,
+                MemoQueryStart::Before(tail.prev_cursor.as_ref().expect("previous cursor")),
+                size,
+            )
+            .expect("back across wrap");
+        assert_eq!(middle.items, back.items);
+        assert_eq!(
+            head.items
+                .into_iter()
+                .chain(middle.items)
+                .chain(tail.items)
+                .map(|memo| memo.memo_id)
+                .collect::<Vec<_>>(),
+            expected
+        );
         assert_eq!(
             first
                 .items

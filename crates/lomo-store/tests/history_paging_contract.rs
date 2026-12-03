@@ -67,12 +67,14 @@ mod tests {
 
     /// Writes one durable `revision_index` row the way the history indexer does.
     fn seed_revision(root: &std::path::Path, revision: i64, record_id: &str) {
-        let connection = rusqlite::Connection::open(database_path(root)).expect("open projection");
+        let connection = lomo_store::open_store(root)
+            .expect("open projection")
+            .connection;
         connection
             .execute(
                 "INSERT INTO revision_index( \
                  memo_id, revision, history_record_id, created_at_ms, content, file_fingerprint) \
-                 VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
+                 VALUES(?1, ?2, ?3, ?4, lomo_stage_body(?5), ?6)",
                 params![
                     MEMO,
                     revision,
@@ -190,12 +192,14 @@ mod tests {
             has_url: false,
             reminders: Vec::new(),
         };
-        let connection = rusqlite::Connection::open(database_path(root.path())).expect("raw");
+        let connection = lomo_store::open_store(root.path())
+            .expect("open projection")
+            .connection;
         connection
             .execute(
                 "INSERT INTO revision_index( \
                  memo_id, revision, history_record_id, created_at_ms, content, file_fingerprint) \
-                 VALUES(?1, 9, 'other-rec', 1754300000009, 'other', 'fp')",
+                 VALUES(?1, 9, 'other-rec', 1754300000009, lomo_stage_body('other'), 'fp')",
                 params![other.memo_id],
             )
             .expect("insert other memo revision");

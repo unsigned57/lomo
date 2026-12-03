@@ -15,7 +15,7 @@ mod support;
 )]
 mod tests {
     use super::support::{indexed_store, seed_memo};
-    use lomo_store::open_store;
+    use lomo_store::{open_store, query_sidebar_projection};
     use tempfile::tempdir;
 
     #[test]
@@ -75,5 +75,61 @@ mod tests {
             .query_row("SELECT SUM(value_i64) FROM stats", [], |row| row.get(0))
             .expect("read aggregate sum");
         assert_eq!(total, 0);
+    }
+
+    #[test]
+    fn sidebar_tracks_tag_and_date_membership_through_trash_restore_and_cascade() {
+        let root = tempdir().expect("temporary root");
+        seed_memo(root.path(), "one", "hello #tag", &["tag"]);
+        drop(indexed_store(root.path()));
+        let opened = open_store(root.path()).expect("open store");
+        let conn = &opened.connection;
+        let initial = query_sidebar_projection(conn).expect("sidebar");
+        assert_eq!(initial.tag_counts.len(), 1);
+        assert_eq!(initial.date_counts.len(), 1);
+        conn.execute_batch("BEGIN; UPDATE memo SET is_trashed=1;")
+            .expect("trash");
+        let trashed = query_sidebar_projection(conn).expect("trashed sidebar");
+        assert!(trashed.date_counts.is_empty() && trashed.tag_counts.is_empty());
+        conn.execute_batch("ROLLBACK;").expect("restore");
+        assert_eq!(
+            query_sidebar_projection(conn).expect("restored sidebar"),
+            initial
+        );
+        conn.execute_batch("DELETE FROM memo;").expect("delete");
+        let deleted = query_sidebar_projection(conn).expect("deleted sidebar");
+        assert!(deleted.date_counts.is_empty() && deleted.tag_counts.is_empty());
+    }
+    #[test]
+    fn one_utc_hour_can_split_into_two_local_hours() {
+        let root = tempdir().expect("temporary root");
+        seed_memo(root.path(), "early", "one", &[]);
+        seed_memo(root.path(), "late", "two", &[]);
+        drop(indexed_store(root.path()));
+        let conn = open_store(root.path()).expect("writer").connection;
+        let early = 1_767_226_500_000_i64;
+        let late = early + 1_800_000;
+        for (id, instant) in [("early", early), ("late", late)] {
+            conn.execute(
+                "UPDATE memo SET created_at_ms=?1 WHERE memo_id=?2",
+                rusqlite::params![instant, id],
+            )
+            .expect("align time bucket");
+        }
+        let reader = lomo_store::StoreReader::open(root.path()).expect("reader");
+        let mut counts = Vec::new();
+        for zone_name in ["UTC", "Asia/Kolkata"] {
+            let zone = jiff::tz::TimeZone::get(zone_name).expect("zone");
+            let mut buckets = Vec::new();
+            reader
+                .visit_statistics(&zone, |bucket| {
+                    buckets.push((bucket.first_ms, bucket.memo_count));
+                    Ok(())
+                })
+                .expect("statistics time buckets");
+            buckets.sort_unstable();
+            counts.push(buckets);
+        }
+        assert_eq!(counts, [vec![(early, 2)], vec![(early, 1), (late, 1)]]);
     }
 }

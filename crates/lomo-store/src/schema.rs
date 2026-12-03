@@ -1,7 +1,7 @@
 //! Schema constants and DDL for the rebuildable `SQLite` projection.
 
 /// Durable `SQLite` schema version (`PRAGMA user_version` and owner identity).
-pub const STORE_SCHEMA_VERSION: u32 = 23;
+pub const STORE_SCHEMA_VERSION: u32 = 32;
 
 pub const EXTERNAL_CONTENT_SCHEMA_VERSION: u32 = 20;
 
@@ -57,12 +57,18 @@ pub mod tables {
     pub const HISTORY_ATTACHMENT_REF: &str = "history_attachment_ref";
     pub const PURGED_MEMO: &str = "purged_memo";
     pub const SEARCH_CHANGELOG: &str = "search_changelog";
+    pub const SAF_DOC_CACHE: &str = "saf_doc_cache";
 }
 
-/// Full live schema DDL applied on create (and rebuild temp databases).
+/// Full live schema DDL for an empty projection.
 #[must_use]
-#[expect(clippy::too_many_lines, reason = "DDL is a single schema document")]
 pub fn schema_v1_ddl() -> String {
+    schema_tables_ddl() + &projection_indexes_and_triggers_ddl()
+}
+
+/// Tables and primary keys required while importing a replacement projection.
+#[expect(clippy::too_many_lines, reason = "DDL is a single schema document")]
+pub fn schema_tables_ddl() -> String {
     format!(
         r"
 CREATE TABLE {memo} (
@@ -74,6 +80,7 @@ CREATE TABLE {memo} (
     source_end INTEGER NOT NULL DEFAULT 0,
     file_fingerprint TEXT NOT NULL,
     has_todo INTEGER NOT NULL DEFAULT 0,
+    has_open_todo INTEGER NOT NULL DEFAULT 0,
     has_url INTEGER NOT NULL DEFAULT 0,
     has_attachment INTEGER NOT NULL DEFAULT 0,
     -- Materialized lifecycle bits.  The companion tables retain timestamps/history, while these
@@ -83,7 +90,8 @@ CREATE TABLE {memo} (
     created_at_ms INTEGER NOT NULL,
     updated_at_ms INTEGER NOT NULL,
     body_preview TEXT NOT NULL DEFAULT '',
-    body TEXT,
+    review_hash INTEGER NOT NULL DEFAULT 0,
+    body BLOB,
     word_count INTEGER NOT NULL DEFAULT 0,
     char_count INTEGER NOT NULL DEFAULT 0,
     reminders_json TEXT NOT NULL DEFAULT '[]',
@@ -130,7 +138,7 @@ CREATE TABLE {revision_index} (
     revision INTEGER NOT NULL,
     history_record_id TEXT NOT NULL,
     created_at_ms INTEGER NOT NULL,
-    content TEXT,
+    content BLOB,
     file_fingerprint TEXT,
     PRIMARY KEY (memo_id, history_record_id)
 );
@@ -203,23 +211,6 @@ CREATE TABLE {purged_memo} (
     memo_id TEXT PRIMARY KEY NOT NULL
 );
 
--- Query order and lifecycle predicates are served by the projection itself.  Keeping the
--- lifecycle bit first lets SQLite seek the active/pinned run before applying the keyset bound.
-CREATE INDEX idx_memo_active_pinned_created
-    ON {memo}(is_trashed, is_pinned DESC, created_at_ms DESC, memo_id DESC);
-CREATE INDEX idx_memo_active_pinned_updated
-    ON {memo}(is_trashed, is_pinned DESC, updated_at_ms DESC, created_at_ms DESC, memo_id DESC);
-CREATE INDEX idx_memo_source_path ON {memo}(source_path, memo_id);
-CREATE INDEX idx_memo_created ON {memo}(created_at_ms, memo_id);
-CREATE INDEX idx_memo_updated ON {memo}(updated_at_ms, memo_id);
-CREATE INDEX idx_memo_gallery
-    ON {memo}(is_pinned DESC, created_at_ms DESC, memo_id DESC)
-    WHERE is_trashed = 0 AND has_attachment = 1 AND image_urls_json <> '[]';
-CREATE INDEX idx_memo_empty_time_part
-    ON {memo}(memo_id)
-    WHERE time_part = '';
-CREATE INDEX idx_revision_record ON {revision_index}(history_record_id);
-
 INSERT INTO {stats}(key, value_i64) VALUES
     ('memo_count', 0),
     ('pinned_count', 0),
@@ -248,11 +239,41 @@ INSERT INTO {store_meta}(key, value) VALUES
         history_attachment_ref = tables::HISTORY_ATTACHMENT_REF,
         purged_memo = tables::PURGED_MEMO,
         tokenizer_version = TOKENIZER_VERSION,
+    ) + MIGRATE_V23_TO_V24_DDL
+        + crate::media_index::MEDIA_INDEX_DDL
+        + crate::listing_watermark::DIR_WATERMARK_DDL
+        + crate::sync_file_cache::SYNC_FILE_DIGEST_DDL
+}
+
+pub fn projection_indexes_and_triggers_ddl() -> String {
+    String::from(
+        r"
+-- Query order and lifecycle predicates are served by the projection itself.  Keeping the
+-- lifecycle bit first lets SQLite seek the active/pinned run before applying the keyset bound.
+CREATE INDEX idx_memo_active_pinned_created
+    ON memo(is_trashed, is_pinned DESC, created_at_ms DESC, memo_id DESC);
+CREATE INDEX idx_memo_active_pinned_updated
+    ON memo(is_trashed, is_pinned DESC, updated_at_ms DESC, created_at_ms DESC, memo_id DESC);
+CREATE INDEX idx_memo_source_path ON memo(source_path, memo_id);
+CREATE INDEX idx_memo_created ON memo(created_at_ms, memo_id);
+CREATE INDEX idx_memo_updated ON memo(updated_at_ms, memo_id);
+CREATE INDEX idx_memo_gallery
+    ON memo(is_pinned DESC, created_at_ms DESC, memo_id DESC)
+    WHERE is_trashed = 0 AND has_attachment = 1 AND image_urls_json <> '[]';
+CREATE INDEX idx_memo_empty_time_part
+    ON memo(memo_id)
+    WHERE time_part = '';
+CREATE INDEX idx_revision_record ON revision_index(history_record_id);
+
+",
     ) + INCREMENTAL_STATS_DDL
         + MIGRATE_V16_TO_V17_DDL
         + SEARCH_CHANGELOG_DDL
         + MIGRATE_V22_TO_V23_REVISION_DDL
         + MIGRATE_V22_TO_V23_DDL
+        + crate::statistics_projection::STATISTICS_PROJECTION_DDL
+        + REVIEW_INDEX_DDL
+        + ATTACHMENT_PAGE_INDEX_DDL
 }
 
 /// Additive v1 -> v2 migration for durable SAF projection mutation replay.
@@ -530,4 +551,41 @@ CREATE INDEX IF NOT EXISTS idx_memo_source_fingerprint ON memo(source_path, file
 CREATE INDEX IF NOT EXISTS idx_memo_active_todo ON memo(is_pinned DESC, created_at_ms DESC, memo_id DESC) WHERE is_trashed = 0 AND has_todo = 1;
 CREATE INDEX IF NOT EXISTS idx_memo_stats_cover ON memo(is_trashed, memo_id, created_at_ms, word_count, char_count);
 PRAGMA user_version = 23;
+";
+
+/// Additive v23 -> v24 column for bounded active-task queries (`has_open_todo`).
+pub const MIGRATE_V23_TO_V24_COLUMN_DDL: &str = r"
+ALTER TABLE memo ADD COLUMN has_open_todo INTEGER NOT NULL DEFAULT 0;
+";
+
+/// Additive v23 -> v24 migration: partial index for open tasks and persistent `saf_doc_cache`.
+pub const MIGRATE_V23_TO_V24_DDL: &str = r"
+CREATE INDEX IF NOT EXISTS idx_memo_active_open_todo
+    ON memo(is_pinned DESC, created_at_ms DESC, memo_id DESC)
+    WHERE is_trashed = 0 AND has_open_todo = 1;
+CREATE TABLE IF NOT EXISTS saf_doc_cache (
+    tree_uri TEXT NOT NULL,
+    parent_doc_id TEXT NOT NULL,
+    display_name TEXT NOT NULL,
+    relative_path TEXT NOT NULL DEFAULT '',
+    document_id TEXT NOT NULL,
+    size_bytes INTEGER NOT NULL DEFAULT 0,
+    last_modified_ms INTEGER NOT NULL DEFAULT 0,
+    updated_at_ms INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (tree_uri, parent_doc_id, display_name)
+);
+CREATE INDEX IF NOT EXISTS idx_saf_doc_cache_doc_id ON saf_doc_cache(tree_uri, document_id);
+CREATE INDEX IF NOT EXISTS idx_saf_doc_cache_rel_path ON saf_doc_cache(tree_uri, relative_path);
+PRAGMA user_version = 24;
+";
+
+pub const REVIEW_INDEX_DDL: &str = r"
+CREATE INDEX IF NOT EXISTS idx_memo_review_hash ON memo(is_trashed, review_hash, created_at_ms, memo_id);
+";
+
+pub const ATTACHMENT_PAGE_INDEX_DDL: &str = "
+CREATE INDEX IF NOT EXISTS idx_attachment_ref_path
+    ON attachment_ref(relative_path, memo_id);
+CREATE INDEX IF NOT EXISTS idx_history_attachment_ref_path
+    ON history_attachment_ref(relative_path, memo_id, revision);
 ";

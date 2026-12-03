@@ -8,9 +8,8 @@ pub mod tokenizer;
 
 pub use coordinator::{SearchCoordinator, SearchIndexStats, SearchPageRequest};
 pub use query_builder::{
-    MAX_PINYIN_QUERY_LEN, MAX_SEARCH_QUERY_BYTES, MAX_SUBSEQUENCE_LEN, SearchChunkPlan,
-    SearchQueryPlan, SearchSpanPlan, StoreSearchMode, is_bounded_subsequence_token,
-    is_pinyin_query_token,
+    MAX_PINYIN_QUERY_LEN, MAX_SEARCH_QUERY_BYTES, SearchChunkPlan, SearchQueryPlan, SearchSpanPlan,
+    StoreSearchMode, fuzzy_edit_distance, is_pinyin_query_token,
 };
 pub use schema::source_path_raw_spans;
 pub use tokenizer::{

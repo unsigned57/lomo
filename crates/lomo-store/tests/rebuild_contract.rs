@@ -812,6 +812,10 @@ mod tests {
             ("2026/changed.md", "before"),
             ("2026/unchanged.md", "stable"),
             ("2050/removed.md", "gone"),
+            ("images/0-legacy.png", "before"),
+            ("images/2026-01/unchanged.png", "stable-january"),
+            ("images/2026-02/removed.png", "gone-february"),
+            ("images/legacy.png", "stable-legacy"),
         ];
         let rows: Vec<_> = baseline
             .iter()
@@ -822,12 +826,12 @@ mod tests {
             .collect();
         rebuild.append_listing_page(&rows).expect("seed listing");
         rebuild.finish().expect("commit baseline");
-        let store = Store::open_projection(root.path()).expect("open");
+        let mut store = Store::open_projection(root.path()).expect("open");
+        let digest =
+            |rows: &[(&str, &str)]| lomo_store::directory_listing_digest(rows.iter().copied());
         assert_eq!(
             store.workspace_listing_digest().expect("digest"),
-            Some(fingerprint_content(
-                "1980/old.md\0old\n2026/changed.md\0before\n2026/unchanged.md\0stable\n2050/removed.md\0gone\n"
-            ))
+            Some(digest(&baseline))
         );
 
         let result = store
@@ -837,11 +841,18 @@ mod tests {
                 ("2026/changed.md", "after"),
                 ("2026/unchanged.md", "stable"),
                 ("2076/new.md", "last"),
+                ("images/0-legacy.png", "after"),
+                ("images/2026-01/unchanged.png", "stable-january"),
+                ("images/2026-02/added.png", "new-february"),
+                ("images/legacy.png", "stable-legacy"),
             ])
             .expect("diff");
 
         assert!(result.has_baseline);
-        assert_eq!(result.removed, ["2050/removed.md"]);
+        assert_eq!(
+            result.removed,
+            ["2050/removed.md", "images/2026-02/removed.png"]
+        );
         assert_eq!(
             result
                 .upserts
@@ -851,8 +862,75 @@ mod tests {
             [
                 ("1978/new.md", "first"),
                 ("2026/changed.md", "after"),
-                ("2076/new.md", "last")
+                ("2076/new.md", "last"),
+                ("images/0-legacy.png", "after"),
+                ("images/2026-02/added.png", "new-february"),
             ]
+        );
+        let after = [
+            ("1978/new.md", "first"),
+            ("1980/old.md", "old"),
+            ("2026/changed.md", "after"),
+            ("2026/unchanged.md", "stable"),
+            ("2076/new.md", "last"),
+            ("images/0-legacy.png", "after"),
+            ("images/2026-01/unchanged.png", "stable-january"),
+            ("images/2026-02/added.png", "new-february"),
+            ("images/legacy.png", "stable-legacy"),
+        ];
+        store
+            .apply_scanned_incremental(&lomo_store::ScannedIncrementalFacts {
+                listing_upserts: result.upserts,
+                listing_removes: result.removed,
+                ..Default::default()
+            })
+            .expect("update observed directories");
+        assert_eq!(
+            store.workspace_listing_digest().expect("digest"),
+            Some(digest(&after))
+        );
+        let stable = store.diff_workspace_listing(after).expect("same listing");
+        assert!(stable.upserts.is_empty() && stable.removed.is_empty());
+        assert_media_watermarks(&mut store, &after);
+    }
+
+    fn assert_media_watermarks(store: &mut Store, listing: &[(&str, &str)]) {
+        let observer =
+            rusqlite::Connection::open(store.open_info().database_path).expect("inspect");
+        let mut statement = observer
+            .prepare("SELECT directory, child_count FROM dir_watermark WHERE directory LIKE 'images%' ORDER BY directory")
+            .expect("partition watermarks");
+        let rows = statement
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })
+            .expect("query");
+        assert_eq!(
+            rows.collect::<Result<Vec<_>, _>>().expect("rows"),
+            [
+                ("images".to_owned(), 2),
+                ("images/2026-01".to_owned(), 1),
+                ("images/2026-02".to_owned(), 1),
+            ]
+        );
+
+        observer.execute(
+            "UPDATE store_meta SET value = 'dirs-v1:old' WHERE key = 'workspace_listing_digest'",
+            []
+        ).expect("simulate earlier watermark format");
+        let upgraded = store
+            .diff_workspace_listing(listing.iter().copied())
+            .expect("diff old snapshot");
+        assert!(upgraded.upserts.is_empty() && upgraded.removed.is_empty());
+        let result = store
+            .apply_scanned_incremental(&lomo_store::ScannedIncrementalFacts::default())
+            .expect("upgrade watermark");
+        assert!(!result.rewritten);
+        assert_eq!(
+            store.workspace_listing_digest().expect("digest"),
+            Some(lomo_store::directory_listing_digest(
+                listing.iter().copied()
+            ))
         );
     }
 

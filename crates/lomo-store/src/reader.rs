@@ -10,8 +10,8 @@ use std::sync::Arc;
 
 use rusqlite::{Connection, OpenFlags};
 
-use crate::error::{from_sqlite, storage, validation};
-use crate::open::{IntegrityWitness, database_path, quick_integrity};
+use crate::error::{from_sqlite, validation};
+use crate::open::{database_path, quick_integrity};
 use crate::search::{SearchCoordinator, SearchIndexStats, SearchPageRequest, StoreSearchMode};
 use crate::{
     GalleryPage, HistoryAttachmentRef, HistoryRevisionBody, MemoHistoryPage, MemoPage,
@@ -47,41 +47,15 @@ impl std::fmt::Debug for StoreReader {
     }
 }
 
-/// Result of a pool-facing reader open: the connection plus the integrity evidence the pool
-/// propagates inside one database generation.
-pub struct OpenedReader {
-    pub reader: StoreReader,
-    /// Token of the database file this connection opened; recorded by the pool when `checked`.
-    pub token: Option<IntegrityWitness>,
-    /// `true` when this open ran `PRAGMA quick_check` itself instead of inheriting a verdict.
-    pub checked: bool,
-}
-
 impl StoreReader {
-    /// Opens an existing projection without creating or migrating it.
+    /// Opens an existing projection and admits its schema. Full file checks run during maintenance.
     ///
     /// # Errors
     ///
     /// Returns a storage/validation error when the projection is missing, has an unsupported
-    /// schema, or fails integrity checks.
+    /// schema, or has unreadable metadata.
     pub fn open(workspace_root: impl AsRef<Path>) -> Result<Self, LomoError> {
-        Ok(Self::open_shared(workspace_root.as_ref().to_path_buf(), None)?.reader)
-    }
-
-    /// Opens with an optional inherited integrity verdict.
-    ///
-    /// The reader repeats the full `PRAGMA quick_check` unless `witnessed` is a token captured for
-    /// this exact live database file — `None`, an unreadable token, or a token bound to a
-    /// different file or generation all fail closed into a fresh scan. A successful self-check
-    /// reports its own token so the pool can share the verdict across that generation.
-    ///
-    /// # Errors
-    ///
-    /// Same contract as [`StoreReader::open`].
-    pub fn open_shared(
-        workspace_root: PathBuf,
-        witnessed: Option<IntegrityWitness>,
-    ) -> Result<OpenedReader, LomoError> {
+        let workspace_root = workspace_root.as_ref().to_path_buf();
         let path = database_path(&workspace_root);
         let connection = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)
             .map_err(|error| from_sqlite(&error))?;
@@ -114,32 +88,18 @@ impl StoreReader {
                 "readers require the current schema admitted by the writable store",
             ));
         }
-        let token = IntegrityWitness::capture(&path);
-        let checked = if token.is_some() && token == witnessed {
-            false
-        } else {
-            if !quick_integrity(&connection)? {
-                return Err(storage(
-                    "reader_integrity_failed",
-                    "read-only projection quick_check did not return ok",
-                ));
-            }
-            true
-        };
+        let _revision = crate::read_meta_u64(&connection, "high_water_revision")?;
+        crate::content_db::register_reader(&connection, &path)?;
         let search = SearchCoordinator::for_root(&workspace_root);
-        Ok(OpenedReader {
-            reader: Self {
-                workspace_root,
-                connection,
-                search,
-            },
-            token,
-            checked,
+        Ok(Self {
+            workspace_root,
+            connection,
+            search,
         })
     }
 
     /// Runs one projection read in a consistent SQLite snapshot.
-    fn snapshot<R>(
+    pub(crate) fn snapshot<R>(
         &self,
         f: impl FnOnce(&Connection, u64) -> Result<R, LomoError>,
     ) -> Result<R, LomoError> {
@@ -151,6 +111,22 @@ impl StoreReader {
         let result = f(&transaction, high_water_revision)?;
         transaction.commit().map_err(|error| from_sqlite(&error))?;
         Ok(result)
+    }
+
+    /// Checks the hot projection and the separate body cache using read-only connections.
+    /// # Errors
+    /// Returns corruption or storage errors from either database.
+    pub fn verify_projection_integrity(&self) -> Result<u64, LomoError> {
+        self.snapshot(|connection, revision| {
+            if !quick_integrity(connection)? {
+                return Err(crate::error::corruption(
+                    "sqlite_integrity_failed",
+                    "store.db did not pass SQLite quick_check",
+                ));
+            }
+            crate::content_db::verify_integrity(&database_path(&self.workspace_root))?;
+            Ok(revision)
+        })
     }
 
     fn snapshot_at<R>(
@@ -278,6 +254,16 @@ impl StoreReader {
         self.search.search_memos(&self.connection, false, request)
     }
 
+    /// Searches without computing absolute result counts.
+    /// # Errors
+    /// Propagates query, cursor, and snapshot errors.
+    pub fn search_window(
+        &self,
+        request: SearchPageRequest<'_>,
+    ) -> Result<crate::query::MemoCursorWindow, LomoError> {
+        self.search.search_window(&self.connection, request)
+    }
+
     /// Computes ordered `above` and `below` side evidence across both search modes.
     ///
     /// # Errors
@@ -322,6 +308,26 @@ impl StoreReader {
     ) -> Result<GalleryPage, LomoError> {
         self.snapshot(|connection, revision| {
             query_gallery_page(connection, start, page_size, revision)
+        })
+    }
+
+    /// Queries complete mosaic bands that can be retired with their paging page.
+    /// # Errors
+    /// Returns cursor, calendar, or projection storage errors.
+    pub fn query_gallery_grid_page(
+        &self,
+        start: MemoQueryStart<'_>,
+        page_size: PageSize,
+        zone: &jiff::tz::TimeZone,
+    ) -> Result<GalleryPage, LomoError> {
+        self.snapshot(|connection, revision| {
+            crate::query::query_gallery_page_with_layout(
+                connection,
+                start,
+                page_size,
+                revision,
+                Some(zone),
+            )
         })
     }
 
@@ -444,6 +450,21 @@ impl StoreReader {
         self.snapshot(|connection, _revision| query_memo_statistics_rows(connection))
     }
 
+    /// Visits time aggregates and reads tag totals under one projection snapshot.
+    ///
+    /// # Errors
+    /// Returns storage errors and errors from the visitor.
+    pub fn visit_statistics(
+        &self,
+        zone: &jiff::tz::TimeZone,
+        visit: impl FnMut(crate::StatisticsBucket) -> Result<(), LomoError>,
+    ) -> Result<Vec<crate::SidebarTagCount>, LomoError> {
+        self.snapshot(|connection, _revision| {
+            crate::statistics_projection::visit_statistics_buckets(connection, zone, visit)?;
+            crate::query::query_active_tag_counts(connection)
+        })
+    }
+
     /// Reads the complete active sidebar projection.
     ///
     /// # Errors
@@ -451,6 +472,14 @@ impl StoreReader {
     /// Returns projection storage errors.
     pub fn sidebar_projection(&self) -> Result<SidebarProjection, LomoError> {
         self.snapshot(|connection, _revision| query_sidebar_projection(connection))
+    }
+
+    /// Reads the active tag totals from the materialized projection.
+    ///
+    /// # Errors
+    /// Returns projection storage errors.
+    pub fn active_tag_counts(&self) -> Result<Vec<crate::SidebarTagCount>, LomoError> {
+        self.snapshot(|connection, _revision| crate::query::query_active_tag_counts(connection))
     }
 
     /// Reads aggregate store stats.
@@ -500,6 +529,20 @@ impl StoreReader {
         limit: usize,
     ) -> Result<MemoHistoryPage, LomoError> {
         self.snapshot(|connection, _revision| list_memo_history(connection, memo_id, cursor, limit))
+    }
+
+    /// Browses projected attachment paths with bounded owner previews.
+    ///
+    /// # Errors
+    /// Returns projection storage or path decoding failures.
+    pub fn attachment_page(
+        &self,
+        edge: Option<(&lomo_core::RelativeWorkspacePath, bool)>,
+        page_size: PageSize,
+    ) -> Result<crate::AttachmentBrowserPage, LomoError> {
+        self.snapshot(|connection, _revision| {
+            crate::query::query_attachment_page(connection, edge, page_size)
+        })
     }
 
     /// Lists every projected attachment reference (all types, live and trashed owners) in one scan.

@@ -46,15 +46,136 @@ mod tests {
 
     use lomo_core::ErrorCategory;
     use lomo_store::{
-        OpenIntegrityMode, STORE_SCHEMA_VERSION, Store, open_store, open_store_with_integrity,
+        ImagePreviewTier, MediaLocation, OpenIntegrityMode, STORE_SCHEMA_VERSION, SafDocCacheEntry,
+        SafDocCacheStore, SafProjectionRebuild, Store, open_store, open_store_with_integrity,
     };
     use rusqlite::Connection;
     use tempfile::tempdir;
 
+    #[test]
+    fn incomplete_media_inventory_preserves_the_published_view_and_lookups_detect_ambiguity() {
+        let dir = tempdir().expect("tempdir");
+        let mut index = SafDocCacheStore::open(dir.path()).expect("open store");
+        let image = |relative_path: &str| MediaLocation {
+            relative_path: relative_path.to_owned(),
+            location: format!("content://images/{relative_path}"),
+        };
+        let original = image("images/photo.png");
+        index.begin_media_location_scan().expect("begin first scan");
+        index
+            .append_media_locations("first", std::slice::from_ref(&original))
+            .expect("stage first scan");
+        index
+            .publish_media_location_scan("first", 1)
+            .expect("publish first scan");
+
+        let replacements = [
+            image("images/a/photo.png"),
+            image("images/b/photo.png"),
+            image("images/c/photo.png"),
+        ];
+        index
+            .begin_media_location_scan()
+            .expect("begin second scan");
+        index
+            .append_media_locations("second", &replacements)
+            .expect("stage replacement");
+        assert_eq!(
+            index
+                .publish_media_location_scan("second", 4)
+                .expect_err("reject incomplete scan")
+                .code(),
+            "media_location_scan_incomplete",
+        );
+        assert_eq!(
+            index
+                .lookup_media_locations("first", &[("photo.png", true)])
+                .expect("find previous"),
+            vec![(0, original)]
+        );
+        assert_eq!(
+            index
+                .lookup_media_locations("second", &[("photo.png", true)])
+                .expect("read unpublished scan"),
+            [],
+        );
+
+        index
+            .publish_media_location_scan("second", 3)
+            .expect("publish replacement");
+        let [first, second, third] = replacements;
+        assert_eq!(
+            index
+                .lookup_media_locations(
+                    "second",
+                    &[
+                        ("photo.png", true),
+                        ("missing.png", true),
+                        ("images/c/photo.png", false)
+                    ]
+                )
+                .expect("resolve mixed page in the published scan"),
+            [(0, first), (0, second), (2, third)],
+        );
+    }
+
+    #[test]
+    fn v24_projection_upgrade_persists_only_current_image_derivatives() {
+        let dir = tempdir().expect("tempdir");
+        let store = Store::open(dir.path()).expect("new store");
+        let db_path = store.open_info().database_path;
+        drop(store);
+        let raw = Connection::open(db_path).expect("open raw database");
+        raw.execute_batch(
+            "DROP TABLE media_index; DROP TABLE IF EXISTS media_thumbnail; DROP TABLE IF EXISTS media_thumbnail_quota;
+             PRAGMA user_version = 24;",
+        )
+        .expect("restore v24 media schema");
+        drop(raw);
+
+        let mut store = Store::open(dir.path()).expect("upgrade v24 projection");
+        let metadata = lomo_media::ImageMetadata {
+            content_blake3: "a".repeat(64),
+            size_bytes: 100,
+            width: 400,
+            height: 800,
+            orientation: 6,
+            thumbhash: vec![2, 3],
+        };
+        let image = lomo_media::ImageDerivatives {
+            metadata,
+            grid_webp: vec![11],
+            preview_webp: vec![22],
+        };
+        store
+            .cache_image_preview("images/photo.jpg", "99", &image, 1)
+            .expect("cache preview");
+        drop(store);
+
+        let mut store = Store::open(dir.path()).expect("reopen projection");
+        let grid = store
+            .cached_image_preview("images/photo.jpg", 100, "99", ImagePreviewTier::Grid, 2)
+            .expect("query grid")
+            .expect("grid was persisted");
+        assert_eq!(grid.metadata, image.metadata);
+        assert_eq!(grid.webp, vec![11]);
+        let preview = store
+            .cached_image_preview("images/photo.jpg", 100, "99", ImagePreviewTier::Preview, 3)
+            .expect("query preview")
+            .expect("preview was persisted");
+        assert_eq!(preview.webp, vec![22]);
+        assert!(
+            store
+                .cached_image_preview("images/photo.jpg", 100, "101", ImagePreviewTier::Grid, 4)
+                .expect("query changed source")
+                .is_none()
+        );
+    }
+
     fn remove_v16_triggers(connection: &Connection) {
         use_external_content_fts(connection);
         connection.execute_batch("DROP TRIGGER memo_stats_insert; DROP TRIGGER memo_stats_delete;
-            DROP TRIGGER memo_stats_update; DROP TRIGGER tag_stats_insert; DROP TRIGGER tag_stats_delete; DROP INDEX idx_memo_pending_operation; DROP INDEX idx_memo_reminders; DROP INDEX idx_memo_gallery; DROP INDEX idx_memo_empty_time_part; DROP INDEX IF EXISTS idx_memo_tag_tag_id; DROP INDEX IF EXISTS idx_revision_memo_rev; DROP INDEX IF EXISTS idx_memo_source_fingerprint; DROP INDEX IF EXISTS idx_memo_active_todo; DROP INDEX IF EXISTS idx_memo_stats_cover; ALTER TABLE memo DROP COLUMN image_urls_json; ALTER TABLE memo DROP COLUMN time_part;")
+            DROP TRIGGER memo_stats_update; DROP TRIGGER tag_stats_insert; DROP TRIGGER tag_stats_delete; DROP INDEX idx_memo_pending_operation; DROP INDEX idx_memo_reminders; DROP INDEX idx_memo_gallery; DROP INDEX idx_memo_empty_time_part; DROP INDEX IF EXISTS idx_memo_tag_tag_id; DROP INDEX IF EXISTS idx_revision_memo_rev; DROP INDEX IF EXISTS idx_memo_source_fingerprint; DROP INDEX IF EXISTS idx_memo_active_todo; DROP INDEX IF EXISTS idx_memo_active_open_todo; DROP INDEX IF EXISTS idx_memo_stats_cover; DROP INDEX IF EXISTS idx_saf_doc_cache_doc_id; DROP INDEX IF EXISTS idx_saf_doc_cache_rel_path; DROP TABLE IF EXISTS saf_doc_cache; ALTER TABLE memo DROP COLUMN has_open_todo; ALTER TABLE memo DROP COLUMN image_urls_json; ALTER TABLE memo DROP COLUMN time_part;")
             .expect("historical schemas have no v16 triggers or v18 columns");
     }
 
@@ -154,6 +275,18 @@ mod tests {
                     memo_id TEXT NOT NULL REFERENCES memo(memo_id) ON DELETE CASCADE,
                     tag_id INTEGER NOT NULL REFERENCES tag(id) ON DELETE CASCADE,
                     PRIMARY KEY (memo_id, tag_id)
+                 );
+                 CREATE TABLE attachment_ref(
+                    id INTEGER PRIMARY KEY NOT NULL,
+                    memo_id TEXT NOT NULL REFERENCES memo(memo_id) ON DELETE CASCADE,
+                    relative_path TEXT NOT NULL,
+                    UNIQUE (memo_id, relative_path)
+                 );
+                 CREATE TABLE history_attachment_ref(
+                    memo_id TEXT NOT NULL,
+                    revision INTEGER NOT NULL,
+                    relative_path TEXT NOT NULL,
+                    PRIMARY KEY (memo_id, revision, relative_path)
                  );
                  CREATE TABLE store_meta(key TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL);
                  INSERT INTO store_meta(key, value) VALUES
@@ -278,6 +411,24 @@ mod tests {
         assert_eq!(version, 99);
     }
 
+    fn remove_v28_v29_projections(conn: &Connection) {
+        conn.execute_batch(
+            "DROP TRIGGER daily_stats_insert;
+                 DROP TRIGGER daily_stats_delete;
+                 DROP TRIGGER daily_stats_update;
+                 DROP TRIGGER tag_stats_link_insert;
+                 DROP TRIGGER tag_stats_link_delete;
+                 DROP TRIGGER tag_stats_memo_delete;
+                 DROP TRIGGER tag_stats_memo_update;
+                 DROP INDEX idx_memo_stats_active_time;
+                 DROP INDEX idx_memo_review_hash;
+                 ALTER TABLE memo DROP COLUMN review_hash;
+                 DROP TABLE daily_stats;
+                 DROP TABLE tag_stats;",
+        )
+        .expect("remove v28 and v29 projection objects");
+    }
+
     #[test]
     fn v1_projection_migrates_to_v2_without_losing_rows() {
         let dir = tempdir().expect("tempdir");
@@ -321,6 +472,7 @@ mod tests {
                 .expect("remove v4 column");
             conn.execute("ALTER TABLE memo DROP COLUMN pending_operation_id", [])
                 .expect("remove v6 column");
+            remove_v28_v29_projections(&conn);
             conn.execute("ALTER TABLE memo DROP COLUMN word_count", [])
                 .expect("remove v7 word count column");
             conn.execute("ALTER TABLE memo DROP COLUMN char_count", [])
@@ -782,7 +934,6 @@ mod tests {
         let store = Store::open(dir.path()).expect("fast open");
         assert!(store.open_info().integrity_ok);
         assert!(!store.open_info().full_integrity_checked);
-        assert!(store.integrity_witness().is_some());
         store.verify_integrity().expect("explicit quick_check");
         drop(store);
 
@@ -798,5 +949,153 @@ mod tests {
             panic!("corrupt header must fail closed");
         };
         assert_ne!(err.code(), "");
+    }
+
+    #[test]
+    fn v23_upgrade_backfills_has_open_todo_and_installs_saf_doc_cache() {
+        let dir = tempdir().expect("tempdir");
+        let store = Store::open(dir.path()).expect("open v24 store");
+        let db_path = store.open_info().database_path;
+        drop(store);
+
+        let conn = Connection::open(&db_path).expect("raw sqlite");
+        conn.execute_batch(
+            "DROP INDEX IF EXISTS idx_memo_active_open_todo;
+             DROP INDEX IF EXISTS idx_saf_doc_cache_doc_id;
+             DROP INDEX IF EXISTS idx_saf_doc_cache_rel_path;
+             DROP TABLE IF EXISTS saf_doc_cache;
+             ALTER TABLE memo DROP COLUMN has_open_todo;
+             INSERT INTO memo(memo_id, source_path, time_part, file_fingerprint, has_todo, has_url,
+                 has_attachment, created_at_ms, updated_at_ms, body_preview, body, word_count, char_count,
+                 content_revision, reminders_json, image_urls_json, is_pinned, is_trashed) VALUES
+                 ('open-todo', '2026_10_10.md', '10:00:00', 'fp1', 1, 0, 0, 100, 100, 'p', '- [ ] open\n- [x] done', 1, 1, 1, '[]', '[]', 0, 0),
+                 ('closed-todo', '2026_10_11.md', '10:00:00', 'fp2', 1, 0, 0, 200, 200, 'p', '- [x] only done', 1, 1, 1, '[]', '[]', 0, 0);
+             PRAGMA user_version = 23;",
+        )
+        .expect("seed v23 rows");
+        drop(conn);
+
+        let upgraded = open_store(dir.path()).expect("upgrade v23 to v24");
+        assert_eq!(upgraded.user_version, STORE_SCHEMA_VERSION);
+        let inspect = Connection::open(&db_path).expect("inspect upgraded db");
+        let open_flag: i64 = inspect
+            .query_row(
+                "SELECT has_open_todo FROM memo WHERE memo_id = 'open-todo'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("open-todo flag");
+        let closed_flag: i64 = inspect
+            .query_row(
+                "SELECT has_open_todo FROM memo WHERE memo_id = 'closed-todo'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("closed-todo flag");
+        let saf_cache_tables: i64 = inspect
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='saf_doc_cache'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("saf_doc_cache table");
+        assert_eq!(open_flag, 1);
+        assert_eq!(closed_flag, 0);
+        assert_eq!(saf_cache_tables, 1);
+    }
+
+    fn sample_saf_entry(
+        tree_uri: &str,
+        parent_doc_id: &str,
+        display_name: &str,
+        relative_path: &str,
+        document_id: &str,
+        size_bytes: u64,
+    ) -> SafDocCacheEntry {
+        SafDocCacheEntry {
+            tree_uri: tree_uri.to_owned(),
+            parent_doc_id: parent_doc_id.to_owned(),
+            display_name: display_name.to_owned(),
+            relative_path: relative_path.to_owned(),
+            document_id: document_id.to_owned(),
+            size_bytes,
+            last_modified_ms: 1_750_000_000_000,
+            updated_at_ms: 1_750_000_001_000,
+        }
+    }
+
+    #[test]
+    fn saf_doc_cache_store_crud_batch_subtree_and_preserves_across_rebuild() {
+        let dir = tempdir().expect("projection root");
+        let mut cache = SafDocCacheStore::open(dir.path()).expect("open saf_doc_cache store");
+        let tree = "content://com.android.externalstorage.documents/tree/primary%3ANotes";
+        let entries = vec![
+            sample_saf_entry(tree, "root", "notes", "notes", "doc-notes", 0),
+            sample_saf_entry(tree, "root", "a.md", "a.md", "doc-a", 512),
+            sample_saf_entry(tree, "doc-notes", "b.md", "notes/b.md", "doc-b", 1_024),
+            sample_saf_entry(tree, "root", "keep.md", "keep.md", "doc-keep", 256),
+        ];
+        cache.upsert_batch(&entries).expect("batch upsert");
+
+        let root_children = cache.list_children(tree, "root").expect("list root");
+        let names: Vec<_> = root_children
+            .iter()
+            .map(|item| item.display_name.as_str())
+            .collect();
+        assert_eq!(names, vec!["a.md", "keep.md", "notes"]);
+        assert_eq!(
+            cache
+                .get(tree, "doc-notes", "b.md")
+                .expect("get b.md")
+                .map(|e| e.size_bytes),
+            Some(1_024)
+        );
+        assert_eq!(
+            cache
+                .get_by_rel_path(tree, "notes/b.md")
+                .expect("get by rel_path")
+                .map(|e| e.document_id),
+            Some("doc-b".to_owned())
+        );
+
+        cache
+            .delete_entry(tree, "root", "a.md")
+            .expect("delete a.md");
+        assert!(
+            cache
+                .get(tree, "root", "a.md")
+                .expect("a deleted")
+                .is_none()
+        );
+
+        cache
+            .delete_subtree(tree, "doc-notes")
+            .expect("delete notes subtree");
+        assert!(cache.get(tree, "root", "notes").expect("notes").is_none());
+        assert!(
+            cache
+                .get(tree, "doc-notes", "b.md")
+                .expect("b.md")
+                .is_none()
+        );
+        assert!(cache.get(tree, "root", "keep.md").expect("keep").is_some());
+
+        // Rebuild atomically swaps store.db to a new file inode; the held SafDocCacheStore
+        // must detect the swap and read the preserved entry from the fresh database.
+        let staged = SafProjectionRebuild::begin(dir.path()).expect("begin rebuild");
+        staged.finish().expect("finish rebuild");
+
+        let preserved = cache
+            .get(tree, "root", "keep.md")
+            .expect("refresh after rebuild")
+            .expect("keep.md preserved across rebuild");
+        assert_eq!(preserved.document_id, "doc-keep");
+        assert_eq!(preserved.size_bytes, 256);
+
+        cache.clear_tree(tree).expect("clear tree");
+        assert_eq!(
+            cache.list_children(tree, "root").expect("tree cleared"),
+            Vec::new()
+        );
     }
 }

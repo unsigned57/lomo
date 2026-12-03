@@ -71,6 +71,11 @@ pub fn conflict(code: &str, diagnostic: &str) -> LomoError {
 /// Maps a `rusqlite` error without swallowing structured detail.
 #[must_use]
 pub fn from_sqlite(error: &rusqlite::Error) -> LomoError {
+    if let rusqlite::Error::UserFunctionError(error) = error
+        && let Some(error) = error.downcast_ref::<LomoError>()
+    {
+        return error.clone();
+    }
     storage("sqlite_error", &error.to_string())
 }
 

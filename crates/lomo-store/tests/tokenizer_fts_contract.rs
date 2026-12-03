@@ -11,7 +11,7 @@
 //! - Given indexed memos, `Fulltext` matches Chinese words (Traditional & Simplified), CJK sub-words,
 //!   Latin words, and emojis, while strictly rejecting partial substring fragments (`ndle` vs `needle`).
 //! - Given indexed memos, `Fuzzy` matches edit-distance typos (`nedle` -> `needle`), within-term
-//!   subsequences (`ndle` -> `needle`), and heteronym pinyin (`bdlcc`, `cc`, `zc` -> `八达岭长城`).
+//!   bounded typos (`ndle` -> `needle`), and heteronym pinyin (`bdlcc`, `cc`, `zc` -> `八达岭长城`).
 //! - Given multiple ranked hits, cursor continuation validates rank bits, preserves rank order, and
 //!   resolves `AtMemo` + `search_window_sides` cleanly.
 //! - Given fresh projection writes (`Store` / `StoreReader`), Tantivy stays unloaded on disk until
@@ -177,18 +177,20 @@ mod tests {
         let filters = MemoFilters::default();
         let sort = MemoSort::default();
 
-        // Simplified query finds Traditional Chinese memo via Charabia normalization.
-        let trad_hit = store
-            .search_memos(SearchPageRequest {
-                text: Some("开发"),
-                mode: StoreSearchMode::Fulltext,
-                filters: &filters,
-                sort: &sort,
-                boundary: None,
-                start: MemoQueryStart::Head,
-                page_size: PageSize::new(10).expect("page"),
-            })
-            .expect("fulltext query");
+        let search = |text, mode| {
+            store
+                .search_memos(SearchPageRequest {
+                    text: Some(text),
+                    mode,
+                    filters: &filters,
+                    sort: &sort,
+                    boundary: None,
+                    start: MemoQueryStart::Head,
+                    page_size: PageSize::new(10).expect("page"),
+                })
+                .expect("query")
+        };
+        let trad_hit = search("开发", StoreSearchMode::Fulltext);
         assert_eq!(trad_hit.items.len(), 1);
         assert_eq!(
             trad_hit.items.first().map(|item| item.memo_id.as_str()),
@@ -227,33 +229,17 @@ mod tests {
             .expect("scattered CJK");
         assert_eq!(scattered.items.len(), 0);
 
-        // Fulltext rejects partial fragment `ndle`; Fuzzy matches typo `nedle`, subsequence `ndle`,
-        // and heteronym pinyin (`bdlcc`, `cc`, `zc`).
-        let fulltext_ndle = store
-            .search_memos(SearchPageRequest {
-                text: Some("ndle"),
-                mode: StoreSearchMode::Fulltext,
-                filters: &filters,
-                sort: &sort,
-                boundary: None,
-                start: MemoQueryStart::Head,
-                page_size: PageSize::new(10).expect("page"),
-            })
-            .expect("fulltext ndle");
-        assert_eq!(fulltext_ndle.items.len(), 0);
+        // Fuzzy accepts one- and two-edit typos and heteronym pinyin.
+        for (text, mode) in [
+            ("ndle", StoreSearchMode::Fulltext),
+            ("nle", StoreSearchMode::Fuzzy),
+        ] {
+            let page = search(text, mode);
+            assert_eq!(page.items, Vec::<lomo_store::MemoSummary>::new(), "{text}");
+        }
 
         for fuzzy_query in ["nedle", "ndle", "bdlcc", "cc", "zc"] {
-            let fuzzy = store
-                .search_memos(SearchPageRequest {
-                    text: Some(fuzzy_query),
-                    mode: StoreSearchMode::Fuzzy,
-                    filters: &filters,
-                    sort: &sort,
-                    boundary: None,
-                    start: MemoQueryStart::Head,
-                    page_size: PageSize::new(10).expect("page"),
-                })
-                .expect("fuzzy query");
+            let fuzzy = search(fuzzy_query, StoreSearchMode::Fuzzy);
             assert_eq!(
                 fuzzy.items.len(),
                 1,
@@ -264,6 +250,38 @@ mod tests {
                 Some("m1")
             );
         }
+    }
+
+    #[test]
+    fn scored_head_keeps_pinned_score_ties_and_reports_the_exact_total() {
+        let dir = tempdir().expect("tempdir");
+        for number in 0..32 {
+            seed_memo(
+                dir.path(),
+                &format!("memo-{number:02}"),
+                "equal needle",
+                &[],
+            );
+        }
+        let mut store = indexed_store(dir.path());
+        super::support::publish_pin(&mut store, "memo-00", "op-pin-score-tie");
+        let page = store
+            .query_memos(
+                &MemoQuery {
+                    search_text: Some("needle".into()),
+                    filters: MemoFilters::default(),
+                    sort: MemoSort::default(),
+                },
+                None,
+                PageSize::new(1).expect("one result"),
+            )
+            .expect("first search page");
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(
+            page.items.first().expect("search result").memo_id,
+            "memo-00"
+        );
+        assert_eq!(page.items_after, 31);
     }
 
     #[test]

@@ -6,7 +6,9 @@ use std::collections::BinaryHeap;
 use sha2::{Digest, Sha256};
 use tantivy::collector::{Collector, Count, SegmentCollector};
 use tantivy::columnar::{Column, StrColumn};
-use tantivy::query::{BooleanQuery, ConstScoreQuery, Occur, Query, TermQuery, TermSetQuery};
+use tantivy::query::{
+    BooleanQuery, ConstScoreQuery, Occur, Query, TermQuery, TermSetQuery, Weight,
+};
 use tantivy::schema::IndexRecordOption;
 use tantivy::{DocId, Score, Searcher, SegmentOrdinal, SegmentReader, Term};
 
@@ -230,7 +232,7 @@ impl SortEvaluator {
 
     fn finish_doc_key(&self, prefix: NumericPrefix, memo_id: String) -> RankedDocKey {
         let primary_ms = if self.field == MemoSortField::ReviewRandom {
-            review_random_key(&memo_id, self.seed)
+            rotate_review_hash(memo_review_hash(&memo_id), review_pivot(self.seed))
         } else {
             prefix.primary_ms
         };
@@ -254,6 +256,25 @@ fn compare_in_direction<T: Ord>(left: &T, right: &T, direction: SortDirection) -
         SortDirection::Ascending => left.cmp(right),
         SortDirection::Descending => right.cmp(left),
     }
+}
+
+/// Stable disk order for random review. The seed sets the start point of the ring.
+pub(crate) fn memo_review_hash(memo_id: &str) -> i64 {
+    review_random_key(memo_id, 0)
+}
+
+pub(crate) const fn review_pivot(seed: i64) -> i64 {
+    // Multiplication by an odd constant permutes all 64-bit seeds and spaces
+    // neighboring seeds around the range.
+    seed.wrapping_mul(-7_046_029_254_386_353_131)
+}
+
+pub(crate) const fn rotate_review_hash(hash: i64, pivot: i64) -> i64 {
+    hash.wrapping_sub(pivot).wrapping_add(i64::MIN)
+}
+
+pub(crate) const fn unrotate_review_hash(key: i64, pivot: i64) -> i64 {
+    key.wrapping_sub(i64::MIN).wrapping_add(pivot)
 }
 
 /// Computes deterministic review shuffle hash key matching SQLite `lomo_review_key`.
@@ -340,11 +361,13 @@ pub fn collect_search_page(
 ) -> Result<CollectedSearchPage, lomo_core::LomoError> {
     let evaluator = SortEvaluator::new(sort, has_query)?;
     let boundary_key = boundary.map(SortEvaluator::key_from_boundary);
+    let mut position = None;
 
     let (mode, bound_key) = match start {
         MemoQueryStart::Head => (CollectMode::Head, None),
         MemoQueryStart::After(cursor) => {
             cursor.validate_against(query_fingerprint, high_water_revision)?;
+            position = cursor.position;
             (
                 CollectMode::ExclusiveAfter,
                 Some(evaluator.key_from_cursor(cursor)?),
@@ -352,6 +375,7 @@ pub fn collect_search_page(
         }
         MemoQueryStart::Before(cursor) => {
             cursor.validate_against(query_fingerprint, high_water_revision)?;
+            position = cursor.position;
             (
                 CollectMode::ExclusiveBefore,
                 Some(evaluator.key_from_cursor(cursor)?),
@@ -377,29 +401,161 @@ pub fn collect_search_page(
         bound_key,
         limit,
     };
-    let fruit = searcher
-        .search(query, &collector)
-        .map_err(|error| storage("tantivy_search_failed", &format!("search failed: {error}")))?;
+    let score_pruning = has_query
+        && limit != 0
+        && (mode == CollectMode::Head && collector.boundary_key.is_none()
+            || mode == CollectMode::ExclusiveAfter && position.is_some());
+    let fruit = if score_pruning {
+        searcher.search(query, &PrunedScoreCollector(&collector))
+    } else {
+        searcher.search(query, &collector)
+    }
+    .map_err(|error| storage("tantivy_search_failed", &format!("search failed: {error}")))?;
     if let Some(error) = fruit.error {
         return Err(error);
     }
 
-    let total = fruit.total;
-    let before_bound = fruit.before_bound;
-    let equal_bound = fruit.equal_bound;
     let mut items = fruit.heap_items;
     items.sort_by(|left, right| evaluator.cmp_forward(left, right));
     let count = u64::try_from(items.len())
         .map_err(|error| corruption("page_len_overflow", &error.to_string()))?;
 
-    let (items_before, items_after) =
-        compute_page_ranks(mode, before_bound, equal_bound, count, total)?;
+    let (total, items_before, items_after) = if let Some(position) = position {
+        let limit = u64::try_from(limit)
+            .map_err(|error| validation("invalid_page_size", &error.to_string()))?;
+        let (before, after) =
+            position.continuation_ranks(mode == CollectMode::ExclusiveBefore, count, limit)?;
+        (position.total, before, after)
+    } else {
+        let total = if score_pruning {
+            collect_search_count(searcher, fields, query, sort, None)?
+        } else {
+            fruit.total
+        };
+        let (before, after) =
+            compute_page_ranks(mode, fruit.before_bound, fruit.equal_bound, count, total)?;
+        (total, before, after)
+    };
     Ok(CollectedSearchPage {
         items,
         total,
         items_before,
         items_after,
     })
+}
+
+/// Collects a forward keyset window with one lookahead and no rank counts.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shares the search query, ordering and snapshot identity of exact pages"
+)]
+pub(crate) fn collect_search_walk(
+    searcher: &Searcher,
+    query: &dyn Query,
+    sort: &MemoSort,
+    has_query: bool,
+    cursor: Option<&PageCursor>,
+    limit: usize,
+    fingerprint: &str,
+    revision: u64,
+) -> Result<Vec<RankedDocKey>, lomo_core::LomoError> {
+    let evaluator = SortEvaluator::new(sort, has_query)?;
+    let bound_key = cursor
+        .map(|cursor| {
+            cursor.validate_against(fingerprint, revision)?;
+            evaluator.key_from_cursor(cursor)
+        })
+        .transpose()?;
+    let collector = SearchPageCollector {
+        evaluator,
+        boundary_key: None,
+        mode: if bound_key.is_some() {
+            CollectMode::ExclusiveAfter
+        } else {
+            CollectMode::Head
+        },
+        bound_key,
+        limit: limit + 1,
+    };
+    let fruit = if has_query {
+        searcher.search(query, &PrunedScoreCollector(&collector))
+    } else {
+        searcher.search(query, &collector)
+    }
+    .map_err(|error| storage("tantivy_search_failed", &format!("search failed: {error}")))?;
+    if let Some(error) = fruit.error {
+        return Err(error);
+    }
+    let mut items = fruit.heap_items;
+    items.sort_by(|left, right| collector.evaluator.cmp_forward(left, right));
+    Ok(items)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "collection parameters specify query, ordering and cursor snapshot"
+)]
+pub(crate) fn collect_search_window(
+    searcher: &Searcher,
+    fields: &SearchFields,
+    query: &dyn Query,
+    sort: &MemoSort,
+    has_query: bool,
+    start: MemoQueryStart<'_>,
+    limit: usize,
+    fingerprint: &str,
+    revision: u64,
+) -> Result<(Vec<RankedDocKey>, bool, bool), lomo_core::LomoError> {
+    let evaluator = SortEvaluator::new(sort, has_query)?;
+    let (mode, bound_key) = match start {
+        MemoQueryStart::Head => (CollectMode::Head, None),
+        MemoQueryStart::After(cursor) | MemoQueryStart::Before(cursor) => {
+            cursor.validate_against(fingerprint, revision)?;
+            let mode = if matches!(start, MemoQueryStart::After(_)) {
+                CollectMode::ExclusiveAfter
+            } else {
+                CollectMode::ExclusiveBefore
+            };
+            (mode, Some(evaluator.key_from_cursor(cursor)?))
+        }
+        MemoQueryStart::AtMemo(memo_id) => {
+            collect_at_memo_key(searcher, fields, query, &evaluator, None, memo_id)?
+                .map_or((CollectMode::Head, None), |key| {
+                    (CollectMode::InclusiveAfter, Some(key))
+                })
+        }
+    };
+    let collector = SearchPageCollector {
+        evaluator,
+        boundary_key: None,
+        mode,
+        bound_key,
+        limit: limit + 1,
+    };
+    let backwards = mode == CollectMode::ExclusiveBefore;
+    let fruit = if has_query && !backwards {
+        searcher.search(query, &PrunedScoreCollector(&collector))
+    } else {
+        searcher.search(query, &collector)
+    }
+    .map_err(|error| storage("tantivy_search_failed", &format!("search failed: {error}")))?;
+    if let Some(error) = fruit.error {
+        return Err(error);
+    }
+    let mut items = fruit.heap_items;
+    items.sort_by(|left, right| collector.evaluator.cmp_forward(left, right));
+    let has_more = items.len() > limit;
+    let (has_before, has_after) = match mode {
+        CollectMode::Head => (false, has_more),
+        CollectMode::InclusiveAfter => (fruit.before_bound > 0, has_more),
+        CollectMode::ExclusiveAfter => (true, has_more),
+        CollectMode::ExclusiveBefore => (has_more, true),
+    };
+    if backwards && has_more {
+        items.remove(0);
+    }
+    items.truncate(limit);
+    Ok((items, has_before, has_after))
 }
 
 /// Counts total matching memos under optional boundary constraints.
@@ -735,6 +891,46 @@ impl Collector for SearchPageCollector {
     }
 }
 
+struct PrunedScoreCollector<'a>(&'a SearchPageCollector);
+
+impl Collector for PrunedScoreCollector<'_> {
+    type Fruit = SearchPageFruit;
+    type Child = SegmentPageCollector;
+
+    fn for_segment(
+        &self,
+        segment_ord: SegmentOrdinal,
+        reader: &SegmentReader,
+    ) -> tantivy::Result<Self::Child> {
+        self.0.for_segment(segment_ord, reader)
+    }
+
+    fn requires_scoring(&self) -> bool {
+        true
+    }
+
+    fn merge_fruits(&self, parts: Vec<Self::Fruit>) -> tantivy::Result<Self::Fruit> {
+        self.0.merge_fruits(parts)
+    }
+
+    fn collect_segment(
+        &self,
+        weight: &dyn Weight,
+        segment_ord: SegmentOrdinal,
+        reader: &SegmentReader,
+    ) -> tantivy::Result<Self::Fruit> {
+        let mut collector = self.for_segment(segment_ord, reader)?;
+        let alive = reader.alive_bitset();
+        weight.for_each_pruning(Score::NEG_INFINITY, reader, &mut |doc, score| {
+            if alive.is_none_or(|mask| mask.is_alive(doc)) {
+                collector.collect(doc, score);
+            }
+            collector.pruning_threshold()
+        })?;
+        Ok(collector.harvest())
+    }
+}
+
 impl SegmentCollector for SegmentPageCollector {
     type Fruit = SearchPageFruit;
 
@@ -786,6 +982,22 @@ impl SegmentCollector for SegmentPageCollector {
 }
 
 impl SegmentPageCollector {
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "rank was widened from Tantivy's f32 score"
+    )]
+    fn pruning_threshold(&self) -> Score {
+        if self.heap.len() == self.limit
+            && let Some(rank) = self.heap.peek().and_then(|entry| entry.key.rank)
+            && rank > f64::from(Score::MIN_POSITIVE)
+        {
+            // Tantivy admits scores strictly above the threshold. Give tied candidates
+            // a chance to win by the secondary keys.
+            return (rank as Score).next_down();
+        }
+        Score::NEG_INFINITY
+    }
+
     fn extract_numeric_prefix(
         &self,
         doc: DocId,

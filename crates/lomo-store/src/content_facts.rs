@@ -17,6 +17,7 @@ use crate::error::validation;
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ContentFacts {
     pub has_todo: bool,
+    pub has_open_todo: bool,
     pub has_url: bool,
     pub tags: Vec<String>,
     /// All attachment destinations (images + audio). Local workspace files are carried in
@@ -56,13 +57,20 @@ pub fn project_content_facts(content: &str) -> Result<ContentFacts, LomoError> {
     tags.retain(|tag| !tag.is_empty() && tag.len() <= 128 && !tag.contains('\''));
     tags.sort();
     tags.dedup();
-    let has_todo = doc
-        .semantic_facts()
-        .iter()
-        .any(|fact| fact.kind() == lomo_workspace::SemanticFactKind::TaskItem);
+    let mut has_todo = false;
+    let mut has_open_todo = false;
+    for fact in doc.semantic_facts() {
+        if fact.kind() == lomo_workspace::SemanticFactKind::TaskItem {
+            has_todo = true;
+            if source.slice(fact.source_span())? == "[ ]" {
+                has_open_todo = true;
+            }
+        }
+    }
     let has_url = content.contains("http://") || content.contains("https://");
     Ok(ContentFacts {
         has_todo,
+        has_open_todo,
         has_url,
         tags,
         attachment_paths,

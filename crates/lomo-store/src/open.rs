@@ -1,7 +1,6 @@
 //! `SQLite` open path: WAL / FK / busy / version / integrity / reject unknown schema.
 
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
 
 use rusqlite::{Connection, OpenFlags, params};
 
@@ -13,7 +12,8 @@ use crate::schema::{
     MIGRATE_V10_TO_V11_DDL, MIGRATE_V11_TO_V12_DDL, MIGRATE_V12_TO_V13_DDL, MIGRATE_V13_TO_V14_DDL,
     MIGRATE_V14_TO_V15_DDL, MIGRATE_V16_TO_V17_DDL, MIGRATE_V17_TO_V18_DDL, MIGRATE_V18_TO_V19_DDL,
     MIGRATE_V19_TO_V20_DDL, MIGRATE_V21_TO_V22_DDL, MIGRATE_V22_TO_V23_DDL,
-    MIGRATE_V22_TO_V23_REVISION_DDL, SEARCH_CHANGELOG_DDL, STORE_SCHEMA_VERSION, schema_v1_ddl,
+    MIGRATE_V22_TO_V23_REVISION_DDL, MIGRATE_V23_TO_V24_COLUMN_DDL, MIGRATE_V23_TO_V24_DDL,
+    SEARCH_CHANGELOG_DDL, STORE_SCHEMA_VERSION, schema_v1_ddl,
 };
 
 /// Ordered migrations through the last schema using external FTS content.
@@ -72,46 +72,6 @@ pub struct OpenedStore {
     pub busy_timeout_ms: u32,
     pub integrity_ok: bool,
     pub full_integrity_checked: bool,
-    /// Token captured at the verified open; propagates to pooled readers so one database
-    /// generation pays at most one open-time verification.
-    pub integrity_witness: Option<IntegrityWitness>,
-}
-
-/// Token binding a successful open-time `PRAGMA quick_check` to the database file it verified.
-///
-/// The token is `(len, mtime)` of `store.db`: WAL commits do not touch the main file, so a
-/// matching token means the verified image is still live; a WAL checkpoint or the atomic rebuild
-/// swap rewrites the main file and changes the token. Comparison is structural — a token captured
-/// from a different path can never satisfy a witness, and `None` never does.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct IntegrityWitness {
-    len: u64,
-    modified: SystemTime,
-}
-
-impl IntegrityWitness {
-    /// Captures the token of `database` at this instant; `None` when the file or its metadata is
-    /// unreadable — callers must then verify directly instead of inheriting a verdict.
-    #[must_use]
-    pub fn capture(database: &Path) -> Option<Self> {
-        // A metadata failure means "no verdict to inherit" — the caller then
-        // verifies directly; `None` is the declared token for it.
-        let metadata = match std::fs::metadata(database) {
-            Ok(metadata) => metadata,
-            Err(_error) => return None,
-        };
-        if !metadata.is_file() {
-            return None;
-        }
-        let modified = match metadata.modified() {
-            Ok(modified) => modified,
-            Err(_error) => return None,
-        };
-        Some(Self {
-            len: metadata.len(),
-            modified,
-        })
-    }
 }
 
 /// Resolves the canonical `SQLite` path for a workspace root.
@@ -183,6 +143,7 @@ pub fn open_store_with_integrity(
     if !created && user_version > 0 && user_version < EXTERNAL_CONTENT_SCHEMA_VERSION {
         backup_before_upgrade(&connection, &db_path, user_version)?;
     }
+    open_content_writer(&connection, &db_path, user_version)?;
     admit_schema(&connection, created, user_version)?;
 
     sweep_stale_pending_creates(&connection)?;
@@ -210,7 +171,6 @@ pub fn open_store_with_integrity(
     let journal_mode = read_journal_mode(&connection)?;
     let final_version = read_user_version(&connection)?;
 
-    let integrity_witness = IntegrityWitness::capture(&db_path);
     Ok(OpenedStore {
         connection,
         database_path: db_path,
@@ -220,7 +180,6 @@ pub fn open_store_with_integrity(
         busy_timeout_ms: BUSY_TIMEOUT_MS,
         integrity_ok: true,
         full_integrity_checked,
-        integrity_witness,
     })
 }
 
@@ -278,28 +237,16 @@ pub fn admit_schema(
                 .map_err(|err| from_sqlite(&err))?;
             mint_search_generation(&transaction)?;
         }
-        let has_revision_index: bool = transaction
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='revision_index')",
-                [],
-                |row| row.get(0),
-            )
-            .map_err(|err| from_sqlite(&err))?;
-        if has_revision_index {
-            transaction
-                .execute_batch(MIGRATE_V22_TO_V23_REVISION_DDL)
-                .map_err(|err| from_sqlite(&err))?;
+        migrate_projection_indexes(&transaction, user_version)?;
+        if user_version < 31 {
+            crate::content_db::with_batch(&transaction, || migrate_inline_content(&transaction))?;
         }
-        transaction
-            .execute_batch(MIGRATE_V22_TO_V23_DDL)
-            .map_err(|err| from_sqlite(&err))?;
         transaction
             .pragma_update(None, "user_version", STORE_SCHEMA_VERSION)
             .map_err(|err| from_sqlite(&err))?;
         transaction.commit().map_err(|err| from_sqlite(&err))?;
-    } else if user_version != STORE_SCHEMA_VERSION {
-        // `open_store` refuses anything newer first; the admission boundary still
-        // fails closed so a future caller cannot admit an unknown schema by mistake.
+        reclaim_inline_body_pages(connection)?;
+    } else if user_version > STORE_SCHEMA_VERSION {
         return Err(validation(
             "unknown_schema_version",
             "database schema cannot be upgraded to the supported version",
@@ -307,6 +254,186 @@ pub fn admit_schema(
     }
 
     Ok(())
+}
+
+fn reclaim_inline_body_pages(connection: &Connection) -> Result<(), lomo_core::LomoError> {
+    let free: i64 = connection
+        .pragma_query_value(None, "freelist_count", |row| row.get(0))
+        .map_err(|error| from_sqlite(&error))?;
+    let total: i64 = connection
+        .pragma_query_value(None, "page_count", |row| row.get(0))
+        .map_err(|error| from_sqlite(&error))?;
+    if free >= 128 && free >= total / 4 {
+        // A one-time copy after migrating inline bodies. Keep the new database usable if
+        // a crash interrupts VACUUM after its schema transaction has already committed.
+        connection
+            .execute_batch("VACUUM")
+            .map_err(|error| from_sqlite(&error))?;
+    }
+    Ok(())
+}
+
+fn open_content_writer(
+    connection: &Connection,
+    db_path: &Path,
+    user_version: u32,
+) -> Result<(), lomo_core::LomoError> {
+    use crate::content_db::{FILE_NAME, register_writer};
+
+    if user_version < 31 {
+        return register_writer(connection, db_path, true);
+    }
+    let present = db_path
+        .with_file_name(FILE_NAME)
+        .try_exists()
+        .map_err(|error| storage("content_database_metadata", &error.to_string()))?;
+    if present {
+        return register_writer(connection, db_path, false);
+    }
+    // Platform caches may be cleared independently. Withdraw the verified projection before
+    // recreating its content lane so a crash at either step still forces a workspace rebuild.
+    let tx =
+        rusqlite::Transaction::new_unchecked(connection, rusqlite::TransactionBehavior::Immediate)
+            .map_err(|error| from_sqlite(&error))?;
+    crate::write_meta_u64(&tx, "high_water_revision", 0)?;
+    tx.execute(
+        "DELETE FROM store_meta WHERE key = 'workspace_listing_digest'",
+        [],
+    )
+    .map_err(|error| from_sqlite(&error))?;
+    tx.commit().map_err(|error| from_sqlite(&error))?;
+    register_writer(connection, db_path, true)
+}
+
+fn migrate_inline_content(connection: &Connection) -> Result<(), lomo_core::LomoError> {
+    let has_history: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name = 'revision_index' AND type = 'table')",
+        [],
+        |row| row.get(0),
+    ).map_err(|error| from_sqlite(&error))?;
+    connection
+        .execute_batch("UPDATE memo SET body = lomo_stage_body(body) WHERE body IS NOT NULL")
+        .map_err(|error| from_sqlite(&error))?;
+    if has_history {
+        connection
+            .execute_batch("UPDATE revision_index SET content = lomo_stage_body(content) WHERE content IS NOT NULL")
+            .map_err(|error| from_sqlite(&error))?;
+    }
+    Ok(())
+}
+
+fn migrate_projection_indexes(
+    connection: &Connection,
+    user_version: u32,
+) -> Result<(), lomo_core::LomoError> {
+    if user_version < 23 {
+        let has_revision_index: bool = connection
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='revision_index')",
+                    [],
+                    |row| row.get(0),
+                )
+                .map_err(|err| from_sqlite(&err))?;
+        if has_revision_index {
+            connection
+                .execute_batch(MIGRATE_V22_TO_V23_REVISION_DDL)
+                .map_err(|err| from_sqlite(&err))?;
+        }
+        connection
+            .execute_batch(MIGRATE_V22_TO_V23_DDL)
+            .map_err(|err| from_sqlite(&err))?;
+    }
+    if user_version < 24 {
+        let has_open_todo_column: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('memo') WHERE name = 'has_open_todo'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|err| from_sqlite(&err))?;
+        if has_open_todo_column == 0 {
+            connection
+                .execute_batch(MIGRATE_V23_TO_V24_COLUMN_DDL)
+                .map_err(|err| from_sqlite(&err))?;
+        }
+        connection
+            .execute_batch(MIGRATE_V23_TO_V24_DDL)
+            .map_err(|err| from_sqlite(&err))?;
+        migrate_open_todo(connection)?;
+    }
+    if user_version < 26 {
+        migrate_media_index(connection)?;
+    }
+    if user_version < 27 {
+        connection
+            .execute_batch(crate::listing_watermark::DIR_WATERMARK_DDL)
+            .and_then(|()| connection.execute_batch(crate::sync_file_cache::SYNC_FILE_DIGEST_DDL))
+            .map_err(|error| from_sqlite(&error))?;
+    }
+    if user_version < 28 {
+        connection
+            .execute_batch(crate::statistics_projection::STATISTICS_PROJECTION_DDL)
+            .map_err(|error| from_sqlite(&error))?;
+    }
+    if user_version < 29 {
+        migrate_review_hashes(connection)?;
+    }
+    if user_version < 30 {
+        connection
+            .execute_batch(crate::schema::ATTACHMENT_PAGE_INDEX_DDL)
+            .map_err(|error| from_sqlite(&error))?;
+    }
+    if user_version < 32 {
+        connection
+            .execute_batch(
+                "DROP TABLE IF EXISTS media_thumbnail;
+             DROP TABLE IF EXISTS media_thumbnail_quota;",
+            )
+            .map_err(|error| from_sqlite(&error))?;
+    }
+    Ok(())
+}
+
+fn migrate_review_hashes(connection: &Connection) -> Result<(), lomo_core::LomoError> {
+    let column_exists: bool = connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('memo') WHERE name = 'review_hash')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|error| from_sqlite(&error))?;
+    if !column_exists {
+        connection
+            .execute_batch("ALTER TABLE memo ADD COLUMN review_hash INTEGER NOT NULL DEFAULT 0")
+            .map_err(|error| from_sqlite(&error))?;
+    }
+    let mut list = connection
+        .prepare("SELECT rowid, memo_id FROM memo ORDER BY rowid")
+        .map_err(|error| from_sqlite(&error))?;
+    let mut rows = list.query([]).map_err(|error| from_sqlite(&error))?;
+    let mut update = connection
+        .prepare("UPDATE memo SET review_hash = ?1 WHERE rowid = ?2")
+        .map_err(|error| from_sqlite(&error))?;
+    while let Some(row) = rows.next().map_err(|error| from_sqlite(&error))? {
+        let row_id: i64 = row.get(0).map_err(|error| from_sqlite(&error))?;
+        let memo_id: String = row.get(1).map_err(|error| from_sqlite(&error))?;
+        update
+            .execute(params![
+                crate::search::collector::memo_review_hash(&memo_id),
+                row_id
+            ])
+            .map_err(|error| from_sqlite(&error))?;
+    }
+    connection
+        .execute_batch(crate::schema::REVIEW_INDEX_DDL)
+        .map_err(|error| from_sqlite(&error))
+}
+
+fn migrate_media_index(connection: &Connection) -> Result<(), lomo_core::LomoError> {
+    connection
+        .execute_batch("DROP TABLE IF EXISTS media_index; DROP TABLE IF EXISTS media_index_quota;")
+        .and_then(|()| connection.execute_batch(crate::media_index::MEDIA_INDEX_DDL))
+        .map_err(|error| from_sqlite(&error))
 }
 
 /// Mints a random 128-bit `search_generation` in `store_meta` so fresh or rebuilt databases
@@ -419,6 +546,28 @@ fn migrate_image_urls(connection: &Connection) -> Result<(), lomo_core::LomoErro
     Ok(())
 }
 
+/// Stream one persisted todo body at a time to materialize `has_open_todo` during v24 upgrade.
+fn migrate_open_todo(connection: &Connection) -> Result<(), lomo_core::LomoError> {
+    let mut statement = connection
+        .prepare(
+            "SELECT rowid, body FROM memo WHERE has_todo = 1 AND body IS NOT NULL ORDER BY rowid",
+        )
+        .map_err(|err| from_sqlite(&err))?;
+    let mut rows = statement.query([]).map_err(|err| from_sqlite(&err))?;
+    while let Some(row) = rows.next().map_err(|err| from_sqlite(&err))? {
+        let row_id: i64 = row.get(0).map_err(|err| from_sqlite(&err))?;
+        let body: String = row.get(1).map_err(|err| from_sqlite(&err))?;
+        let has_open_todo = crate::project_content_facts(&body)?.has_open_todo;
+        connection
+            .execute(
+                "UPDATE memo SET has_open_todo = ?1 WHERE rowid = ?2",
+                params![i64::from(has_open_todo), row_id],
+            )
+            .map_err(|err| from_sqlite(&err))?;
+    }
+    Ok(())
+}
+
 fn backup_before_upgrade(
     connection: &Connection,
     database: &Path,
@@ -457,6 +606,26 @@ fn backup_before_upgrade(
 
 /// Creates a fresh empty database file with schema v1 (rebuild temp DB).
 pub fn create_schema_db(path: &Path) -> Result<Connection, lomo_core::LomoError> {
+    create_projection_database(path, &schema_v1_ddl())
+}
+
+pub fn create_bulk_projection_db(path: &Path) -> Result<Connection, lomo_core::LomoError> {
+    create_projection_database(path, &crate::schema::schema_tables_ddl())
+}
+
+pub fn finish_bulk_projection_schema(connection: &Connection) -> Result<(), lomo_core::LomoError> {
+    connection
+        .execute_batch(&crate::schema::projection_indexes_and_triggers_ddl())
+        .map_err(|error| from_sqlite(&error))?;
+    connection
+        .pragma_update(None, "user_version", STORE_SCHEMA_VERSION)
+        .map_err(|error| from_sqlite(&error))
+}
+
+fn create_projection_database(
+    path: &Path,
+    schema: &str,
+) -> Result<Connection, lomo_core::LomoError> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|err| {
             storage(
@@ -479,8 +648,9 @@ pub fn create_schema_db(path: &Path) -> Result<Connection, lomo_core::LomoError>
     )
     .map_err(|err| from_sqlite(&err))?;
     configure_connection(&connection)?;
+    crate::content_db::register_writer(&connection, path, true)?;
     connection
-        .execute_batch(&schema_v1_ddl())
+        .execute_batch(schema)
         .map_err(|err| from_sqlite(&err))?;
     mint_search_generation(&connection)?;
     connection

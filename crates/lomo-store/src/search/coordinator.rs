@@ -20,11 +20,14 @@ use crate::error::{conflict, corruption, from_sqlite, storage, validation};
 use crate::open::{compact_search_changelog, search_dir};
 use crate::query::{
     MemoFilters, MemoPage, MemoQuery, MemoQueryBoundary, MemoQueryStart, MemoSort, MemoSummary,
-    MemoWindowSides, hydrate_summaries_in_order, query_memo_page_tail,
+    MemoWindowSides, hydrate_summaries_in_order, page_cursor_for, query_memo_page_tail,
 };
 use crate::schema::TOKENIZER_VERSION;
 
-use super::collector::{collect_search_count, collect_search_page, collect_window_sides};
+use super::collector::{
+    collect_search_count, collect_search_page, collect_search_walk, collect_search_window,
+    collect_window_sides,
+};
 use super::query_builder::{
     BuiltTantivyQuery, StoreSearchMode, build_tantivy_query, search_fingerprint,
 };
@@ -35,7 +38,7 @@ use super::schema::{
 };
 
 const WRITER_HEAP_BYTES: usize = 15_000_000;
-const REBUILD_WRITER_HEAP_BYTES: usize = 32_000_000;
+const REBUILD_WRITER_HEAP_BYTES: usize = 64_000_000;
 const MERGE_MIN_NUM_SEGMENTS: usize = 4;
 const CHANGELOG_COMPACTION_THRESHOLD: u64 = 1_024;
 const SNAPSHOT_ALIGN_ATTEMPTS: usize = 3;
@@ -325,6 +328,68 @@ impl SearchCoordinator {
         )
     }
 
+    /// Returns a cursor window for clients that do not display absolute result counts.
+    /// # Errors
+    /// Propagates validation, stale cursors, or Tantivy and SQLite snapshot failures.
+    pub(crate) fn search_window(
+        &self,
+        connection: &Connection,
+        request: SearchPageRequest<'_>,
+    ) -> Result<crate::query::MemoCursorWindow, lomo_core::LomoError> {
+        if request.boundary.is_some() {
+            return Err(validation(
+                "invalid_search_boundary",
+                "search windows use an unbounded query order",
+            ));
+        }
+        let BuiltTantivyQuery {
+            has_query,
+            query_fingerprint_key,
+            query,
+        } = build_tantivy_query(&self.fields, request.text, request.mode, request.filters)?;
+        let limit = usize::try_from(request.page_size.get())
+            .map_err(|error| validation("invalid_page_size", &error.to_string()))?;
+        self.with_aligned_snapshot(connection, false, |tx, _meta, loaded, revision| {
+            let fingerprint = search_fingerprint(
+                query_fingerprint_key.as_deref(),
+                request.mode,
+                request.filters,
+                request.sort,
+                None,
+                &loaded.scoring_snapshot_key,
+            );
+            let (keys, has_before, has_after) = collect_search_window(
+                &loaded.searcher,
+                &self.fields,
+                query.as_ref(),
+                request.sort,
+                has_query,
+                request.start,
+                limit,
+                &fingerprint,
+                revision,
+            )?;
+            let items = hydrate_summaries_in_order(tx, &keys, has_query)?;
+            let make_cursor =
+                |memo| page_cursor_for(memo, request.sort, fingerprint.clone(), revision);
+            let prev_cursor = items
+                .first()
+                .filter(|_| has_before)
+                .map(make_cursor)
+                .transpose()?;
+            let next_cursor = items
+                .last()
+                .filter(|_| has_after)
+                .map(make_cursor)
+                .transpose()?;
+            Ok(crate::query::MemoCursorWindow {
+                items,
+                next_cursor,
+                prev_cursor,
+            })
+        })
+    }
+
     /// Walks one aligned page expecting an exact SQLite `expected_revision` (matching `StoreReader`).
     ///
     /// # Errors
@@ -350,11 +415,10 @@ impl SearchCoordinator {
             StoreSearchMode::Fulltext,
             &query_spec.filters,
         )?;
-        let start = cursor.map_or(MemoQueryStart::Head, MemoQueryStart::After);
         let page_limit = usize::try_from(page_size.get())
             .map_err(|error| validation("invalid_page_size", &error.to_string()))?;
 
-        let (items, items_after, fingerprint, revision) = self.with_aligned_snapshot(
+        self.with_aligned_snapshot(
             connection,
             allow_compaction,
             |tx, _meta, loaded, revision| {
@@ -372,32 +436,27 @@ impl SearchCoordinator {
                     None,
                     &loaded.scoring_snapshot_key,
                 );
-                let collected = collect_search_page(
+                let mut keys = collect_search_walk(
                     &loaded.searcher,
-                    &self.fields,
                     query.as_ref(),
                     &query_spec.sort,
                     has_query,
-                    None,
-                    start,
+                    cursor,
                     page_limit,
                     &fingerprint,
                     revision,
                 )?;
-                let items = hydrate_summaries_in_order(tx, &collected.items, has_query)?;
-                Ok((items, collected.items_after, fingerprint, revision))
+                let has_more = keys.len() > page_limit;
+                keys.truncate(page_limit);
+                let items = hydrate_summaries_in_order(tx, &keys, has_query)?;
+                let next = items
+                    .last()
+                    .filter(|_| has_more)
+                    .map(|last| page_cursor_for(last, &query_spec.sort, fingerprint, revision))
+                    .transpose()?;
+                Ok((items, next))
             },
-        )?;
-
-        let page = query_memo_page_tail(
-            items,
-            0,
-            items_after,
-            &query_spec.sort,
-            fingerprint,
-            revision,
-        )?;
-        Ok((page.items, page.next_cursor))
+        )
     }
 
     /// Counts matching memos under aligned SQLite + Tantivy snapshot semantics.
@@ -475,10 +534,10 @@ impl SearchCoordinator {
         &self,
         connection: &Connection,
         allow_compaction: bool,
-        mut action: F,
+        action: F,
     ) -> Result<T, lomo_core::LomoError>
     where
-        F: FnMut(
+        F: FnOnce(
             &Connection,
             &SqliteSearchMeta,
             &LoadedSearchIndex,
@@ -870,7 +929,9 @@ impl SearchCoordinator {
                 )
             })?;
         register_tokenizers(&index);
-        let writer = create_writer_with_heap(&index, REBUILD_WRITER_HEAP_BYTES)?;
+        let rebuild_threads =
+            std::thread::available_parallelism().map_or(1, |parallelism| parallelism.get().min(4));
+        let writer = create_parallel_writer(&index, rebuild_threads, REBUILD_WRITER_HEAP_BYTES)?;
 
         stream_all_indexable_rows(connection, |row| {
             let _op = writer
@@ -1007,15 +1068,16 @@ fn generation_dir(workspace_root: &Path, generation: &str) -> PathBuf {
 }
 
 fn create_writer(index: &Index) -> Result<IndexWriter, lomo_core::LomoError> {
-    create_writer_with_heap(index, WRITER_HEAP_BYTES)
+    create_parallel_writer(index, 1, WRITER_HEAP_BYTES)
 }
 
-fn create_writer_with_heap(
+fn create_parallel_writer(
     index: &Index,
+    threads: usize,
     heap_bytes: usize,
 ) -> Result<IndexWriter, lomo_core::LomoError> {
     let writer = index
-        .writer_with_num_threads(1, heap_bytes)
+        .writer_with_num_threads(threads, heap_bytes)
         .map_err(|error| {
             storage(
                 "tantivy_writer_failed",
@@ -1156,7 +1218,7 @@ fn stream_all_indexable_rows(
         .map_err(|error| from_sqlite(&error))?;
     let mut memo_stmt = connection
         .prepare(
-            "SELECT memo_id, source_path, COALESCE(body, body_preview), \
+            "SELECT memo_id, source_path, COALESCE(lomo_read_body(body), body_preview), \
              has_todo, has_attachment, has_url, is_pinned, is_trashed, \
              pending_operation_id IS NOT NULL, created_at_ms, updated_at_ms \
              FROM memo \
@@ -1192,7 +1254,7 @@ fn stream_indexable_rows_by_ids(
         .map_err(|error| from_sqlite(&error))?;
     let mut memo_stmt = connection
         .prepare(
-            "SELECT memo_id, source_path, COALESCE(body, body_preview), \
+            "SELECT memo_id, source_path, COALESCE(lomo_read_body(body), body_preview), \
              has_todo, has_attachment, has_url, is_pinned, is_trashed, \
              pending_operation_id IS NOT NULL, created_at_ms, updated_at_ms \
              FROM memo \

@@ -11,10 +11,13 @@ use lomo_core::PageSize;
 use lomo_workspace::{decode_trash_record, trash_record_relative_path};
 
 use crate::content_facts::fingerprint_content;
-use crate::cursor::{PageCursor, fingerprint_query};
+use crate::cursor::{PageCursor, PagePosition, fingerprint_query};
 use crate::error::{conflict, corruption, from_sqlite, storage, validation};
 use crate::schema::TOKENIZER_VERSION;
-use crate::search::collector::{RankedDocKey, review_month, review_random_key, review_time_zone};
+use crate::search::collector::{
+    RankedDocKey, memo_review_hash, review_month, review_pivot, review_random_key,
+    review_time_zone, rotate_review_hash, unrotate_review_hash,
+};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum TagSelectionMode {
@@ -79,7 +82,7 @@ impl MemoSort {
                 )
             }
             (MemoSortField::ReviewRandom, direction) => {
-                format!("review_random:{direction:?}:{}", self.seed)
+                format!("review_random:v2:{direction:?}:{}", self.seed)
             }
         }
     }
@@ -91,7 +94,10 @@ impl MemoSort {
             MemoSortField::ReviewMonth => {
                 review_month(summary.created_at_ms, &review_time_zone(&self.time_zone)?)
             }
-            MemoSortField::ReviewRandom => Ok(review_random_key(&summary.memo_id, self.seed)),
+            MemoSortField::ReviewRandom => Ok(rotate_review_hash(
+                memo_review_hash(&summary.memo_id),
+                review_pivot(self.seed),
+            )),
         }
     }
 
@@ -116,7 +122,10 @@ impl MemoSort {
             MemoSortField::CreatedAt => "m.created_at_ms".to_owned(),
             MemoSortField::UpdatedAt => "m.updated_at_ms".to_owned(),
             MemoSortField::ReviewMonth => "lomo_review_month(m.created_at_ms)".to_owned(),
-            MemoSortField::ReviewRandom => format!("lomo_review_key(m.memo_id, {})", self.seed),
+            MemoSortField::ReviewRandom => format!(
+                "lomo_review_rotate(m.review_hash, {})",
+                review_pivot(self.seed)
+            ),
         }
     }
 
@@ -137,6 +146,15 @@ fn register_review_functions(
         return Ok(());
     }
     let flags = FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC;
+    if sort.field == MemoSortField::ReviewRandom {
+        // Validate the same public sort parameters even when the indexed path needs no zone.
+        let _zone = review_time_zone(&sort.time_zone)?;
+        return connection
+            .create_scalar_function("lomo_review_rotate", 2, flags, |context| {
+                Ok(rotate_review_hash(context.get(0)?, context.get(1)?))
+            })
+            .map_err(|error| from_sqlite(&error));
+    }
     connection
         .create_scalar_function("lomo_review_key", 2, flags, |context| {
             let id = context.get::<String>(0)?;
@@ -162,6 +180,7 @@ pub struct MemoFilters {
     pub date_from_inclusive_ms: Option<i64>,
     pub date_until_exclusive_ms: Option<i64>,
     pub has_todo: Option<bool>,
+    pub has_open_todo: Option<bool>,
     pub has_attachment: Option<bool>,
     pub has_url: Option<bool>,
     pub pinned_only: bool,
@@ -173,12 +192,13 @@ impl MemoFilters {
     #[must_use]
     pub fn fingerprint(&self) -> String {
         format!(
-            "tag={:?}|tag_subtree={}|from={:?}|to={:?}|todo={:?}|att={:?}|url={:?}|pin={}|trash={}|trash_only={}",
+            "tag={:?}|tag_subtree={}|from={:?}|to={:?}|todo={:?}|open_todo={:?}|att={:?}|url={:?}|pin={}|trash={}|trash_only={}",
             self.tag,
             matches!(self.tag_selection, TagSelectionMode::Subtree),
             self.date_from_inclusive_ms,
             self.date_until_exclusive_ms,
             self.has_todo,
+            self.has_open_todo,
             self.has_attachment,
             self.has_url,
             self.pinned_only,
@@ -273,6 +293,13 @@ pub struct MemoPage {
     pub items_after: u64,
     pub high_water_revision: u64,
     pub query_fingerprint: String,
+}
+
+/// Memo summaries and exclusive continuations for a client retaining a sliding window.
+pub struct MemoCursorWindow {
+    pub items: Vec<MemoSummary>,
+    pub next_cursor: Option<PageCursor>,
+    pub prev_cursor: Option<PageCursor>,
 }
 
 /// Bounded-window side evidence for a refresh merge.
@@ -411,6 +438,17 @@ pub fn query_memos_starting_at(
         &query_fingerprint,
         high_water_revision,
     )?;
+    if matches!(resolved.kind, ResolvedKind::After | ResolvedKind::Before)
+        && resolved
+            .cursor
+            .as_ref()
+            .is_none_or(|cursor| cursor.position.is_none())
+    {
+        return Err(validation(
+            "invalid_page_cursor",
+            "positional pagination requires a row position",
+        ));
+    }
     let mut items = query_summary_items(
         connection,
         query,
@@ -420,9 +458,8 @@ pub fn query_memos_starting_at(
     )?;
 
     attach_tags(connection, &mut items)?;
-    let total = count_rows(connection, query, boundary, None)?;
     let (items_before, items_after) =
-        page_ranks(connection, query, boundary, resolved.kind, &items, total)?;
+        positioned_page_ranks(connection, query, boundary, &resolved, &items, page_size)?;
     query_memo_page_tail(
         items,
         items_before,
@@ -441,15 +478,26 @@ pub fn query_memo_page_tail(
     query_fingerprint: String,
     high_water_revision: u64,
 ) -> Result<MemoPage, lomo_core::LomoError> {
+    let overflow = || corruption("inconsistent_page_rank", "query page counters overflow");
+    let end = items_before
+        .checked_add(items.len() as u64)
+        .ok_or_else(overflow)?;
+    let total = end.checked_add(items_after).ok_or_else(overflow)?;
+    let positioned_cursor = |memo, ordinal| {
+        let mut cursor =
+            page_cursor_for(memo, sort, query_fingerprint.clone(), high_water_revision)?;
+        cursor.position = Some(PagePosition { ordinal, total });
+        Ok(cursor)
+    };
     let prev_cursor = items
         .first()
         .filter(|_| items_before > 0)
-        .map(|first| page_cursor_for(first, sort, query_fingerprint.clone(), high_water_revision))
+        .map(|first| positioned_cursor(first, items_before))
         .transpose()?;
     let next_cursor = items
         .last()
         .filter(|_| items_after > 0)
-        .map(|last| page_cursor_for(last, sort, query_fingerprint.clone(), high_water_revision))
+        .map(|last| positioned_cursor(last, end - 1))
         .transpose()?;
 
     Ok(MemoPage {
@@ -555,6 +603,12 @@ fn query_summary_items(
         let _rank = cursor.validated_sort_rank(false)?;
     }
 
+    if query.sort.field == MemoSortField::ReviewRandom
+        && boundary.is_none()
+        && (!query.filters.include_trash || query.filters.trash_only)
+    {
+        return query_review_ring(connection, query, resolved, limit);
+    }
     let sql = build_sql(
         query,
         boundary,
@@ -564,20 +618,97 @@ fn query_summary_items(
             .map(|cursor| (cursor, resolved.bound)),
         resolved.invert,
     )?;
-    let mut stmt = connection.prepare(&sql).map_err(|err| from_sqlite(&err))?;
     let bindings = bind_query(query, boundary, resolved.cursor.as_ref(), Some(limit));
-    let mut rows = stmt
-        .query(params_from_iter(bindings.iter()))
-        .map_err(|err| from_sqlite(&err))?;
+    let mut items = read_summary_items(connection, &sql, &bindings)?;
+    if resolved.invert {
+        items.reverse();
+    }
+    Ok(items)
+}
 
+fn read_summary_items(
+    connection: &Connection,
+    sql: &str,
+    bindings: &[Value],
+) -> Result<Vec<MemoSummary>, lomo_core::LomoError> {
+    let mut statement = connection
+        .prepare(sql)
+        .map_err(|error| from_sqlite(&error))?;
+    let mut rows = statement
+        .query(params_from_iter(bindings))
+        .map_err(|error| from_sqlite(&error))?;
     let mut items = Vec::new();
-    while let Some(row) = rows.next().map_err(|err| from_sqlite(&err))? {
+    while let Some(row) = rows.next().map_err(|error| from_sqlite(&error))? {
         items.push(memo_summary_from_row(row)?);
+    }
+    Ok(items)
+}
+
+fn query_review_ring(
+    connection: &Connection,
+    query: &MemoQuery,
+    resolved: &ResolvedStart,
+    limit: i64,
+) -> Result<Vec<MemoSummary>, lomo_core::LomoError> {
+    let pivot = review_pivot(query.sort.seed);
+    let ascending = matches!(query.sort.direction, SortDirection::Ascending) ^ resolved.invert;
+    let direction = if ascending { "ASC" } else { "DESC" };
+    let cursor = resolved
+        .cursor
+        .as_ref()
+        .map(|cursor| (cursor, unrotate_review_hash(cursor.sort_primary_ms, pivot)));
+    let first_range = usize::from(cursor.is_some_and(|(_, hash)| (hash >= pivot) != ascending));
+    let mut items = Vec::new();
+    for (index, at_or_above) in [ascending, !ascending]
+        .into_iter()
+        .enumerate()
+        .skip(first_range)
+    {
+        let loaded = i64::try_from(items.len())
+            .map_err(|error| corruption("page_len_overflow", &error.to_string()))?;
+        let remaining = limit - loaded;
+        if remaining == 0 {
+            break;
+        }
+        let mut clauses = filter_clauses(&query.filters)?;
+        let mut bindings = bind_query(query, None, None, None);
+        bindings.push(Value::Integer(pivot));
+        let range_cmp = if at_or_above { ">=" } else { "<" };
+        clauses.push(format!("m.review_hash {range_cmp} ?{}", bindings.len()));
+        if index == first_range
+            && let Some((cursor, hash)) = cursor
+        {
+            let cmp = match (ascending, resolved.bound) {
+                (true, CursorBound::InclusiveAfter) => ">=",
+                (true, _) => ">",
+                (false, CursorBound::InclusiveAfter) => "<=",
+                (false, _) => "<",
+            };
+            let first = bindings.len() + 1;
+            let second = first + 1;
+            let third = second + 1;
+            clauses.push(format!(
+                "(m.review_hash, m.created_at_ms, m.memo_id) {cmp} (?{first}, ?{second}, ?{third})"
+            ));
+            bindings.extend([
+                Value::Integer(hash),
+                Value::Integer(cursor.sort_created_at_ms),
+                Value::Text(cursor.sort_memo_id.clone()),
+            ]);
+        }
+        bindings.push(Value::Integer(remaining));
+        let sql = format!(
+            "SELECT {MEMO_SUMMARY_COLUMNS} FROM memo m WHERE {}
+             ORDER BY m.review_hash {direction}, m.created_at_ms {direction}, m.memo_id {direction}
+             LIMIT ?{}",
+            clauses.join(" AND "),
+            bindings.len(),
+        );
+        items.extend(read_summary_items(connection, &sql, &bindings)?);
     }
     if resolved.invert {
         items.reverse();
     }
-
     Ok(items)
 }
 
@@ -619,7 +750,7 @@ fn reject_search_text(query: &MemoQuery) -> Result<(), lomo_core::LomoError> {
 
 fn fingerprint_for(query: &MemoQuery, boundary: Option<&MemoQueryBoundary>) -> String {
     let filter_fp = format!(
-        "{}|sort={}|boundary={}",
+        "position-v2|{}|sort={}|boundary={}",
         query.filters.fingerprint(),
         query.sort.fingerprint(),
         boundary.map_or_else(|| "none".to_owned(), MemoQueryBoundary::fingerprint)
@@ -627,7 +758,7 @@ fn fingerprint_for(query: &MemoQuery, boundary: Option<&MemoQueryBoundary>) -> S
     fingerprint_query(None, &filter_fp, TOKENIZER_VERSION)
 }
 
-fn page_cursor_for(
+pub fn page_cursor_for(
     summary: &MemoSummary,
     sort: &MemoSort,
     query_fingerprint: String,
@@ -762,41 +893,53 @@ fn bind_query(
     bindings
 }
 
-fn page_ranks(
+fn positioned_page_ranks(
     connection: &Connection,
     query: &MemoQuery,
     boundary: Option<&MemoQueryBoundary>,
-    kind: ResolvedKind,
+    start: &ResolvedStart,
     items: &[MemoSummary],
-    total: u64,
+    page_size: PageSize,
 ) -> Result<(u64, u64), lomo_core::LomoError> {
-    match (kind, items.first()) {
-        (_, Some(first)) => {
-            let before = if matches!(kind, ResolvedKind::Head) {
-                0
-            } else {
-                count_rows(
-                    connection,
-                    query,
-                    boundary,
-                    Some((first, CursorBound::ExclusiveBefore)),
-                )?
-            };
-            let after = total
-                .checked_sub(before)
-                .and_then(|rest| rest.checked_sub(items.len() as u64))
-                .ok_or_else(|| {
-                    corruption(
-                        "inconsistent_page_rank",
-                        "page rank exceeded the query count for the same snapshot",
-                    )
-                })?;
-            Ok((before, after))
-        }
-        (ResolvedKind::After, None) => Ok((total, 0)),
-        (ResolvedKind::Before, None) => Ok((0, total)),
-        (_, None) => Ok((0, 0)),
+    let count = items.len() as u64;
+    if matches!(start.kind, ResolvedKind::After | ResolvedKind::Before) {
+        let position = start
+            .cursor
+            .as_ref()
+            .and_then(|cursor| cursor.position)
+            .ok_or_else(|| {
+                validation(
+                    "invalid_page_cursor",
+                    "positional pagination requires a row position",
+                )
+            })?;
+        return position.continuation_ranks(
+            matches!(start.kind, ResolvedKind::Before),
+            count,
+            u64::from(page_size.get()),
+        );
     }
+
+    let total = count_rows(connection, query, boundary, None)?;
+    let before = match (start.kind, items.first()) {
+        (ResolvedKind::AtMemo, Some(first)) => count_rows(
+            connection,
+            query,
+            boundary,
+            Some((first, CursorBound::ExclusiveBefore)),
+        )?,
+        _ => 0,
+    };
+    let after = total
+        .checked_sub(before)
+        .and_then(|rest| rest.checked_sub(count))
+        .ok_or_else(|| {
+            corruption(
+                "inconsistent_page_rank",
+                "page rank exceeded the query count",
+            )
+        })?;
+    Ok((before, after))
 }
 
 fn count_rows(
@@ -805,22 +948,11 @@ fn count_rows(
     boundary: Option<&MemoQueryBoundary>,
     rank_of: Option<(&MemoSummary, CursorBound)>,
 ) -> Result<u64, lomo_core::LomoError> {
-    if boundary.is_none() && rank_of.is_none() {
-        let mut unfiltered = query.filters.clone();
-        unfiltered.include_trash = false;
-        unfiltered.trash_only = false;
-        if unfiltered == MemoFilters::default() {
-            let stats = query_stats(connection)?;
-            let count = if query.filters.trash_only {
-                stats.trashed_count
-            } else if query.filters.include_trash {
-                stats.memo_count
-            } else {
-                stats.memo_count - stats.trashed_count
-            };
-            return u64::try_from(count)
-                .map_err(|_overflow| corruption("invalid_memo_count", "negative aggregate count"));
-        }
+    if boundary.is_none()
+        && rank_of.is_none()
+        && let Some(count) = materialized_memo_count(connection, &query.filters)?
+    {
+        return Ok(count);
     }
     let cursor = rank_of
         .map(|(summary, bound)| {
@@ -846,6 +978,54 @@ fn count_rows(
             "SQLite returned a negative row count for a COUNT query",
         )
     })
+}
+
+fn materialized_memo_count(
+    connection: &Connection,
+    filters: &MemoFilters,
+) -> Result<Option<u64>, lomo_core::LomoError> {
+    let mut remaining = filters.clone();
+    remaining.include_trash = false;
+    remaining.trash_only = false;
+    // Subtree matching can overlap among multiple tags on the same memo.
+    let tag = if remaining.tag_selection == TagSelectionMode::Exact {
+        remaining.tag.take()
+    } else {
+        None
+    };
+    if remaining != MemoFilters::default() {
+        return Ok(None);
+    }
+    let (active, trashed) = if let Some(tag) = tag {
+        let _validated_filters = filter_clauses(filters)?;
+        let counts = connection
+            .query_row(
+                "SELECT active_count, trashed_count FROM tag_stats JOIN tag ON tag.id = tag_stats.tag_id
+                 WHERE name = ?1",
+                params![tag],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+            )
+            .optional()
+            .map_err(|error| from_sqlite(&error))?;
+        let Some(counts) = counts else {
+            // A tag with zero linked memos has no materialized count row.
+            return Ok(Some(0));
+        };
+        counts
+    } else {
+        let stats = query_stats(connection)?;
+        (stats.memo_count - stats.trashed_count, stats.trashed_count)
+    };
+    let count = if filters.trash_only {
+        trashed
+    } else if filters.include_trash {
+        active + trashed
+    } else {
+        active
+    };
+    u64::try_from(count)
+        .map(Some)
+        .map_err(|_overflow| corruption("invalid_memo_count", "negative aggregate count"))
 }
 
 fn memo_summary_from_row(row: &Row<'_>) -> Result<MemoSummary, lomo_core::LomoError> {
@@ -883,6 +1063,12 @@ fn memo_summary_from_row(row: &Row<'_>) -> Result<MemoSummary, lomo_core::LomoEr
     })
 }
 
+const MEMO_SUMMARY_COLUMNS: &str =
+    "m.memo_id, m.source_path, m.file_fingerprint, m.updated_at_ms, m.created_at_ms,
+     m.has_todo, m.has_url, m.has_attachment, m.is_pinned, m.is_trashed,
+     m.body_preview, m.content_revision, NULL AS rank, m.reminders_json,
+     m.pending_operation_id IS NOT NULL, m.char_count, m.time_part, m.image_urls_json";
+
 fn build_sql(
     query: &MemoQuery,
     boundary: Option<&MemoQueryBoundary>,
@@ -900,11 +1086,7 @@ fn build_sql(
     let order_sql = order_sql(&query.sort, invert);
 
     Ok(format!(
-        "SELECT m.memo_id, m.source_path, m.file_fingerprint, m.updated_at_ms, m.created_at_ms, \
-         m.has_todo, m.has_url, m.has_attachment, \
-         m.is_pinned, m.is_trashed, \
-         m.body_preview, m.content_revision, NULL AS rank, m.reminders_json, \
-         m.pending_operation_id IS NOT NULL, m.char_count, m.time_part, m.image_urls_json \
+        "SELECT {MEMO_SUMMARY_COLUMNS} \
          FROM memo m \
          WHERE {where_sql} \
          ORDER BY {order_sql} \
@@ -959,6 +1141,7 @@ fn filter_clauses(filters: &MemoFilters) -> Result<Vec<String>, lomo_core::LomoE
         clauses.push("m.is_pinned = 1".to_owned());
     }
     push_boolean_clause(&mut clauses, "m.has_todo", filters.has_todo);
+    push_boolean_clause(&mut clauses, "m.has_open_todo", filters.has_open_todo);
     push_boolean_clause(&mut clauses, "m.has_attachment", filters.has_attachment);
     push_boolean_clause(&mut clauses, "m.has_url", filters.has_url);
     if let Some(from) = filters.date_from_inclusive_ms {
@@ -1235,7 +1418,7 @@ pub fn visit_projected_bodies(
         .join(",");
     let mut statement = connection
         .prepare(&format!(
-            "SELECT memo_id, body FROM memo WHERE memo_id IN ({placeholders})"
+            "SELECT memo_id, lomo_read_body(body) FROM memo WHERE memo_id IN ({placeholders})"
         ))
         .map_err(|error| from_sqlite(&error))?;
     let mut rows = statement
@@ -1297,7 +1480,7 @@ pub fn get_projected_memos(
                  m.is_pinned, m.is_trashed, \
                  m.body_preview, m.content_revision, NULL AS rank, m.reminders_json, \
                  m.pending_operation_id IS NOT NULL, m.char_count, m.time_part, \
-                 m.image_urls_json, m.body \
+                 m.image_urls_json, lomo_read_body(m.body) \
                  FROM memo m WHERE m.memo_id IN ({placeholders})"
             ))
             .map_err(|err| from_sqlite(&err))?;
@@ -1410,9 +1593,21 @@ pub struct GalleryRow {
     pub content_revision: u64,
     pub file_fingerprint: String,
     pub image_urls: Vec<String>,
+    pub layout_band_id: Option<String>,
+    pub primary_image_geometry: Option<GalleryImageGeometry>,
 }
 
-/// Bounded lightweight gallery page backed by `idx_memo_gallery` (no `COUNT(*)`).
+/// Geometry and placeholder attached to one indexed image location.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GalleryImageGeometry {
+    pub source_key: String,
+    pub width: u32,
+    pub height: u32,
+    pub placeholder_argb: Option<u32>,
+    pub thumbhash: Vec<u8>,
+}
+
+/// Bounded lightweight gallery page backed by `idx_memo_gallery`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GalleryPage {
     pub items: Vec<GalleryRow>,
@@ -1424,6 +1619,7 @@ pub struct GalleryPage {
 
 const GALLERY_FILTER_PREDICATE: &str =
     "m.is_trashed = 0 AND m.has_attachment = 1 AND m.image_urls_json <> '[]'";
+const GALLERY_BAND_ITEMS: usize = 12;
 
 fn gallery_cursor_for(
     row: &GalleryRow,
@@ -1466,6 +1662,8 @@ fn gallery_row_from_sql(row: &Row<'_>) -> Result<GalleryRow, lomo_core::LomoErro
         content_revision,
         file_fingerprint: row.get(7).map_err(|err| from_sqlite(&err))?,
         image_urls,
+        layout_band_id: None,
+        primary_image_geometry: None,
     })
 }
 
@@ -1541,11 +1739,32 @@ pub fn query_gallery_page(
     page_size: PageSize,
     high_water_revision: u64,
 ) -> Result<GalleryPage, lomo_core::LomoError> {
-    let query_fingerprint = fingerprint_query(None, "gallery:v1", TOKENIZER_VERSION);
+    query_gallery_page_with_layout(connection, start, page_size, high_water_revision, None)
+}
+
+pub fn query_gallery_page_with_layout(
+    connection: &Connection,
+    start: MemoQueryStart<'_>,
+    page_size: PageSize,
+    high_water_revision: u64,
+    zone: Option<&jiff::tz::TimeZone>,
+) -> Result<GalleryPage, lomo_core::LomoError> {
+    let order = zone.map_or_else(
+        || "gallery:v1".to_owned(),
+        |zone| format!("gallery:month-bands:v1:{zone:?}"),
+    );
+    let query_fingerprint = fingerprint_query(None, &order, TOKENIZER_VERSION);
     let limit_usize = usize::try_from(page_size.get()).map_err(|_overflow| {
         validation("invalid_page_size", "gallery page size exceeds usize range")
     })?;
-    let fetch_limit = i64::from(page_size.get()) + 1;
+    let lookahead = if zone.is_some() {
+        GALLERY_BAND_ITEMS
+    } else {
+        1
+    };
+    let capacity = limit_usize + lookahead;
+    let fetch_limit =
+        i64::try_from(capacity).map_err(|err| validation("invalid_page_size", &err.to_string()))?;
 
     let (bound_tuple, cmp, invert, is_head_start): (Option<(i64, i64, String)>, &str, bool, bool) =
         match start {
@@ -1566,37 +1785,36 @@ pub fn query_gallery_page(
                 )
             }
             MemoQueryStart::AtMemo(memo_id) => {
-                let anchor: Option<(i64, i64, String)> = connection
-                    .query_row(
-                        &format!(
-                            "SELECT m.is_pinned, m.created_at_ms, m.memo_id FROM memo m \
-                             WHERE m.memo_id = ?1 AND {GALLERY_FILTER_PREDICATE}"
-                        ),
-                        params![memo_id],
-                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-                    )
-                    .optional()
-                    .map_err(|err| from_sqlite(&err))?;
+                let anchor = gallery_anchor(connection, memo_id, zone)?;
                 anchor.map_or((None, "<", false, true), |tuple| {
                     (Some(tuple), "<=", false, false)
                 })
             }
         };
 
-    let mut items = scan_gallery_rows(
-        connection,
-        bound_tuple,
-        cmp,
-        invert,
-        fetch_limit,
-        limit_usize.saturating_add(1),
-    )?;
-    let has_more_in_scan_dir = items.len() > limit_usize;
+    let mut items = scan_gallery_rows(connection, bound_tuple, cmp, invert, fetch_limit, capacity)?;
+    let take = if let Some(zone) = zone {
+        assign_gallery_bands(connection, &mut items, invert, zone)?;
+        items.get(limit_usize - 1).map_or(items.len(), |edge| {
+            items
+                .iter()
+                .skip(limit_usize)
+                .take_while(|item| item.layout_band_id == edge.layout_band_id)
+                .count()
+                + limit_usize
+        })
+    } else {
+        limit_usize
+    };
+    let has_more_in_scan_dir = items.len() > take;
     if has_more_in_scan_dir {
-        items.truncate(limit_usize);
+        items.truncate(take);
     }
     if invert {
         items.reverse();
+    }
+    if zone.is_some() {
+        attach_gallery_image_geometry(connection, &mut items)?;
     }
 
     let (has_before, has_after) = match (items.first(), items.last()) {
@@ -1632,6 +1850,205 @@ pub fn query_gallery_page(
         high_water_revision,
         query_fingerprint,
     })
+}
+
+fn gallery_anchor(
+    connection: &Connection,
+    memo_id: &str,
+    zone: Option<&jiff::tz::TimeZone>,
+) -> Result<Option<(i64, i64, String)>, lomo_core::LomoError> {
+    let anchor = connection
+        .query_row(
+            &format!(
+                "SELECT m.is_pinned, m.created_at_ms, m.memo_id FROM memo m
+                 WHERE m.memo_id = ?1 AND {GALLERY_FILTER_PREDICATE}"
+            ),
+            params![memo_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()
+        .map_err(|err| from_sqlite(&err))?;
+    match (anchor, zone) {
+        (Some(anchor), Some(zone)) => gallery_band_start(connection, anchor, zone).map(Some),
+        (anchor, _) => Ok(anchor),
+    }
+}
+
+fn attach_gallery_image_geometry(
+    connection: &Connection,
+    items: &mut [GalleryRow],
+) -> Result<(), lomo_core::LomoError> {
+    let paths = items
+        .iter()
+        .filter_map(|item| item.image_urls.first())
+        .collect::<BTreeSet<_>>();
+    if paths.is_empty() {
+        return Ok(());
+    }
+    let keys = serde_json::to_string(&paths)
+        .map_err(|error| corruption("gallery_image_paths", &error.to_string()))?;
+    let mut query = connection
+        .prepare(
+            "SELECT refs.value, facts.source_key, facts.width, facts.height, facts.thumbhash
+         FROM json_each(?1) AS refs
+         LEFT JOIN media_location AS locations
+           ON locations.scan = (SELECT active_scan FROM media_location_scan WHERE id = 1)
+           AND locations.relative_path = refs.value
+         JOIN media_index AS facts ON facts.source_key = coalesce(locations.location, refs.value)",
+        )
+        .map_err(|error| from_sqlite(&error))?;
+    let geometry = query
+        .query_map([keys], |row| {
+            let hash: Vec<u8> = row.get(4)?;
+            let placeholder_argb = lomo_media::thumbhash_placeholder_argb(&hash);
+            Ok((
+                row.get::<_, String>(0)?,
+                GalleryImageGeometry {
+                    source_key: row.get(1)?,
+                    width: row.get(2)?,
+                    height: row.get(3)?,
+                    placeholder_argb,
+                    thumbhash: hash,
+                },
+            ))
+        })
+        .map_err(|error| from_sqlite(&error))?
+        .collect::<Result<BTreeMap<_, _>, _>>()
+        .map_err(|error| from_sqlite(&error))?;
+    for item in items {
+        if let Some(path) = item.image_urls.first() {
+            item.primary_image_geometry = geometry
+                .get(path)
+                .cloned()
+                .filter(|facts| facts.width > 0 && facts.height > 0);
+        }
+    }
+    Ok(())
+}
+
+fn gallery_band_start(
+    connection: &Connection,
+    anchor: (i64, i64, String),
+    zone: &jiff::tz::TimeZone,
+) -> Result<(i64, i64, String), lomo_core::LomoError> {
+    let month = gallery_month_bounds(anchor.1, zone)?;
+    let offset = gallery_month_ordinal(connection, anchor.0, anchor.1, &anchor.2, month)?
+        % GALLERY_BAND_ITEMS;
+    if offset == 0 {
+        return Ok(anchor);
+    }
+    let limit =
+        i64::try_from(offset).map_err(|err| validation("invalid_page_size", &err.to_string()))?;
+    let first = scan_gallery_rows(connection, Some(anchor), ">", true, limit, offset)?
+        .pop()
+        .ok_or_else(|| corruption("gallery_layout_anchor", "a month band has no leading memo"))?;
+    Ok((
+        i64::from(first.is_pinned),
+        first.created_at_ms,
+        first.memo_id,
+    ))
+}
+
+fn assign_gallery_bands(
+    connection: &Connection,
+    items: &mut [GalleryRow],
+    invert: bool,
+    zone: &jiff::tz::TimeZone,
+) -> Result<(), lomo_core::LomoError> {
+    let mut previous = None;
+    let mut ordinal = 0;
+    for item in items {
+        let month = gallery_month_bounds(item.created_at_ms, zone)?;
+        let group = (i64::from(item.is_pinned), month.start);
+        ordinal = if previous != Some(group) {
+            gallery_month_ordinal(
+                connection,
+                group.0,
+                item.created_at_ms,
+                &item.memo_id,
+                month,
+            )?
+        } else if invert {
+            ordinal.checked_sub(1).ok_or_else(|| {
+                corruption(
+                    "gallery_layout_ordinal",
+                    "a reversed month band preceded its first item",
+                )
+            })?
+        } else {
+            ordinal + 1
+        };
+        item.layout_band_id = Some(format!(
+            "{}:{}:{}",
+            group.0,
+            group.1,
+            ordinal / GALLERY_BAND_ITEMS
+        ));
+        previous = Some(group);
+    }
+    Ok(())
+}
+
+fn gallery_month_bounds(
+    time: i64,
+    zone: &jiff::tz::TimeZone,
+) -> Result<std::ops::Range<i64>, lomo_core::LomoError> {
+    let invalid_date = |err: jiff::Error| validation("invalid_gallery_date", &err.to_string());
+    let instant = jiff::Timestamp::from_millisecond(time).map_err(invalid_date)?;
+    let local = zone.to_datetime(instant).date().first_of_month();
+    let at_midnight = |date: jiff::civil::Date| {
+        date.to_zoned(zone.clone())
+            .map(|month| month.timestamp().as_millisecond())
+            .map_err(invalid_date)
+    };
+    let monthly_bounds = |first: jiff::civil::Date| {
+        let start = at_midnight(first)?;
+        let end = if first.year() == jiff::civil::Date::MAX.year() && first.month() == 12 {
+            i64::MAX
+        } else {
+            at_midnight(
+                first
+                    .checked_add(jiff::Span::new().months(1))
+                    .map_err(invalid_date)?,
+            )?
+        };
+        Ok::<_, lomo_core::LomoError>(start..end)
+    };
+    let bounds = monthly_bounds(local)?;
+    if time >= bounds.end {
+        // The offset can move back across midnight at a month boundary. Keep bands
+        // ordered by instant using the first occurrence of that boundary.
+        monthly_bounds(
+            local
+                .checked_add(jiff::Span::new().months(1))
+                .map_err(invalid_date)?,
+        )
+    } else {
+        Ok(bounds)
+    }
+}
+
+fn gallery_month_ordinal(
+    connection: &Connection,
+    pinned: i64,
+    created_at: i64,
+    memo_id: &str,
+    month: std::ops::Range<i64>,
+) -> Result<usize, lomo_core::LomoError> {
+    let count = connection
+        .query_row(
+            &format!(
+                "SELECT count(*) FROM memo m INDEXED BY idx_memo_gallery
+             WHERE {GALLERY_FILTER_PREDICATE} AND m.is_pinned = ?1
+               AND m.created_at_ms >= ?2
+               AND (m.created_at_ms, m.memo_id) > (?3, ?4)
+               AND m.created_at_ms < ?5"
+            ),
+            params![pinned, month.start, created_at, memo_id, month.end],
+            |row| row.get::<_, i64>(0),
+        )
+        .map_err(|err| from_sqlite(&err))?;
+    usize::try_from(count).map_err(|err| corruption("gallery_layout_ordinal", &err.to_string()))
 }
 
 /// Reads the one canonical fingerprint shared by every memo projected from a source document.
@@ -1848,8 +2265,23 @@ pub fn query_sidebar_projection(
 
     let mut date_statement = connection
         .prepare(
-            "SELECT date(m.created_at_ms / 1000, 'unixepoch', 'localtime'), COUNT(*) \
-             FROM memo m WHERE m.is_trashed = 0 GROUP BY 1 ORDER BY 1",
+            "WITH buckets AS MATERIALIZED (
+                 SELECT hour_start_ms, memo_count,
+                     date(hour_start_ms / 1000, 'unixepoch', 'localtime') AS first_date,
+                     date((hour_start_ms + 3599999) / 1000, 'unixepoch', 'localtime') AS last_date
+                 FROM daily_stats
+             ), contributions AS (
+                 SELECT first_date AS local_date, memo_count FROM buckets
+                 WHERE first_date = last_date
+                 UNION ALL
+                 SELECT date(m.created_at_ms / 1000, 'unixepoch', 'localtime'), 1
+                 FROM buckets b
+                 CROSS JOIN memo m INDEXED BY idx_memo_stats_active_time
+                 ON m.created_at_ms >= b.hour_start_ms AND m.created_at_ms < b.hour_start_ms + 3600000
+                 WHERE b.first_date IS NOT b.last_date AND m.is_trashed = 0
+             )
+             SELECT local_date, SUM(memo_count) FROM contributions GROUP BY local_date ORDER BY local_date",
+
         )
         .map_err(|err| from_sqlite(&err))?;
     let date_rows = date_statement
@@ -1865,12 +2297,23 @@ pub fn query_sidebar_projection(
         date_counts.push(row.map_err(|err| from_sqlite(&err))?);
     }
 
+    let tag_counts = query_active_tag_counts(connection)?;
+
+    Ok(SidebarProjection {
+        schema_version: SIDEBAR_PROJECTION_SCHEMA,
+        memo_count,
+        date_counts,
+        tag_counts,
+    })
+}
+
+pub fn query_active_tag_counts(
+    connection: &Connection,
+) -> Result<Vec<SidebarTagCount>, lomo_core::LomoError> {
     let mut tag_statement = connection
         .prepare(
-            "SELECT tg.name, COUNT(*) FROM memo_tag mt \
-             JOIN tag tg ON tg.id = mt.tag_id \
-             JOIN memo m ON m.memo_id = mt.memo_id \
-             WHERE m.is_trashed = 0 GROUP BY tg.name ORDER BY COUNT(*) DESC, tg.name",
+            "SELECT tg.name, ts.active_count FROM tag_stats ts JOIN tag tg ON tg.id = ts.tag_id
+             WHERE ts.active_count > 0 ORDER BY ts.active_count DESC, tg.name",
         )
         .map_err(|err| from_sqlite(&err))?;
     let tag_rows = tag_statement
@@ -1886,12 +2329,7 @@ pub fn query_sidebar_projection(
         tag_counts.push(row.map_err(|err| from_sqlite(&err))?);
     }
 
-    Ok(SidebarProjection {
-        schema_version: SIDEBAR_PROJECTION_SCHEMA,
-        memo_count,
-        date_counts,
-        tag_counts,
-    })
+    Ok(tag_counts)
 }
 
 /// Counts the rows `query_memos` would return for this query without transferring any of them.
@@ -2105,6 +2543,108 @@ pub fn list_projected_attachment_refs(
         });
     }
     Ok(out)
+}
+
+/// One attachment in the browsing projection, with a bounded owner preview.
+pub struct AttachmentBrowserRow {
+    pub relative_path: lomo_core::RelativeWorkspacePath,
+    pub owners: Vec<String>,
+}
+
+/// One path-ordered attachment window.
+pub struct AttachmentBrowserPage {
+    pub items: Vec<AttachmentBrowserRow>,
+    pub previous: Option<lomo_core::RelativeWorkspacePath>,
+    pub next: Option<lomo_core::RelativeWorkspacePath>,
+}
+
+pub fn query_attachment_page(
+    connection: &Connection,
+    edge: Option<(&lomo_core::RelativeWorkspacePath, bool)>,
+    page_size: PageSize,
+) -> Result<AttachmentBrowserPage, lomo_core::LomoError> {
+    let backward = edge.is_some_and(|(_, backward)| backward);
+    let (comparison, direction) = if backward {
+        ("<", "DESC")
+    } else {
+        (">", "ASC")
+    };
+    let bound = edge.map_or("", |(path, _)| path.as_str());
+    let retention = i64::try_from(crate::DEFAULT_HISTORY_MEDIA_RETENTION_REVISIONS)
+        .map_err(|error| validation("invalid_history_retention", &error.to_string()))?;
+    // The revision index can stop at the first revision outside the retention window.
+    let retained = "NOT EXISTS(SELECT 1 FROM revision_index r
+        WHERE r.memo_id = h.memo_id AND r.revision > h.revision
+        ORDER BY r.revision DESC LIMIT 1 OFFSET ?3 - 1)";
+    let sql = format!(
+        "WITH current_paths AS (
+            SELECT DISTINCT relative_path FROM attachment_ref
+            WHERE relative_path {comparison} ?1 ORDER BY relative_path {direction} LIMIT ?2
+         ), history_paths AS (
+            SELECT DISTINCT relative_path FROM history_attachment_ref h
+            WHERE relative_path {comparison} ?1 AND {retained}
+            ORDER BY relative_path {direction} LIMIT ?2
+         )
+         SELECT relative_path FROM current_paths UNION SELECT relative_path FROM history_paths
+         ORDER BY relative_path {direction} LIMIT ?2"
+    );
+    let limit = usize::try_from(page_size.get())
+        .map_err(|error| validation("invalid_page_size", &error.to_string()))?;
+    let mut statement = connection
+        .prepare(&sql)
+        .map_err(|error| from_sqlite(&error))?;
+    let mut paths = statement
+        .query_map(
+            params![bound, i64::from(page_size.get()) + 1, retention],
+            |row| row.get::<_, String>(0),
+        )
+        .map_err(|error| from_sqlite(&error))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| from_sqlite(&error))?;
+    let more = paths.len() > limit;
+    paths.truncate(limit);
+    if backward {
+        paths.reverse();
+    }
+
+    let mut owners = connection
+        .prepare(&format!(
+            "WITH current_owners AS (
+                SELECT memo_id AS owner FROM attachment_ref WHERE relative_path = ?1
+                ORDER BY memo_id LIMIT ?2
+             ), history_owners AS (
+                SELECT memo_id || '@r' || revision AS owner FROM history_attachment_ref h
+                WHERE relative_path = ?1 AND {retained}
+                ORDER BY memo_id, revision LIMIT ?2
+             )
+             SELECT owner FROM current_owners UNION ALL SELECT owner FROM history_owners LIMIT ?2"
+        ))
+        .map_err(|error| from_sqlite(&error))?;
+    let items = paths
+        .into_iter()
+        .map(|path| {
+            let sampled = owners
+                .query_map(params![path, 16, retention], |row| row.get(0))
+                .map_err(|error| from_sqlite(&error))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|error| from_sqlite(&error))?;
+            Ok(AttachmentBrowserRow {
+                relative_path: lomo_core::RelativeWorkspacePath::parse(&path)?,
+                owners: sampled,
+            })
+        })
+        .collect::<Result<Vec<_>, lomo_core::LomoError>>()?;
+    let previous = items.first().and_then(|row| {
+        (if backward { more } else { edge.is_some() }).then(|| row.relative_path.clone())
+    });
+    let next = items.last().and_then(|row| {
+        (if backward { edge.is_some() } else { more }).then(|| row.relative_path.clone())
+    });
+    Ok(AttachmentBrowserPage {
+        items,
+        previous,
+        next,
+    })
 }
 
 /// Reads one verified fingerprint per durable document for synchronization.

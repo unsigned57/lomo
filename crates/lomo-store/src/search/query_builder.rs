@@ -6,7 +6,7 @@ use std::ops::Bound;
 use tantivy::Term;
 use tantivy::query::{
     AllQuery, BooleanQuery, BoostQuery, ConstScoreQuery, FuzzyTermQuery, InvertedIndexRangeQuery,
-    Occur, PhraseQuery, Query, RangeQuery, RegexQuery, TermQuery,
+    Occur, PhraseQuery, Query, RangeQuery, TermQuery,
 };
 use tantivy::schema::{Field, IndexRecordOption};
 
@@ -19,7 +19,6 @@ use super::schema::{DOC_KIND_MEMO, SEARCH_SCHEMA_VERSION, SearchFields};
 use super::tokenizer::{analyze_charabia_tokens, analyze_cjk_bigrams, is_cjk, is_emoji_char};
 
 pub const MAX_SEARCH_QUERY_BYTES: usize = 4_096;
-pub const MAX_SUBSEQUENCE_LEN: usize = 24;
 pub const MAX_PINYIN_QUERY_LEN: usize = 32;
 
 const BOOST_EXACT: f32 = 6.0;
@@ -28,11 +27,10 @@ const BOOST_PREFIX: f32 = 3.0;
 const BOOST_CJK_BIGRAM: f32 = 1.5;
 const BOOST_FUZZY: f32 = 3.0;
 const BOOST_FUZZY_PREFIX: f32 = 2.0;
-const BOOST_SUBSEQUENCE: f32 = 1.0;
 const BOOST_PATH_EXACT: f32 = 2.5;
 const BOOST_PATH_PREFIX: f32 = 1.5;
 const BOOST_PATH_FUZZY: f32 = 1.0;
-const BOOST_PATH_SUBSEQ: f32 = 0.5;
+const BOOST_PATH_FUZZY_PREFIX: f32 = 0.5;
 const BOOST_PINYIN_EXACT: f32 = 4.0;
 const BOOST_PINYIN_PREFIX: f32 = 2.5;
 const BOOST_PINYIN_INITIAL_PREFIX: f32 = 2.0;
@@ -213,6 +211,12 @@ pub struct BuiltTantivyQuery {
 
 /// Validates filter bounds shared across SQLite and Tantivy queries.
 pub(crate) fn validate_filters(filters: &MemoFilters) -> Result<(), lomo_core::LomoError> {
+    if filters.has_open_todo.is_some() {
+        return Err(validation(
+            "unsupported_search_filter",
+            "has_open_todo filter is only supported on projection walks",
+        ));
+    }
     if let Some(tag) = &filters.tag
         && (tag.is_empty() || tag.len() > 128 || tag.contains('\'') || tag.contains('\0'))
     {
@@ -253,7 +257,7 @@ pub fn search_fingerprint(
     index_snapshot: &str,
 ) -> String {
     let filter_fp = format!(
-        "mode={}|schema={}|{}|sort={}|boundary={}|snapshot={}:{index_snapshot}",
+        "mode={}|query=2|schema={}|{}|sort={}|boundary={}|snapshot={}:{index_snapshot}",
         mode.tag(),
         SEARCH_SCHEMA_VERSION,
         filters.fingerprint(),
@@ -292,7 +296,7 @@ pub fn build_tantivy_query(
 
     let mut chunk_queries = Vec::with_capacity(plan.chunks.len());
     for chunk in &plan.chunks {
-        if let Some(chunk_query) = compile_chunk_plan(fields, chunk, mode)? {
+        if let Some(chunk_query) = compile_chunk_plan(fields, chunk, mode) {
             chunk_queries.push((Occur::Must, chunk_query));
         }
     }
@@ -408,7 +412,7 @@ fn compile_chunk_plan(
     fields: &SearchFields,
     chunk: &SearchChunkPlan,
     mode: StoreSearchMode,
-) -> Result<Option<Box<dyn Query>>, lomo_core::LomoError> {
+) -> Option<Box<dyn Query>> {
     let mut sub_clauses: Vec<(Occur, Box<dyn Query>)> = Vec::new();
     for span in &chunk.spans {
         match span {
@@ -425,12 +429,12 @@ fn compile_chunk_plan(
             SearchSpanPlan::NonCjk { tokens, raw_path } => {
                 let mut token_clauses: Vec<(Occur, Box<dyn Query>)> = Vec::new();
                 for token in tokens {
-                    if let Some(query) = build_word_or_emoji_query(fields, token, mode)? {
+                    if let Some(query) = build_word_or_emoji_query(fields, token, mode) {
                         token_clauses.push((Occur::Must, query));
                     }
                 }
                 if let Some(raw_lower) = raw_path {
-                    let raw_path_query = build_raw_path_clause(fields, raw_lower, mode)?;
+                    let raw_path_query = build_raw_path_clause(fields, raw_lower, mode);
                     if token_clauses.is_empty() {
                         sub_clauses.push((Occur::Must, raw_path_query));
                     } else {
@@ -457,9 +461,9 @@ fn compile_chunk_plan(
         }
     }
     match sub_clauses.len() {
-        0 => Ok(None),
-        1 => Ok(sub_clauses.pop().map(|(_, single)| single)),
-        _ => Ok(Some(Box::new(BooleanQuery::new(sub_clauses)))),
+        0 => None,
+        1 => sub_clauses.pop().map(|(_, single)| single),
+        _ => Some(Box::new(BooleanQuery::new(sub_clauses))),
     }
 }
 
@@ -467,39 +471,27 @@ fn build_raw_path_clause(
     fields: &SearchFields,
     raw_lower: &str,
     mode: StoreSearchMode,
-) -> Result<Box<dyn Query>, lomo_core::LomoError> {
-    let mut branches: Vec<Box<dyn Query>> = Vec::new();
+) -> Box<dyn Query> {
     let raw_term = Term::from_field_text(fields.source_path_raw, raw_lower);
-    branches.push(boosted(
-        TermQuery::new(raw_term.clone(), IndexRecordOption::WithFreqs),
-        BOOST_PATH_EXACT,
-    ));
-    branches.push(boosted(
-        prefix_range_query(fields.source_path_raw, raw_lower),
-        BOOST_PATH_PREFIX,
-    ));
-    if mode == StoreSearchMode::Fuzzy {
-        let len = raw_lower.chars().count();
-        if len >= 3 {
-            let dist = if len >= 6 { 2 } else { 1 };
-            branches.push(boosted(
-                FuzzyTermQuery::new(raw_term, dist, true),
-                BOOST_PATH_FUZZY,
-            ));
-        }
-        if is_bounded_subsequence_token(raw_lower) {
-            let pattern = subsequence_regex_pattern(raw_lower);
-            let regex =
-                RegexQuery::from_pattern(&pattern, fields.source_path_raw).map_err(|error| {
-                    validation(
-                        "invalid_fuzzy_query",
-                        &format!("invalid fuzzy path subsequence pattern: {error}"),
-                    )
-                })?;
-            branches.push(boosted(regex, BOOST_PATH_SUBSEQ));
-        }
+    let mut branches = vec![
+        boosted(
+            TermQuery::new(raw_term.clone(), IndexRecordOption::WithFreqs),
+            BOOST_PATH_EXACT,
+        ),
+        boosted(
+            prefix_range_query(fields.source_path_raw, raw_lower),
+            BOOST_PATH_PREFIX,
+        ),
+    ];
+    if mode == StoreSearchMode::Fuzzy
+        && let Some(distance) = fuzzy_edit_distance(raw_lower.chars().count())
+    {
+        branches.push(boosted(
+            FuzzyTermQuery::new_prefix(raw_term, distance, true),
+            BOOST_PATH_FUZZY,
+        ));
     }
-    Ok(Box::new(BooleanQuery::union(branches)))
+    Box::new(BooleanQuery::union(branches))
 }
 
 fn split_chunk_spans(chunk: &str) -> Vec<ChunkSpan> {
@@ -658,9 +650,9 @@ fn build_word_or_emoji_query(
     fields: &SearchFields,
     token: &str,
     mode: StoreSearchMode,
-) -> Result<Option<Box<dyn Query>>, lomo_core::LomoError> {
+) -> Option<Box<dyn Query>> {
     if token.is_empty() {
-        return Ok(None);
+        return None;
     }
 
     if token.chars().all(is_emoji_char) {
@@ -680,7 +672,7 @@ fn build_word_or_emoji_query(
             )
         })
         .collect();
-        return Ok(Some(Box::new(BooleanQuery::union(branches))));
+        return Some(Box::new(BooleanQuery::union(branches)));
     }
 
     let mut branches: Vec<Box<dyn Query>> = Vec::new();
@@ -699,60 +691,39 @@ fn build_word_or_emoji_query(
     }
 
     if mode == StoreSearchMode::Fuzzy {
-        append_fuzzy_branches(fields, token, &mut branches)?;
+        append_fuzzy_branches(fields, token, &mut branches);
     }
 
-    Ok(Some(Box::new(BooleanQuery::union(branches))))
+    Some(Box::new(BooleanQuery::union(branches)))
 }
 
-fn append_fuzzy_branches(
-    fields: &SearchFields,
-    token: &str,
-    branches: &mut Vec<Box<dyn Query>>,
-) -> Result<(), lomo_core::LomoError> {
+fn append_fuzzy_branches(fields: &SearchFields, token: &str, branches: &mut Vec<Box<dyn Query>>) {
     let char_len = token.chars().count();
-    if char_len >= 3 {
-        let distance = if char_len >= 6 { 2 } else { 1 };
-        for (field, fuzzy_b, prefix_b) in [
+    if let Some(distance) = fuzzy_edit_distance(char_len) {
+        for (field, fuzzy_boost, prefix_boost) in [
             (fields.body_zh, BOOST_FUZZY, BOOST_FUZZY_PREFIX),
             (fields.tag_text, BOOST_FUZZY, BOOST_FUZZY_PREFIX),
-            (fields.source_path_text, BOOST_PATH_FUZZY, BOOST_PATH_SUBSEQ),
-            (fields.source_path_raw, BOOST_PATH_FUZZY, BOOST_PATH_SUBSEQ),
+            (
+                fields.source_path_text,
+                BOOST_PATH_FUZZY,
+                BOOST_PATH_FUZZY_PREFIX,
+            ),
         ] {
             let term = Term::from_field_text(field, token);
-            branches.push(boosted(
-                FuzzyTermQuery::new(term.clone(), distance, true),
-                fuzzy_b,
-            ));
-            if char_len >= 4 {
-                branches.push(boosted(FuzzyTermQuery::new_prefix(term, 1, true), prefix_b));
-            }
-        }
-    }
-
-    if is_bounded_subsequence_token(token) {
-        let pattern = subsequence_regex_pattern(token);
-        for (field, boost) in [
-            (fields.body_zh, BOOST_SUBSEQUENCE),
-            (fields.tag_text, BOOST_SUBSEQUENCE),
-            (fields.source_path_text, BOOST_PATH_SUBSEQ),
-            (fields.source_path_raw, BOOST_PATH_SUBSEQ),
-        ] {
-            let regex = RegexQuery::from_pattern(&pattern, field).map_err(|error| {
-                validation(
-                    "invalid_fuzzy_query",
-                    &format!("invalid fuzzy subsequence pattern: {error}"),
+            let (query, boost) = if char_len >= 6 {
+                (
+                    FuzzyTermQuery::new_prefix(term, distance, true),
+                    prefix_boost,
                 )
-            })?;
-            branches.push(boosted(regex, boost));
+            } else {
+                (FuzzyTermQuery::new(term, distance, true), fuzzy_boost)
+            };
+            branches.push(boosted(query, boost));
         }
     }
-
     if is_pinyin_query_token(token) {
         append_pinyin_branches(fields, token, branches);
     }
-
-    Ok(())
 }
 
 fn append_pinyin_branches(fields: &SearchFields, token: &str, branches: &mut Vec<Box<dyn Query>>) {
@@ -765,10 +736,11 @@ fn append_pinyin_branches(fields: &SearchFields, token: &str, branches: &mut Vec
         prefix_range_query(fields.pinyin_full, token),
         BOOST_PINYIN_PREFIX,
     ));
-    if token.len() >= 4 {
-        let dist = if token.len() >= 6 { 2 } else { 1 };
+    if token.len() >= 4
+        && let Some(dist) = fuzzy_edit_distance(token.len())
+    {
         branches.push(boosted(
-            FuzzyTermQuery::new(full_term, dist, true),
+            FuzzyTermQuery::new_prefix(full_term, dist, true),
             BOOST_PINYIN_FUZZY,
         ));
     }
@@ -812,14 +784,14 @@ fn next_utf8_prefix(prefix: &str) -> Option<String> {
     None
 }
 
-/// Returns true when `token` admits bounded within-term subsequence matching in fuzzy mode.
+/// Edit distance budget for fuzzy lexical terms. Long terms still get exact and prefix matches.
 #[must_use]
-pub fn is_bounded_subsequence_token(token: &str) -> bool {
-    let len = token.chars().count();
-    (2..=MAX_SUBSEQUENCE_LEN).contains(&len)
-        && token
-            .chars()
-            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.' | '/'))
+pub const fn fuzzy_edit_distance(char_count: usize) -> Option<u8> {
+    match char_count {
+        3 => Some(1),
+        4..=64 => Some(2),
+        _ => None,
+    }
 }
 
 /// Returns true when `token` is eligible for fuzzy full/initial pinyin expansion.
@@ -827,26 +799,6 @@ pub fn is_bounded_subsequence_token(token: &str) -> bool {
 pub fn is_pinyin_query_token(token: &str) -> bool {
     token.chars().all(|ch| ch.is_ascii_lowercase())
         && (2..=MAX_PINYIN_QUERY_LEN).contains(&token.len())
-}
-
-fn subsequence_regex_pattern(token: &str) -> String {
-    let mut pattern = String::with_capacity(token.len() * 4 + 2);
-    pattern.push_str(".*");
-    for ch in token.chars() {
-        push_escaped_regex_char(ch, &mut pattern);
-        pattern.push_str(".*");
-    }
-    pattern
-}
-
-fn push_escaped_regex_char(ch: char, out: &mut String) {
-    if matches!(
-        ch,
-        '\\' | '.' | '+' | '*' | '?' | '(' | ')' | '|' | '[' | ']' | '{' | '}' | '^' | '$'
-    ) {
-        out.push('\\');
-    }
-    out.push(ch);
 }
 
 fn boosted<Q: Query + 'static>(query: Q, boost: f32) -> Box<dyn Query> {

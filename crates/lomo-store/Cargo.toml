@@ -68,12 +68,14 @@ lomo-core = { path = "../lomo-core" }
 lomo-workspace = { path = "../lomo-workspace" }
 lomo-media = { path = "../lomo-media" }
 getrandom.workspace = true
+blake3.workspace = true
 jiff.workspace = true
 rusqlite = { workspace = true, features = ["functions"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 zip.workspace = true
+zstd.workspace = true
 tempfile.workspace = true
 tantivy.workspace = true
 charabia.workspace = true
@@ -127,3 +129,11 @@ path = "tests/incremental_stats_contract.rs"
 [[test]]
 name = "recovered_edit_chain_contract"
 path = "tests/recovered_edit_chain_contract.rs"
+
+[[test]]
+name = "control_db_contract"
+path = "tests/control_db_contract.rs"
+
+[[test]]
+name = "sync_db_contract"
+path = "tests/sync_db_contract.rs"

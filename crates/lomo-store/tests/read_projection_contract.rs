@@ -48,6 +48,34 @@ mod tests {
     }
 
     #[test]
+    fn current_body_is_hydrated_from_the_separate_content_database() {
+        let root = tempdir().expect("workspace");
+        let body = "lorem ipsum secret witness ".repeat(100);
+        seed_memo(root.path(), "cold-body", &body, &[]);
+        let store = indexed_store(root.path());
+        let path = store.open_info().database_path;
+        assert!(path.with_file_name("content.db").is_file());
+        let raw = rusqlite::Connection::open(path).expect("inspect hot projection");
+        let bytes: i64 = raw
+            .query_row(
+                "SELECT length(body) FROM memo WHERE memo_id = 'cold-body'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("body reference");
+        assert_eq!(bytes, 32);
+        let reader = lomo_store::StoreReader::open(root.path()).expect("open reader");
+        assert_eq!(
+            reader
+                .get_projected_memo("cold-body")
+                .expect("hydrate")
+                .expect("memo")
+                .body,
+            body
+        );
+    }
+
+    #[test]
     fn query_count_matches_page_rows_for_filters_and_search() {
         let dir = tempdir().expect("tempdir");
         seed_memo(dir.path(), "m1", "plain body one", &["work"]);

@@ -66,7 +66,7 @@ pub fn list_memo_history(
     // same revision at a strictly-later record id. `WHERE cursor > ?` never re-scans the prefix.
     let (sql, bound_args): (&str, Option<(i64, &str)>) = match &bound {
         Some((revision, record_id)) => (
-            "SELECT revision,created_at_ms,content,file_fingerprint,history_record_id \
+            "SELECT revision,created_at_ms,lomo_read_body(content),file_fingerprint,history_record_id \
              FROM revision_index \
              WHERE memo_id=?1 AND content IS NOT NULL AND file_fingerprint IS NOT NULL \
              AND (revision < ?3 OR (revision = ?3 AND history_record_id > ?4)) \
@@ -74,7 +74,7 @@ pub fn list_memo_history(
             Some((*revision, record_id.as_str())),
         ),
         None => (
-            "SELECT revision,created_at_ms,content,file_fingerprint,history_record_id \
+            "SELECT revision,created_at_ms,lomo_read_body(content),file_fingerprint,history_record_id \
              FROM revision_index \
              WHERE memo_id=?1 AND content IS NOT NULL AND file_fingerprint IS NOT NULL \
              ORDER BY revision DESC,history_record_id ASC LIMIT ?2",
@@ -290,7 +290,7 @@ pub fn list_history_revision_bodies(
         .map_err(|_error| validation("invalid_history_retention", "window exceeds SQLite"))?;
     let mut statement = connection
         .prepare(
-            "SELECT memo_id, revision, content FROM (\
+            "SELECT memo_id, revision, lomo_read_body(content) FROM (\
                 SELECT memo_id, revision, content, \
                     ROW_NUMBER() OVER (\
                         PARTITION BY memo_id \
