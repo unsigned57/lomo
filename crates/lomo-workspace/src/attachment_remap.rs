@@ -6,6 +6,7 @@
 //! `](` / prose scanners are not authority. Kotlin supplies only opaque original→stored name
 //! mappings and applies planned bytes.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use lomo_core::LomoError;
@@ -25,26 +26,56 @@ pub fn remap_attachment_destinations(
     content: &str,
     mappings: &BTreeMap<String, String>,
 ) -> Result<String, LomoError> {
-    if mappings.is_empty() {
-        return Ok(content.to_owned());
-    }
-    let lookup = AttachmentMappingLookup::try_from_mappings(mappings)?;
+    AttachmentDestinationMapping::new(mappings)?.rewrite(content)
+}
+
+/// Resolves normalized attachment names from the caller's indexed mapping.
+pub trait AttachmentDestinationLookup {
+    /// Returns a mapping for a normalized original path.
+    ///
+    /// # Errors
+    /// Reports failures reading the mapping.
+    fn exact(&self, path: &str) -> Result<Option<Cow<'_, str>>, LomoError>;
+
+    /// Returns the distinct names for a basename, retaining at most two.
+    ///
+    /// # Errors
+    /// Reports failures reading the mapping.
+    fn basename(&self, name: &str) -> Result<AttachmentBasename<'_>, LomoError>;
+}
+
+/// Whether an attachment basename identifies a single destination.
+pub enum AttachmentBasename<'a> {
+    Missing,
+    Unique(Cow<'a, str>),
+    Ambiguous,
+}
+
+/// Rewrites verified Markdown attachment spans through an indexed lookup.
+///
+/// # Errors
+/// Reports parse, lookup and ambiguous or unverified destination failures.
+pub fn rewrite_with_attachment_lookup(
+    content: &str,
+    lookup: &impl AttachmentDestinationLookup,
+) -> Result<String, LomoError> {
     let source = SourceBytes::try_from_str(content)?;
     let render = project_markdown_facts(&source)?;
 
     let mut occurrences = Vec::new();
-    collect_required_occurrences(render.blocks(), &lookup, &mut occurrences);
+    collect_required_occurrences(render.blocks(), &mut occurrences);
     let code_spans = collect_code_spans(render.blocks());
 
     let mut rewrites = Vec::new();
     let mut required_destinations: BTreeSet<String> = BTreeSet::new();
 
     for occurrence in &occurrences {
-        if lookup.remap(&occurrence.destination).is_some() {
+        require_unambiguous(lookup, &occurrence.destination)?;
+        if remap(lookup, &occurrence.destination)?.is_some() {
             required_destinations.insert(occurrence.destination.clone());
         }
         if let Some((start, end, stored)) =
-            mapped_destination_rewrite_in_node(content, occurrence, &lookup)
+            mapped_destination_rewrite_in_node(content, occurrence, lookup)?
         {
             rewrites.push((start, end, stored));
         }
@@ -52,24 +83,19 @@ pub fn remap_attachment_destinations(
 
     // Product destinations that CommonMark does not project as Link/Image (e.g. unbracketed
     // space-bearing paths) still use full `!?[label](dest)` openers — never bare `](dest)` prose.
-    collect_full_link_destination_rewrites(content, &lookup, &code_spans, &mut rewrites);
+    collect_full_link_destination_rewrites(content, lookup, &code_spans, &mut rewrites)?;
 
     // Reference definitions host destinations for reference-style IR images/links.
-    collect_reference_definition_rewrites(content, &lookup, &code_spans, &mut rewrites);
+    collect_reference_definition_rewrites(content, lookup, &code_spans, &mut rewrites)?;
+
+    collect_html_image_rewrites(content, lookup, &mut rewrites)?;
 
     // Fail closed per required IR destination string: at least one verified rewrite must cover it.
     for required in &required_destinations {
-        let Some(stored) = lookup.remap(required) else {
+        let Some(stored) = remap(lookup, required)? else {
             continue;
         };
-        let covered = rewrites.iter().any(|(start, end, replacement)| {
-            if replacement != stored {
-                return false;
-            }
-            content.get(*start..*end).is_some_and(|slice| {
-                slice == required.as_str() || lookup.remap(slice) == Some(stored)
-            })
-        });
+        let covered = covers_destination(content, &rewrites, required, &stored, lookup)?;
         if !covered {
             return Err(validation(
                 "attachment_destination_span_unverified",
@@ -81,23 +107,17 @@ pub fn remap_attachment_destinations(
     // Per-occurrence: every IR node whose destination maps must have its own span rewritten
     // (or a ref-def rewrite covering that destination for reference-style nodes).
     for occurrence in &occurrences {
-        let Some(stored) = lookup.remap(&occurrence.destination) else {
+        let Some(stored) = remap(lookup, &occurrence.destination)? else {
             continue;
         };
-        let in_node = mapped_destination_rewrite_in_node(content, occurrence, &lookup);
+        let in_node = mapped_destination_rewrite_in_node(content, occurrence, lookup)?;
         if in_node.is_some() {
             // Already added above; span presence is enough for this occurrence.
             continue;
         }
         // Reference-style (or non-inline): covered iff some rewrite targets this destination.
-        let covered = rewrites.iter().any(|(start, end, replacement)| {
-            if replacement != stored {
-                return false;
-            }
-            content.get(*start..*end).is_some_and(|slice| {
-                slice == occurrence.destination.as_str() || lookup.remap(slice) == Some(stored)
-            })
-        });
+        let covered =
+            covers_destination(content, &rewrites, &occurrence.destination, &stored, lookup)?;
         if !covered {
             return Err(validation(
                 "attachment_destination_span_unverified",
@@ -123,13 +143,37 @@ pub fn remap_attachment_destinations(
     apply_rewrites(content, rewrites)
 }
 
-struct AttachmentMappingLookup {
-    exact: BTreeMap<String, String>,
-    unique_basenames: BTreeMap<String, String>,
+fn covers_destination(
+    content: &str,
+    rewrites: &[(usize, usize, String)],
+    destination: &str,
+    stored: &str,
+    lookup: &impl AttachmentDestinationLookup,
+) -> Result<bool, LomoError> {
+    for (start, end, replacement) in rewrites {
+        if replacement == stored
+            && let Some(slice) = content.get(*start..*end)
+            && (slice == destination || remap(lookup, slice)?.as_deref() == Some(stored))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
-impl AttachmentMappingLookup {
-    fn try_from_mappings(mappings: &BTreeMap<String, String>) -> Result<Self, LomoError> {
+/// A validated destination lookup that can rewrite multiple documents without rebuilding its index.
+pub struct AttachmentDestinationMapping {
+    exact: BTreeMap<String, String>,
+    unique_basenames: BTreeMap<String, String>,
+    ambiguous_basenames: BTreeSet<String>,
+}
+
+impl AttachmentDestinationMapping {
+    /// Indexes exact names and unambiguous basenames.
+    ///
+    /// # Errors
+    /// Reports empty original or replacement names.
+    pub fn new(mappings: &BTreeMap<String, String>) -> Result<Self, LomoError> {
         let mut exact = BTreeMap::new();
         let mut basename_values: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for (original, stored) in mappings {
@@ -157,28 +201,121 @@ impl AttachmentMappingLookup {
                 .insert(stored.clone());
         }
         let mut unique_basenames = BTreeMap::new();
+        let mut ambiguous_basenames = BTreeSet::new();
         for (basename, stored_names) in basename_values {
             let mut names = stored_names.into_iter();
-            if let (Some(only), None) = (names.next(), names.next()) {
-                unique_basenames.insert(basename, only);
+            match (names.next(), names.next()) {
+                (Some(only), None) => {
+                    unique_basenames.insert(basename, only);
+                }
+                (Some(_), Some(_)) => {
+                    ambiguous_basenames.insert(basename);
+                }
+                (None, _) => {}
             }
         }
         Ok(Self {
             exact,
             unique_basenames,
+            ambiguous_basenames,
         })
     }
 
-    fn remap<'a>(&'a self, target: &str) -> Option<&'a str> {
-        if crate::attachments::is_external_attachment_destination(target) {
-            return None;
+    /// Rewrites only destination spans in the parsed Markdown.
+    ///
+    /// # Errors
+    /// Reports parse errors and mapped destinations without a verified source span.
+    pub fn rewrite(&self, content: &str) -> Result<String, LomoError> {
+        if self.exact.is_empty() {
+            return Ok(content.to_owned());
         }
-        let normalized = normalize_attachment_reference(target)?;
-        self.exact.get(&normalized).map(String::as_str).or_else(|| {
-            let basename = normalized.rsplit('/').next().unwrap_or(normalized.as_str());
-            self.unique_basenames.get(basename).map(String::as_str)
-        })
+        rewrite_with_attachment_lookup(content, self)
     }
+}
+
+impl AttachmentDestinationLookup for AttachmentDestinationMapping {
+    fn exact(&self, path: &str) -> Result<Option<Cow<'_, str>>, LomoError> {
+        Ok(self
+            .exact
+            .get(path)
+            .map(|value| Cow::Borrowed(value.as_str())))
+    }
+
+    fn basename(&self, name: &str) -> Result<AttachmentBasename<'_>, LomoError> {
+        Ok(self.unique_basenames.get(name).map_or_else(
+            || {
+                if self.ambiguous_basenames.contains(name) {
+                    AttachmentBasename::Ambiguous
+                } else {
+                    AttachmentBasename::Missing
+                }
+            },
+            |value| AttachmentBasename::Unique(Cow::Borrowed(value.as_str())),
+        ))
+    }
+}
+
+fn remap<'a>(
+    lookup: &'a impl AttachmentDestinationLookup,
+    target: &str,
+) -> Result<Option<Cow<'a, str>>, LomoError> {
+    if crate::attachments::is_external_attachment_destination(target) {
+        return Ok(None);
+    }
+    let Some(normalized) = normalize_attachment_reference(target) else {
+        return Ok(None);
+    };
+    if let Some(stored) = lookup.exact(&normalized)? {
+        return Ok(Some(stored));
+    }
+    let (name, anchor) = normalized
+        .split_once('#')
+        .map_or((normalized.as_str(), None), |(name, anchor)| {
+            (name, Some(anchor))
+        });
+    let basename = name.rsplit('/').next().unwrap_or(name);
+    let stored = if anchor.is_some() {
+        lookup.exact(name)?
+    } else {
+        None
+    };
+    let stored = match stored {
+        Some(stored) => stored,
+        None if name.contains('/') => {
+            let Some(stored) = lookup.exact(basename)? else {
+                return Ok(None);
+            };
+            stored
+        }
+        None => match lookup.basename(basename)? {
+            AttachmentBasename::Unique(stored) => stored,
+            AttachmentBasename::Missing | AttachmentBasename::Ambiguous => return Ok(None),
+        },
+    };
+    Ok(Some(match anchor {
+        Some(anchor) => Cow::Owned(format!("{stored}#{anchor}")),
+        None => stored,
+    }))
+}
+
+fn require_unambiguous(
+    lookup: &impl AttachmentDestinationLookup,
+    target: &str,
+) -> Result<(), LomoError> {
+    if let Some(name) = normalize_attachment_reference(target)
+        && !name.contains('/')
+        && lookup.exact(&name)?.is_none()
+        && matches!(
+            lookup.basename(name.split('#').next().unwrap_or(&name))?,
+            AttachmentBasename::Ambiguous
+        )
+    {
+        return Err(validation(
+            "ambiguous_attachment_destination",
+            "a bare attachment destination resolves to multiple migrated files",
+        ));
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -195,7 +332,9 @@ struct RequiredOccurrence {
     kind: OccurrenceKind,
 }
 
-fn normalize_attachment_reference(reference: &str) -> Option<String> {
+/// Normalizes authored relative names before exact and basename lookup.
+#[must_use]
+pub fn normalize_attachment_reference(reference: &str) -> Option<String> {
     let normalized = reference.trim().replace('\\', "/");
     // Keep trimming repeated `./` prefixes without clone churn.
     let mut slice = normalized.as_str();
@@ -209,31 +348,27 @@ fn normalize_attachment_reference(reference: &str) -> Option<String> {
     }
 }
 
-fn collect_required_occurrences(
-    blocks: &[RenderBlock],
-    lookup: &AttachmentMappingLookup,
-    out: &mut Vec<RequiredOccurrence>,
-) {
+fn collect_required_occurrences(blocks: &[RenderBlock], out: &mut Vec<RequiredOccurrence>) {
     for block in blocks {
         match block {
             RenderBlock::Paragraph { inlines, .. } | RenderBlock::Heading { inlines, .. } => {
-                collect_required_inlines(inlines, lookup, out);
+                collect_required_inlines(inlines, out);
             }
             RenderBlock::BlockQuote { blocks, .. } => {
-                collect_required_occurrences(blocks, lookup, out);
+                collect_required_occurrences(blocks, out);
             }
             RenderBlock::List { items, .. } => {
                 for item in items {
-                    collect_required_occurrences(&item.blocks, lookup, out);
+                    collect_required_occurrences(&item.blocks, out);
                 }
             }
             RenderBlock::Table { header, rows, .. } => {
                 for cell in header {
-                    collect_required_inlines(&cell.inlines, lookup, out);
+                    collect_required_inlines(&cell.inlines, out);
                 }
                 for row in rows {
                     for cell in row {
-                        collect_required_inlines(&cell.inlines, lookup, out);
+                        collect_required_inlines(&cell.inlines, out);
                     }
                 }
             }
@@ -244,11 +379,7 @@ fn collect_required_occurrences(
     }
 }
 
-fn collect_required_inlines(
-    inlines: &[RenderInline],
-    lookup: &AttachmentMappingLookup,
-    out: &mut Vec<RequiredOccurrence>,
-) {
+fn collect_required_inlines(inlines: &[RenderInline], out: &mut Vec<RequiredOccurrence>) {
     for inline in inlines {
         match inline {
             RenderInline::Image {
@@ -276,7 +407,7 @@ fn collect_required_inlines(
                     source_span: *source_span,
                     kind: OccurrenceKind::ImageOrLink,
                 });
-                collect_required_inlines(children, lookup, out);
+                collect_required_inlines(children, out);
             }
             RenderInline::WikiReference {
                 target,
@@ -284,21 +415,19 @@ fn collect_required_inlines(
                 children,
                 ..
             } => {
-                if lookup.remap(target).is_some() {
-                    out.push(RequiredOccurrence {
-                        destination: target.clone(),
-                        source_span: *source_span,
-                        kind: OccurrenceKind::Wiki,
-                    });
-                }
-                collect_required_inlines(children, lookup, out);
+                out.push(RequiredOccurrence {
+                    destination: target.clone(),
+                    source_span: *source_span,
+                    kind: OccurrenceKind::Wiki,
+                });
+                collect_required_inlines(children, out);
             }
             RenderInline::Strong { children, .. }
             | RenderInline::Emphasis { children, .. }
             | RenderInline::Strikethrough { children, .. }
             | RenderInline::Underline { children, .. }
             | RenderInline::Highlight { children, .. } => {
-                collect_required_inlines(children, lookup, out);
+                collect_required_inlines(children, out);
             }
             RenderInline::Text { .. }
             | RenderInline::Code { .. }
@@ -316,22 +445,27 @@ fn collect_required_inlines(
 /// Supports wiki image `![[…]]`, plain wiki `[[…]]`, and inline image/link `](…)` forms (including
 /// space-bearing product destinations resolved via mapping lookup). Returns `None` for
 /// reference-style nodes whose destination lives only in a definition line.
+type DestinationRewrite = (usize, usize, String);
+
 fn mapped_destination_rewrite_in_node(
     content: &str,
     occurrence: &RequiredOccurrence,
-    lookup: &AttachmentMappingLookup,
-) -> Option<(usize, usize, String)> {
-    let node = content.get(occurrence.source_span.start()..occurrence.source_span.end())?;
+    lookup: &impl AttachmentDestinationLookup,
+) -> Result<Option<DestinationRewrite>, LomoError> {
+    let Some(node) = content.get(occurrence.source_span.start()..occurrence.source_span.end())
+    else {
+        return Ok(None);
+    };
     let node_start = occurrence.source_span.start();
 
     // Wiki forms (plain wiki nodes, or wiki-image projected as Image).
     if let Some((start, end, raw)) = wiki_target_in_node(node, node_start)
-        && let Some(stored) = lookup.remap(&raw)
+        && let Some(stored) = remap(lookup, &raw)?
     {
-        return Some((start, end, stored.to_owned()));
+        return Ok(Some((start, end, stored.into_owned())));
     }
     if occurrence.kind == OccurrenceKind::Wiki {
-        return None;
+        return Ok(None);
     }
     inline_paren_mapped_destination(node, node_start, lookup)
 }
@@ -357,24 +491,28 @@ fn wiki_target_in_node(node: &str, node_start: usize) -> Option<(usize, usize, S
 fn inline_paren_mapped_destination(
     node: &str,
     node_start: usize,
-    lookup: &AttachmentMappingLookup,
-) -> Option<(usize, usize, String)> {
+    lookup: &impl AttachmentDestinationLookup,
+) -> Result<Option<DestinationRewrite>, LomoError> {
     let bytes = node.as_bytes();
     let mut index = 0usize;
     while index + 1 < bytes.len() {
         if bytes.get(index) == Some(&b']') && bytes.get(index + 1) == Some(&b'(') {
             let dest_local = index + 2;
             if let Some((start_local, end_local, stored)) =
-                match_mapped_paren_destination_at(node, dest_local, lookup)
+                match_mapped_paren_destination_at(node, dest_local, lookup)?
             {
-                return Some((node_start + start_local, node_start + end_local, stored));
+                return Ok(Some((
+                    node_start + start_local,
+                    node_start + end_local,
+                    stored,
+                )));
             }
             index = dest_local;
             continue;
         }
         index += 1;
     }
-    None
+    Ok(None)
 }
 
 /// Matches an inline paren destination at `start` against the attachment mapping.
@@ -384,15 +522,18 @@ fn inline_paren_mapped_destination(
 fn match_mapped_paren_destination_at(
     node: &str,
     start: usize,
-    lookup: &AttachmentMappingLookup,
-) -> Option<(usize, usize, String)> {
+    lookup: &impl AttachmentDestinationLookup,
+) -> Result<Option<DestinationRewrite>, LomoError> {
     let bytes = node.as_bytes();
     if bytes.get(start) == Some(&b'<') {
-        let after = node.get(start + 1..)?;
-        let close = after.find('>')? + start + 1;
-        let raw = node.get(start + 1..close)?;
-        let stored = lookup.remap(raw)?;
-        return Some((start + 1, close, stored.to_owned()));
+        let Some((raw, _)) = node
+            .get(start + 1..)
+            .and_then(|after| after.split_once('>'))
+        else {
+            return Ok(None);
+        };
+        let close = start + 1 + raw.len();
+        return Ok(remap(lookup, raw)?.map(|stored| (start + 1, close, stored.into_owned())));
     }
     // Prefer longest mapped bare destination ending before a valid title/close (space-bearing
     // product attachment filenames).
@@ -402,13 +543,12 @@ fn match_mapped_paren_destination_at(
     }
     let mut cursor = end;
     while cursor > start {
-        if !bytes.get(cursor - 1).is_some_and(u8::is_ascii_whitespace) {
-            let raw = node.get(start..cursor)?;
-            if has_valid_optional_title(node, cursor)
-                && let Some(stored) = lookup.remap(raw)
-            {
-                return Some((start, cursor, stored.to_owned()));
-            }
+        if !bytes.get(cursor - 1).is_some_and(u8::is_ascii_whitespace)
+            && let Some(raw) = node.get(start..cursor)
+            && has_valid_optional_title(node, cursor)
+            && let Some(stored) = remap(lookup, raw)?
+        {
+            return Ok(Some((start, cursor, stored.into_owned())));
         }
         cursor -= 1;
     }
@@ -433,13 +573,12 @@ fn match_mapped_paren_destination_at(
             _ => index += 1,
         }
     }
-    if index > start {
-        let raw = node.get(start..index)?;
-        if let Some(stored) = lookup.remap(raw) {
-            return Some((start, index, stored.to_owned()));
-        }
+    if index > start
+        && let Some(raw) = node.get(start..index)
+    {
+        return Ok(remap(lookup, raw)?.map(|stored| (start, index, stored.into_owned())));
     }
-    None
+    Ok(None)
 }
 
 fn has_valid_optional_title(content: &str, dest_end: usize) -> bool {
@@ -473,10 +612,10 @@ fn title_then_close(trimmed: &str, quote: char) -> bool {
 /// `CommonMark` does not project as Link/Image nodes.
 fn collect_full_link_destination_rewrites(
     content: &str,
-    lookup: &AttachmentMappingLookup,
+    lookup: &impl AttachmentDestinationLookup,
     code_spans: &[ByteSpan],
     rewrites: &mut Vec<(usize, usize, String)>,
-) {
+) -> Result<(), LomoError> {
     let bytes = content.as_bytes();
     let mut index = 0usize;
     while index + 1 < bytes.len() {
@@ -486,7 +625,7 @@ fn collect_full_link_destination_rewrites(
         {
             let dest_start = index + 2;
             if let Some((start, end, stored)) =
-                match_mapped_paren_destination_at(content, dest_start, lookup)
+                match_mapped_paren_destination_at(content, dest_start, lookup)?
             {
                 if !in_code_span(code_spans, start, end) {
                     rewrites.push((start, end, stored));
@@ -499,6 +638,7 @@ fn collect_full_link_destination_rewrites(
         }
         index += 1;
     }
+    Ok(())
 }
 
 /// True when `](` at `close_bracket` closes a Markdown link/image label (`[` … `]`), optionally
@@ -537,10 +677,10 @@ fn has_markdown_link_label_before(content: &str, close_bracket: usize) -> bool {
 /// never free `](` prose.
 fn collect_reference_definition_rewrites(
     content: &str,
-    lookup: &AttachmentMappingLookup,
+    lookup: &impl AttachmentDestinationLookup,
     code_spans: &[ByteSpan],
     rewrites: &mut Vec<(usize, usize, String)>,
-) {
+) -> Result<(), LomoError> {
     let mut line_start = 0usize;
     let bytes = content.as_bytes();
     while line_start <= bytes.len() {
@@ -552,14 +692,14 @@ fn collect_reference_definition_rewrites(
             break;
         };
         if let Some((dest_start, dest_end, raw)) =
-            parse_reference_definition_destination(line, lookup)
+            parse_reference_definition_destination(line, lookup)?
         {
             let abs_start = line_start + dest_start;
             let abs_end = line_start + dest_end;
             if !in_code_span(code_spans, abs_start, abs_end)
-                && let Some(stored) = lookup.remap(&raw)
+                && let Some(stored) = remap(lookup, &raw)?
             {
-                rewrites.push((abs_start, abs_end, stored.to_owned()));
+                rewrites.push((abs_start, abs_end, stored.into_owned()));
             }
         }
         if line_end >= content.len() {
@@ -576,6 +716,123 @@ fn collect_reference_definition_rewrites(
         }
         line_start = next;
     }
+    Ok(())
+}
+
+fn collect_html_image_rewrites(
+    content: &str,
+    lookup: &impl AttachmentDestinationLookup,
+    rewrites: &mut Vec<(usize, usize, String)>,
+) -> Result<(), LomoError> {
+    use pulldown_cmark::{Event, Parser};
+
+    for (event, span) in Parser::new(content).into_offset_iter() {
+        if !matches!(event, Event::Html(_) | Event::InlineHtml(_)) {
+            continue;
+        }
+        if let Some(fragment) = content.get(span.clone()) {
+            visit_html_image_sources(fragment, |start, end, raw| {
+                require_unambiguous(lookup, raw)?;
+                if let Some(stored) = remap(lookup, raw)? {
+                    rewrites.push((span.start + start, span.start + end, stored.into_owned()));
+                }
+                Ok(())
+            })?;
+        }
+    }
+    Ok(())
+}
+
+fn visit_html_image_sources(
+    html: &str,
+    mut visit: impl FnMut(usize, usize, &str) -> Result<(), LomoError>,
+) -> Result<(), LomoError> {
+    let mut offset = 0;
+    while let Some(relative) = html.get(offset..).and_then(|tail| tail.find('<')) {
+        let start = offset + relative + 1;
+        let Some(after_open) = html.get(start..) else {
+            break;
+        };
+        if let Some(comment) = after_open.strip_prefix("!--") {
+            let Some(end) = comment.find("-->") else {
+                break;
+            };
+            offset = start + 3 + end + 3;
+            continue;
+        }
+        let name_end = after_open
+            .find(|character: char| !character.is_ascii_alphanumeric())
+            .map_or(html.len(), |end| start + end);
+        let Some(name) = html.get(start..name_end) else {
+            break;
+        };
+        let mut cursor = name_end;
+        while let Some(tail) = html.get(cursor..) {
+            let trimmed = tail.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == '/');
+            cursor += tail.len() - trimmed.len();
+            if trimmed.is_empty() || trimmed.starts_with(['>', '<']) {
+                break;
+            }
+            let key_len = trimmed
+                .find(|c: char| c.is_ascii_whitespace() || matches!(c, '=' | '/' | '>' | '<'))
+                .unwrap_or(trimmed.len());
+            if key_len == 0 {
+                cursor += 1;
+                continue;
+            }
+            let Some(key) = trimmed.get(..key_len) else {
+                break;
+            };
+            cursor += key_len;
+            let Some(rest) = html.get(cursor..) else {
+                break;
+            };
+            let after_key = rest.trim_start_matches(char::is_whitespace);
+            let Some(after_equal) = after_key.strip_prefix('=') else {
+                continue;
+            };
+            let value = after_equal.trim_start_matches(char::is_whitespace);
+            let mut value_start = html.len() - value.len();
+            let (value_end, next) = if let Some(quote) =
+                value.chars().next().filter(|c| matches!(c, '"' | '\u{27}'))
+            {
+                value_start += 1;
+                let Some(length) = html.get(value_start..).and_then(|tail| tail.find(quote)) else {
+                    break;
+                };
+                let end = value_start + length;
+                (end, end + 1)
+            } else {
+                let length = value
+                    .find(|c: char| c.is_ascii_whitespace() || matches!(c, '>' | '<'))
+                    .unwrap_or(value.len());
+                (value_start + length, value_start + length)
+            };
+            if name.eq_ignore_ascii_case("img")
+                && key.eq_ignore_ascii_case("src")
+                && let Some(raw) = html.get(value_start..value_end)
+            {
+                visit(value_start, value_end, raw)?;
+            }
+            cursor = next;
+        }
+        offset = cursor.max(start);
+        // Raw-text HTML blocks can contain literal markup in script or style source.
+        if name.eq_ignore_ascii_case("script")
+            || name.eq_ignore_ascii_case("style")
+            || name.eq_ignore_ascii_case("textarea")
+        {
+            let end_tag = format!("</{}", name.to_ascii_lowercase());
+            let Some(tail) = html.get(offset..) else {
+                break;
+            };
+            let Some(end) = tail.to_ascii_lowercase().find(&end_tag) else {
+                break;
+            };
+            offset += end + end_tag.len();
+        }
+    }
+    Ok(())
 }
 
 fn collect_code_spans(blocks: &[RenderBlock]) -> Vec<ByteSpan> {
@@ -644,37 +901,44 @@ fn in_code_span(code_spans: &[ByteSpan], start: usize, end: usize) -> bool {
 
 fn parse_reference_definition_destination(
     line: &str,
-    lookup: &AttachmentMappingLookup,
-) -> Option<(usize, usize, String)> {
+    lookup: &impl AttachmentDestinationLookup,
+) -> Result<Option<DestinationRewrite>, LomoError> {
     let indent = line
         .chars()
         .take_while(|ch| *ch == ' ' || *ch == '\t')
         .count();
     if indent > 3 {
-        return None;
+        return Ok(None);
     }
-    let after_indent = line.get(indent..)?;
+    let Some(after_indent) = line.get(indent..) else {
+        return Ok(None);
+    };
     if !after_indent.starts_with('[') {
-        return None;
+        return Ok(None);
     }
-    let label_close = after_indent.find("]:")?;
-    if label_close < 2 {
-        return None;
+    let Some((label, after_label)) = after_indent.split_once("]:") else {
+        return Ok(None);
+    };
+    if label.len() < 2 {
+        return Ok(None);
     }
-    let after_label = after_indent.get(label_close + 2..)?;
     let ws = after_label
         .chars()
         .take_while(|ch| *ch == ' ' || *ch == '\t')
         .count();
-    let dest_local_start = indent + label_close + 2 + ws;
+    let dest_local_start = indent + label.len() + 2 + ws;
     if dest_local_start >= line.len() {
-        return None;
+        return Ok(None);
     }
     if line.as_bytes().get(dest_local_start) == Some(&b'<') {
-        let after = line.get(dest_local_start + 1..)?;
-        let close = after.find('>')? + dest_local_start + 1;
-        let raw = line.get(dest_local_start + 1..close)?.to_owned();
-        return Some((dest_local_start + 1, close, raw));
+        let Some((raw, _)) = line
+            .get(dest_local_start + 1..)
+            .and_then(|after| after.split_once('>'))
+        else {
+            return Ok(None);
+        };
+        let close = dest_local_start + 1 + raw.len();
+        return Ok(Some((dest_local_start + 1, close, raw.to_owned())));
     }
     // Prefer longest *mapped* destination ending before optional title/whitespace.
     let mut cursor = line.len();
@@ -684,14 +948,17 @@ fn parse_reference_definition_destination(
             .get(cursor - 1)
             .is_some_and(u8::is_ascii_whitespace)
         {
-            let raw = line.get(dest_local_start..cursor)?;
+            let Some(raw) = line.get(dest_local_start..cursor) else {
+                cursor -= 1;
+                continue;
+            };
             let after = line.get(cursor..).unwrap_or("");
             let ok = after.is_empty()
                 || after.chars().all(|ch| ch == ' ' || ch == '\t')
                 || after.trim_start_matches([' ', '\t']).starts_with('"')
                 || after.trim_start_matches([' ', '\t']).starts_with('\'');
-            if ok && lookup.remap(raw).is_some() {
-                return Some((dest_local_start, cursor, raw.to_owned()));
+            if ok && remap(lookup, raw)?.is_some() {
+                return Ok(Some((dest_local_start, cursor, raw.to_owned())));
             }
         }
         cursor -= 1;
@@ -705,13 +972,11 @@ fn parse_reference_definition_destination(
         end += 1;
     }
     if end == dest_local_start {
-        return None;
+        return Ok(None);
     }
-    Some((
-        dest_local_start,
-        end,
-        line.get(dest_local_start..end)?.to_owned(),
-    ))
+    Ok(line
+        .get(dest_local_start..end)
+        .map(|raw| (dest_local_start, end, raw.to_owned())))
 }
 
 fn apply_rewrites(

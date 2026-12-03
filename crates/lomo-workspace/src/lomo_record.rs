@@ -24,6 +24,9 @@ pub const LOMO_CODEC_SCHEMA: u32 = 1;
 /// Maximum payload size accepted by the codec (16 MiB).
 pub const LOMO_MAX_PAYLOAD_BYTES: usize = 16 * 1024 * 1024;
 
+/// Maximum framed record size, including its header and checksum.
+pub const LOMO_MAX_RECORD_BYTES: usize = LOMO_MAX_PAYLOAD_BYTES + 4 + 4 + 4 + 32;
+
 /// Kind of durable record payload.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

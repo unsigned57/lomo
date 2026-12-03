@@ -58,6 +58,22 @@ pub const LEGACY_TRASH_ROOT_NAME: &str = "trash";
 /// A git checkout internal directory that must never be treated as documents.
 pub const GIT_ROOT_NAME: &str = ".git";
 
+/// Returns whether a relative directory is a calendar month of committed media.
+#[must_use]
+pub fn is_media_month_partition(path: &str) -> bool {
+    let Some((IMAGES_ROOT_NAME | VOICE_ROOT_NAME | MEDIA_ROOT_NAME, month)) = path.split_once('/')
+    else {
+        return false;
+    };
+    month.split_once('-').is_some_and(|(year, month)| {
+        year.len() == 4
+            && year != "0000"
+            && year.bytes().all(|byte| byte.is_ascii_digit())
+            && month.len() == 2
+            && ("01"..="12").contains(&month)
+    })
+}
+
 /// Forward-slash workspace-relative path inventory.
 ///
 /// Rebuild/archive/manifest classifiers see [`crate::WorkspaceRelativePath`]
@@ -117,6 +133,8 @@ pub mod relative {
     pub const SYNC: &str = ".lomo/sync";
     /// `.lomo/sync/v1` — the sync control tree root.
     pub const SYNC_V1: &str = ".lomo/sync/v1";
+    /// Independent sync state for attachments when Git owns the Markdown lane.
+    pub const SYNC_MEDIA_V1: &str = ".lomo/sync/media-v1";
     /// `.lomo/sync/` prefix.
     pub const SYNC_PREFIX: &str = ".lomo/sync/";
     /// `.lomo/migration-staging/` — internal migration scratch prefix.
@@ -128,6 +146,41 @@ pub mod relative {
     pub const REMOTE_PREFIX: &str = ".lomo-remote/";
     /// `/.lomo-remote/` — a nested foreign control tree inside a synced subtree.
     pub const REMOTE_NESTED: &str = "/.lomo-remote/";
+}
+
+/// Physical arrangement of user-owned Markdown and attachments.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WorkspaceLayoutMode {
+    /// Preserve the paths already in use by a legacy library.
+    FlatLegacy,
+    /// Place daily journals under years and new attachments under months.
+    Sharded,
+}
+
+impl WorkspaceLayoutMode {
+    /// Stable token used in private control storage.
+    #[must_use]
+    pub const fn token(self) -> &'static str {
+        match self {
+            Self::FlatLegacy => "flat_legacy",
+            Self::Sharded => "sharded",
+        }
+    }
+
+    /// Decodes a persistent layout token.
+    ///
+    /// # Errors
+    /// Fails closed on an unsupported or corrupt token.
+    pub fn from_token(token: &str) -> Result<Self, lomo_core::LomoError> {
+        match token {
+            "flat_legacy" => Ok(Self::FlatLegacy),
+            "sharded" => Ok(Self::Sharded),
+            _ => Err(corruption(
+                "workspace_layout_mode_invalid",
+                "unknown workspace layout mode",
+            )),
+        }
+    }
 }
 
 /// Active durable layout version for history/state trees.

@@ -35,7 +35,10 @@ mod types;
 pub use attachment_lookup::{
     ATTACHMENT_LOOKUP_DIRS, AttachmentResolution, resolve_attachment_listing,
 };
-pub use attachment_remap::remap_attachment_destinations;
+pub use attachment_remap::{
+    AttachmentBasename, AttachmentDestinationLookup, AttachmentDestinationMapping,
+    normalize_attachment_reference, remap_attachment_destinations, rewrite_with_attachment_lookup,
+};
 pub use attachments::{
     ImageDest, MediaClass, Url, attachment_media_class, canonical_attachment_keys,
     canonical_attachment_path, is_audio_attachment_destination, is_external_attachment_destination,
@@ -60,7 +63,8 @@ pub use identity::{
 pub use layout::{
     GIT_ROOT_NAME, IMAGES_ROOT_NAME, LEGACY_TRASH_ROOT_NAME, LOMO_DIR_NAME, LOMO_REMOTE_ROOT_NAME,
     LOMO_SQLITE_ROOT_NAME, LomoLayoutVersion, MEDIA_ROOT_NAME, MEMO_ROOT_NAME, SessionLayout,
-    SessionStateLayout, VOICE_ROOT_NAME, WorkspaceLayout, write_layout_head_v2,
+    SessionStateLayout, VOICE_ROOT_NAME, WorkspaceLayout, WorkspaceLayoutMode,
+    write_layout_head_v2,
 };
 pub use limits::{
     MAX_EDITABLE_MEMO_UTF8_CHARS, MAX_INLINE_RENDER_UTF8_BYTES, MAX_IR_STRING_UTF8_BYTES,
@@ -69,9 +73,9 @@ pub use limits::{
 };
 pub use lomo_core::hex_encode;
 pub use lomo_record::{
-    HistorySnapshotV1, LOMO_CODEC_SCHEMA, LOMO_MAGIC, LOMO_MAX_PAYLOAD_BYTES, LomoPayload,
-    LomoRecord, LomoRecordKind, decode_record, encode_record, history_record_filename,
-    isolate_corrupt_record, read_record, write_record_atomic,
+    HistorySnapshotV1, LOMO_CODEC_SCHEMA, LOMO_MAGIC, LOMO_MAX_PAYLOAD_BYTES,
+    LOMO_MAX_RECORD_BYTES, LomoPayload, LomoRecord, LomoRecordKind, decode_record, encode_record,
+    history_record_filename, isolate_corrupt_record, read_record, write_record_atomic,
 };
 pub use memo_identity::{
     IdentityPatchOutcome, MAX_RETAINED_OPERATIONS, MemoBinding, MemoIdentityChange,

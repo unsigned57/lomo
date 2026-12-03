@@ -747,6 +747,49 @@ impl MemoIdentityMap {
         Ok(next)
     }
 
+    /// Rebinds a document after a layout-only rewrite of links.
+    ///
+    /// # Errors
+    /// Rejects a stale source, changed block boundaries, or unresolved identities.
+    pub fn relocate_document(
+        &self,
+        operation_id: OperationId,
+        path: WorkspaceRelativePath,
+        before: &WorkspaceDocument,
+        after: &WorkspaceDocument,
+    ) -> Result<Self, LomoError> {
+        if before.source().fingerprint() != &self.fingerprint
+            || !self.conflicts.is_empty()
+            || !self.unbound.is_empty()
+            || before
+                .memos()
+                .iter()
+                .map(crate::WorkspaceMemo::identity)
+                .ne(after.memos().iter().map(crate::WorkspaceMemo::identity))
+        {
+            return Err(conflict(
+                "workspace_migration_identity_unresolved",
+                "layout rewrites require the same resolved memo blocks and header identities",
+            ));
+        }
+        let mut next = self.clone();
+        next.bindings = bind_all(self.root_id, &path, after, &self.memo_ids())?;
+        next.path = path;
+        if next.fingerprint != *after.source().fingerprint() {
+            let previous =
+                std::mem::replace(&mut next.fingerprint, after.source().fingerprint().clone());
+            next.operations.push(MemoIdentityOperation {
+                operation_id,
+                before: Some(previous),
+                after: next.fingerprint.clone(),
+                transition: IdentityTransition::External,
+            });
+            next.retain_witness_window();
+        }
+        next.validate()?;
+        Ok(next)
+    }
+
     /// Assigns fresh IDs to genuinely new blocks after a conflict-free external discovery.
     ///
     /// # Errors
