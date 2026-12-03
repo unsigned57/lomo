@@ -17,6 +17,7 @@ mod orphan;
 mod path;
 mod reference;
 mod stage;
+mod thumbnail;
 
 pub use commit::PromotePlan;
 pub use error::{
@@ -35,11 +36,15 @@ pub use orphan::{
     DEFAULT_RECOVERY_WINDOW_MS, MEDIA_DELETE_INTENT_DIR_NAME, MEDIA_TRASH_DIR_NAME,
     MediaDeleteIntent, MediaTrashEntry, parse_trash_entry_name, trash_entry_name, wall_clock_ms,
 };
-pub use path::{MediaRelativePath, suggest_human_relative_path};
+pub use path::{MediaRelativePath, sharded_media_path, suggest_human_relative_path};
 pub use reference::ReferenceSource;
 pub use stage::{
     MediaSource, MediaStaged, STAGE_DIR_NAME, allocate_recording_target, discard_staged,
     finalize_recording, resolve_received_final_relative_path, stage_media, stream_buffer_capacity,
+};
+
+pub use thumbnail::{
+    ImageDerivatives, ImageMetadata, derive_image, image_capture_date, thumbhash_placeholder_argb,
 };
 
 use lomo_core::{ErrorCategory, LomoError};

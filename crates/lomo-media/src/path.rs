@@ -1,5 +1,7 @@
 //! Canonical media relative-path validation via workspace path policy.
 
+use std::path::Path;
+
 use lomo_core::LomoError;
 use lomo_workspace::{LOMO_DIR_NAME, LOMO_SQLITE_ROOT_NAME, WorkspaceRelativePath};
 use serde::{Deserialize, Serialize};
@@ -76,4 +78,72 @@ pub fn suggest_human_relative_path(
         .collect();
     let relative = format!("media/{safe}.{}", mime.preferred_extension());
     MediaRelativePath::parse(&relative)
+}
+
+/// Names a committed attachment using a content hash and the owner's calendar partition.
+///
+/// # Errors
+/// Rejects invalid date or filename components and failed streaming reads.
+pub fn sharded_media_path(
+    source: &Path,
+    relative_name: &str,
+    year: i32,
+    month: u8,
+) -> Result<MediaRelativePath, LomoError> {
+    if !(1..=9999).contains(&year) || !(1..=12).contains(&month) {
+        return Err(validation(
+            "invalid_media_partition",
+            "expected a valid year and month",
+        ));
+    }
+    let name = Path::new(relative_name);
+    let extension = name
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .map(str::to_ascii_lowercase)
+        .ok_or_else(|| validation("invalid_media_filename", "missing media extension"))?;
+    let namespace = match crate::classify_extension(&extension) {
+        Some(crate::ExtensionClass::Mime(mime)) if mime.as_str().starts_with("image/") => {
+            lomo_workspace::IMAGES_ROOT_NAME
+        }
+        Some(crate::ExtensionClass::Mime(_)) => lomo_workspace::VOICE_ROOT_NAME,
+        Some(crate::ExtensionClass::Video) => lomo_workspace::MEDIA_ROOT_NAME,
+        None => {
+            return Err(validation(
+                "invalid_media_filename",
+                "unsupported media extension",
+            ));
+        }
+    };
+    let stem = name
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .ok_or_else(|| validation("invalid_media_filename", "missing media filename stem"))?;
+    let safe: String = stem
+        .chars()
+        .take(45)
+        .map(|character| {
+            if character.is_alphanumeric() || matches!(character, '-' | '_' | '.') {
+                character
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let mut file = std::fs::File::open(source)
+        .map_err(|error| crate::error::storage("media_hash_open_failed", &error.to_string()))?;
+    let mut hasher = blake3::Hasher::new();
+    hasher
+        .update_reader(&mut file)
+        .map_err(|error| crate::error::storage("media_hash_read_failed", &error.to_string()))?;
+    let digest = hasher.finalize().to_hex();
+    let short = digest.as_str().get(..8).ok_or_else(|| {
+        validation(
+            "invalid_media_hash",
+            "media digest is shorter than eight characters",
+        )
+    })?;
+    MediaRelativePath::parse(&format!(
+        "{namespace}/{year:04}-{month:02}/{safe}_{short}.{extension}"
+    ))
 }

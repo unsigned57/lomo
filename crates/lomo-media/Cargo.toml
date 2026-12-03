@@ -39,12 +39,22 @@ path = "tests/stage_lease_integrity_contract.rs"
 name = "identity_class_parity_contract"
 path = "tests/identity_class_parity_contract.rs"
 
+[[test]]
+name = "image_preview_contract"
+path = "tests/image_preview_contract.rs"
+
 [dependencies]
 lomo-core = { path = "../lomo-core" }
 lomo-workspace = { path = "../lomo-workspace" }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+blake3.workspace = true
+fast_image_resize.workspace = true
+jpeg-decoder.workspace = true
+exif.workspace = true
+image.workspace = true
+thumbhash.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
