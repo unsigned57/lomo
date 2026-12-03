@@ -126,7 +126,7 @@ class ToggleWidgetTaskAction : ActionCallback {
                     admitsWrites = {
                         engineReadiness.mount.value.admitsProjectionWrites && writeLease.isWritable()
                     },
-                    listTasks = { taskRepository.listTasks() },
+                    listTasks = { taskRepository.listTasks(limit = WIDGET_TASK_LIMIT) },
                     toggleTask = { task, done -> taskRepository.toggleTask(task, done) },
                 )
             } catch (cancelled: CancellationException) {

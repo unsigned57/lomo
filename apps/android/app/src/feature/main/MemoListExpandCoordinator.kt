@@ -9,7 +9,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.lomo.app.feature.common.AppConfigStateProvider
 import com.lomo.app.feature.common.toUserMessage
-import com.lomo.app.provider.ImageMapProvider
+import com.lomo.app.provider.MediaResolver
 import com.lomo.domain.model.Memo
 import com.lomo.domain.repository.EngineReadinessRepository
 import com.lomo.domain.repository.MemoQueryRepository
@@ -285,7 +285,7 @@ internal fun rememberMainMemoListExpandCoordinator(): MemoListExpandCoordinator 
     val repository = koinInject<MemoQueryRepository>()
     val mapper = koinInject<MemoUiMapper>()
     val appConfig = koinInject<AppConfigStateProvider>()
-    val imageMapProvider = koinInject<ImageMapProvider>()
+    val imageMapProvider = koinInject<MediaResolver>()
     val scope = rememberCoroutineScope()
     return remember(scope, repository, mapper, appConfig, imageMapProvider) {
         MemoListExpandCoordinator(

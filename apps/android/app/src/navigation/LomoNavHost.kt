@@ -32,6 +32,7 @@ import com.lomo.app.feature.main.rememberMainMemoListExpandCoordinator
 import com.lomo.app.feature.search.SearchScreen
 import com.lomo.app.feature.settings.SettingsScreen
 import com.lomo.app.feature.share.ShareScreen
+import com.lomo.app.feature.share.WorkspaceMirrorScreen
 import com.lomo.app.feature.synccenter.SyncCenterRoute
 import com.lomo.app.feature.synccenter.SyncCenterViewModel
 import com.lomo.app.feature.tag.TagFilterScreen
@@ -432,6 +433,7 @@ private fun NavGraphBuilder.addNonSharedDestinations(
         SettingsScreen(
             onBackClick = popBackStackSafely,
             onNavigateToSyncCenter = { navController.navigate(NavRoute.SyncCenter) },
+            onNavigateToWorkspaceMirror = { navController.navigate(NavRoute.WorkspaceMirror) },
         )
     }
 
@@ -477,6 +479,10 @@ private fun NavGraphBuilder.addNonSharedDestinations(
 
     composable<NavRoute.Share> {
         ShareScreen(onBackClick = popBackStackSafely)
+    }
+
+    composable<NavRoute.WorkspaceMirror> {
+        WorkspaceMirrorScreen(onBack = popBackStackSafely)
     }
 }
 

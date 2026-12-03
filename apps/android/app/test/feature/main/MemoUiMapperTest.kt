@@ -62,6 +62,7 @@ package com.lomo.app.feature.main
  *   fail-closed boundaries, not private parser implementation details.
  */
 
+import com.lomo.app.provider.MediaLocations
 import com.lomo.app.testing.AppFunSpec
 import com.lomo.app.testing.fakes.FakeMarkdownWorkspaceRepository
 import com.lomo.app.testing.fakes.testMemoUiMapper
@@ -95,7 +96,7 @@ class MemoUiMapperTest : AppFunSpec() {
                         tags = listOf("work", "todo"),
                     )
 
-                val uiModel = mapper.mapToUiModel(memo, rootPath = null, imagePath = null, imageMap = emptyMap())
+                val uiModel = mapper.mapToUiModel(memo, rootPath = null, imagePath = null, imageMap = MediaLocations())
 
                 uiModel.processedContent.contains("#work") shouldBe true
                 uiModel.processedContent.contains("#todo") shouldBe true
@@ -109,9 +110,9 @@ class MemoUiMapperTest : AppFunSpec() {
         test("mapToUiModel invalidates cache when memo content changes") {
             runTest {
                 val first = memo(content = "first body")
-                val initial = mapper.mapToUiModel(first, null, null, emptyMap())
+                val initial = mapper.mapToUiModel(first, null, null, MediaLocations())
                 val updated =
-                    mapper.mapToUiModel(first.copy(content = "second body"), null, null, emptyMap())
+                    mapper.mapToUiModel(first.copy(content = "second body"), null, null, MediaLocations())
 
                 initial.renderDocument.plainText shouldBe "first body"
                 updated.renderDocument.plainText shouldBe "second body"
@@ -126,7 +127,7 @@ class MemoUiMapperTest : AppFunSpec() {
                         memo(id = "a", content = "alpha"),
                         memo(id = "b", content = "beta"),
                     )
-                val models = mapper.mapToUiModels(memos, null, null, emptyMap())
+                val models = mapper.mapToUiModels(memos, null, null, MediaLocations())
                 models.map { it.memo.id } shouldBe listOf("a", "b")
                 models.map { it.renderDocument.plainText } shouldBe listOf("alpha", "beta")
                 models.first().renderDocument shouldNotBe null
@@ -142,7 +143,7 @@ class MemoUiMapperTest : AppFunSpec() {
                         listOf(memo(id = "a", content = "alpha"), memo(id = "b", content = "beta")),
                         null,
                         null,
-                        emptyMap(),
+                        MediaLocations(),
                     )
 
                 models.map { it.memo.id } shouldBe listOf("a", "b")
@@ -164,8 +165,8 @@ class MemoUiMapperTest : AppFunSpec() {
                     fileFingerprint = "fp",
                 )
 
-                mapper.mapToCachedUiModel(preview, null, null, emptyMap(), preview.reminders)
-                val fullModel = mapper.mapToCachedUiModel(full, null, null, emptyMap(), full.reminders)
+                mapper.mapToCachedUiModel(preview, null, null, MediaLocations(), preview.reminders)
+                val fullModel = mapper.mapToCachedUiModel(full, null, null, MediaLocations(), full.reminders)
 
                 fullModel.renderDocument.plainText shouldBe "preview plus the complete body"
             }
@@ -186,7 +187,7 @@ class MemoUiMapperTest : AppFunSpec() {
                         contentKind = MemoContentKind.Preview,
                     )
 
-                val uiModel = previewMapper.mapToCachedUiModel(preview, null, null, emptyMap(), preview.reminders)
+                val uiModel = previewMapper.mapToCachedUiModel(preview, null, null, MediaLocations(), preview.reminders)
 
                 rendered shouldBe listOf(preview.content)
                 uiModel.renderDocument.plainText shouldBe preview.content
@@ -202,7 +203,7 @@ class MemoUiMapperTest : AppFunSpec() {
                         projectedCharCount = 320L,
                     )
 
-                val uiModel = mapper.mapToUiModel(preview, null, null, emptyMap())
+                val uiModel = mapper.mapToUiModel(preview, null, null, MediaLocations())
 
                 uiModel.shouldShowExpand shouldBe true
             }
@@ -218,7 +219,7 @@ class MemoUiMapperTest : AppFunSpec() {
                         projectedCharCount = content.length.toLong(),
                     )
 
-                val uiModel = mapper.mapToUiModel(preview, null, null, emptyMap())
+                val uiModel = mapper.mapToUiModel(preview, null, null, MediaLocations())
 
                 uiModel.shouldShowExpand shouldBe false
             }
@@ -233,7 +234,7 @@ class MemoUiMapperTest : AppFunSpec() {
                         projectedCharCount = 900L,
                     )
 
-                val uiModel = mapper.mapToUiModel(preview, null, null, emptyMap())
+                val uiModel = mapper.mapToUiModel(preview, null, null, MediaLocations())
 
                 uiModel.shouldShowExpand shouldBe true
                 uiModel.collapsedSummary shouldBe ""
@@ -248,7 +249,7 @@ class MemoUiMapperTest : AppFunSpec() {
                         contentKind = MemoContentKind.Preview,
                     )
 
-                val uiModel = mapper.mapToUiModel(preview, null, null, emptyMap())
+                val uiModel = mapper.mapToUiModel(preview, null, null, MediaLocations())
 
                 uiModel.shouldShowExpand shouldBe false
             }
@@ -282,7 +283,7 @@ class MemoUiMapperTest : AppFunSpec() {
                         memo = targetMemo,
                         rootPath = "/vault",
                         imagePath = "/vault/images",
-                        imageMap = emptyMap(),
+                        imageMap = MediaLocations(),
                         reminders = emptyList(),
                     )
                 renderCalls shouldBe 1
@@ -292,7 +293,7 @@ class MemoUiMapperTest : AppFunSpec() {
                         memo = targetMemo,
                         rootPath = "/vault",
                         imagePath = "/vault/other-images",
-                        imageMap = emptyMap(),
+                        imageMap = MediaLocations(),
                         reminders = emptyList(),
                     )
 
@@ -309,7 +310,7 @@ class MemoUiMapperTest : AppFunSpec() {
                     memo = targetMemo,
                     rootPath = "/vault",
                     imagePath = "/vault/other-images",
-                    imageMap = emptyMap(),
+                    imageMap = MediaLocations(),
                     reminders = emptyList(),
                 )
                 renderCalls shouldBe 2
@@ -350,7 +351,7 @@ class MemoUiMapperTest : AppFunSpec() {
                         contentRevision = 2L,
                         contentKind = MemoContentKind.Preview,
                     ).copy(previewRenderState = com.lomo.domain.model.MemoPreviewRenderState.Ready(preRenderedDoc))
-                val readyUi = mapper.mapToUiModel(readyMemo, null, null, emptyMap())
+                val readyUi = mapper.mapToUiModel(readyMemo, null, null, MediaLocations())
                 readyUi.renderDocument.plainText shouldBe "ready preview"
                 renderCalls shouldBe 0
                 mapper.cacheStats().preRenderedHits shouldBe 1
@@ -366,7 +367,7 @@ class MemoUiMapperTest : AppFunSpec() {
                 batchCalls shouldBe 1
                 renderCalls shouldBe 1 // only inside backing inside loadMemoPreviews
 
-                val mappedAfterPrefetch = mapper.mapToUiModel(onDemandPreview, null, null, emptyMap())
+                val mappedAfterPrefetch = mapper.mapToUiModel(onDemandPreview, null, null, MediaLocations())
                 mappedAfterPrefetch.renderDocument.plainText shouldBe "batched preview"
                 renderCalls shouldBe 1 // zero per-item renderMarkdown calls on mapToUiModel
 
@@ -378,7 +379,7 @@ class MemoUiMapperTest : AppFunSpec() {
                         contentRevision = 3L,
                         contentKind = MemoContentKind.Full,
                     )
-                mapper.mapToUiModel(fullMemo, null, null, emptyMap())
+                mapper.mapToUiModel(fullMemo, null, null, MediaLocations())
                 renderCalls shouldBe 2
             }
         }

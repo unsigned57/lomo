@@ -40,6 +40,7 @@ internal fun SyncBackupSettingsPage(
     snackbarHostState: SnackbarHostState,
     onBack: () -> Unit,
     onOpenSyncCenter: (() -> Unit)? = null,
+    onOpenWorkspaceMirror: (() -> Unit)? = null,
 ) {
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
     val subPageMigrationPickers = rememberMigrationPickersForSubPages(migrationPickers = migrationPickers)
@@ -57,6 +58,7 @@ internal fun SyncBackupSettingsPage(
     ) { padding ->
         SyncBackupSettingsBody(
             onOpenSyncCenter = onOpenSyncCenter,
+            onOpenWorkspaceMirror = onOpenWorkspaceMirror,
             padding = padding,
             uiState = uiState,
             dialogState = dialogState,
@@ -78,6 +80,7 @@ private fun SyncBackupSettingsBody(
     storagePickers: StoragePickerActions,
     migrationPickers: MigrationPickers,
     onOpenSyncCenter: (() -> Unit)? = null,
+    onOpenWorkspaceMirror: (() -> Unit)? = null,
 ) {
     val gitSyncIntervalLabels = remember(dialogOptions.gitSyncIntervalLabels) {
         dialogOptions.gitSyncIntervalLabels.toImmutableMap()
@@ -130,7 +133,10 @@ private fun SyncBackupSettingsBody(
         MigrationSettingsSection(
             operationState = migrationOperationState,
             onExportNotesArchive = migrationPickers.onExportNotesArchive,
+            onExportIncrementalArchive = migrationPickers.onExportIncrementalArchive,
             onImportNotesArchive = migrationPickers.onImportNotesArchive,
+            onImportLegacyNotesArchive = migrationPickers.onImportLegacyNotesArchive,
+            onOpenWorkspaceMirror = onOpenWorkspaceMirror,
             onOpenExportSettingsPasswordDialog = {
                 dialogState.migrationPasswordInput = ""
                 dialogState.showMigrationExportSettingsPasswordDialog = true
@@ -294,7 +300,12 @@ internal fun InteractionSecuritySettingsPage(
     }
 }
 
-data class MigrationPickers(val onExportNotesArchive: () -> Unit, val onImportNotesArchive: () -> Unit)
+data class MigrationPickers(
+    val onExportNotesArchive: () -> Unit,
+    val onImportNotesArchive: () -> Unit,
+    val onImportLegacyNotesArchive: (() -> Unit)?,
+    val onExportIncrementalArchive: (() -> Unit)?,
+)
 
 @Composable
 private fun rememberMigrationPickersForSubPages(migrationPickers: MigrationPickerActions): MigrationPickers =
@@ -302,6 +313,8 @@ private fun rememberMigrationPickersForSubPages(migrationPickers: MigrationPicke
         MigrationPickers(
             onExportNotesArchive = migrationPickers.exportNotesArchive,
             onImportNotesArchive = migrationPickers.importNotesArchive,
+            onImportLegacyNotesArchive = migrationPickers.importLegacyNotesArchive,
+            onExportIncrementalArchive = migrationPickers.exportIncrementalArchive,
         )
     }
 

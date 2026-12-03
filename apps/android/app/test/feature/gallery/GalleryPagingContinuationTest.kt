@@ -4,6 +4,7 @@ import androidx.paging.PagingDataEvent
 import androidx.paging.PagingDataPresenter
 import com.lomo.app.feature.main.MainMemoListStateHolder
 import com.lomo.app.feature.main.MainMemoListStateHolderDependencies
+import com.lomo.app.provider.MediaLocations
 import com.lomo.app.testing.AppFunSpec
 import com.lomo.app.testing.MainDispatcherExtension
 import com.lomo.app.testing.fakes.FakeEngineReadinessRepository
@@ -69,7 +70,9 @@ class GalleryPagingContinuationTest : AppFunSpec() {
                         mount = FakeEngineReadinessRepository().mount,
                         rootDirectory = MutableStateFlow("/workspace"),
                         imageDirectory = MutableStateFlow(null),
-                        imageMap = MutableStateFlow(emptyMap()),
+                        galleryImages = GalleryImageProjection { _, _ -> null },
+                        imageMap = MutableStateFlow(MediaLocations()),
+                        dispatcherProvider = SingleDispatcherProvider(mainDispatcher.testDispatcher),
                     ),
                 )
                 val presenter = object : PagingDataPresenter<com.lomo.app.feature.gallery.GalleryUiItem>(
@@ -146,7 +149,9 @@ class GalleryPagingContinuationTest : AppFunSpec() {
                         mount = FakeEngineReadinessRepository().mount,
                         rootDirectory = MutableStateFlow("/workspace"),
                         imageDirectory = MutableStateFlow(null),
-                        imageMap = MutableStateFlow(emptyMap()),
+                        galleryImages = GalleryImageProjection { _, _ -> null },
+                        imageMap = MutableStateFlow(MediaLocations()),
+                        dispatcherProvider = SingleDispatcherProvider(mainDispatcher.testDispatcher),
                     ),
                 )
                 val presenter = object : PagingDataPresenter<GalleryUiItem>(mainDispatcher.testDispatcher) {

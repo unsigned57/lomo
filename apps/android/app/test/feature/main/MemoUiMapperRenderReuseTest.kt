@@ -1,5 +1,6 @@
 package com.lomo.app.feature.main
 
+import com.lomo.app.provider.MediaLocations
 import com.lomo.app.testing.AppFunSpec
 import com.lomo.app.testing.fakes.FakeMarkdownWorkspaceRepository
 import com.lomo.app.testing.fakes.testMemoUiMapper
@@ -32,9 +33,9 @@ class MemoUiMapperRenderReuseTest : AppFunSpec() {
                     rawContent = "body",
                     dateKey = "2026_10_28",
                 )
-                val before = mapper.peekOrMapToCachedUiModel(memo, null, null, emptyMap(), emptyList())
+                val before = mapper.peekOrMapToCachedUiModel(memo, null, null, MediaLocations(), emptyList())
                 val changed = memo.copy(isPinned = true, isPending = true, updatedAt = 2L)
-                val after = mapper.peekOrMapToCachedUiModel(changed, null, null, emptyMap(), emptyList())
+                val after = mapper.peekOrMapToCachedUiModel(changed, null, null, MediaLocations(), emptyList())
 
                 after.memo shouldBe changed
                 after.renderDocument.plainText shouldBe "body"
@@ -55,9 +56,9 @@ class MemoUiMapperRenderReuseTest : AppFunSpec() {
                     rawContent = "old",
                     dateKey = "2026_10_28",
                 )
-                mapper.peekOrMapToCachedUiModel(memo, null, null, emptyMap(), emptyList())
+                mapper.peekOrMapToCachedUiModel(memo, null, null, MediaLocations(), emptyList())
                 val changed = memo.copy(content = "new", rawContent = "new", updatedAt = 2L)
-                val after = mapper.peekOrMapToCachedUiModel(changed, null, null, emptyMap(), emptyList())
+                val after = mapper.peekOrMapToCachedUiModel(changed, null, null, MediaLocations(), emptyList())
 
                 after.memo shouldBe changed
                 after.renderDocument.plainText shouldBe "new"

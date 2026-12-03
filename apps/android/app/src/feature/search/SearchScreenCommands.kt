@@ -4,6 +4,7 @@ import androidx.compose.runtime.Stable
 import com.lomo.app.feature.common.MemoListFilterController
 import com.lomo.app.feature.main.MemoUiModel
 import com.lomo.app.feature.preferences.AppPreferencesState
+import com.lomo.app.provider.MediaLocations
 import com.lomo.domain.model.Memo
 import com.lomo.domain.model.MemoListFilter
 import com.lomo.domain.model.MemoSearchMode
@@ -26,7 +27,7 @@ internal data class SearchMediaFlows(
     val appPreferences: StateFlow<AppPreferencesState>,
     val rootDirectory: StateFlow<String?>,
     val imageDirectory: StateFlow<String?>,
-    val imageMap: StateFlow<Map<String, android.net.Uri>>,
+    val imageMap: StateFlow<MediaLocations>,
     val errorMessage: StateFlow<String?>,
 )
 

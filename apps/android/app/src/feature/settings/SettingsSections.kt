@@ -48,9 +48,24 @@ fun MigrationSettingsSection(
     onImportNotesArchive: () -> Unit,
     onOpenExportSettingsPasswordDialog: () -> Unit,
     onOpenImportSettingsPasswordDialog: () -> Unit,
+    onOpenWorkspaceMirror: (() -> Unit)? = null,
+    onImportLegacyNotesArchive: (() -> Unit)? = null,
+    onExportIncrementalArchive: (() -> Unit)? = null,
 ) {
     val running = operationState is SettingsMigrationOperationState.Running
     SettingsGroup(title = stringResource(R.string.settings_group_migration)) {
+        item { WorkspaceLayoutPreference(enabled = !running) }
+        if (onOpenWorkspaceMirror != null) {
+            item {
+                PreferenceItem(
+                    title = stringResource(R.string.workspace_mirror_title),
+                    subtitle = stringResource(R.string.workspace_mirror_subtitle),
+                    icon = LomoIcons.ContentCopy,
+                    enabled = !running,
+                    onClick = onOpenWorkspaceMirror,
+                )
+            }
+        }
         item {
             PreferenceItem(
                 title = stringResource(R.string.settings_migration_export_notes),
@@ -60,6 +75,16 @@ fun MigrationSettingsSection(
                 onClick = onExportNotesArchive,
             )
         }
+        if (onExportIncrementalArchive != null) {
+            item {
+                PreferenceItem(
+                    title = stringResource(R.string.settings_migration_incremental_title),
+                    icon = LomoIcons.Download,
+                    enabled = !running,
+                    onClick = onExportIncrementalArchive,
+                )
+            }
+        }
         item {
             PreferenceItem(
                 title = stringResource(R.string.settings_migration_import_notes),
@@ -68,6 +93,16 @@ fun MigrationSettingsSection(
                 enabled = !running,
                 onClick = onImportNotesArchive,
             )
+        }
+        if (onImportLegacyNotesArchive != null) {
+            item {
+                PreferenceItem(
+                    title = stringResource(R.string.settings_migration_legacy_zip),
+                    icon = LomoIcons.Description,
+                    enabled = !running,
+                    onClick = onImportLegacyNotesArchive,
+                )
+            }
         }
         item {
             PreferenceItem(

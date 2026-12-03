@@ -5,8 +5,10 @@ import androidx.paging.PagingSource
 import androidx.paging.PagingState
 import app.cash.turbine.test
 import com.lomo.app.feature.common.AppConfigUiCoordinator
+import com.lomo.app.feature.gallery.GalleryImageProjection
 import com.lomo.app.media.AudioPlayerManager
-import com.lomo.app.provider.FakeImageMapProvider
+import com.lomo.app.provider.FakeMediaResolver
+import com.lomo.app.provider.MediaLocations
 import com.lomo.app.testing.AppFunSpec
 import com.lomo.app.testing.MainDispatcherExtension
 import com.lomo.app.testing.fakes.FakeAppConfigRepository
@@ -178,7 +180,7 @@ class MainViewModelTest : AppFunSpec() {
     private lateinit var appVersionRepository: FakeAppVersionRepository
     private lateinit var memoVersionRepository: FakeMemoVersionRepository
     private lateinit var memoUiMapper: MemoUiMapper
-    private lateinit var imageMapProvider: com.lomo.app.provider.FakeImageMapProvider
+    private lateinit var imageMapProvider: com.lomo.app.provider.FakeMediaResolver
     private lateinit var workspaceStateResolver: FakeWorkspaceStateResolver
     private lateinit var audioPlayerManager: AudioPlayerManager
     private lateinit var switchRootStorageUseCase: SwitchRootStorageUseCase
@@ -204,7 +206,7 @@ class MainViewModelTest : AppFunSpec() {
             memoVersionRepository = FakeMemoVersionRepository()
             dispatcherProvider = SingleDispatcherProvider(testDispatcher)
             memoUiMapper = testMemoUiMapper(dispatcherProvider = dispatcherProvider)
-            imageMapProvider = com.lomo.app.provider.FakeImageMapProvider(mediaRepository)
+            imageMapProvider = com.lomo.app.provider.FakeMediaResolver(mediaRepository)
             audioPlayerManager = com.lomo.app.testing.fakes.FakeAudioPlayerManager()
             workspaceStateResolver = FakeWorkspaceStateResolver()
             workspaceMutationLease = FakeWorkspaceMutationLease()
@@ -326,13 +328,9 @@ class MainViewModelTest : AppFunSpec() {
                     )
                 val initialUri = mockk<android.net.Uri>(relaxed = true)
                 val unrelatedUri = mockk<android.net.Uri>(relaxed = true)
-                val imageMapFlow =
-                    MutableStateFlow(
-                        mapOf(
-                            "foo.png" to initialUri,
-                        ),
-                    )
-                imageMapProvider = FakeImageMapProvider(mediaRepository, imageMapFlow)
+                val initialLocations = mapOf("foo.png" to initialUri)
+                val imageMapFlow = MutableStateFlow(MediaLocations(initialLocations))
+                imageMapProvider = FakeMediaResolver(mediaRepository, imageMapFlow)
                 mediaRepository.setImageLocations(emptyMap())
                 repository.setMainListPagingSource(listOf(memo))
                 appConfigRepository.setLocation(StorageArea.ROOT, StorageLocation("/tmp/root"))
@@ -347,9 +345,7 @@ class MainViewModelTest : AppFunSpec() {
                 advanceUntilIdle()
                 (pagingEmissions.size) shouldBe (1)
 
-                imageMapFlow.value =
-                    imageMapFlow.value +
-                    ("bar.png" to unrelatedUri)
+                imageMapFlow.value = MediaLocations(initialLocations + ("bar.png" to unrelatedUri))
                 runCurrent()
                 advanceUntilIdle()
 
@@ -1181,9 +1177,9 @@ class MainViewModelTest : AppFunSpec() {
                 engineReadinessRepository.activateWorkspace(StorageLocation("/workspace-a"), mediaChange = null)
                 val imageMapFlow =
                     MutableStateFlow(
-                        mapOf("image.png" to mockk<android.net.Uri>(relaxed = true)),
+                        MediaLocations(mapOf("image.png" to mockk<android.net.Uri>(relaxed = true))),
                     )
-                imageMapProvider = FakeImageMapProvider(mediaRepository, imageMapFlow)
+                imageMapProvider = FakeMediaResolver(mediaRepository, imageMapFlow)
                 val viewModel = createViewModel()
                 val pagingEmissions =
                     mutableListOf<androidx.paging.PagingData<com.lomo.app.feature.gallery.GalleryUiItem>>()
@@ -1196,9 +1192,11 @@ class MainViewModelTest : AppFunSpec() {
                 repository.galleryPagingSourceCallCount shouldBe 1
 
                 imageMapFlow.value =
-                    mapOf(
-                        "image.png" to mockk<android.net.Uri>(relaxed = true),
-                        "other.png" to mockk<android.net.Uri>(relaxed = true),
+                    MediaLocations(
+                        mapOf(
+                            "image.png" to mockk<android.net.Uri>(relaxed = true),
+                            "other.png" to mockk<android.net.Uri>(relaxed = true),
+                        ),
                     )
                 runCurrent()
                 advanceUntilIdle()
@@ -1245,6 +1243,7 @@ class MainViewModelTest : AppFunSpec() {
                     ),
                 ),
                 memoUiMapper = memoUiMapper,
+                galleryImages = GalleryImageProjection { _, _ -> null },
                 imageMapProvider = imageMapProvider,
                 mainMemoMutationCoordinator =
                 MainMemoMutationCoordinator(

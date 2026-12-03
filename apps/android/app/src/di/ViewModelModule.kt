@@ -11,8 +11,11 @@ import com.lomo.app.feature.review.DailyReviewViewModel
 import com.lomo.app.feature.review.DailyReviewViewModelDependencies
 import com.lomo.app.feature.search.SearchViewModel
 import com.lomo.app.feature.search.SearchViewModelDependencies
+import com.lomo.app.feature.settings.SettingsGitMediaSyncViewModel
 import com.lomo.app.feature.settings.SettingsViewModel
+import com.lomo.app.feature.settings.SettingsWorkspaceLayoutViewModel
 import com.lomo.app.feature.share.ShareViewModel
+import com.lomo.app.feature.share.WorkspaceMirrorViewModel
 import com.lomo.app.feature.statistics.StatisticsViewModel
 import com.lomo.app.feature.synccenter.SyncCenterViewModel
 import com.lomo.app.feature.tag.TagFilterViewModel
@@ -38,6 +41,7 @@ val viewModelModule = module {
             sidebarStateHolder = get(),
             versionHistoryCoordinator = get(),
             memoUiMapper = get(),
+            galleryImages = get(),
             imageMapProvider = get(),
             mainMemoMutationCoordinator = get(),
             workspaceCoordinator = get(),
@@ -108,6 +112,9 @@ val viewModelModule = module {
     viewModelOf(::SearchViewModel)
     viewModelOf(::SettingsViewModel)
     viewModelOf(::ShareViewModel)
+    viewModelOf(::WorkspaceMirrorViewModel)
+    viewModelOf(::SettingsGitMediaSyncViewModel)
+    viewModelOf(::SettingsWorkspaceLayoutViewModel)
     viewModelOf(::StatisticsViewModel)
     viewModelOf(::TagFilterViewModel)
     viewModelOf(::TrashViewModel)

@@ -19,7 +19,8 @@ import com.lomo.app.feature.main.MemoUiModel
 import com.lomo.app.feature.memo.MemoEditSession
 import com.lomo.app.feature.memo.MemoEditorSubmissionId
 import com.lomo.app.feature.preferences.AppPreferencesState
-import com.lomo.app.provider.ImageMapProvider
+import com.lomo.app.provider.MediaLocations
+import com.lomo.app.provider.MediaResolver
 import com.lomo.domain.model.DraftId
 import com.lomo.domain.model.EngineDiagnosticsRecorder
 import com.lomo.domain.model.Memo
@@ -55,7 +56,7 @@ private const val SEARCH_QUERY_DEBOUNCE_MILLIS = 300L
 private const val SEARCH_PAGE_SIZE = 20
 private const val SEARCH_INITIAL_LOAD_SIZE = 60
 private const val SEARCH_PREFETCH_DISTANCE = 10
-private const val SEARCH_ENABLE_PLACEHOLDERS = true
+private const val SEARCH_ENABLE_PLACEHOLDERS = false
 
 sealed interface SearchScreenState {
     data class Idle(val searchMode: MemoSearchMode) : SearchScreenState
@@ -69,7 +70,7 @@ data class SearchViewModelDependencies(
     val observeActiveDayCountUseCase: ObserveActiveDayCountUseCase,
     val appConfigStateProvider: AppConfigStateProvider,
     val appConfigUiCoordinator: AppConfigUiCoordinator,
-    val imageMapProvider: ImageMapProvider,
+    val imageMapProvider: MediaResolver,
     val projectionMapper: MemoCollectionProjectionMapper,
     val searchMemosPageUseCase: SearchMemosPageUseCase,
     val deleteMemoUseCase: DeleteMemoUseCase,
@@ -254,7 +255,7 @@ class SearchViewModel(dependencies: SearchViewModelDependencies) : ViewModel() {
     val editorSubmissionState = actionStateHolder.editorSubmissionState
     val rootDirectory: StateFlow<String?> = appConfigStateProvider.rootDirectory
     val imageDirectory: StateFlow<String?> = appConfigStateProvider.imageDirectory
-    val imageMap: StateFlow<Map<String, android.net.Uri>> = imageMapProvider.imageMap
+    val imageMap: StateFlow<MediaLocations> = imageMapProvider.imageMap
 
     fun onSearchQueryChanged(query: String) {
         _searchQuery.value = query
@@ -383,10 +384,10 @@ private data class SearchQueryInput(
     val authority: WorkspaceAuthority,
 )
 
-private data class UiMappingInput(val root: String?, val img: String?, val map: Map<String, android.net.Uri>) {
+private data class UiMappingInput(val root: String?, val img: String?, val map: MediaLocations) {
     fun sameForPaging(other: UiMappingInput): Boolean = root == other.root && img == other.img && map == other.map
 
     companion object {
-        val EMPTY = UiMappingInput(null, null, emptyMap())
+        val EMPTY = UiMappingInput(null, null, MediaLocations())
     }
 }

@@ -1,6 +1,7 @@
 package com.lomo.app.feature.main
 
 import android.net.Uri
+import com.lomo.app.provider.MediaLocations
 import com.lomo.app.testing.AppFunSpec
 import io.kotest.matchers.shouldBe
 import io.mockk.every
@@ -43,7 +44,7 @@ class SelectedImageNamespaceTest : AppFunSpec() {
                         listOf(path),
                         workspace.path,
                         selected.path,
-                        emptyMap(),
+                        MediaLocations(),
                     ).single() shouldBe File(workspace, path).path
                 }
             } finally {
@@ -62,13 +63,13 @@ class SelectedImageNamespaceTest : AppFunSpec() {
                 listOf("images/photo.png"),
                 null,
                 base,
-                mapOf("images/photo.png" to selected),
+                MediaLocations(mapOf("images/photo.png" to selected)),
             ).single() shouldBe selected.toString()
             resolver.resolveProjectedImageUrls(
                 listOf("images/missing.png"),
                 null,
                 base,
-                emptyMap(),
+                MediaLocations(),
             ).single() shouldBe "images/missing.png"
         }
         test(
@@ -92,7 +93,7 @@ class SelectedImageNamespaceTest : AppFunSpec() {
                         listOf("images/$name"),
                         workspace.path,
                         root.path,
-                        emptyMap(),
+                        MediaLocations(),
                     ).single()
                     resolve(selected) shouldBe File(selected, name).path
                     resolve(next) shouldBe File(next, name).path

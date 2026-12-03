@@ -12,9 +12,9 @@ import com.lomo.app.feature.memo.MemoEditorSurface
 import com.lomo.app.feature.memo.MemoEditorToolbarActionIds
 import com.lomo.app.feature.memo.memoEditorToolbarTools
 import com.lomo.app.feature.memo.unsupportedMemoEditorCommand
+import com.lomo.app.provider.MediaLocations
 import com.lomo.ui.component.input.InputEditorCommand
 import kotlinx.collections.immutable.ImmutableList
-import kotlinx.collections.immutable.ImmutableMap
 
 @Composable
 internal fun rememberMainMemoEditorSurface(
@@ -24,7 +24,7 @@ internal fun rememberMainMemoEditorSurface(
     interactionCallbacks: MainScreenInteractionCallbacks,
     imageDirectory: String?,
     rootDirectory: String?,
-    imageMap: ImmutableMap<String, android.net.Uri>,
+    imageMap: MediaLocations,
     availableTags: ImmutableList<String>,
     inputHints: ImmutableList<String>,
     quickSaveOnBackEnabled: Boolean,

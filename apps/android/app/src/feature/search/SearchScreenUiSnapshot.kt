@@ -1,9 +1,9 @@
 package com.lomo.app.feature.search
 
+import com.lomo.app.provider.MediaLocations
 import com.lomo.domain.model.MemoListFilter
 import com.lomo.domain.model.MemoSearchMode
 import kotlinx.collections.immutable.ImmutableList
-import kotlinx.collections.immutable.ImmutableMap
 
 internal data class SearchScreenUiSnapshot(
     val query: String,
@@ -19,6 +19,6 @@ internal data class SearchScreenUiSnapshot(
     val inputToolbarToolOrder: ImmutableList<String>,
     val rootDirectory: String?,
     val imageDirectory: String?,
-    val imageMap: ImmutableMap<String, android.net.Uri>,
+    val imageMap: MediaLocations,
     val errorMessage: String?,
 )

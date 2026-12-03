@@ -1,5 +1,6 @@
 package com.lomo.app.feature.main
 
+import com.lomo.app.provider.MediaLocations
 import com.lomo.app.testing.AppFunSpec
 import com.lomo.app.testing.fakes.testMemoUiMapper
 import com.lomo.domain.model.Memo
@@ -51,13 +52,13 @@ class MemoUiMapperCacheGovernanceTest : AppFunSpec() {
                 val listA = listOf(memo("a-1"), memo("a-2"))
                 val listB = listOf(memo("b-1"), memo("b-2"), memo("b-3"))
 
-                mapper.mapToUiModels(listA, null, null, emptyMap())
-                mapper.mapToUiModels(listB, null, null, emptyMap())
+                mapper.mapToUiModels(listA, null, null, MediaLocations())
+                mapper.mapToUiModels(listB, null, null, MediaLocations())
 
                 // Another screen's list must not evict rows the first list still renders.
-                mapper.peekCachedUiModel(listA[0], null, null, emptyMap(), listA[0].reminders) shouldNotBe null
-                mapper.peekCachedUiModel(listA[1], null, null, emptyMap(), listA[1].reminders) shouldNotBe null
-                mapper.peekCachedUiModel(listB[0], null, null, emptyMap(), listB[0].reminders) shouldNotBe null
+                mapper.peekCachedUiModel(listA[0], null, null, MediaLocations(), listA[0].reminders) shouldNotBe null
+                mapper.peekCachedUiModel(listA[1], null, null, MediaLocations(), listA[1].reminders) shouldNotBe null
+                mapper.peekCachedUiModel(listB[0], null, null, MediaLocations(), listB[0].reminders) shouldNotBe null
 
                 val stats = mapper.cacheStats()
                 stats.evictions shouldBe 0L
@@ -69,22 +70,27 @@ class MemoUiMapperCacheGovernanceTest : AppFunSpec() {
         test("given more memos than the cache bound when all are mapped then the oldest entries are evicted") {
             runTest {
                 val mapper = testMemoUiMapper()
-                val memos = (0 until 300).map { index -> memo("m-$index") }
+                val memos = List(556) { index -> memo("m-$index") }
 
-                mapper.mapToUiModels(memos, null, null, emptyMap())
+                mapper.mapToUiModels(memos, null, null, MediaLocations())
 
-                // 300 inserts exceed the 256-entry bound; the 44 oldest inserts are evicted.
-                mapper.peekCachedUiModel(memos[0], null, null, emptyMap(), memos[0].reminders) shouldBe null
-                mapper.peekCachedUiModel(memos[43], null, null, emptyMap(), memos[43].reminders) shouldBe null
-                mapper.peekCachedUiModel(memos[44], null, null, emptyMap(), memos[44].reminders) shouldNotBe null
-                mapper.peekCachedUiModel(memos[299], null, null, emptyMap(), memos[299].reminders) shouldNotBe null
+                // The 512-entry cache retains the newest rows across a full paging window.
+                mapper.peekCachedUiModel(memos[0], null, null, MediaLocations(), memos[0].reminders) shouldBe null
+                mapper.peekCachedUiModel(memos[43], null, null, MediaLocations(), memos[43].reminders) shouldBe null
+                mapper.peekCachedUiModel(memos[44], null, null, MediaLocations(), memos[44].reminders) shouldNotBe null
+                mapper.peekCachedUiModel(
+                    memos.last(),
+                    null,
+                    null,
+                    MediaLocations(),
+                    memos.last().reminders,
+                ) shouldNotBe null
 
                 val stats = mapper.cacheStats()
-                stats.size shouldBe 256
+                stats.size shouldBe 512
                 stats.evictions shouldBe 44L
                 stats.hits shouldBe 2L
-                // 300 first-time map misses plus the two evicted peeks.
-                stats.misses shouldBe 302L
+                stats.misses shouldBe 558L
             }
         }
     }

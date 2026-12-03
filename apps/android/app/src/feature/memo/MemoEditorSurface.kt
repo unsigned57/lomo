@@ -3,6 +3,7 @@ package com.lomo.app.feature.memo
 import android.Manifest
 import android.net.Uri
 import com.lomo.app.R
+import com.lomo.app.provider.MediaLocations
 import com.lomo.domain.model.DraftId
 import com.lomo.ui.component.input.InputEditorCommand
 import com.lomo.ui.component.input.InputToolbarActionId
@@ -11,10 +12,8 @@ import com.lomo.ui.component.input.InputToolbarToolPlacement
 import com.lomo.ui.component.input.InputToolbarToolTintRole
 import com.lomo.ui.icon.LomoIcons
 import kotlinx.collections.immutable.ImmutableList
-import kotlinx.collections.immutable.ImmutableMap
 import kotlinx.collections.immutable.ImmutableSet
 import kotlinx.collections.immutable.persistentListOf
-import kotlinx.collections.immutable.persistentMapOf
 import kotlinx.collections.immutable.persistentSetOf
 import kotlinx.collections.immutable.toImmutableList
 import kotlinx.coroutines.flow.StateFlow
@@ -27,7 +26,7 @@ data class MemoEditorSessionState(
      */
     val ownerDraftId: DraftId,
     val rootPath: String? = null,
-    val imageMap: ImmutableMap<String, Uri> = persistentMapOf(),
+    val imageMap: MediaLocations = MediaLocations(),
     val availableTags: ImmutableList<String> = persistentListOf(),
     val hints: ImmutableList<String> = persistentListOf(),
     val isRecording: Boolean = false,

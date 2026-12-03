@@ -1,5 +1,6 @@
 package com.lomo.app.feature.main
 
+import com.lomo.app.provider.MediaLocations
 import com.lomo.app.testing.fakes.FakeMarkdownWorkspaceRepository
 import com.lomo.domain.model.Memo
 import com.lomo.domain.usecase.SingleDispatcherProvider
@@ -46,7 +47,7 @@ class MemoUiMapperDispatcherTest :
                 for (memo in listOf(original, original.copy(content = "[x] task", rawContent = "[x] task"))) {
                     val previousRenders = rendered.toList()
                     val mapping = async(UnconfinedTestDispatcher(testScheduler)) {
-                        mapper.mapToCachedUiModel(memo, null, null, emptyMap(), emptyList())
+                        mapper.mapToCachedUiModel(memo, null, null, MediaLocations(), emptyList())
                     }
                     // The UI caller has returned before the scheduled parse can run.
                     rendered shouldBe previousRenders

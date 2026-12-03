@@ -1,6 +1,6 @@
 package com.lomo.app.feature.main
 
-import android.net.Uri
+import com.lomo.app.provider.MediaLocations
 import com.lomo.domain.model.MediaClass
 import com.lomo.domain.model.markdown.MarkdownRenderDocument
 import com.lomo.domain.model.markdown.MarkdownRenderInline
@@ -36,7 +36,7 @@ internal class MemoUiImageContentResolver {
         imageUrls: List<String>,
         rootPath: String?,
         imagePath: String?,
-        imageMap: Map<String, Uri>,
+        imageMap: MediaLocations,
     ): ResolvedMemoImages {
         val callCache = HashMap<ImageResolveCacheKey, String>()
         fun resolveImageDestination(url: String): String = resolveCached(url, rootPath, imagePath, imageMap, callCache)
@@ -74,7 +74,7 @@ internal class MemoUiImageContentResolver {
         document: MarkdownRenderDocument,
         rootPath: String?,
         imagePath: String?,
-        imageMap: Map<String, Uri>,
+        imageMap: MediaLocations,
     ): MarkdownRenderDocument = resolveMemoImages(
         document = document,
         imageUrls = emptyList(),
@@ -87,7 +87,7 @@ internal class MemoUiImageContentResolver {
         imageUrls: List<String>,
         rootPath: String?,
         imagePath: String?,
-        imageMap: Map<String, Uri>,
+        imageMap: MediaLocations,
     ): ImmutableList<String> = resolveMemoImages(
         document =
         MarkdownRenderDocument(
@@ -107,10 +107,10 @@ internal class MemoUiImageContentResolver {
         url: String,
         rootPath: String?,
         imagePath: String?,
-        imageMap: Map<String, Uri>,
+        imageMap: MediaLocations,
         callCache: MutableMap<ImageResolveCacheKey, String>,
     ): String {
-        val mappedSignature = imageMapLookupSignature(url, imageMap)
+        val mappedSignature = imageMapLookupSignature(url, imageMap, hasDedicatedImageRoot(rootPath, imagePath))
         val key = ImageResolveCacheKey(url, rootPath, imagePath, mappedSignature)
         callCache[key]?.let { return it }
         resolvedPathCache[key]?.let { cached ->
@@ -127,7 +127,7 @@ internal class MemoUiImageContentResolver {
         destination: String,
         rootPath: String?,
         imagePath: String?,
-        imageMap: Map<String, Uri>,
+        imageMap: MediaLocations,
     ): String {
         val resolved = resolveImageModel(
             imageUrl = destination,
@@ -147,7 +147,7 @@ internal class MemoUiImageContentResolver {
         imageUrl: String,
         rootPath: String?,
         imagePath: String?,
-        imageMap: Map<String, Uri>,
+        imageMap: MediaLocations,
     ): Any {
         val normalizedImageUrl = normalizeImageUrl(imageUrl)
         if (isAbsoluteOrRemoteImageUrl(normalizedImageUrl)) {
@@ -167,17 +167,8 @@ internal class MemoUiImageContentResolver {
         // distinct locations claiming one basename fail closed — the first
         // candidate is never a default.
         val pooled = LinkedHashMap<String, Any>()
-        val lookupKeys = imageMapLookupKeys(normalizedImageUrl, imageMap)
-        val selectedDirectoryKeys =
-            if (isBareName && !selectedImagePath.isNullOrBlank()) {
-                lookupKeys.filter { PATH_SEPARATOR !in it }
-            } else {
-                lookupKeys
-            }
-        for (key in selectedDirectoryKeys) {
-            imageMap[key]?.let { uri ->
-                pooled.putIfAbsent(locationIdentity(uri.toString()), uri)
-            }
+        for (uri in imageLocationCandidates(normalizedImageUrl, imageMap, !selectedImagePath.isNullOrBlank()).values) {
+            pooled.putIfAbsent(locationIdentity(uri.toString()), uri)
         }
         for (probe in fileProbeTargets(probePath, probeInImageRoot, rootPath, selectedImagePath)) {
             if (probe.isFile) {
@@ -221,3 +212,6 @@ private fun isAbsoluteOrRemoteImageUrl(value: String): Boolean {
         lower.startsWith(HTTPS_URI_PREFIX) ||
         lower.startsWith(DATA_IMAGE_PREFIX)
 }
+
+internal fun hasDedicatedImageRoot(rootPath: String?, imagePath: String?): Boolean =
+    !imagePath.isNullOrBlank() && imagePath != rootPath

@@ -17,6 +17,7 @@ internal object NavRouteSerialNames {
     const val STATISTICS = "statistics"
     const val SHARE = "share"
     const val SYNC_CENTER = "syncCenter"
+    const val WORKSPACE_MIRROR = "workspaceMirror"
 }
 
 @Serializable
@@ -73,6 +74,10 @@ sealed interface NavRoute {
     @Serializable
     @SerialName(NavRouteSerialNames.SYNC_CENTER)
     data object SyncCenter : NavRoute
+
+    @Serializable
+    @SerialName(NavRouteSerialNames.WORKSPACE_MIRROR)
+    data object WorkspaceMirror : NavRoute
 }
 
 /**

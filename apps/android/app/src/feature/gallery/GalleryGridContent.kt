@@ -2,6 +2,8 @@ package com.lomo.app.feature.gallery
 
 import androidx.compose.animation.ExperimentalSharedTransitionApi
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -19,6 +21,7 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.platform.LocalContext
@@ -26,9 +29,11 @@ import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
 import coil3.compose.rememberConstraintsSizeResolver
 import com.lomo.app.benchmark.BenchmarkAnchorContract
-import com.lomo.app.feature.image.lomoSharedKeyImageRequest
+import com.lomo.app.feature.image.lomoSizedImageRequest
+import com.lomo.domain.model.ImagePreviewTier
 import com.lomo.ui.benchmark.benchmarkAnchor
 import com.lomo.ui.component.image.RetainedAsyncImage
+import com.lomo.ui.component.image.imagePreviewTier
 import com.lomo.ui.theme.AppShapes
 import com.lomo.ui.util.LocalAppHapticFeedback
 import kotlinx.collections.immutable.ImmutableMap
@@ -47,32 +52,20 @@ fun GalleryGridContent(
     contentPadding: PaddingValues,
     onCellClick: (memoId: String, imageIndex: Int) -> Unit,
     onShowMenu: (GalleryUiItem) -> Unit,
-    onResolveImageAspect: suspend (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val memoIndexById = remember(memos) { memos.withIndex().associate { it.value.memoId to it.index } }
     val memoById = remember(memos) { memos.associateBy { item -> item.memoId } }
     val layout =
         remember(memos, aspectByMemoId) {
-            planGalleryMosaicLayout(
-                memos =
-                memos.mapNotNull { item ->
-                    val firstImageUrl = item.imageUrls.firstOrNull() ?: return@mapNotNull null
-                    galleryLayoutInput(
-                        memoId = item.memoId,
-                        firstImageUrl = firstImageUrl,
-                    )
-                },
-                aspectByMemoId = aspectByMemoId,
-            )
+            planPagedGalleryMosaic(memos, aspectByMemoId)
         }
     val cellContext =
-        remember(memoById, onCellClick, onShowMenu, onResolveImageAspect) {
+        remember(memoById, onCellClick, onShowMenu) {
             GalleryMosaicCellContext(
                 memoById = memoById,
                 onCellClick = onCellClick,
                 onShowMenu = onShowMenu,
-                onResolveImageAspect = onResolveImageAspect,
             )
         }
 
@@ -80,7 +73,6 @@ fun GalleryGridContent(
     GalleryGridPreheatEffect(
         bands = layout,
         listState = listState,
-        onResolveImageAspect = onResolveImageAspect,
     )
     LazyColumn(
         modifier = modifier.fillMaxSize(),
@@ -94,7 +86,10 @@ fun GalleryGridContent(
             contentType = { GALLERY_MOSAIC_CONTENT_TYPE },
         ) { mosaicLayout ->
             LaunchedEffect(mosaicLayout, memoIndexById) {
-                onItemAccess(galleryBandPagingIndex(mosaicLayout, memoIndexById))
+                val first = galleryBandFirstPagingIndex(mosaicLayout, memoIndexById)
+                val last = galleryBandPagingIndex(mosaicLayout, memoIndexById)
+                onItemAccess(first)
+                if (last != first) onItemAccess(last)
             }
             GalleryMosaicBand(
                 mosaicLayout = mosaicLayout,
@@ -108,7 +103,6 @@ private data class GalleryMosaicCellContext(
     val memoById: Map<String, GalleryUiItem>,
     val onCellClick: (memoId: String, imageIndex: Int) -> Unit,
     val onShowMenu: (GalleryUiItem) -> Unit,
-    val onResolveImageAspect: suspend (String) -> Unit,
 )
 
 @Composable
@@ -186,7 +180,6 @@ private fun GalleryMosaicCell(
         layout = tile,
         onCellClick = cellContext.onCellClick,
         onShowMenu = cellContext.onShowMenu,
-        onResolveImageAspect = cellContext.onResolveImageAspect,
         modifier = modifier,
     )
 }
@@ -198,7 +191,6 @@ private fun GalleryGridCell(
     layout: GalleryMosaicTile,
     onCellClick: (memoId: String, imageIndex: Int) -> Unit,
     onShowMenu: (GalleryUiItem) -> Unit,
-    onResolveImageAspect: suspend (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val haptic = LocalAppHapticFeedback.current
@@ -213,6 +205,15 @@ private fun GalleryGridCell(
         }
     }
 
+    val thumbHashBitmap = remember(item.primaryImageGeometry) {
+        val geometry = item.primaryImageGeometry
+        if (geometry != null && geometry.thumbHash.isNotEmpty()) {
+            decodeThumbHashBitmap(geometry.thumbHash)
+        } else {
+            null
+        }
+    }
+
     Box(
         modifier =
         modifier
@@ -220,6 +221,7 @@ private fun GalleryGridCell(
             // harness resolves a settled clickable cell directly.
             .benchmarkAnchor(BenchmarkAnchorContract.galleryCell(item.memoId))
             .clip(GALLERY_GRID_CELL_SHAPE)
+            .background(item.primaryImageGeometry?.placeholderArgb?.let { Color(it) } ?: Color.Transparent)
             .combinedClickable(
                 onClick = {
                     onCellClick(
@@ -233,12 +235,19 @@ private fun GalleryGridCell(
                 },
             ),
     ) {
+        if (thumbHashBitmap != null) {
+            Image(
+                bitmap = thumbHashBitmap,
+                contentDescription = null,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize(),
+            )
+        }
         if (imageUrls.size == 1) {
             GalleryGridImage(
                 memoId = item.memoId,
                 imageUrl = layout.firstImageUrl,
                 imageIndex = 0,
-                onResolveImageAspect = onResolveImageAspect,
             )
         } else {
             HorizontalPager(
@@ -250,7 +259,6 @@ private fun GalleryGridCell(
                     memoId = item.memoId,
                     imageUrl = imageUrls[page],
                     imageIndex = page,
-                    onResolveImageAspect = onResolveImageAspect,
                 )
             }
         }
@@ -287,20 +295,14 @@ private fun galleryMosaicSpanSize(cellSize: Int, spacingPx: Int, span: Int): Int
 }
 
 @Composable
-private fun GalleryGridImage(
-    memoId: String,
-    imageUrl: String,
-    imageIndex: Int,
-    onResolveImageAspect: suspend (String) -> Unit,
-) {
-    val context = LocalContext.current
+private fun GalleryGridImage(memoId: String, imageUrl: String, imageIndex: Int) {
     val sizeResolver = rememberConstraintsSizeResolver()
-    val model =
-        remember(imageUrl, context, sizeResolver) {
-            lomoSharedKeyImageRequest(context = context, url = imageUrl) { size(sizeResolver) }
+    val context = LocalContext.current
+    val model = remember(imageUrl, context, sizeResolver) {
+        lomoSizedImageRequest(context, imageUrl) {
+            size(sizeResolver)
+            imagePreviewTier(ImagePreviewTier.Grid)
         }
-    LaunchedEffect(imageUrl) {
-        onResolveImageAspect(imageUrl)
     }
     RetainedAsyncImage(
         model = model,

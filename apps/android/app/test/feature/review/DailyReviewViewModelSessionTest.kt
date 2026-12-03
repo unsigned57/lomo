@@ -2,7 +2,7 @@ package com.lomo.app.feature.review
 
 import app.cash.turbine.test
 import com.lomo.app.feature.common.AppConfigUiCoordinator
-import com.lomo.app.provider.emptyImageMapProvider
+import com.lomo.app.provider.emptyMediaResolver
 import com.lomo.app.testing.AppFunSpec
 import com.lomo.app.testing.MainDispatcherExtension
 import com.lomo.app.testing.fakes.FakeAppConfigRepository
@@ -58,7 +58,7 @@ class DailyReviewViewModelSessionTest : AppFunSpec() {
     private val testDispatcher = StandardTestDispatcher()
     private val memoRepository = FakeMemoStore()
     private val appConfigRepository = FakeAppConfigRepository()
-    private val imageMapProvider = emptyImageMapProvider()
+    private val imageMapProvider = emptyMediaResolver()
     private val updateMemoContentUseCase =
         UpdateMemoContentUseCase(
             repository = com.lomo.app.testing.fakes.FakeMemoMutationRepository(memoRepository),

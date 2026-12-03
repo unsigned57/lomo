@@ -28,6 +28,7 @@ internal fun SettingsGroupScope.gitSyncSettingsSection(
                 onOpenAuthorNameDialog = dialogs.openAuthorName,
                 onOpenAuthorEmailDialog = dialogs.openAuthorEmail,
             )
+            item { GitMediaSyncPreference() }
         },
         providerActionContent = {
             item {

@@ -2,7 +2,6 @@ package com.lomo.app.di
 
 import com.lomo.domain.usecase.BackupSyncConflictFilesUseCase
 import com.lomo.domain.usecase.DiscardDraftMediaUseCase
-import com.lomo.domain.usecase.ExportAllNotesArchiveUseCase
 import com.lomo.domain.usecase.ExportEncryptedSettingsUseCase
 import com.lomo.domain.usecase.ImportAllNotesArchiveUseCase
 import com.lomo.domain.usecase.ImportEncryptedSettingsUseCase
@@ -26,7 +25,6 @@ val domainWorkspaceModule = module {
             workspaceCandidateValidator = get(),
         )
     }
-    single { ExportAllNotesArchiveUseCase(get()) }
     single { ImportAllNotesArchiveUseCase(get(), get()) }
     single { ExportEncryptedSettingsUseCase(get()) }
     single { ImportEncryptedSettingsUseCase(get()) }

@@ -1,5 +1,6 @@
 package com.lomo.app.feature.main
 
+import com.lomo.app.provider.MediaLocations
 import com.lomo.app.testing.fakes.FakeMarkdownWorkspaceRepository
 import com.lomo.domain.model.Memo
 import com.lomo.domain.usecase.SingleDispatcherProvider
@@ -42,10 +43,10 @@ class MemoMetadataPagingContinuityTest :
                     fileFingerprint = "first-fingerprint",
                     contentRevision = 1L,
                 )
-                val before = mapper.mapToCachedUiModel(original, null, null, emptyMap(), emptyList())
+                val before = mapper.mapToCachedUiModel(original, null, null, MediaLocations(), emptyList())
                 val current = original.copy(fileFingerprint = "second-fingerprint")
                 val mapping = async(UnconfinedTestDispatcher(testScheduler)) {
-                    mapper.peekOrMapToCachedUiModel(current, null, null, emptyMap(), emptyList())
+                    mapper.peekOrMapToCachedUiModel(current, null, null, MediaLocations(), emptyList())
                 }
                 mapping.isCompleted shouldBe true
                 val after = mapping.await()

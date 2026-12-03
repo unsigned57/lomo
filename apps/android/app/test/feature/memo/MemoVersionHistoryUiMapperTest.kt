@@ -56,12 +56,18 @@
 
 package com.lomo.app.feature.memo
 
+import com.lomo.app.provider.MediaLocations
 import com.lomo.app.testing.AppFunSpec
 import com.lomo.app.testing.fakes.FakeMarkdownWorkspaceRepository
 import com.lomo.domain.model.MemoRevision
 import com.lomo.domain.model.MemoRevisionLifecycleState
 import com.lomo.domain.model.MemoRevisionOrigin
 import io.kotest.matchers.shouldBe
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
+import kotlin.concurrent.thread
 
 class MemoVersionHistoryUiMapperTest : AppFunSpec() {
     private val mapper = MemoVersionHistoryUiMapper(FakeMarkdownWorkspaceRepository())
@@ -69,7 +75,7 @@ class MemoVersionHistoryUiMapperTest : AppFunSpec() {
     init {
         test("mapToUiModels preserves revision identity order") {
             val revisions = listOf(rev("r1", "a"), rev("r2", "b"))
-            val models = mapper.mapToUiModels(revisions, null, null, emptyMap())
+            val models = mapper.mapToUiModels(revisions, null, null, MediaLocations())
             models.map { it.revision.revisionId } shouldBe listOf("r1", "r2")
             models.map { (it.preview as MemoVersionPreview.Rendered).document.plainText } shouldBe listOf("a", "b")
         }
@@ -91,7 +97,12 @@ class MemoVersionHistoryUiMapperTest : AppFunSpec() {
                 )
             val models =
                 io.kotest.assertions.throwables.shouldNotThrowAny {
-                    failing.mapToUiModels(listOf(rev("big", oversized), rev("small", "b")), null, null, emptyMap())
+                    failing.mapToUiModels(
+                        listOf(rev("big", oversized), rev("small", "b")),
+                        null,
+                        null,
+                        MediaLocations(),
+                    )
                 }
             models.map { it.revision.revisionId } shouldBe listOf("big", "small")
             models.map { it.preview } shouldBe
@@ -111,13 +122,50 @@ class MemoVersionHistoryUiMapperTest : AppFunSpec() {
                 )
             val revisions = listOf(rev("r1", "cached body"))
 
-            countingMapper.mapToUiModels(revisions, null, null, emptyMap())
-            countingMapper.mapToUiModels(revisions, null, null, emptyMap())
+            countingMapper.mapToUiModels(revisions, null, null, MediaLocations())
+            countingMapper.mapToUiModels(revisions, null, null, MediaLocations())
             renderCount shouldBe 1
 
             countingMapper.clear()
-            countingMapper.mapToUiModels(revisions, null, null, emptyMap())
+            countingMapper.mapToUiModels(revisions, null, null, MediaLocations())
             renderCount shouldBe 2
+        }
+
+        test("clear during in-flight render prevents stale cache repopulation") {
+            val renderCount = AtomicInteger(0)
+            val renderEntered = CountDownLatch(1)
+            val allowFinish = CountDownLatch(1)
+            val concurrentMapper =
+                MemoVersionHistoryUiMapper(
+                    FakeMarkdownWorkspaceRepository(
+                        onRender = {
+                            if (renderCount.incrementAndGet() == 1) {
+                                renderEntered.countDown()
+                                allowFinish.await(5, TimeUnit.SECONDS) shouldBe true
+                            }
+                        },
+                    ),
+                )
+            val revisions = listOf(rev("r1", "body"))
+            val workerError = AtomicReference<Throwable?>(null)
+            val worker =
+                thread {
+                    try {
+                        concurrentMapper.mapToUiModels(revisions, null, null, MediaLocations())
+                    } catch (t: Throwable) {
+                        workerError.set(t)
+                    }
+                }
+
+            renderEntered.await(5, TimeUnit.SECONDS) shouldBe true
+            concurrentMapper.clear()
+            allowFinish.countDown()
+            worker.join(5_000)
+            workerError.get() shouldBe null
+
+            // Cache must remain empty after the overlapping clear(), forcing the next map to re-render.
+            concurrentMapper.mapToUiModels(revisions, null, null, MediaLocations())
+            renderCount.get() shouldBe 2
         }
     }
 }

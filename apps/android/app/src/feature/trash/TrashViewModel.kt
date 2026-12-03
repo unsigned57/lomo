@@ -13,7 +13,8 @@ import com.lomo.app.feature.common.appWhileSubscribed
 import com.lomo.app.feature.common.memoPager
 import com.lomo.app.feature.main.MemoUiMapper
 import com.lomo.app.feature.main.MemoUiModel
-import com.lomo.app.provider.ImageMapProvider
+import com.lomo.app.provider.MediaLocations
+import com.lomo.app.provider.MediaResolver
 import com.lomo.domain.model.EngineDiagnosticsRecorder
 import com.lomo.domain.model.Memo
 import com.lomo.domain.usecase.MemoTrashUseCase
@@ -32,7 +33,7 @@ class TrashViewModel(
     diagnostics: EngineDiagnosticsRecorder,
     memoTrashUseCase: MemoTrashUseCase,
     appConfigStateProvider: AppConfigStateProvider,
-    imageMapProvider: ImageMapProvider,
+    imageMapProvider: MediaResolver,
     memoUiMapper: MemoUiMapper,
     workspaceProjectionStateProvider: WorkspaceProjectionStateProvider,
 ) : ViewModel() {
@@ -132,10 +133,10 @@ class TrashViewModel(
     fun clearError() = actionStateHolder.errors.clear()
 }
 
-private data class UiMappingInput(val root: String?, val img: String?, val map: Map<String, android.net.Uri>) {
+private data class UiMappingInput(val root: String?, val img: String?, val map: MediaLocations) {
     fun sameForPaging(other: UiMappingInput): Boolean = root == other.root && img == other.img && map == other.map
 
     companion object {
-        val EMPTY = UiMappingInput(null, null, emptyMap())
+        val EMPTY = UiMappingInput(null, null, MediaLocations())
     }
 }

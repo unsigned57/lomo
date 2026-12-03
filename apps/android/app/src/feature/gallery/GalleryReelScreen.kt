@@ -79,6 +79,7 @@ fun GalleryReelScreen(
     memoChromeEnabled: Boolean = true,
     activeMemoDetail: com.lomo.app.feature.main.MemoUiModel? = null,
     onActiveMemoIdChanged: (String) -> Unit = {},
+    onMemoAccess: (String) -> Unit = {},
     onShowMenu: ((MemoMenuSelection) -> Unit)? = null,
 ) {
     Box(
@@ -100,6 +101,7 @@ fun GalleryReelScreen(
                 memoChromeEnabled = memoChromeEnabled,
                 activeMemoDetail = activeMemoDetail,
                 onActiveMemoIdChanged = onActiveMemoIdChanged,
+                onMemoAccess = onMemoAccess,
                 onBackClick = onBackClick,
                 onShowMenu = onShowMenu,
                 onTodoClick = onTodoClick,
@@ -116,6 +118,7 @@ private fun BoxScope.GalleryReelLoadedRoute(
     memoChromeEnabled: Boolean,
     activeMemoDetail: com.lomo.app.feature.main.MemoUiModel?,
     onActiveMemoIdChanged: (String) -> Unit,
+    onMemoAccess: (String) -> Unit,
     onBackClick: () -> Unit,
     onShowMenu: ((MemoMenuSelection) -> Unit)?,
     onTodoClick: (com.lomo.domain.model.Memo, com.lomo.domain.model.markdown.MarkdownSourceSpan) -> Unit,
@@ -128,18 +131,20 @@ private fun BoxScope.GalleryReelLoadedRoute(
             initialPage = initialMemoIndex,
             pageCount = { request.entries.size },
         )
+    val launchMemoId = rememberSaveable { request.entries[initialMemoIndex].memoId }
+    val launchImageIndex = rememberSaveable { request.initialImageIndex }
     var chromeVisibility by rememberSaveable {
         mutableStateOf(GalleryReelChromeVisibility.Visible)
     }
     var activeZoomFraction by remember { mutableFloatStateOf(0f) }
     var activeMemoId by rememberSaveable {
-        mutableStateOf(request.entries[initialMemoIndex].memoId)
+        mutableStateOf(launchMemoId)
     }
     val latestOnActiveMemoIdChanged by rememberUpdatedState(onActiveMemoIdChanged)
     LaunchedEffect(activeMemoId) {
         latestOnActiveMemoIdChanged(activeMemoId)
     }
-    var activeImageIndicatorState by remember(request.entries, initialMemoIndex, request.initialImageIndex) {
+    var activeImageIndicatorState by remember {
         val initialEntry = request.entries.getOrNull(initialMemoIndex)
         val initialImageCount = initialEntry?.let { it.imageUrls.size } ?: 0
         mutableStateOf(
@@ -185,6 +190,9 @@ private fun BoxScope.GalleryReelLoadedRoute(
         activeMemoId = activeMemoId,
         currentMemo = resolvedActiveMemo,
         initialMemoIndex = initialMemoIndex,
+        launchMemoId = launchMemoId,
+        launchImageIndex = launchImageIndex,
+        onMemoAccess = onMemoAccess,
         verticalPagerState = verticalPagerState,
         viewerMode = viewerMode,
         memoChromeEnabled = memoChromeEnabled,
@@ -218,6 +226,9 @@ private fun BoxScope.GalleryReelContent(
     activeMemoId: String,
     currentMemo: com.lomo.app.feature.main.MemoUiModel?,
     initialMemoIndex: Int,
+    launchMemoId: String,
+    launchImageIndex: Int,
+    onMemoAccess: (String) -> Unit,
     verticalPagerState: PagerState,
     viewerMode: GalleryReelMode,
     memoChromeEnabled: Boolean,
@@ -239,7 +250,9 @@ private fun BoxScope.GalleryReelContent(
         if (viewerMode.allowsMemoPaging) {
             GalleryReelVerticalPager(
                 request = request,
-                initialMemoIndex = initialMemoIndex,
+                launchMemoId = launchMemoId,
+                launchImageIndex = launchImageIndex,
+                onMemoAccess = onMemoAccess,
                 verticalPagerState = verticalPagerState,
                 activeZoomFraction = activeZoomFraction,
                 onImageClick = onToggleChrome,
@@ -249,8 +262,7 @@ private fun BoxScope.GalleryReelContent(
         } else {
             GalleryReelSingleMemoPage(
                 entry = activeEntry ?: request.entries.getOrNull(initialMemoIndex),
-                initialMemoIndex = initialMemoIndex,
-                initialImageIndex = request.initialImageIndex,
+                initialImageIndex = launchImageIndex,
                 onImageClick = onToggleChrome,
                 onActiveZoomFractionChanged = onActiveZoomFractionChanged,
                 onActiveImagePageChanged = onActiveImagePageChanged,
@@ -274,9 +286,7 @@ private fun BoxScope.GalleryReelContent(
 @Composable
 private fun GalleryReelBackground(imageUrl: String) {
     val context = LocalContext.current
-    val model = remember(imageUrl, context) {
-        galleryBackgroundImageRequest(context = context, url = imageUrl)
-    }
+    val model = remember(imageUrl, context) { galleryBackgroundImageRequest(context, imageUrl) }
     RetainedAsyncImage(
         model = model,
         contentDescription = null,
@@ -290,7 +300,9 @@ private fun GalleryReelBackground(imageUrl: String) {
 @Composable
 private fun GalleryReelVerticalPager(
     request: GalleryReelRequest,
-    initialMemoIndex: Int,
+    launchMemoId: String,
+    launchImageIndex: Int,
+    onMemoAccess: (String) -> Unit,
     verticalPagerState: PagerState,
     activeZoomFraction: Float,
     onImageClick: () -> Unit,
@@ -300,16 +312,17 @@ private fun GalleryReelVerticalPager(
     VerticalPager(
         state = verticalPagerState,
         modifier = Modifier.fillMaxSize(),
+        key = { page -> request.entries[page].memoId },
         beyondViewportPageCount = GALLERY_REEL_SINGLE_PAGE_THRESHOLD,
         userScrollEnabled = activeZoomFraction <= GALLERY_REEL_SCROLL_LOCK_THRESHOLD,
     ) { page ->
         val entry = request.entries[page]
+        LaunchedEffect(entry.memoId) { onMemoAccess(entry.memoId) }
         GalleryReelPage(
             memoId = entry.memoId,
             imageUrls = entry.imageUrls,
-            memoIndex = page,
-            initialMemoIndex = initialMemoIndex,
-            initialImageIndex = request.initialImageIndex,
+            isLaunchMemo = entry.memoId == launchMemoId,
+            initialImageIndex = launchImageIndex,
             isActive = page == verticalPagerState.currentPage,
             onImageClick = onImageClick,
             onZoomFractionChanged = { zoomFraction ->
@@ -325,7 +338,6 @@ private fun GalleryReelVerticalPager(
 @Composable
 private fun GalleryReelSingleMemoPage(
     entry: GalleryReelEntry?,
-    initialMemoIndex: Int,
     initialImageIndex: Int,
     onImageClick: () -> Unit,
     onActiveZoomFractionChanged: (Float) -> Unit,
@@ -335,8 +347,7 @@ private fun GalleryReelSingleMemoPage(
     GalleryReelPage(
         memoId = entry.memoId,
         imageUrls = entry.imageUrls,
-        memoIndex = initialMemoIndex,
-        initialMemoIndex = initialMemoIndex,
+        isLaunchMemo = true,
         initialImageIndex = initialImageIndex,
         isActive = true,
         onImageClick = onImageClick,
@@ -467,8 +478,7 @@ private fun GalleryReelScreenEffects(
 private fun GalleryReelPage(
     memoId: String,
     imageUrls: ImmutableList<String>,
-    memoIndex: Int,
-    initialMemoIndex: Int,
+    isLaunchMemo: Boolean,
     initialImageIndex: Int,
     isActive: Boolean,
     onImageClick: () -> Unit,
@@ -478,7 +488,7 @@ private fun GalleryReelPage(
     if (imageUrls.isEmpty()) return
 
     val effectiveInitialImageIndex =
-        if (memoIndex == initialMemoIndex) {
+        if (isLaunchMemo) {
             initialImageIndex.coerceIn(0, imageUrls.lastIndex)
         } else {
             0
@@ -501,7 +511,7 @@ private fun GalleryReelPage(
     LaunchedEffect(isActive, memoId) {
         if (isActive) {
             val targetPage =
-                if (!initialPageConsumed && memoIndex == initialMemoIndex) {
+                if (!initialPageConsumed && isLaunchMemo) {
                     effectiveInitialImageIndex
                 } else {
                     0
@@ -534,7 +544,7 @@ private fun GalleryReelPage(
                 memoId = memoId,
                 imageUrl = imageUrls[imageIndex],
                 imageIndex = imageIndex,
-                isInitiallyShared = memoIndex == initialMemoIndex && imageIndex == effectiveInitialImageIndex,
+                isInitiallyShared = isLaunchMemo && imageIndex == effectiveInitialImageIndex,
                 onClick = onImageClick,
                 onZoomFractionChanged = { zoomFraction ->
                     if (imageIndex == pagerState.currentPage) {

@@ -8,8 +8,8 @@ import com.lomo.app.feature.common.AppConfigUiCoordinator
 import com.lomo.app.feature.common.MemoCollectionProjectionMapper
 import com.lomo.app.feature.main.MainWorkspaceCoordinator
 import com.lomo.app.feature.main.MemoUiModel
-import com.lomo.app.provider.ImageMapProvider
-import com.lomo.app.provider.emptyImageMapProvider
+import com.lomo.app.provider.MediaResolver
+import com.lomo.app.provider.emptyMediaResolver
 import com.lomo.app.testing.AppFunSpec
 import com.lomo.app.testing.MainDispatcherExtension
 import com.lomo.app.testing.collectWhileSubscribed
@@ -75,7 +75,7 @@ class SearchViewModelTest : AppFunSpec() {
     private val searchRepository = com.lomo.app.testing.fakes.FakeMemoSearchRepository(memoRepository)
     private val appConfigRepository = FakeAppConfigRepository()
     private val mediaRepository = com.lomo.app.testing.fakes.FakeMediaRepository()
-    private val imageMapProvider: ImageMapProvider = emptyImageMapProvider()
+    private val imageMapProvider: MediaResolver = emptyMediaResolver()
     private val engineReadinessRepository = com.lomo.app.testing.fakes.FakeEngineReadinessRepository()
     private val createdViewModels = mutableListOf<SearchViewModel>()
 
@@ -177,7 +177,7 @@ class SearchViewModelTest : AppFunSpec() {
             }
         }
 
-        test("search presents the first 60 results and preserves the remaining placeholder index") {
+        test("search presents the first 60 results and loads the final match by cursor without placeholders") {
             runTest {
                 val matches = List(61) { sampleMemo(id = "memo-$it", content = "search-hit $it") }
                 memoRepository.mainListPageProvider = { matches }
@@ -199,7 +199,10 @@ class SearchViewModelTest : AppFunSpec() {
                 memoRepository.mainListPageLoads shouldBe
                     listOf(FakeMemoStore.MainListPageLoad(key = null, loadSize = 60))
                 presenter.snapshot().items.map { it.memo.id } shouldBe matches.take(60).map { it.id }
-                presenter.snapshot().placeholdersAfter shouldBe 1
+                presenter.snapshot().placeholdersAfter shouldBe 0
+                presenter[59]?.memo?.id shouldBe matches[59].id
+                runCurrent()
+                presenter.snapshot().items.map { it.memo.id } shouldBe matches.map { it.id }
             }
         }
 

@@ -2,8 +2,9 @@ package com.lomo.app.feature.main
 
 import androidx.lifecycle.ViewModel
 import com.lomo.app.feature.common.AppConfigUiCoordinator
-import com.lomo.app.provider.ImageMapProvider
-import com.lomo.app.provider.emptyImageMapProvider
+import com.lomo.app.feature.gallery.GalleryImageProjection
+import com.lomo.app.provider.MediaResolver
+import com.lomo.app.provider.emptyMediaResolver
 import com.lomo.app.testing.AppFunSpec
 import com.lomo.app.testing.MainDispatcherExtension
 import com.lomo.app.testing.collectWhileSubscribed
@@ -127,7 +128,7 @@ class MainViewModelInitialImportStateTest : AppFunSpec() {
     private val repository = FakeMemoStore()
     private val sidebarStateHolder = MainSidebarStateHolder()
     private val appConfigRepository = FakeAppConfigRepository()
-    private val imageMapProvider by lazy { emptyImageMapProvider() }
+    private val imageMapProvider by lazy { emptyMediaResolver() }
     private val audioPlayerManager by lazy { FakeAudioPlayerManager() }
     private val rootLocationFlow = MutableStateFlow<StorageLocation?>(null)
     private val dispatcherProvider = SingleDispatcherProvider(testDispatcher)
@@ -300,6 +301,7 @@ class MainViewModelInitialImportStateTest : AppFunSpec() {
                 ),
             ),
             memoUiMapper = testMemoUiMapper(dispatcherProvider = dispatcherProvider),
+            galleryImages = GalleryImageProjection { _, _ -> null },
             imageMapProvider = imageMapProvider,
             mainMemoMutationCoordinator =
             MainMemoMutationCoordinator(
@@ -415,9 +417,9 @@ class MainViewModelInitialImportStateTest : AppFunSpec() {
         // Cancel appScope to cleanly close all StateFlow collections in AppConfigStateProvider
         appScope?.cancel()
 
-        // Reflectively cancel the ImageMapProvider internal scope to clean up WhileSubscribed tasks
+        // Reflectively cancel the MediaResolver internal scope to clean up WhileSubscribed tasks
         runCatching {
-            val field = ImageMapProvider::class.java.getDeclaredField("scope")
+            val field = MediaResolver::class.java.getDeclaredField("scope")
             field.isAccessible = true
             val scope = field.get(imageMapProvider) as CoroutineScope
             scope.cancel()

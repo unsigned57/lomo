@@ -5,12 +5,14 @@ import androidx.paging.PagingDataEvent
 import androidx.paging.PagingDataPresenter
 import com.lomo.app.feature.main.MainMemoListStateHolder
 import com.lomo.app.feature.main.MainMemoListStateHolderDependencies
+import com.lomo.app.provider.MediaLocations
 import com.lomo.app.testing.AppFunSpec
 import com.lomo.app.testing.MainDispatcherExtension
 import com.lomo.app.testing.fakes.FakeEngineReadinessRepository
 import com.lomo.app.testing.fakes.FakeMemoQueryRepository
 import com.lomo.app.testing.fakes.FakeMemoStore
 import com.lomo.app.testing.fakes.testMemoUiMapper
+import com.lomo.domain.model.ImagePreview
 import com.lomo.domain.model.Memo
 import com.lomo.domain.model.MemoListFilter
 import com.lomo.domain.usecase.MainMemoListQueryUseCase
@@ -57,7 +59,7 @@ class GalleryMediaRefreshTest : AppFunSpec() {
                 )
                 val store = FakeMemoStore(initialActive = listOf(memo))
                 val query = FakeMemoQueryRepository(store)
-                val locations = MutableStateFlow<Map<String, Uri>>(emptyMap())
+                val locations = MutableStateFlow(MediaLocations())
                 val holder = MainMemoListStateHolder(
                     MainMemoListStateHolderDependencies(
                         scope = backgroundScope,
@@ -70,7 +72,23 @@ class GalleryMediaRefreshTest : AppFunSpec() {
                         mount = FakeEngineReadinessRepository().mount,
                         rootDirectory = MutableStateFlow(null),
                         imageDirectory = MutableStateFlow(null),
+                        galleryImages = GalleryImageProjection { location, _ ->
+                            when (location.raw) {
+                                "file:///stage/photo.jpg" -> ImagePreview("stage", 90, 180, ByteArray(0), ByteArray(0))
+
+                                "content://provider/final-photo.jpg" -> ImagePreview(
+                                    "final",
+                                    240,
+                                    120,
+                                    ByteArray(0),
+                                    ByteArray(0),
+                                )
+
+                                else -> null
+                            }
+                        },
                         imageMap = locations,
+                        dispatcherProvider = SingleDispatcherProvider(mainDispatcher.testDispatcher),
                     ),
                 )
                 val presenter = object : PagingDataPresenter<com.lomo.app.feature.gallery.GalleryUiItem>(
@@ -86,12 +104,16 @@ class GalleryMediaRefreshTest : AppFunSpec() {
                 advanceUntilIdle()
                 presenter.snapshot().items.single().imageUrls shouldBe listOf(destination, remote)
 
-                for (uri in listOf("file:///stage/photo.jpg", "content://provider/final-photo.jpg")) {
+                for ((uri, aspect) in listOf(
+                    "file:///stage/photo.jpg" to 0.5f,
+                    "content://provider/final-photo.jpg" to 2f,
+                )) {
                     val location = mockk<Uri>()
                     every { location.toString() } returns uri
-                    locations.value = mapOf(destination to location)
+                    locations.value = MediaLocations(mapOf(destination to location))
                     advanceUntilIdle()
                     presenter.snapshot().items.single().imageUrls shouldBe listOf(uri, remote)
+                    presenter.snapshot().items.single().primaryImageGeometry?.aspectRatio shouldBe aspect
                     store.galleryPagingSourceCallCount shouldBe 1
                 }
                 collection.cancel()

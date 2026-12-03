@@ -85,12 +85,15 @@ data class MigrationPickerActions(
     val importNotesArchive: () -> Unit,
     val exportEncryptedSettings: (String) -> Unit,
     val importEncryptedSettings: (String) -> Unit,
+    val importLegacyNotesArchive: (() -> Unit)? = null,
+    val exportIncrementalArchive: (() -> Unit)? = null,
 )
 
 @Composable
 fun SettingsScreen(
     onBackClick: () -> Unit,
     onNavigateToSyncCenter: (() -> Unit)? = null,
+    onNavigateToWorkspaceMirror: (() -> Unit)? = null,
     viewModel: SettingsViewModel = injectedKoinViewModel(),
 ) {
     val appContext = LocalContext.current.applicationContext
@@ -154,6 +157,7 @@ fun SettingsScreen(
         onBackClick = onBackClick,
         onOpenAvailableUpdateDialog = { activeUpdateDialogState = it },
         onOpenSyncCenter = onNavigateToSyncCenter,
+        onOpenWorkspaceMirror = onNavigateToWorkspaceMirror,
     )
 
     LomoAppUpdateDialog(
@@ -222,6 +226,7 @@ private fun SettingsSubPagesAnimatedContent(
     onBackClick: () -> Unit,
     onOpenAvailableUpdateDialog: (AppUpdateDialogState) -> Unit,
     onOpenSyncCenter: (() -> Unit)? = null,
+    onOpenWorkspaceMirror: (() -> Unit)? = null,
 ) {
     val pageTransition = rememberSettingsPageTransition(dialogState)
     val pageStates = androidx.compose.runtime.saveable.rememberSaveableStateHolder()
@@ -256,6 +261,7 @@ private fun SettingsSubPagesAnimatedContent(
                         snackbarHostState = snackbarHostState,
                         onBack = { dialogState.activeSubPage = SettingsSubPage.NONE },
                         onOpenSyncCenter = onOpenSyncCenter,
+                        onOpenWorkspaceMirror = onOpenWorkspaceMirror,
                     )
                 }
 

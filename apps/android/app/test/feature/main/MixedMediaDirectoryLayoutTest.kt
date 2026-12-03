@@ -1,6 +1,7 @@
 package com.lomo.app.feature.main
 
 import android.net.Uri
+import com.lomo.app.provider.MediaLocations
 import com.lomo.app.testing.AppFunSpec
 import io.kotest.matchers.shouldBe
 import io.mockk.every
@@ -30,7 +31,7 @@ class MixedMediaDirectoryLayoutTest : AppFunSpec() {
                 listOf("media/old.png", "images/new.png", "images/missing.png"),
                 "content://provider/tree/notes",
                 "content://provider/tree/pictures",
-                mapOf("media/old.png" to old, "images/new.png" to fresh),
+                MediaLocations(mapOf("media/old.png" to old, "images/new.png" to fresh)),
             ) shouldBe listOf(old.toString(), fresh.toString(), "images/missing.png")
         }
 
@@ -55,7 +56,7 @@ class MixedMediaDirectoryLayoutTest : AppFunSpec() {
                     paths,
                     workspace.path,
                     selected.path,
-                    emptyMap(),
+                    MediaLocations(),
                 ) shouldBe paths.map { workspace.resolve(it).path }
             } finally {
                 workspace.deleteRecursively()
@@ -77,7 +78,7 @@ class MixedMediaDirectoryLayoutTest : AppFunSpec() {
                     listOf("images/a.png"),
                     workspace.path,
                     workspace.path,
-                    emptyMap(),
+                    MediaLocations(),
                 ).single() shouldBe image.path
             } finally {
                 workspace.deleteRecursively()

@@ -1,7 +1,7 @@
 package com.lomo.app.feature.main
 
-import android.net.Uri
 import androidx.collection.LruCache
+import com.lomo.app.provider.MediaLocations
 import com.lomo.domain.model.Memo
 import com.lomo.domain.model.MemoContentKind
 import com.lomo.domain.model.MemoPreviewRenderRequest
@@ -131,7 +131,7 @@ class MemoUiMapper(
         memos: List<Memo>,
         rootPath: String?,
         imagePath: String?,
-        imageMap: Map<String, Uri>,
+        imageMap: MediaLocations,
     ): List<MemoUiModel> = withContext(backgroundDispatcher) {
         if (memos.isEmpty()) {
             return@withContext emptyList()
@@ -179,7 +179,7 @@ class MemoUiMapper(
         memo: Memo,
         rootPath: String?,
         imagePath: String?,
-        imageMap: Map<String, Uri>,
+        imageMap: MediaLocations,
         reminders: List<com.lomo.domain.model.ReminderMarker> = memo.reminders,
     ): MemoUiModel {
         val rawDocument = resolveRawRenderDocument(memo, workspaceAuthorityProvider())
@@ -198,7 +198,7 @@ class MemoUiMapper(
         rawDocument: MarkdownRenderDocument,
         rootPath: String?,
         imagePath: String?,
-        imageMap: Map<String, Uri>,
+        imageMap: MediaLocations,
         reminders: List<com.lomo.domain.model.ReminderMarker>,
     ): MemoUiModel {
         val processedContent = memo.content
@@ -243,17 +243,14 @@ class MemoUiMapper(
      * Resolves gallery image URLs against workspace/image-directory storage without parsing or
      * rendering Markdown.
      */
-    fun resolveProjectedImageUrls(
+    suspend fun resolveProjectedImageUrls(
         imageUrls: List<String>,
         rootPath: String?,
         imagePath: String?,
-        imageMap: Map<String, Uri>,
-    ): kotlinx.collections.immutable.ImmutableList<String> = imageContentResolver.resolveProjectedImageUrls(
-        imageUrls = imageUrls,
-        rootPath = rootPath,
-        imagePath = imagePath,
-        imageMap = imageMap,
-    )
+        imageMap: MediaLocations,
+    ): kotlinx.collections.immutable.ImmutableList<String> = withContext(backgroundDispatcher) {
+        imageContentResolver.resolveProjectedImageUrls(imageUrls, rootPath, imagePath, imageMap)
+    }
 
     /**
      * Synchronous cache probe for paging transforms. A hit returns the row without a dispatcher
@@ -264,7 +261,7 @@ class MemoUiMapper(
         memo: Memo,
         rootPath: String?,
         imagePath: String?,
-        imageMap: Map<String, Uri>,
+        imageMap: MediaLocations,
         reminders: List<com.lomo.domain.model.ReminderMarker>,
     ): MemoUiModel? {
         val authority = workspaceAuthorityProvider()
@@ -290,27 +287,20 @@ class MemoUiMapper(
         memo: Memo,
         rootPath: String?,
         imagePath: String?,
-        imageMap: Map<String, Uri>,
+        imageMap: MediaLocations,
         reminders: List<com.lomo.domain.model.ReminderMarker>,
-    ): MemoUiModel = peekCachedUiModel(
-        memo = memo,
-        rootPath = rootPath,
-        imagePath = imagePath,
-        imageMap = imageMap,
-        reminders = reminders,
-    ) ?: mapToCachedUiModel(
-        memo = memo,
-        rootPath = rootPath,
-        imagePath = imagePath,
-        imageMap = imageMap,
-        reminders = reminders,
-    )
+    ): MemoUiModel {
+        if (memo.imageUrls.isEmpty()) {
+            peekCachedUiModel(memo, rootPath, imagePath, imageMap, reminders)?.let { return it }
+        }
+        return mapToCachedUiModel(memo, rootPath, imagePath, imageMap, reminders)
+    }
 
     internal suspend fun mapToCachedUiModel(
         memo: Memo,
         rootPath: String?,
         imagePath: String?,
-        imageMap: Map<String, Uri>,
+        imageMap: MediaLocations,
         reminders: List<com.lomo.domain.model.ReminderMarker>,
     ): MemoUiModel = withContext(backgroundDispatcher) {
         mapCachedModelInBackground(memo, rootPath, imagePath, imageMap, reminders)
@@ -322,7 +312,7 @@ class MemoUiMapper(
         memo: Memo,
         rootPath: String?,
         imagePath: String?,
-        imageMap: Map<String, Uri>,
+        imageMap: MediaLocations,
         reminders: List<com.lomo.domain.model.ReminderMarker>,
     ): MemoUiModel {
         val authority = workspaceAuthorityProvider()
@@ -395,7 +385,7 @@ class MemoUiMapper(
 
     private companion object {
         private const val INITIAL_PARALLEL_PRECOMPUTE_COUNT = 6
-        private const val DEFAULT_CACHE_SIZE = 256
+        private const val DEFAULT_CACHE_SIZE = 512
     }
 }
 
@@ -412,7 +402,7 @@ private fun buildCacheKey(
     memo: Memo,
     rootPath: String?,
     imagePath: String?,
-    imageMap: Map<String, Uri>,
+    imageMap: MediaLocations,
     reminders: List<com.lomo.domain.model.ReminderMarker>,
     authority: WorkspaceAuthority?,
 ): MemoUiCacheKey = MemoUiCacheKey(
@@ -432,6 +422,7 @@ private fun buildCacheKey(
         imageDependencySignature = buildImageMapDependencySignatureForPaths(
             imagePaths = memo.imageUrls.toSet(),
             imageMap = imageMap,
+            dedicatedRoot = hasDedicatedImageRoot(rootPath, imagePath),
         ),
     ),
 )

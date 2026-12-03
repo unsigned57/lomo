@@ -19,7 +19,8 @@ import com.lomo.app.feature.common.newMemoOperationId
 import com.lomo.app.feature.common.reportUserFailure
 import com.lomo.app.feature.memo.MemoEditorSubmissionId
 import com.lomo.app.feature.preferences.AppPreferencesState
-import com.lomo.app.provider.ImageMapProvider
+import com.lomo.app.provider.MediaLocations
+import com.lomo.app.provider.MediaResolver
 import com.lomo.domain.model.EngineDiagnosticsRecorder
 import com.lomo.domain.model.EngineReadiness
 import com.lomo.domain.model.Memo
@@ -67,7 +68,8 @@ data class MainViewModelDependencies(
     val sidebarStateHolder: MainSidebarStateHolder,
     val versionHistoryCoordinator: MainVersionHistoryCoordinator,
     val memoUiMapper: MemoUiMapper,
-    val imageMapProvider: ImageMapProvider,
+    val galleryImages: com.lomo.app.feature.gallery.GalleryImageProjection,
+    val imageMapProvider: MediaResolver,
     val mainMemoMutationCoordinator: MainMemoMutationCoordinator,
     val workspaceCoordinator: MainWorkspaceCoordinator,
     val startupCoordinator: MainStartupCoordinator,
@@ -189,7 +191,7 @@ class MainViewModel(dependencies: MainViewModelDependencies) : ViewModel() {
 
     val imageDirectory: StateFlow<String?> = appConfigStateProvider.imageDirectory
 
-    val imageMap: StateFlow<Map<String, android.net.Uri>> = imageMapProvider.imageMap
+    val imageMap: StateFlow<MediaLocations> = imageMapProvider.imageMap
     val imageLocationState: StateFlow<com.lomo.domain.model.ImageLocationSnapshot> = imageMapProvider.state
 
     val voiceDirectory: StateFlow<String?> = appConfigStateProvider.voiceDirectory
@@ -200,12 +202,14 @@ class MainViewModel(dependencies: MainViewModelDependencies) : ViewModel() {
                 scope = viewModelScope,
                 mainMemoListQueryUseCase = mainMemoListQueryUseCase,
                 memoUiMapper = memoUiMapper,
+                galleryImages = dependencies.galleryImages,
                 searchQuery = searchQuery,
                 memoListFilter = memoListFilter,
                 mount = workspaceCoordinator.mount,
                 rootDirectory = rootDirectory,
                 imageDirectory = imageDirectory,
                 imageMap = imageMap,
+                dispatcherProvider = dispatcherProvider,
             ),
         )
 
@@ -267,6 +271,9 @@ class MainViewModel(dependencies: MainViewModelDependencies) : ViewModel() {
 
     val galleryPagedUiItems: Flow<PagingData<com.lomo.app.feature.gallery.GalleryUiItem>> =
         memoListStateHolder.galleryPagedUiItems
+
+    internal fun galleryReelPagedUiItems(anchorMemoId: String, scope: kotlinx.coroutines.CoroutineScope) =
+        memoListStateHolder.galleryReelPagedUiItems(anchorMemoId, scope)
 
     suspend fun prefetchVisiblePreviews(memos: List<com.lomo.domain.model.Memo>) {
         memoUiMapper.prefetchPreviews(memos)

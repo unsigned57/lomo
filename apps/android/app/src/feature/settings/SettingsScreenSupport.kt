@@ -5,14 +5,25 @@ import android.content.Intent
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
 import com.lomo.app.R
 import com.lomo.app.feature.common.failureExplanation
 import com.lomo.app.feature.common.recordApplicationFailure
@@ -22,8 +33,12 @@ import com.lomo.domain.model.EngineCommandFailureException
 import com.lomo.domain.model.EngineDiagnosticsRecorder
 import com.lomo.domain.model.EngineFailureCategory
 import com.lomo.domain.model.EngineRetryDisposition
+import com.lomo.domain.model.MAX_ARCHIVE_YEAR
+import com.lomo.domain.model.SealedBackup
 import com.lomo.domain.model.WorkspaceFailureStage
 import com.lomo.domain.model.contentTreeUrisMatch
+import com.lomo.domain.usecase.WorkspaceArchiveUseCase
+import com.lomo.ui.component.common.LomoTextButton
 import kotlinx.coroutines.launch
 import org.koin.compose.koinInject
 
@@ -97,13 +112,30 @@ internal fun rememberMigrationPickerActions(
     val scope = rememberCoroutineScope()
     val exportSettingsPassword = remember { mutableStateOf("") }
     val importSettingsPassword = remember { mutableStateOf("") }
-    val createNotesArchiveLauncher =
-        rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/zip")) { uri ->
-            uri ?: return@rememberLauncherForActivityResult
-            migrationFeature.exportNotesArchive {
-                context.contentResolver.openOutputStream(uri)
-            }
+    val archives = koinInject<WorkspaceArchiveUseCase>()
+    val pendingRestore = rememberSaveable { mutableStateOf<String?>(null) }
+    val restoreFolderLauncher =
+        rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+            pendingRestore.value = uri?.toString()
         }
+    pendingRestore.value?.let { treeUri ->
+        AlertDialog(
+            onDismissRequest = { pendingRestore.value = null },
+            title = { Text(stringResource(R.string.settings_migration_restore_title)) },
+            text = { Text(stringResource(R.string.settings_migration_restore_confirmation)) },
+            confirmButton = {
+                LomoTextButton(onClick = {
+                    pendingRestore.value = null
+                    migrationFeature.restoreWorkspaceFolder(archives, treeUri)
+                }) { Text(stringResource(R.string.settings_migration_restore_title)) }
+            },
+            dismissButton = {
+                LomoTextButton(
+                    onClick = { pendingRestore.value = null },
+                ) { Text(stringResource(R.string.action_cancel)) }
+            },
+        )
+    }
     val openNotesArchiveLauncher =
         rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
             uri ?: return@rememberLauncherForActivityResult
@@ -128,18 +160,10 @@ internal fun rememberMigrationPickerActions(
             )
         }
     return MigrationPickerActions(
-        exportNotesArchive = {
-            runCatching {
-                createNotesArchiveLauncher.launch("lomo-notes.zip")
-            }.onFailure { throwable ->
-                scope.launch {
-                    snackbarHostState.showSnackbar(
-                        throwable.toUserMessage(unknownErrorMessage),
-                    )
-                }
-            }
-        },
-        importNotesArchive = {
+        exportNotesArchive = rememberFullArchivePicker(archives, migrationFeature),
+        exportIncrementalArchive = rememberIncrementalArchivePicker(archives, migrationFeature),
+        importNotesArchive = { restoreFolderLauncher.launch(null) },
+        importLegacyNotesArchive = {
             runCatching {
                 openNotesArchiveLauncher.launch(arrayOf("application/zip", "application/octet-stream", "*/*"))
             }.onFailure { throwable ->
@@ -175,6 +199,116 @@ internal fun rememberMigrationPickerActions(
             }
         },
     )
+}
+
+@Composable
+private fun rememberFullArchivePicker(
+    archives: WorkspaceArchiveUseCase,
+    migration: SettingsMigrationFeatureViewModel,
+): () -> Unit {
+    val choosingOptions = rememberSaveable { mutableStateOf(false) }
+    val compressText = rememberSaveable { mutableStateOf(false) }
+    val output = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+        if (uri != null) migration.backupWorkspaceFolder(archives, uri.toString(), compressText.value)
+    }
+    if (choosingOptions.value) {
+        AlertDialog(
+            onDismissRequest = { choosingOptions.value = false },
+            title = { Text(stringResource(R.string.settings_migration_export_notes)) },
+            text = { ArchiveTextCompressionOption(compressText.value) { compressText.value = it } },
+            confirmButton = {
+                LomoTextButton(
+                    onClick = {
+                        choosingOptions.value = false
+                        output.launch(null)
+                    },
+                ) { Text(stringResource(R.string.settings_migration_incremental_destination)) }
+            },
+            dismissButton = {
+                LomoTextButton(
+                    onClick = { choosingOptions.value = false },
+                ) { Text(stringResource(R.string.action_cancel)) }
+            },
+        )
+    }
+    return { choosingOptions.value = true }
+}
+
+@Composable
+private fun rememberIncrementalArchivePicker(
+    archives: WorkspaceArchiveUseCase,
+    migration: SettingsMigrationFeatureViewModel,
+): () -> Unit {
+    val previous = rememberSaveable { mutableStateOf<String?>(null) }
+    val yearsText = rememberSaveable { mutableStateOf("") }
+    val editingYears = rememberSaveable { mutableStateOf(false) }
+    val compressText = rememberSaveable { mutableStateOf(false) }
+    val output = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+        val source = previous.value
+        val years = parseSealedYears(yearsText.value)
+        previous.value = null
+        if (uri != null && source != null && years != null) {
+            migration.backupWorkspaceFolder(archives, uri.toString(), compressText.value, SealedBackup(source, years))
+        }
+    }
+    val prior = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+        previous.value = uri?.toString()
+        editingYears.value = uri != null
+    }
+    if (editingYears.value) {
+        val enabled = parseSealedYears(yearsText.value) != null
+        AlertDialog(
+            onDismissRequest = { editingYears.value = false },
+            title = { Text(stringResource(R.string.settings_migration_incremental_title)) },
+            text = {
+                Column {
+                    OutlinedTextField(
+                        value = yearsText.value,
+                        onValueChange = { yearsText.value = it },
+                        label = { Text(stringResource(R.string.settings_migration_incremental_years)) },
+                        supportingText = { Text(stringResource(R.string.settings_migration_incremental_years_help)) },
+                    )
+                    ArchiveTextCompressionOption(compressText.value) { compressText.value = it }
+                }
+            },
+            confirmButton = {
+                LomoTextButton(
+                    enabled = enabled,
+                    onClick = {
+                        editingYears.value = false
+                        output.launch(null)
+                    },
+                ) { Text(stringResource(R.string.settings_migration_incremental_destination)) }
+            },
+            dismissButton = {
+                LomoTextButton(
+                    onClick = { editingYears.value = false },
+                ) { Text(stringResource(R.string.action_cancel)) }
+            },
+        )
+    }
+    return { prior.launch(null) }
+}
+
+@Composable
+private fun ArchiveTextCompressionOption(checked: Boolean, onCheckedChange: (Boolean) -> Unit) {
+    Row(
+        modifier = Modifier.toggleable(value = checked, role = Role.Checkbox, onValueChange = onCheckedChange),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Checkbox(checked = checked, onCheckedChange = null)
+        Text(stringResource(R.string.settings_migration_archive_compress_text))
+    }
+}
+
+private fun parseSealedYears(text: String): List<UShort>? {
+    val years = mutableSetOf<UShort>()
+    for (value in text.split(',', '，')) {
+        val year = value.trim().toUShortOrNull() ?: return null
+        if (year.toInt() !in 1..MAX_ARCHIVE_YEAR) return null
+        years += year
+    }
+    return years.sorted()
 }
 
 internal fun persistTreePermission(context: Context, uri: Uri) {

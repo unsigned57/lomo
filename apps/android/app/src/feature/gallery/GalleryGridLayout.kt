@@ -35,15 +35,17 @@ fun galleryLayoutInput(memoId: String, firstImageUrl: String): GalleryLayoutInpu
 
 fun gallerySharedElementKey(memoId: String, imageIndex: Int): String = "gallery:$memoId:$imageIndex"
 
-internal fun resolveGalleryAspectByMemoIdOrNull(
-    layoutInputs: List<GalleryLayoutInput>,
-    aspectByImageUrl: Map<String, Float>,
-): Map<String, Float>? {
-    val aspectByMemoId = LinkedHashMap<String, Float>(layoutInputs.size)
-    layoutInputs.forEach { input ->
-        aspectByMemoId[input.memoId] = sanitizeGalleryAspect(aspectByImageUrl[input.firstImageUrl])
-    }
-    return aspectByMemoId
+/** Each month's layout bands arrive whole and can be retired with their paging page. */
+internal fun planPagedGalleryMosaic(
+    items: List<GalleryUiItem>,
+    aspectByMemoId: Map<String, Float>,
+): List<GalleryMosaicLayout> = items.groupBy(GalleryUiItem::layoutBandId).values.flatMap { chunk ->
+    planGalleryMosaicLayout(
+        memos = chunk.mapNotNull { item ->
+            item.imageUrls.firstOrNull()?.let { galleryLayoutInput(item.memoId, it) }
+        },
+        aspectByMemoId = aspectByMemoId,
+    )
 }
 
 internal fun sanitizeGalleryAspect(aspectRatio: Float?): Float = aspectRatio

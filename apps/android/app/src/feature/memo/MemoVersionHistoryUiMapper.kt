@@ -1,8 +1,9 @@
 package com.lomo.app.feature.memo
 
-import android.net.Uri
 import com.lomo.app.feature.main.MemoUiImageContentResolver
 import com.lomo.app.feature.main.buildImageMapDependencySignatureForPaths
+import com.lomo.app.feature.main.hasDedicatedImageRoot
+import com.lomo.app.provider.MediaLocations
 import com.lomo.domain.model.MediaClass
 import com.lomo.domain.model.MemoRevision
 import com.lomo.domain.model.markdown.MarkdownRenderContractException
@@ -30,91 +31,117 @@ internal class MemoVersionHistoryUiMapper(
     private val markdownWorkspaceRepository: MarkdownWorkspaceRepository,
     private val imageContentResolver: MemoUiImageContentResolver = MemoUiImageContentResolver(),
 ) {
+    private val cacheLock = Any()
+    private var cacheEpoch = 0L
     private val cachedModels = linkedMapOf<String, CachedMemoVersionHistoryUiModel>()
 
     fun mapToUiModels(
         revisions: List<MemoRevision>,
         rootPath: String?,
         imagePath: String?,
-        imageMap: Map<String, Uri>,
+        imageMap: MediaLocations,
     ): List<MemoVersionHistoryUiModel> {
         val revisionIds = revisions.map(MemoRevision::revisionId).toSet()
-        cachedModels.keys.retainAll(revisionIds)
-
-        return revisions.map { revision ->
-            val existing = cachedModels[revision.revisionId]
-            if (existing != null &&
-                existing.revision == revision &&
-                existing.rootPath == rootPath &&
-                existing.imagePath == imagePath
-            ) {
-                val cachedSignature =
-                    buildImageMapDependencySignatureForPaths(
-                        imagePaths = existing.imagePaths,
-                        imageMap = imageMap,
-                    )
-                if (cachedSignature == existing.imageDependencySignature) {
-                    return@map existing.model
+        val (startEpoch, snapshot) =
+            synchronized(cacheLock) {
+                cacheEpoch to buildMap(revisions.size) {
+                    for (id in revisionIds) {
+                        val cached = cachedModels[id]
+                        if (cached != null) put(id, cached)
+                    }
                 }
             }
 
-            val displayContent = revision.memoContent.ifBlank { revision.summary }
-            // behavior-contract: loop-io-ok: history page is bounded; each body renders alone
-            val sourcePreview =
-                try {
-                    MemoVersionPreview.Rendered(markdownWorkspaceRepository.renderMarkdown(displayContent))
-                } catch (failure: MarkdownRenderContractException) {
-                    MemoVersionPreview.Unavailable(failure.code)
-                }
-            val imagePaths =
-                when (sourcePreview) {
-                    is MemoVersionPreview.Rendered ->
-                        sourcePreview.document.attachments
-                            .filter { attachment -> attachment.mediaClass != MediaClass.AUDIO }
-                            .map { attachment -> attachment.destination }
-                            .toSet()
-
-                    is MemoVersionPreview.Unavailable -> emptySet()
-                }
-            val imageSignature =
-                buildImageMapDependencySignatureForPaths(
-                    imagePaths = imagePaths,
-                    imageMap = imageMap,
-                )
-            val preview =
-                when (sourcePreview) {
-                    is MemoVersionPreview.Rendered ->
-                        MemoVersionPreview.Rendered(
-                            imageContentResolver.resolveRenderDocumentImages(
-                                document = sourcePreview.document,
-                                rootPath = rootPath,
-                                imagePath = imagePath,
-                                imageMap = imageMap,
-                            ),
+        val computed = HashMap<String, CachedMemoVersionHistoryUiModel>(revisions.size)
+        val result =
+            revisions.map { revision ->
+                val existing = snapshot[revision.revisionId]
+                if (existing != null &&
+                    existing.revision == revision &&
+                    existing.rootPath == rootPath &&
+                    existing.imagePath == imagePath
+                ) {
+                    val cachedSignature =
+                        buildImageMapDependencySignatureForPaths(
+                            imagePaths = existing.imagePaths,
+                            imageMap = imageMap,
+                            dedicatedRoot = hasDedicatedImageRoot(rootPath, imagePath),
                         )
-
-                    is MemoVersionPreview.Unavailable -> sourcePreview
+                    if (cachedSignature == existing.imageDependencySignature) {
+                        return@map existing.model
+                    }
                 }
-            MemoVersionHistoryUiModel(
-                revision = revision,
-                processedContent = displayContent,
-                preview = preview,
-            ).also { model ->
-                cachedModels[revision.revisionId] =
-                    CachedMemoVersionHistoryUiModel(
-                        revision = revision,
-                        rootPath = rootPath,
-                        imagePath = imagePath,
+
+                val displayContent = revision.memoContent.ifBlank { revision.summary }
+                // behavior-contract: loop-io-ok: history page is bounded; each body renders alone
+                val sourcePreview =
+                    try {
+                        MemoVersionPreview.Rendered(markdownWorkspaceRepository.renderMarkdown(displayContent))
+                    } catch (failure: MarkdownRenderContractException) {
+                        MemoVersionPreview.Unavailable(failure.code)
+                    }
+                val imagePaths =
+                    when (sourcePreview) {
+                        is MemoVersionPreview.Rendered ->
+                            sourcePreview.document.attachments
+                                .filter { attachment -> attachment.mediaClass != MediaClass.AUDIO }
+                                .map { attachment -> attachment.destination }
+                                .toSet()
+
+                        is MemoVersionPreview.Unavailable -> emptySet()
+                    }
+                val imageSignature =
+                    buildImageMapDependencySignatureForPaths(
                         imagePaths = imagePaths,
-                        imageDependencySignature = imageSignature,
-                        model = model,
+                        imageMap = imageMap,
+                        dedicatedRoot = hasDedicatedImageRoot(rootPath, imagePath),
                     )
+                val preview =
+                    when (sourcePreview) {
+                        is MemoVersionPreview.Rendered ->
+                            MemoVersionPreview.Rendered(
+                                imageContentResolver.resolveRenderDocumentImages(
+                                    document = sourcePreview.document,
+                                    rootPath = rootPath,
+                                    imagePath = imagePath,
+                                    imageMap = imageMap,
+                                ),
+                            )
+
+                        is MemoVersionPreview.Unavailable -> sourcePreview
+                    }
+                MemoVersionHistoryUiModel(
+                    revision = revision,
+                    processedContent = displayContent,
+                    preview = preview,
+                ).also { model ->
+                    computed[revision.revisionId] =
+                        CachedMemoVersionHistoryUiModel(
+                            revision = revision,
+                            rootPath = rootPath,
+                            imagePath = imagePath,
+                            imagePaths = imagePaths,
+                            imageDependencySignature = imageSignature,
+                            model = model,
+                        )
+                }
+            }
+
+        synchronized(cacheLock) {
+            // Only publish rendered models if clear() did not invalidate this epoch mid-flight.
+            if (cacheEpoch == startEpoch) {
+                cachedModels.keys.retainAll(revisionIds)
+                cachedModels.putAll(computed)
             }
         }
+        return result
     }
 
     fun clear() {
-        cachedModels.clear()
+        synchronized(cacheLock) {
+            cacheEpoch += 1L
+            cachedModels.clear()
+        }
     }
 }
 

@@ -11,6 +11,8 @@ import coil3.request.CachePolicy
 import coil3.request.crossfade
 import coil3.serviceLoaderEnabled
 import com.lomo.app.di.processStartupPlan
+import com.lomo.app.feature.gallery.clearThumbHashCache
+import com.lomo.app.feature.image.ImagePreviewInterceptor
 import com.lomo.app.feature.image.lomoImageDecoderCoroutineContext
 import com.lomo.app.feature.image.lomoImageDiskCache
 import com.lomo.app.feature.image.lomoImageFetcherCoroutineContext
@@ -100,9 +102,12 @@ class LomoApplication :
                 }
                 .build()
 
+    private val previewInterceptor = ImagePreviewInterceptor(repository = { get() })
+
     override fun newImageLoader(context: android.content.Context): ImageLoader = ImageLoader
         .Builder(context)
         .memoryCache { lomoImageMemoryCache(context) }
+        .components { add(previewInterceptor) }
         .diskCache { lomoImageDiskCache(context.cacheDir) }
         .diskCachePolicy(CachePolicy.ENABLED)
         .fetcherCoroutineContext(lomoImageFetcherCoroutineContext(Dispatchers.IO))
@@ -243,11 +248,9 @@ class LomoApplication :
             appShutdownCoordinator.closeForTrimMemory(level) { error ->
                 Timber.w(error, "Failed to close app resources while trimming memory")
             }
-            if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) {
-                com.lomo.app.feature.gallery.GalleryImageDimensionResolver.clearSharedCache()
-            }
             if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_BACKGROUND) {
                 SingletonImageLoader.get(this).memoryCache?.clear()
+                clearThumbHashCache()
             }
         }
         super.onTrimMemory(level)
@@ -258,8 +261,8 @@ class LomoApplication :
             appShutdownCoordinator.closeForLowMemory { error ->
                 Timber.w(error, "Failed to close app resources on low memory")
             }
-            com.lomo.app.feature.gallery.GalleryImageDimensionResolver.clearSharedCache()
             SingletonImageLoader.get(this).memoryCache?.clear()
+            clearThumbHashCache()
         }
         super.onLowMemory()
     }

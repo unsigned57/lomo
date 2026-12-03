@@ -24,7 +24,7 @@ import com.lomo.app.feature.update.AppUpdateDownloadManager
 import com.lomo.app.feature.update.UpdateStartupOrchestrator
 import com.lomo.app.media.AudioPlayerManager
 import com.lomo.app.presentation.sharecard.ShareCardDisplayFormatter
-import com.lomo.app.provider.ImageMapProvider
+import com.lomo.app.provider.MediaResolver
 import com.lomo.app.repository.AppWidgetRepository
 import com.lomo.app.startup.AndroidDynamicShortcutPublisher
 import com.lomo.app.startup.AppStartupCoordinator
@@ -46,6 +46,10 @@ import com.lomo.app.widget.WidgetProjectionBinder
 import com.lomo.app.widget.WidgetSnapshotSources
 import com.lomo.domain.usecase.DefaultDispatcherProvider
 import com.lomo.domain.usecase.DispatcherProvider
+import com.lomo.domain.usecase.GitMediaSyncUseCase
+import com.lomo.domain.usecase.WorkspaceArchiveUseCase
+import com.lomo.domain.usecase.WorkspaceLayoutUseCase
+import com.lomo.domain.usecase.WorkspaceMirrorUseCase
 import com.lomo.ui.media.AudioPlayerController
 import org.koin.android.ext.koin.androidContext
 import org.koin.core.qualifier.named
@@ -138,11 +142,16 @@ val appModule = module {
     }
     single { SettingsCoordinatorFactory(get()) }
     single { LanShareUiCoordinator(get()) }
+    factory { GitMediaSyncUseCase(get()) }
+    factory { WorkspaceArchiveUseCase(get()) }
+    factory { WorkspaceLayoutUseCase(get()) }
+    factory { com.lomo.app.feature.gallery.GalleryImageProjection(get()) }
+    factory { WorkspaceMirrorUseCase(get()) }
     single { ShareErrorPolicy() }
     single { AppUpdateChecker(get(), get(), get()) }
     single { AppUpdateDownloadManager(androidContext(), get(), get()) }
     single { UpdateStartupOrchestrator(get<AppUpdateChecker>()) }
-    single { ImageMapProvider(get()) }
+    single { MediaResolver(get()) }
     single { AppWidgetRepository(androidContext()) }
     single {
         WidgetGlanceSnapshotStore(

@@ -1,7 +1,7 @@
 package com.lomo.app.feature.main
 
-import android.net.Uri
 import com.lomo.app.feature.common.appWhileSubscribed
+import com.lomo.app.provider.MediaLocations
 import com.lomo.domain.model.Memo
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.Flow
@@ -15,7 +15,7 @@ internal data class UiMemoMappingInput(
     val memos: List<Memo>,
     val rootDirectory: String?,
     val imageDirectory: String?,
-    val imageMap: Map<String, Uri>,
+    val imageMap: MediaLocations,
 )
 
 internal fun UiMemoMappingInput.hasSameUiDependencies(other: UiMemoMappingInput): Boolean = memos == other.memos &&
@@ -27,7 +27,7 @@ internal fun UiMemoMappingInput.hasSameUiDependencies(other: UiMemoMappingInput)
 internal fun Flow<List<Memo>>.mapToUiModels(
     rootDirectory: Flow<String?>,
     imageDirectory: Flow<String?>,
-    imageMap: Flow<Map<String, Uri>>,
+    imageMap: Flow<MediaLocations>,
     memoUiMapper: MemoUiMapper,
     transformMemos: (List<Memo>) -> List<Memo> = { it },
 ): Flow<List<MemoUiModel>> =
@@ -52,7 +52,7 @@ internal fun Flow<List<Memo>>.mapToUiModels(
 internal fun Flow<List<Memo>>.mapToUiModelState(
     rootDirectory: Flow<String?>,
     imageDirectory: Flow<String?>,
-    imageMap: Flow<Map<String, Uri>>,
+    imageMap: Flow<MediaLocations>,
     memoUiMapper: MemoUiMapper,
     scope: CoroutineScope,
     transformMemos: (List<Memo>) -> List<Memo> = { it },

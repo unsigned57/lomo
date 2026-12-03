@@ -15,14 +15,11 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.nestedscroll.nestedScroll
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.paging.LoadState
@@ -46,12 +43,8 @@ import com.lomo.ui.component.common.LomoIconButton
 import com.lomo.ui.icon.LomoIcon
 import com.lomo.ui.icon.LomoIcons
 import com.lomo.ui.theme.AppSpacing
-import kotlinx.collections.immutable.ImmutableList
-import kotlinx.collections.immutable.ImmutableMap
 import kotlinx.collections.immutable.ImmutableSet
-import kotlinx.collections.immutable.toImmutableList
 import kotlinx.collections.immutable.toImmutableSet
-import kotlinx.collections.immutable.toPersistentMap
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class, androidx.compose.foundation.ExperimentalFoundationApi::class)
@@ -84,13 +77,9 @@ fun GalleryScreen(
                 is GalleryUiMemosState.Loaded -> state.memos
             }
         }
-    val galleryMemos = memos
     val deletingMemoIds by viewModel.deletingMemoIds.collectAsStateWithLifecycle()
     val appPreferences by viewModel.appPreferences.collectAsStateWithLifecycle()
     val errorMessage by viewModel.errorMessage.collectAsStateWithLifecycle()
-    val context = LocalContext.current
-    val dimensionResolver = remember(context) { GalleryImageDimensionResolver(context.contentResolver) }
-    val entryReadiness = rememberGalleryEntryReadiness(galleryMemos, dimensionResolver)
     val scrollBehavior = TopAppBarDefaults.pinnedScrollBehavior()
     val snackbarHostState = remember { SnackbarHostState() }
     val haptic = com.lomo.ui.util.LocalAppHapticFeedback.current
@@ -99,11 +88,9 @@ fun GalleryScreen(
         errorMessage = errorMessage,
         snackbarHostState = snackbarHostState,
         onClearError = viewModel.clearError,
-        memos = galleryMemos,
+        memos = memos,
         deletingMemoIds = remember(deletingMemoIds) { deletingMemoIds.toImmutableSet() },
         onDeleteAnimationSettled = viewModel::onPagedDeleteAnimationSettled,
-        dimensionImageUrls = entryReadiness.dimensionImageUrls,
-        dimensionResolver = dimensionResolver,
     )
 
     GalleryScreenMenuContent(
@@ -122,62 +109,13 @@ fun GalleryScreen(
         customFontPath = appPreferences.customFontPath,
         galleryState = galleryState,
         onItemAccess = { index -> galleryItems[index] },
-        aspectByMemoId = entryReadiness.aspectByMemoId,
-        aspectsReady = entryReadiness.aspectsReady,
         onNavigateToReel = onNavigateToReel,
-        onResolveImageAspect = { imageUrl ->
-            dimensionResolver.resolve(imageUrl)
-        },
         haptic = haptic,
         scrollBehavior = scrollBehavior,
         snackbarHostState = snackbarHostState,
     )
     com.lomo.app.feature.main.MainVersionHistoryEffectHost(
         bindings = viewModel.versionHistoryEffectBindings,
-    )
-}
-
-private data class GalleryEntryReadiness(
-    val aspectByMemoId: ImmutableMap<String, Float>?,
-    val aspectsReady: Boolean,
-    val dimensionImageUrls: ImmutableList<String>,
-)
-
-@Composable
-private fun rememberGalleryEntryReadiness(
-    memos: List<GalleryUiItem>,
-    dimensionResolver: GalleryImageDimensionResolver,
-): GalleryEntryReadiness {
-    val aspectByPath by dimensionResolver.aspectFlow.collectAsStateWithLifecycle()
-    val galleryLayoutInputs =
-        remember(memos) {
-            memos.mapNotNull { item ->
-                val firstImageUrl = item.imageUrls.firstOrNull() ?: return@mapNotNull null
-                galleryLayoutInput(memoId = item.memoId, firstImageUrl = firstImageUrl)
-            }
-        }
-    // The entry gate only waits on the leading window's aspects: bounding the wait to the first
-    // tiles keeps entry work constant as paging loads grow, and the grid's viewport preheater
-    // resolves later bands while they are still offscreen.
-    val dimensionImageUrls =
-        remember(galleryLayoutInputs) {
-            galleryEntryWindowUrls(galleryLayoutInputs).toImmutableList()
-        }
-    var entryGeometry by remember { mutableStateOf<GalleryEntryGeometry>(GalleryEntryGeometry.Resolving) }
-    LaunchedEffect(dimensionImageUrls, aspectByPath) {
-        entryGeometry = resolveGalleryEntryGeometry(entryGeometry, dimensionImageUrls, aspectByPath)
-    }
-    val resolvedAspects = when (val geometry = entryGeometry) {
-        GalleryEntryGeometry.Resolving -> aspectByPath
-        is GalleryEntryGeometry.Ready -> geometry.aspectByImageUrl + aspectByPath
-    }
-    val aspectByMemoId = remember(galleryLayoutInputs, resolvedAspects) {
-        resolveGalleryAspectByMemoIdOrNull(galleryLayoutInputs, resolvedAspects)?.toPersistentMap()
-    }
-    return GalleryEntryReadiness(
-        aspectByMemoId = aspectByMemoId,
-        aspectsReady = entryGeometry is GalleryEntryGeometry.Ready,
-        dimensionImageUrls = dimensionImageUrls,
     )
 }
 
@@ -198,10 +136,7 @@ private fun GalleryScreenMenuContent(
     customFontPath: String?,
     galleryState: GalleryUiMemosState,
     onItemAccess: (Int) -> Unit,
-    aspectByMemoId: ImmutableMap<String, Float>?,
-    aspectsReady: Boolean,
     onNavigateToReel: (memoId: String, imageIndex: Int, aspectByMemoId: Map<String, Float>) -> Unit,
-    onResolveImageAspect: suspend (String) -> Unit,
     haptic: com.lomo.ui.util.AppHapticFeedback,
     scrollBehavior: androidx.compose.material3.TopAppBarScrollBehavior,
     snackbarHostState: SnackbarHostState,
@@ -250,8 +185,6 @@ private fun GalleryScreenMenuContent(
             GalleryScreenContent(
                 galleryState = galleryState,
                 onItemAccess = onItemAccess,
-                aspectByMemoId = aspectByMemoId,
-                aspectsReady = aspectsReady,
                 padding = padding,
                 onShowMenu = { item ->
                     scope.launch {
@@ -265,7 +198,6 @@ private fun GalleryScreenMenuContent(
                     }
                 },
                 onNavigateToReel = onNavigateToReel,
-                onResolveImageAspect = onResolveImageAspect,
             )
         }
     }
@@ -279,21 +211,11 @@ private fun GalleryScreenEffects(
     memos: List<GalleryUiItem>,
     deletingMemoIds: ImmutableSet<String>,
     onDeleteAnimationSettled: (String) -> Unit,
-    dimensionImageUrls: ImmutableList<String>,
-    dimensionResolver: GalleryImageDimensionResolver,
 ) {
     LaunchedEffect(errorMessage) {
         errorMessage?.let { message ->
             snackbarHostState.showSnackbar(message)
             onClearError()
-        }
-    }
-    LaunchedEffect(dimensionImageUrls, dimensionResolver) {
-        // Resolve the entry window's aspects up front (cheap bounds decode, cached) so the mosaic
-        // mounts at its final leading shape; the grid's viewport preheater resolves later bands
-        // incrementally once the list is laid out.
-        dimensionImageUrls.forEach { imageUrl ->
-            dimensionResolver.resolve(imageUrl)
         }
     }
     LaunchedEffect(memos, deletingMemoIds) {
@@ -357,19 +279,11 @@ private fun GalleryScreenScaffold(
 private fun GalleryScreenContent(
     galleryState: GalleryUiMemosState,
     onItemAccess: (Int) -> Unit,
-    aspectByMemoId: ImmutableMap<String, Float>?,
-    aspectsReady: Boolean,
     padding: PaddingValues,
     onShowMenu: (GalleryUiItem) -> Unit,
     onNavigateToReel: (memoId: String, imageIndex: Int, aspectByMemoId: Map<String, Float>) -> Unit,
-    onResolveImageAspect: suspend (String) -> Unit,
 ) {
-    val displayState =
-        resolveGalleryScreenDisplayState(
-            galleryState = galleryState,
-            aspectByMemoId = aspectByMemoId,
-            aspectsReady = aspectsReady,
-        )
+    val displayState = remember(galleryState) { resolveGalleryScreenDisplayState(galleryState) }
     when (displayState) {
         GalleryScreenDisplayState.Loading -> GalleryLoadingState(padding = padding)
 
@@ -391,7 +305,6 @@ private fun GalleryScreenContent(
                 onCellClick = { memoId, imageIndex ->
                     onNavigateToReel(memoId, imageIndex, displayState.aspectByMemoId)
                 },
-                onResolveImageAspect = onResolveImageAspect,
             )
     }
 }

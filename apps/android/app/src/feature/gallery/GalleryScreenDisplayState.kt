@@ -2,6 +2,7 @@ package com.lomo.app.feature.gallery
 
 import com.lomo.app.feature.main.GalleryUiMemosState
 import kotlinx.collections.immutable.ImmutableMap
+import kotlinx.collections.immutable.toPersistentMap
 
 internal sealed interface GalleryScreenDisplayState {
     data object Loading : GalleryScreenDisplayState
@@ -12,24 +13,20 @@ internal sealed interface GalleryScreenDisplayState {
         GalleryScreenDisplayState
 }
 
-internal fun resolveGalleryScreenDisplayState(
-    galleryState: GalleryUiMemosState,
-    aspectByMemoId: ImmutableMap<String, Float>?,
-    aspectsReady: Boolean,
-): GalleryScreenDisplayState = when (galleryState) {
-    GalleryUiMemosState.Loading -> GalleryScreenDisplayState.Loading
+internal fun resolveGalleryScreenDisplayState(galleryState: GalleryUiMemosState): GalleryScreenDisplayState =
+    when (galleryState) {
+        GalleryUiMemosState.Loading -> GalleryScreenDisplayState.Loading
 
-    is GalleryUiMemosState.Loaded ->
-        when {
-            galleryState.memos.isEmpty() -> GalleryScreenDisplayState.Empty
+        is GalleryUiMemosState.Loaded ->
+            when {
+                galleryState.memos.isEmpty() -> GalleryScreenDisplayState.Empty
 
-            // Wait for entry geometry; visible tiles decode independently at their display size.
-            aspectByMemoId == null || !aspectsReady -> GalleryScreenDisplayState.Loading
-
-            else ->
-                GalleryScreenDisplayState.Grid(
-                    memos = galleryState.memos,
-                    aspectByMemoId = aspectByMemoId,
-                )
-        }
-}
+                else ->
+                    GalleryScreenDisplayState.Grid(
+                        memos = galleryState.memos,
+                        aspectByMemoId = galleryState.memos.mapNotNull { item ->
+                            item.primaryImageGeometry?.let { item.memoId to it.aspectRatio }
+                        }.toMap().toPersistentMap(),
+                    )
+            }
+    }

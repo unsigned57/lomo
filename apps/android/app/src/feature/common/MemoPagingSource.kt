@@ -23,6 +23,7 @@ fun <Key : Any, Value : Any> memoPager(
     prefetchDistance: Int = DEFAULT_PREFETCH_DISTANCE,
     enablePlaceholders: Boolean = DEFAULT_ENABLE_PLACEHOLDERS,
     maxSize: Int = DEFAULT_MAX_SIZE,
+    initialKey: Key? = null,
     pagingSourceFactory: () -> PagingSource<Key, Value>,
 ): Flow<PagingData<Value>> = Pager(
     config = memoPagingConfig(
@@ -32,6 +33,7 @@ fun <Key : Any, Value : Any> memoPager(
         enablePlaceholders = enablePlaceholders,
         maxSize = maxSize,
     ),
+    initialKey = initialKey,
     pagingSourceFactory = pagingSourceFactory,
 ).flow.cachedIn(scope)
 
@@ -54,6 +56,7 @@ class LoadingAwarePagingSource<Key : Any, Value : Any>(
     private val delegate: PagingSource<Key, Value>,
     private val onLoadingChanged: ((Boolean) -> Unit)? = null,
     private val onError: ((Throwable) -> Unit)? = null,
+    private val onPageLoaded: (suspend (List<Value>) -> Unit)? = null,
 ) : PagingSource<Key, Value>() {
 
     init {
@@ -75,7 +78,7 @@ class LoadingAwarePagingSource<Key : Any, Value : Any>(
             if (params is LoadParams.Refresh) {
                 onLoadingChanged?.invoke(true)
             }
-            val result = delegate.load(params)
+            val result = loadWithPageCallback(params)
             if (result is LoadResult.Error) {
                 val failure = result.throwable
                 if (failure is CancellationException) throw failure
@@ -87,5 +90,15 @@ class LoadingAwarePagingSource<Key : Any, Value : Any>(
                 onLoadingChanged?.invoke(false)
             }
         }
+    }
+
+    private suspend fun loadWithPageCallback(params: LoadParams<Key>): LoadResult<Key, Value> = try {
+        delegate.load(params).also { result ->
+            if (result is LoadResult.Page) onPageLoaded?.invoke(result.data)
+        }
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (failure: Exception) {
+        LoadResult.Error(failure)
     }
 }

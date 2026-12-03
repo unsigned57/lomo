@@ -38,7 +38,9 @@ import coil3.compose.AsyncImagePainter
 import coil3.compose.rememberAsyncImagePainter
 import coil3.compose.rememberConstraintsSizeResolver
 import coil3.request.ImageRequest
+import com.lomo.domain.model.ImagePreviewTier
 import com.lomo.ui.component.common.ExpressiveLoadingIndicator
+import com.lomo.ui.component.image.imagePreviewTier
 import com.lomo.ui.component.image.rememberRetainedSuccessPainter
 import com.lomo.ui.generated.resources.Res
 import com.lomo.ui.generated.resources.markdown_image_content_description
@@ -97,8 +99,7 @@ internal fun MarkdownImageBlock(
             ImageRequest
                 .Builder(context)
                 .data(destination)
-                .memoryCacheKey(destination)
-                .placeholderMemoryCacheKey(destination)
+                .imagePreviewTier(ImagePreviewTier.Preview)
                 .size(sizeResolver)
                 .build()
         }

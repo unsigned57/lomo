@@ -46,8 +46,8 @@ import androidx.paging.PagingData
 import com.lomo.app.feature.common.AppConfigUiCoordinator
 import com.lomo.app.feature.main.MainWorkspaceCoordinator
 import com.lomo.app.feature.main.MemoUiModel
-import com.lomo.app.provider.ImageMapProvider
-import com.lomo.app.provider.emptyImageMapProvider
+import com.lomo.app.provider.MediaResolver
+import com.lomo.app.provider.emptyMediaResolver
 import com.lomo.app.testing.AppFunSpec
 import com.lomo.app.testing.MainDispatcherExtension
 import com.lomo.app.testing.collectWhileSubscribed
@@ -88,7 +88,7 @@ class TagFilterViewModelTest : AppFunSpec() {
     private val memoRepository = FakeMemoStore()
     private val appConfigRepository = FakeAppConfigRepository()
     private val mediaRepository = FakeMediaRepository()
-    private val imageMapProvider: ImageMapProvider = emptyImageMapProvider()
+    private val imageMapProvider: MediaResolver = emptyMediaResolver()
     private val engineReadinessRepository = com.lomo.app.testing.fakes.FakeEngineReadinessRepository()
 
     private val updateMemoContentUseCase =

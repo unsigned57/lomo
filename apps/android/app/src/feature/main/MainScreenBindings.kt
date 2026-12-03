@@ -9,6 +9,7 @@ import com.lomo.app.feature.common.MemoListFilterController
 import com.lomo.app.feature.common.PendingUiEvent
 import com.lomo.app.feature.memo.MemoEditorSubmissionId
 import com.lomo.app.feature.preferences.AppPreferencesState
+import com.lomo.app.provider.MediaLocations
 import com.lomo.domain.model.DraftId
 import com.lomo.domain.model.ImageLocationSnapshot
 import com.lomo.domain.model.Memo
@@ -136,7 +137,7 @@ internal data class MainVersionMediaFlows(
     val versionHistoryState: StateFlow<MainVersionHistoryState>,
     val rootDirectory: StateFlow<String?>,
     val imageDirectory: StateFlow<String?>,
-    val imageMap: StateFlow<Map<String, Uri>>,
+    val imageMap: StateFlow<MediaLocations>,
     val voiceDirectory: StateFlow<String?>,
 )
 
@@ -214,7 +215,7 @@ internal data class MainVersionHistoryEffectBindings(
     val versionHistoryStateFlow: StateFlow<MainVersionHistoryState>,
     val rootDirectoryFlow: StateFlow<String?>,
     val imageDirectoryFlow: StateFlow<String?>,
-    val imageMapFlow: StateFlow<Map<String, Uri>>,
+    val imageMapFlow: StateFlow<MediaLocations>,
     val onDismiss: () -> Unit,
     val onLoadMore: () -> Unit,
     val onRestore: (Memo, MemoRevision) -> Unit,

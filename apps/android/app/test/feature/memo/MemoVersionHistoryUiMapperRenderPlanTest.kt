@@ -49,6 +49,7 @@
 
 package com.lomo.app.feature.memo
 
+import com.lomo.app.provider.MediaLocations
 import com.lomo.app.testing.AppFunSpec
 import com.lomo.app.testing.fakes.FakeMarkdownWorkspaceRepository
 import com.lomo.domain.model.MemoRevision
@@ -77,7 +78,7 @@ class MemoVersionHistoryUiMapperRenderPlanTest : AppFunSpec() {
                     isCurrent = true,
                 ),
             )
-            val models = mapper.mapToUiModels(revisions, null, null, emptyMap())
+            val models = mapper.mapToUiModels(revisions, null, null, MediaLocations())
             models.single().preview.shouldBeInstanceOf<MemoVersionPreview.Rendered>()
                 .document.plainText shouldBe "hello"
         }

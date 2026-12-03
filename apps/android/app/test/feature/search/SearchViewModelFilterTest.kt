@@ -48,7 +48,7 @@ import com.lomo.app.feature.common.AppConfigUiCoordinator
 import com.lomo.app.feature.common.MemoCollectionProjectionMapper
 import com.lomo.app.feature.main.MainWorkspaceCoordinator
 import com.lomo.app.feature.main.MemoUiModel
-import com.lomo.app.provider.emptyImageMapProvider
+import com.lomo.app.provider.emptyMediaResolver
 import com.lomo.app.testing.AppFunSpec
 import com.lomo.app.testing.MainDispatcherExtension
 import com.lomo.app.testing.fakes.FakeAppConfigRepository
@@ -228,7 +228,7 @@ class SearchViewModelFilterTest : AppFunSpec() {
                 appScope = CoroutineScope(SupervisorJob() + testDispatcher),
             ),
             appConfigUiCoordinator = AppConfigUiCoordinator(appConfigRepository),
-            imageMapProvider = emptyImageMapProvider(),
+            imageMapProvider = emptyMediaResolver(),
             projectionMapper = MemoCollectionProjectionMapper(
                 testMemoUiMapper(
                     dispatcherProvider = com.lomo.domain.usecase.SingleDispatcherProvider(testDispatcher),

@@ -37,6 +37,7 @@ package com.lomo.app.feature.main
  *   fail-closed boundaries, not private parser implementation details.
  */
 
+import com.lomo.app.provider.MediaLocations
 import com.lomo.app.testing.AppFunSpec
 import com.lomo.app.testing.fakes.testMemoUiMapper
 import com.lomo.domain.model.Memo
@@ -58,7 +59,7 @@ class MemoUiMapperConcurrencyTest : AppFunSpec() {
                             dateKey = "2026_02_23",
                         )
                     }
-                val models = mapper.mapToUiModels(memos, null, null, emptyMap())
+                val models = mapper.mapToUiModels(memos, null, null, MediaLocations())
                 models.size shouldBe 64
                 models.map { it.memo.id } shouldBe memos.map { it.id }
             }

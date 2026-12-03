@@ -6,8 +6,8 @@ import com.lomo.app.feature.common.AppConfigUiCoordinator
 import com.lomo.app.feature.common.WorkspaceProjectionStateProvider
 import com.lomo.app.feature.main.MemoUiMapper
 import com.lomo.app.feature.main.MemoUiModel
-import com.lomo.app.provider.ImageMapProvider
-import com.lomo.app.provider.emptyImageMapProvider
+import com.lomo.app.provider.MediaResolver
+import com.lomo.app.provider.emptyMediaResolver
 import com.lomo.app.testing.AppFunSpec
 import com.lomo.app.testing.MainDispatcherExtension
 import com.lomo.app.testing.collectWhileSubscribed
@@ -78,7 +78,7 @@ class TrashViewModelTest : AppFunSpec() {
     private val createdViewModels = mutableListOf<TrashViewModel>()
     private val repository = FakeMemoStore()
     private val appConfigRepository = FakeAppConfigRepository()
-    private val imageMapProvider: ImageMapProvider = emptyImageMapProvider()
+    private val imageMapProvider: MediaResolver = emptyMediaResolver()
     private val memoUiMapper: MemoUiMapper =
         testMemoUiMapper(
             dispatcherProvider =

@@ -261,14 +261,13 @@ internal class WidgetProjectionBinder(
     }
 
     private suspend fun snapshotStats(): Pair<WidgetGlanceStats, LocalDate> {
-        val memoStats = sources.statisticsUseCase()
+        val memoStats = sources.statisticsUseCase(recentDays = WIDGET_HEATMAP_DAY_LIMIT)
         val asOfDate = memoStats.asOfDate
-        val startDate = asOfDate.minusDays((WIDGET_HEATMAP_DAY_LIMIT - 1).toLong())
         val thresholds = sources.appConfigRepository.getCalendarHeatmapThresholds().first()
         val heatmapDays =
             memoStats.memoCountByDate.entries
                 .asSequence()
-                .filter { (date, count) -> !date.isBefore(startDate) && !date.isAfter(asOfDate) && count > 0 }
+                .filter { (_, count) -> count > 0 }
                 .sortedBy { (date, _) -> date }
                 .map { (date, count) -> WidgetGlanceHeatmapDay(epochDay = date.toEpochDay(), count = count) }
                 .toList()

@@ -114,18 +114,3 @@ internal class GalleryImagePreheatPlanner(
         private const val DEFAULT_MAX_ACTIVE_REQUESTS = 12
     }
 }
-
-/**
- * The entry gate's aspect/initial-image window: only the first [GALLERY_ENTRY_TILE_COUNT] tiles
- * must have resolved aspects before the mosaic mounts, so entry work stays O(entry window)
- * regardless of how much paging has loaded. The grid's viewport preheater takes over afterwards.
- */
-internal const val GALLERY_ENTRY_TILE_COUNT = 24
-
-internal fun galleryEntryWindowUrls(layoutInputs: List<GalleryLayoutInput>): List<String> = layoutInputs
-    .asSequence()
-    .map { input -> input.firstImageUrl.trim() }
-    .filter { url -> url.isNotEmpty() }
-    .distinct()
-    .take(GALLERY_ENTRY_TILE_COUNT)
-    .toList()

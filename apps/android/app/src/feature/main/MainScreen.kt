@@ -51,10 +51,8 @@ import com.lomo.domain.model.MemoRevision
 import com.lomo.domain.model.QuickBallConfig
 import com.lomo.domain.model.RecoveryDiagnosticReport
 import kotlinx.collections.immutable.ImmutableList
-import kotlinx.collections.immutable.ImmutableMap
 import kotlinx.collections.immutable.persistentListOf
 import kotlinx.collections.immutable.toImmutableList
-import kotlinx.collections.immutable.toImmutableMap
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.collectLatest
@@ -654,8 +652,6 @@ internal fun MainScreenInteractionBindings(
     val imageDirectory by versionMediaFlows.imageDirectory.collectAsStateWithLifecycle()
     val imageMap by versionMediaFlows.imageMap.collectAsStateWithLifecycle()
     val voiceDirectory by versionMediaFlows.voiceDirectory.collectAsStateWithLifecycle()
-    val stableImageMap =
-        remember(imageMap) { (imageMap as? ImmutableMap<String, android.net.Uri>) ?: imageMap.toImmutableMap() }
     val inputHints = rememberInputHints(showInputHints = showInputHints)
 
     val interactionCallbacks =
@@ -705,7 +701,7 @@ internal fun MainScreenInteractionBindings(
             interactionCallbacks = interactionCallbacks,
             imageDirectory = imageDirectory,
             rootDirectory = rootDirectory,
-            imageMap = stableImageMap,
+            imageMap = imageMap,
             availableTags = availableTags,
             inputHints = inputHints,
             quickSaveOnBackEnabled = quickSaveOnBackEnabled,
@@ -731,7 +727,7 @@ internal fun MainScreenInteractionBindings(
         state = versionHistoryState,
         rootPath = rootDirectory,
         imagePath = imageDirectory,
-        imageMap = stableImageMap,
+        imageMap = imageMap,
         onDismiss = memoInteractions.versionHistory.onDismissVersionHistory,
         onLoadMore = memoInteractions.versionHistory.onLoadMoreVersionHistory,
         onRestore = onRestoreVersion,

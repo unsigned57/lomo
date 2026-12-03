@@ -12,7 +12,8 @@ import com.lomo.app.feature.main.MemoUiModel
 import com.lomo.app.feature.main.mapToUiModels
 import com.lomo.app.feature.memo.MemoEditorUpdateSubmission
 import com.lomo.app.feature.preferences.AppPreferencesState
-import com.lomo.app.provider.ImageMapProvider
+import com.lomo.app.provider.MediaLocations
+import com.lomo.app.provider.MediaResolver
 import com.lomo.app.util.runSuspendCatching
 import com.lomo.domain.model.DailyReviewCollectionSource
 import com.lomo.domain.model.DailyReviewOptions
@@ -44,6 +45,7 @@ sealed interface DailyReviewScreenState {
         val memos: List<MemoUiModel>,
         val isLoadingMore: Boolean,
         val pageIndex: Int,
+        val firstPageIndex: Int,
         val errorMessage: String?,
         val options: DailyReviewOptions = DailyReviewOptions(),
     ) : DailyReviewScreenState
@@ -57,7 +59,7 @@ data class DailyReviewViewModelDependencies(
     val observeActiveDayCountUseCase: ObserveActiveDayCountUseCase,
     val appConfigStateProvider: AppConfigStateProvider,
     val appConfigUiCoordinator: AppConfigUiCoordinator,
-    val imageMapProvider: ImageMapProvider,
+    val imageMapProvider: MediaResolver,
     val memoUiMapper: MemoUiMapper,
     val deleteMemoUseCase: DeleteMemoUseCase,
     val updateMemoContentUseCase: UpdateMemoContentUseCase,
@@ -81,12 +83,6 @@ class DailyReviewViewModel(dependencies: DailyReviewViewModelDependencies) : Vie
     private val dailyReviewQueryUseCase = dependencies.dailyReviewQueryUseCase
     private val dailyReviewSessionUseCase = dependencies.dailyReviewSessionUseCase
     private val reviewData = MutableStateFlow<DailyReviewData>(DailyReviewData.Loading)
-    val restoredPageIndex: StateFlow<Int> = reviewData.map { publication ->
-        when (publication) {
-            is DailyReviewData.Loaded -> publication.session.pageIndex
-            DailyReviewData.Loading, is DailyReviewData.Failed -> 0
-        }
-    }.stateIn(viewModelScope, appWhileSubscribed(), 0)
     private val _errorMessage = MutableStateFlow<String?>(null)
     val errorMessage: StateFlow<String?> = _errorMessage.asStateFlow()
     private val memoUpdater = DailyReviewMemoUpdater(updateMemoContentUseCase, ::updateVisibleMemoContent)
@@ -112,7 +108,7 @@ class DailyReviewViewModel(dependencies: DailyReviewViewModelDependencies) : Vie
 
     val imageDirectory: StateFlow<String?> = appConfigStateProvider.imageDirectory
 
-    val imageMap: StateFlow<Map<String, android.net.Uri>> = imageMapProvider.imageMap
+    val imageMap: StateFlow<MediaLocations> = imageMapProvider.imageMap
 
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     private val mappedMemos: StateFlow<List<MemoUiModel>> =
@@ -143,7 +139,8 @@ class DailyReviewViewModel(dependencies: DailyReviewViewModelDependencies) : Vie
                         DailyReviewScreenState.Ready(
                             memos = mapped,
                             isLoadingMore = publication.isLoadingMore,
-                            pageIndex = publication.session.pageIndex,
+                            pageIndex = publication.localPageIndex,
+                            firstPageIndex = publication.firstPageIndex,
                             errorMessage = snackbar,
                             options = publication.session.options,
                         )
@@ -174,37 +171,49 @@ class DailyReviewViewModel(dependencies: DailyReviewViewModelDependencies) : Vie
                     if (session != restored) {
                         dailyReviewSessionUseCase.updateCurrentPage(session.seed, 0, session.options)
                     }
-                    val page =
-                        dailyReviewQueryUseCase.loadPage(
-                            DailyReviewCollectionSource.fromSession(session),
-                        )
-                    session to page
+                    restoreWindow(session)
                 }.onFailure { throwable ->
                     reviewData.value = DailyReviewData.Failed(
                         DailyReviewScreenState.Failed("Failed to load daily review", throwable),
                     )
-                }.onSuccess { (session, page) ->
-                    val memos = page.memos
-                    val clampedPageIndex = session.pageIndex.coerceIn(0, memos.lastIndex.coerceAtLeast(0))
-                    reviewData.value = DailyReviewData.Loaded(
-                        memos = memos,
-                        session = session.copy(pageIndex = clampedPageIndex),
-                        source = page.nextSource,
-                    )
-                    if (clampedPageIndex != session.pageIndex) {
-                        dailyReviewSessionUseCase.updateCurrentPage(
-                            seed = session.seed,
-                            pageIndex = clampedPageIndex,
-                            options = session.options,
-                        )
-                    }
+                }.onSuccess { restored ->
+                    reviewData.value = restored
                 }
             }
+    }
+
+    private suspend fun restoreWindow(session: DailyReviewSession): DailyReviewData.Loaded {
+        var source = DailyReviewCollectionSource.fromSession(session)
+        var firstPageIndex = 0
+        var memos = emptyList<Memo>()
+        do {
+            // behavior-contract: loop-io-ok: restore a saved position by streaming bounded cursor pages
+            val page = dailyReviewQueryUseCase.loadPage(source)
+            val combined = memos + page.memos
+            val discard = (combined.size - DAILY_REVIEW_WINDOW_SIZE).coerceAtLeast(0)
+            firstPageIndex += discard
+            memos = combined.drop(discard)
+            source = page.nextSource
+        } while (!source.exhausted && session.pageIndex >= firstPageIndex + memos.size)
+        val restoredIndex = session.pageIndex.coerceIn(
+            firstPageIndex,
+            firstPageIndex + memos.lastIndex.coerceAtLeast(0),
+        )
+        if (restoredIndex != session.pageIndex) {
+            dailyReviewSessionUseCase.updateCurrentPage(session.seed, restoredIndex, session.options)
+        }
+        return DailyReviewData.Loaded(
+            memos = memos,
+            session = session.copy(pageIndex = restoredIndex),
+            source = source,
+            firstPageIndex = firstPageIndex,
+        )
     }
 
     fun loadMore() {
         val current = reviewData.value as? DailyReviewData.Loaded ?: return
         if (current.source.exhausted || loadJob?.isActive == true || current.isLoadingMore) return
+        if (current.memos.size - current.localPageIndex + current.source.pageSize > DAILY_REVIEW_WINDOW_SIZE) return
         loadJob = viewModelScope.launch {
             reviewData.value = current.copy(isLoadingMore = true)
             runSuspendCatching {
@@ -221,11 +230,18 @@ class DailyReviewViewModel(dependencies: DailyReviewViewModelDependencies) : Vie
             }.onSuccess { page ->
                 reviewData.update { latest ->
                     if (latest is DailyReviewData.Loaded) {
-                        latest.copy(
-                            memos = mergeLoadedMemos(current.memos, latest.memos, page.memos),
-                            source = page.nextSource,
-                            isLoadingMore = false,
-                        )
+                        val merged = mergeLoadedMemos(current.memos, latest.memos, page.memos)
+                        val discard = (merged.size - DAILY_REVIEW_WINDOW_SIZE).coerceAtLeast(0)
+                        if (discard <= latest.localPageIndex) {
+                            latest.copy(
+                                memos = merged.drop(discard),
+                                source = page.nextSource,
+                                firstPageIndex = latest.firstPageIndex + discard,
+                                isLoadingMore = false,
+                            )
+                        } else {
+                            latest.copy(isLoadingMore = false)
+                        }
                     } else {
                         latest
                     }
@@ -236,7 +252,8 @@ class DailyReviewViewModel(dependencies: DailyReviewViewModelDependencies) : Vie
 
     fun onPageChanged(pageIndex: Int) {
         val current = reviewData.value as? DailyReviewData.Loaded ?: return
-        val session = current.session.copy(pageIndex = pageIndex.coerceAtLeast(0))
+        if (pageIndex !in current.memos.indices || pageIndex == current.localPageIndex) return
+        val session = current.session.copy(pageIndex = current.firstPageIndex + pageIndex)
         reviewData.value = current.copy(session = session)
         viewModelScope.launch {
             dailyReviewSessionUseCase.updateCurrentPage(session.seed, session.pageIndex, session.options)
@@ -369,9 +386,15 @@ private sealed interface DailyReviewData {
         val memos: List<Memo>,
         val session: DailyReviewSession,
         val source: DailyReviewCollectionSource,
+        val firstPageIndex: Int,
         val isLoadingMore: Boolean = false,
-    ) : DailyReviewData
+    ) : DailyReviewData {
+        val localPageIndex: Int
+            get() = (session.pageIndex - firstPageIndex).coerceIn(0, memos.lastIndex.coerceAtLeast(0))
+    }
 }
+
+private const val DAILY_REVIEW_WINDOW_SIZE = 100
 
 private class DailyReviewMemoUpdater(
     private val updateMemoContentUseCase: UpdateMemoContentUseCase,

@@ -31,6 +31,7 @@ package com.lomo.app.feature.main
  *   fail-closed boundaries, not private parser implementation details.
  */
 
+import com.lomo.app.provider.MediaLocations
 import com.lomo.app.testing.AppFunSpec
 import com.lomo.app.testing.fakes.testMemoUiMapper
 import com.lomo.domain.model.Memo
@@ -51,7 +52,7 @@ class MemoUiMapperStorageHeaderRecoveryTest : AppFunSpec() {
                         rawContent = "- 10:00 plain body",
                         dateKey = "2026_03_27",
                     )
-                val ui = mapper.mapToUiModel(memo, null, null, emptyMap())
+                val ui = mapper.mapToUiModel(memo, null, null, MediaLocations())
                 ui.processedContent shouldBe "plain body"
                 ui.renderDocument.plainText shouldBe "plain body"
             }

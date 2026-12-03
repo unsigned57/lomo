@@ -5,32 +5,26 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.platform.LocalContext
 import coil3.imageLoader
 import coil3.request.Disposable
 import com.lomo.app.feature.image.FeedImagePreloadSize
 import com.lomo.app.feature.image.enqueueImagePreloadRequests
+import com.lomo.domain.model.ImagePreviewTier
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
 
 /**
  * Viewport-driven image warming for the mosaic. Bitmap preloads are capped and sized to the
- * gallery tile footprint, stale requests are cancelled as the window slides, and the same window
- * resolves tile aspect ratios ahead of composition so bands settle before they scroll in.
+ * gallery tile footprint, and stale requests are cancelled as the window slides.
  */
 @Composable
-internal fun GalleryGridPreheatEffect(
-    bands: List<GalleryMosaicLayout>,
-    listState: LazyListState,
-    onResolveImageAspect: suspend (String) -> Unit,
-) {
+internal fun GalleryGridPreheatEffect(bands: List<GalleryMosaicLayout>, listState: LazyListState) {
     val context = LocalContext.current
     val imageLoader = context.imageLoader
     val planner = remember { GalleryImagePreheatPlanner() }
     val activePreloads = remember { mutableMapOf<String, Disposable>() }
-    val latestResolver = rememberUpdatedState(onResolveImageAspect)
 
     DisposableEffect(imageLoader, planner, activePreloads) {
         onDispose {
@@ -72,10 +66,8 @@ internal fun GalleryGridPreheatEffect(
                         context = context,
                         imageLoader = imageLoader,
                         specs = specsToStart,
+                        tier = ImagePreviewTier.Grid,
                     )
-                plan.windowUrls.forEach { url ->
-                    latestResolver.value.invoke(url)
-                }
             }
     }
 }

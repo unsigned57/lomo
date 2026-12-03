@@ -11,7 +11,7 @@ import java.time.LocalDate
 import java.time.ZoneId
 
 class FakeMemoStatisticsRepository(private val store: FakeMemoStore) : MemoStatisticsRepository {
-    override suspend fun getMemoStatistics(zone: ZoneId, today: LocalDate): MemoStatistics =
+    override suspend fun getMemoStatistics(zone: ZoneId, today: LocalDate, recentDays: Int?): MemoStatistics =
         store.computeMemoStatistics(zone = zone, today = today)
 
     override fun observeMemoStatistics(zone: ZoneId, today: LocalDate): Flow<MemoStatistics> =

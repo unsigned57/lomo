@@ -15,17 +15,17 @@ import kotlinx.coroutines.flow.map
  * an explicitly supplied non-fake [repository] is preserved. This helper does not verify production
  * storage refresh, import/removal or UI behavior; those belong to their consuming specifications.
  */
-fun emptyImageMapProvider(
+fun emptyMediaResolver(
     repository: MediaRepository = FakeMediaRepository(),
     locationsFlow: Flow<Map<MediaEntryId, StorageLocation>> = flowOf(emptyMap()),
-): ImageMapProvider {
+): MediaResolver {
     val resolvedRepository =
         if (repository is FakeMediaRepository) {
             repository.copy(imageLocations = locationsFlow)
         } else {
             repository
         }
-    return ImageMapProvider(resolvedRepository)
+    return MediaResolver(resolvedRepository)
 }
 
 private data class FakeMediaRepository(

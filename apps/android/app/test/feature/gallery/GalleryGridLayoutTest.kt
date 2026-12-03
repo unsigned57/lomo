@@ -27,6 +27,30 @@ import kotlin.math.abs
  */
 class GalleryGridLayoutTest : AppFunSpec() {
     init {
+        test("retiring one source page preserves the next page's mosaic in the same month") {
+            val timestamp = java.time.Instant.parse("2026-11-01T12:00:00Z").toEpochMilli()
+            val items = (0 until 40).map { index ->
+                GalleryUiItem(
+                    memoId = "memo-$index",
+                    timestamp = timestamp,
+                    updatedAt = timestamp,
+                    dateKey = "2026_11_01",
+                    timePart = "",
+                    imageUrls = kotlinx.collections.immutable.persistentListOf("images/$index.jpg"),
+                    layoutBandId = if (index < 20) "band-0" else "band-1",
+                )
+            }
+            val aspects = items.associate { it.memoId to 0.55f }
+            val nextPage = items.drop(20)
+            val retainedIds = nextPage.map { it.memoId }.toSet()
+
+            val before = planPagedGalleryMosaic(items, aspects)
+            val after = planPagedGalleryMosaic(nextPage, aspects)
+
+            before.filter { band -> band.tiles.any { it.memoId in retainedIds } } shouldBe after
+        }
+    }
+    init {
         test("planGalleryMosaicLayout classifies aspect boundaries inclusively") {
             val memos =
                 listOf(
@@ -429,43 +453,6 @@ class GalleryGridLayoutTest : AppFunSpec() {
                 )
             (tiles.map { tile -> tile.aspectRatio }) shouldBe (listOf(1f, 1f))
             ((tiles.all { tile -> tile.columnSpan == tile.rowSpan })) shouldBe true
-        }
-    }
-
-    init {
-        test("resolveGalleryAspectByMemoIdOrNull fills unresolved first images with default aspects") {
-            val inputs =
-                listOf(
-                    galleryLayoutInput("wide", "/images/wide.jpg"),
-                    galleryLayoutInput("invalid", "/images/invalid.jpg"),
-                )
-
-            (
-                resolveGalleryAspectByMemoIdOrNull(
-                    layoutInputs = inputs,
-                    aspectByImageUrl = mapOf("/images/wide.jpg" to 2.1f),
-                )
-                ) shouldBe (
-                mapOf(
-                    "wide" to 2.1f,
-                    "invalid" to GALLERY_DEFAULT_ASPECT_RATIO,
-                )
-                )
-            (
-                resolveGalleryAspectByMemoIdOrNull(
-                    layoutInputs = inputs,
-                    aspectByImageUrl =
-                    mapOf(
-                        "/images/wide.jpg" to 2.1f,
-                        "/images/invalid.jpg" to Float.NaN,
-                    ),
-                )
-                ) shouldBe (
-                mapOf(
-                    "wide" to 2.1f,
-                    "invalid" to GALLERY_DEFAULT_ASPECT_RATIO,
-                )
-                )
         }
     }
 }

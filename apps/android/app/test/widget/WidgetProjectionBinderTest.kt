@@ -722,7 +722,13 @@ class WidgetProjectionBinderTest : AppFunSpec() {
         override suspend fun getMemoStatistics(
             zone: java.time.ZoneId,
             today: LocalDate,
-        ): com.lomo.domain.model.MemoStatistics = stats
+            recentDays: Int?,
+        ): com.lomo.domain.model.MemoStatistics = if (recentDays == null) {
+            stats
+        } else {
+            val start = today.minusDays((recentDays - 1).toLong())
+            stats.copy(memoCountByDate = stats.memoCountByDate.filterKeys { it in start..today })
+        }
 
         override fun observeMemoStatistics(
             zone: java.time.ZoneId,

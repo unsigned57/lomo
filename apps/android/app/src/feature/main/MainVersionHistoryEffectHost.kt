@@ -9,13 +9,12 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.lomo.app.feature.memo.MemoVersionHistoryUiMapper
+import com.lomo.app.provider.MediaLocations
 import com.lomo.domain.model.Memo
 import com.lomo.domain.model.MemoRevision
 import kotlinx.collections.immutable.ImmutableList
-import kotlinx.collections.immutable.ImmutableMap
 import kotlinx.collections.immutable.persistentListOf
 import kotlinx.collections.immutable.toImmutableList
-import kotlinx.collections.immutable.toImmutableMap
 import kotlinx.coroutines.withContext
 
 @Composable
@@ -24,14 +23,12 @@ internal fun MainVersionHistoryEffectHost(bindings: MainVersionHistoryEffectBind
     val rootDirectory by bindings.rootDirectoryFlow.collectAsStateWithLifecycle()
     val imageDirectory by bindings.imageDirectoryFlow.collectAsStateWithLifecycle()
     val imageMap by bindings.imageMapFlow.collectAsStateWithLifecycle()
-    val stableImageMap =
-        remember(imageMap) { (imageMap as? ImmutableMap<String, android.net.Uri>) ?: imageMap.toImmutableMap() }
 
     VersionHistoryOverlay(
         state = versionHistoryState,
         rootPath = rootDirectory,
         imagePath = imageDirectory,
-        imageMap = stableImageMap,
+        imageMap = imageMap,
         onDismiss = bindings.onDismiss,
         onLoadMore = bindings.onLoadMore,
         onRestore = bindings.onRestore,
@@ -43,7 +40,7 @@ internal fun VersionHistoryOverlay(
     state: MainVersionHistoryState,
     rootPath: String?,
     imagePath: String?,
-    imageMap: ImmutableMap<String, android.net.Uri>,
+    imageMap: MediaLocations,
     onDismiss: () -> Unit,
     onLoadMore: () -> Unit,
     onRestore: (Memo, MemoRevision) -> Unit,

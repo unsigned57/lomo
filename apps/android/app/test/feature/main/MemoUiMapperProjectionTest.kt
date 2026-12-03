@@ -37,6 +37,7 @@ package com.lomo.app.feature.main
  *   fail-closed boundaries, not private parser implementation details.
  */
 
+import com.lomo.app.provider.MediaLocations
 import com.lomo.app.testing.AppFunSpec
 import com.lomo.app.testing.fakes.testMemoUiMapper
 import com.lomo.domain.model.Memo
@@ -57,7 +58,7 @@ class MemoUiMapperProjectionTest : AppFunSpec() {
                         dateKey = "2026_03_27",
                         imageUrls = listOf("images/a.png"),
                     )
-                val ui = mapper.mapToUiModel(memo, rootPath = null, imagePath = null, imageMap = emptyMap())
+                val ui = mapper.mapToUiModel(memo, rootPath = null, imagePath = null, imageMap = MediaLocations())
                 ui.imageUrls shouldBe listOf("images/a.png")
                 ui.renderDocument.plainText shouldBe "body"
             }

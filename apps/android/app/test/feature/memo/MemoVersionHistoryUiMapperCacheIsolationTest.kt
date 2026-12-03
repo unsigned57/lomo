@@ -37,6 +37,7 @@
 
 package com.lomo.app.feature.memo
 
+import com.lomo.app.provider.MediaLocations
 import com.lomo.app.testing.AppFunSpec
 import com.lomo.app.testing.fakes.FakeMarkdownWorkspaceRepository
 import com.lomo.domain.model.MemoRevision
@@ -62,8 +63,8 @@ class MemoVersionHistoryUiMapperCacheIsolationTest : AppFunSpec() {
                 memoContent = content,
                 isCurrent = true,
             )
-            mapper.mapToUiModels(listOf(rev("keep", "keep"), rev("drop", "drop")), null, null, emptyMap())
-            val models = mapper.mapToUiModels(listOf(rev("keep", "keep")), null, null, emptyMap())
+            mapper.mapToUiModels(listOf(rev("keep", "keep"), rev("drop", "drop")), null, null, MediaLocations())
+            val models = mapper.mapToUiModels(listOf(rev("keep", "keep")), null, null, MediaLocations())
             models.map { it.revision.revisionId } shouldBe listOf("keep")
         }
     }

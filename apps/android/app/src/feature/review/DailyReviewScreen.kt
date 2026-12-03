@@ -24,10 +24,11 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.nestedscroll.nestedScroll
@@ -61,9 +62,7 @@ import com.lomo.ui.icon.LomoIcons
 import com.lomo.ui.theme.AppSpacing
 import com.lomo.ui.util.LocalAppHapticFeedback
 import kotlinx.collections.immutable.ImmutableList
-import kotlinx.collections.immutable.ImmutableMap
 import kotlinx.collections.immutable.toImmutableList
-import kotlinx.collections.immutable.toImmutableMap
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -94,10 +93,7 @@ fun DailyReviewScreen(
     val rootDirectory by viewModel.rootDirectory.collectAsStateWithLifecycle()
     val imageDirectory by viewModel.imageDirectory.collectAsStateWithLifecycle()
     val imageMap by viewModel.imageMap.collectAsStateWithLifecycle()
-    val stableImageMap =
-        remember(imageMap) { (imageMap as? ImmutableMap<String, android.net.Uri>) ?: imageMap.toImmutableMap() }
     val errorMessage by viewModel.errorMessage.collectAsStateWithLifecycle()
-    val restoredPageIndex by viewModel.restoredPageIndex.collectAsStateWithLifecycle()
     val haptic = LocalAppHapticFeedback.current
     val scrollBehavior = TopAppBarDefaults.pinnedScrollBehavior()
     val snackbarHostState = remember { SnackbarHostState() }
@@ -126,7 +122,7 @@ fun DailyReviewScreen(
                 imageDirectory = imageDirectory,
                 ownerDraftId = viewModel.ownerDraftId,
                 rootPath = rootDirectory,
-                imageMap = stableImageMap,
+                imageMap = imageMap,
             ),
             toolbarToolOrder = appPreferences.inputToolbarToolOrder,
             onUpdateMemo = viewModel.editorSubmission::submit,
@@ -154,7 +150,6 @@ fun DailyReviewScreen(
             DailyReviewScreenContent(
                 onRetry = viewModel.retry,
                 uiState = uiState,
-                restoredPageIndex = restoredPageIndex,
                 doubleTapEditEnabled = appPreferences.doubleTapEditEnabled,
                 freeTextCopyEnabled = appPreferences.freeTextCopyEnabled,
                 padding = scaffoldPadding,
@@ -257,7 +252,6 @@ private fun DailyReviewScreenScaffold(
 private fun DailyReviewScreenContent(
     onRetry: () -> Unit,
     uiState: DailyReviewScreenState,
-    restoredPageIndex: Int,
     doubleTapEditEnabled: Boolean,
     freeTextCopyEnabled: Boolean,
     padding: PaddingValues,
@@ -320,7 +314,8 @@ private fun DailyReviewScreenContent(
                     } else {
                         DailyReviewPager(
                             memos = remember(memos) { memos.toImmutableList() },
-                            restoredPageIndex = restoredPageIndex,
+                            restoredPageIndex = state.pageIndex,
+                            firstPageIndex = state.firstPageIndex,
                             doubleTapEditEnabled = doubleTapEditEnabled,
                             freeTextCopyEnabled = freeTextCopyEnabled,
                             onShowMenu = onShowMenu,
@@ -342,6 +337,7 @@ private fun DailyReviewScreenContent(
 private fun DailyReviewPager(
     memos: ImmutableList<com.lomo.app.feature.main.MemoUiModel>,
     restoredPageIndex: Int,
+    firstPageIndex: Int,
     doubleTapEditEnabled: Boolean,
     freeTextCopyEnabled: Boolean,
     onShowMenu: (MemoMenuSelection) -> Unit,
@@ -352,33 +348,31 @@ private fun DailyReviewPager(
     onPageChanged: (Int) -> Unit,
     haptic: com.lomo.ui.util.AppHapticFeedback,
 ) {
-    val pagerState = rememberPagerState(initialPage = 0, pageCount = { memos.size })
-    var previousPage by remember { mutableIntStateOf(0) }
-
-    LaunchedEffect(restoredPageIndex, memos.size) {
-        if (memos.isEmpty()) {
-            return@LaunchedEffect
-        }
-        val targetPage = restoredPageIndex.coerceIn(0, memos.lastIndex)
+    val pagerState = rememberPagerState(initialPage = restoredPageIndex, pageCount = { memos.size })
+    val currentRestoredPage by rememberUpdatedState(restoredPageIndex)
+    val memoIds = remember(memos) { memos.map { it.memo.id } }
+    LaunchedEffect(memoIds) {
+        val targetPage = currentRestoredPage.coerceIn(0, memoIds.lastIndex)
         if (pagerState.currentPage != targetPage) {
             pagerState.scrollToPage(targetPage)
         }
-    }
-
-    LaunchedEffect(pagerState.currentPage, memos.size) {
-        if (pagerState.currentPage != previousPage) {
-            previousPage = pagerState.currentPage
-            haptic.light()
-        }
-        onPageChanged(pagerState.currentPage)
-        if (pagerState.currentPage > 0 && pagerState.currentPage == memos.lastIndex) {
-            onRequestMore()
+        snapshotFlow { pagerState.settledPage }.collect { page ->
+            if (page in memoIds.indices) {
+                if (page != currentRestoredPage) {
+                    haptic.light()
+                    onPageChanged(page)
+                }
+                if (page == memoIds.lastIndex) {
+                    onRequestMore()
+                }
+            }
         }
     }
 
     Column(horizontalAlignment = Alignment.CenterHorizontally) {
         HorizontalPager(
             state = pagerState,
+            key = { memos[it].memo.id },
             contentPadding = PaddingValues(horizontal = AppSpacing.Large),
             pageSpacing = AppSpacing.Medium,
             modifier =
@@ -388,8 +382,8 @@ private fun DailyReviewPager(
         ) { page ->
             DailyReviewPagerPage(
                 memo = memos[page],
-                page = page,
-                totalPages = memos.size,
+                page = firstPageIndex + page,
+                totalPages = firstPageIndex + memos.size,
                 doubleTapEditEnabled = doubleTapEditEnabled,
                 freeTextCopyEnabled = freeTextCopyEnabled,
                 onShowMenu = onShowMenu,

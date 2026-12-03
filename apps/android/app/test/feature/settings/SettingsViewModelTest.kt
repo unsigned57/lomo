@@ -56,7 +56,6 @@ import com.lomo.domain.usecase.CancelAppUpdateDownloadUseCase
 import com.lomo.domain.usecase.CheckAppUpdateUseCase
 import com.lomo.domain.usecase.CheckStartupAppUpdateUseCase
 import com.lomo.domain.usecase.DownloadAndInstallAppUpdateUseCase
-import com.lomo.domain.usecase.ExportAllNotesArchiveUseCase
 import com.lomo.domain.usecase.ExportEncryptedSettingsUseCase
 import com.lomo.domain.usecase.GetCurrentAppVersionUseCase
 import com.lomo.domain.usecase.GetLatestAppReleaseUseCase
@@ -344,7 +343,6 @@ class SettingsViewModelTest : AppFunSpec() {
                 diagnostics = FakeEngineDiagnosticsRecorder(),
             ),
         ),
-        exportAllNotesArchiveUseCase = ExportAllNotesArchiveUseCase(migrationRepository),
         importAllNotesArchiveUseCase =
         ImportAllNotesArchiveUseCase(
             repository = migrationRepository,
@@ -376,9 +374,6 @@ class SettingsViewModelTest : AppFunSpec() {
 }
 
 private class NoOpMigrationArchiveRepository : MigrationArchiveRepository {
-    override suspend fun exportAllNotesArchive(output: OutputStream): MigrationArchiveSummary =
-        MigrationArchiveSummary()
-
     override suspend fun importAllNotesArchive(input: InputStream): MigrationArchiveSummary = MigrationArchiveSummary()
 
     override suspend fun exportEncryptedSettings(output: OutputStream, password: String): MigrationSettingsSummary =

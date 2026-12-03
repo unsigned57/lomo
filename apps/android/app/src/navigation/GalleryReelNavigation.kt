@@ -5,6 +5,7 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -74,25 +75,31 @@ internal fun NavGraphBuilder.addGalleryReelDestination(
     ) { entry ->
         val route = entry.toRoute<NavRoute.GalleryReel>()
         val mainViewModel: MainViewModel = activityKoinViewModel()
-        val galleryItems = mainViewModel.galleryPagedUiItems.collectAsLazyPagingItems()
         val appPreferences by mainViewModel.appPreferences.collectAsStateWithLifecycle()
         val payload =
             remember(route.payloadKey) {
                 GalleryReelPayloadStore.get(route.payloadKey)
             }
 
-        if (payload == null) {
+        val launchMemoId = payload?.run { memoIds.getOrNull(route.initialMemoIndex) }
+        if (payload == null || launchMemoId == null) {
             androidx.compose.runtime.LaunchedEffect(route.payloadKey) {
                 popBackStackSafely()
             }
             return@composable
         }
 
+        val reelScope = rememberCoroutineScope()
+        val reelPages = remember(mainViewModel, reelScope, launchMemoId) {
+            mainViewModel.galleryReelPagedUiItems(launchMemoId, reelScope)
+        }
+        val galleryItems = reelPages.collectAsLazyPagingItems()
+        val liveGalleryItems = galleryItems.itemSnapshotList.items
         val request =
-            remember(payload, galleryItems.itemSnapshotList.items, route.initialMemoIndex, route.initialImageIndex) {
+            remember(payload, liveGalleryItems, route.initialMemoIndex, route.initialImageIndex) {
                 buildGalleryReelRequest(
                     payload = payload,
-                    galleryItems = galleryItems.itemSnapshotList.items,
+                    galleryItems = liveGalleryItems,
                     initialMemoIndex = route.initialMemoIndex,
                     initialImageIndex = route.initialImageIndex,
                 )
@@ -108,14 +115,7 @@ internal fun NavGraphBuilder.addGalleryReelDestination(
         var activeMemoId by rememberSaveable(route.payloadKey) {
             mutableStateOf(request.entries.getOrNull(request.initialMemoIndex)?.memoId.orEmpty())
         }
-        val activeMemoFlow =
-            remember(mainViewModel, activeMemoId) {
-                activeMemoId
-                    .takeIf(String::isNotBlank)
-                    ?.let(mainViewModel.observeMemoUiModel)
-                    ?: kotlinx.coroutines.flow.flowOf(null)
-            }
-        val activeMemoDetail by activeMemoFlow.collectAsStateWithLifecycle(initialValue = null)
+        val activeMemoDetail = collectGalleryMemoDetail(mainViewModel, activeMemoId)
 
         CompositionLocalProvider(
             com.lomo.ui.util.LocalAnimatedVisibilityScope provides this,
@@ -160,6 +160,7 @@ internal fun NavGraphBuilder.addGalleryReelDestination(
                     viewerMode = GalleryReelMode.Gallery,
                     activeMemoDetail = activeMemoDetail,
                     onActiveMemoIdChanged = { memoId -> activeMemoId = memoId },
+                    onMemoAccess = { memoId -> accessGalleryMemo(galleryItems, memoId) },
                     onBackClick = popBackStackSafely,
                     onTodoClick = mainViewModel.updateMemo,
                     onShowMenu = showMenu,
@@ -170,6 +171,20 @@ internal fun NavGraphBuilder.addGalleryReelDestination(
             )
         }
     }
+}
+
+@Composable
+private fun collectGalleryMemoDetail(viewModel: MainViewModel, memoId: String): com.lomo.app.feature.main.MemoUiModel? {
+    val details = remember(viewModel, memoId) {
+        memoId.takeIf(String::isNotBlank)?.let(viewModel.observeMemoUiModel)
+            ?: kotlinx.coroutines.flow.flowOf(null)
+    }
+    return details.collectAsStateWithLifecycle(initialValue = null).value
+}
+
+private fun accessGalleryMemo(items: androidx.paging.compose.LazyPagingItems<GalleryUiItem>, memoId: String) {
+    val index = items.itemSnapshotList.items.indexOfFirst { it.memoId == memoId }
+    if (index >= 0) items[index]
 }
 
 private fun buildGalleryReelRequest(
@@ -185,29 +200,27 @@ private fun buildGalleryReelRequest(
     // before the user has a chance to see anything.
     if (galleryItems.isEmpty() && payload.memoIds.isNotEmpty()) return null
 
-    val liveItemById = galleryItems.associateBy(GalleryUiItem::memoId)
-    val orderedEntries =
-        payload.memoIds
-            .mapNotNull(liveItemById::get)
-            .map { item ->
-                GalleryReelEntry(
-                    memoId = item.memoId,
-                    imageUrls = item.imageUrls,
-                )
-            }.toImmutableList()
-    val clampedMemoIndex =
-        if (orderedEntries.isEmpty()) {
-            0
-        } else {
-            initialMemoIndex.coerceIn(0, orderedEntries.lastIndex)
-        }
+    val launchMemoId = payload.memoIds.getOrNull(initialMemoIndex)
+    val orderedEntries = galleryItems
+        .asSequence()
+        .filter { item -> item.imageUrls.isNotEmpty() }
+        .map { item -> GalleryReelEntry(memoId = item.memoId, imageUrls = item.imageUrls) }
+        .toList()
+        .toImmutableList()
+    val clampedMemoIndex = orderedEntries.indexOfFirst { it.memoId == launchMemoId }.coerceAtLeast(0)
     val clampedImageIndex =
         orderedEntries
             .getOrNull(clampedMemoIndex)
             ?.imageUrls
             ?.lastIndex
             ?.takeIf { lastIndex -> lastIndex >= 0 }
-            ?.let { lastIndex -> initialImageIndex.coerceIn(0, lastIndex) }
+            ?.let { lastIndex ->
+                if (orderedEntries[clampedMemoIndex].memoId == launchMemoId) {
+                    initialImageIndex.coerceIn(0, lastIndex)
+                } else {
+                    0
+                }
+            }
             ?: 0
 
     return GalleryReelRequest(

@@ -5,7 +5,6 @@ import androidx.lifecycle.viewModelScope
 import com.lomo.app.feature.common.appWhileSubscribed
 import com.lomo.app.feature.update.AppUpdateChecker
 import com.lomo.app.feature.update.AppUpdateDownloadManager
-import com.lomo.domain.usecase.ExportAllNotesArchiveUseCase
 import com.lomo.domain.usecase.ExportEncryptedSettingsUseCase
 import com.lomo.domain.usecase.GetCurrentAppVersionUseCase
 import com.lomo.domain.usecase.ImportAllNotesArchiveUseCase
@@ -17,7 +16,6 @@ import kotlinx.coroutines.flow.stateIn
 
 class SettingsViewModel(
     coordinatorFactory: SettingsCoordinatorFactory,
-    exportAllNotesArchiveUseCase: ExportAllNotesArchiveUseCase,
     importAllNotesArchiveUseCase: ImportAllNotesArchiveUseCase,
     exportEncryptedSettingsUseCase: ExportEncryptedSettingsUseCase,
     importEncryptedSettingsUseCase: ImportEncryptedSettingsUseCase,
@@ -115,7 +113,6 @@ class SettingsViewModel(
     val migrationFeature =
         SettingsMigrationFeatureViewModel(
             scope = viewModelScope,
-            exportAllNotesArchiveUseCase = exportAllNotesArchiveUseCase,
             importAllNotesArchiveUseCase = importAllNotesArchiveUseCase,
             exportEncryptedSettingsUseCase = exportEncryptedSettingsUseCase,
             importEncryptedSettingsUseCase = importEncryptedSettingsUseCase,

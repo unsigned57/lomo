@@ -18,7 +18,8 @@ import com.lomo.app.feature.main.MemoUiModel
 import com.lomo.app.feature.memo.MemoEditSession
 import com.lomo.app.feature.memo.MemoEditorSubmissionId
 import com.lomo.app.feature.preferences.AppPreferencesState
-import com.lomo.app.provider.ImageMapProvider
+import com.lomo.app.provider.MediaLocations
+import com.lomo.app.provider.MediaResolver
 import com.lomo.domain.model.DraftId
 import com.lomo.domain.model.EngineDiagnosticsRecorder
 import com.lomo.domain.model.Memo
@@ -52,7 +53,7 @@ data class TagFilterViewModelDependencies(
     val observeActiveDayCountUseCase: ObserveActiveDayCountUseCase,
     val appConfigStateProvider: AppConfigStateProvider,
     val appConfigUiCoordinator: AppConfigUiCoordinator,
-    val imageMapProvider: ImageMapProvider,
+    val imageMapProvider: MediaResolver,
     val memoUiMapper: MemoUiMapper,
     val deleteMemoUseCase: DeleteMemoUseCase,
     val updateMemoContentUseCase: UpdateMemoContentUseCase,
@@ -160,7 +161,7 @@ class TagFilterViewModel(dependencies: TagFilterViewModelDependencies, savedStat
     val appPreferences: StateFlow<AppPreferencesState> = appConfigStateProvider.appPreferences
     val rootDir: StateFlow<String?> = appConfigStateProvider.rootDirectory
     val imageDir: StateFlow<String?> = appConfigStateProvider.imageDirectory
-    val imageMap: StateFlow<Map<String, android.net.Uri>> = imageMapProvider.imageMap
+    val imageMap: StateFlow<MediaLocations> = imageMapProvider.imageMap
 
     fun deleteMemo(memo: Memo, anchoredAfterKey: String?) {
         actionStateHolder.actions.delete(memo, anchoredAfterKey)
@@ -241,10 +242,10 @@ fun TagFilterViewModel.saveImage(
     )
 }
 
-private data class UiMappingInput(val root: String?, val img: String?, val map: Map<String, android.net.Uri>) {
+private data class UiMappingInput(val root: String?, val img: String?, val map: MediaLocations) {
     fun sameForPaging(other: UiMappingInput): Boolean = root == other.root && img == other.img && map == other.map
 
     companion object {
-        val EMPTY = UiMappingInput(null, null, emptyMap())
+        val EMPTY = UiMappingInput(null, null, MediaLocations())
     }
 }
