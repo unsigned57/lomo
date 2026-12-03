@@ -309,6 +309,7 @@ pub struct LanCommittableItemDto {
 #[data]
 #[derive(Clone, Debug, Default)]
 pub struct LanRuntimeInboxDto {
+    pub workspace_mirror: crate::LanWorkspaceMirrorStateDto,
     pub pairing_challenges: Vec<LanPairingChallengeDto>,
     pub session_challenges: Vec<LanSessionChallengeDto>,
     pub active_sessions: Vec<LanSessionSnapshotDto>,
@@ -403,8 +404,12 @@ pub fn batch_preview_to_ffi(preview: &LanBatchPreview) -> LanBatchPreviewDto {
 
 /// Maps the Rust runtime inbox without introducing a second foreign-owned state machine.
 #[must_use]
-pub fn runtime_inbox_to_ffi(inbox: &LanRuntimeInbox) -> LanRuntimeInboxDto {
+pub fn runtime_inbox_to_ffi(
+    inbox: &LanRuntimeInbox,
+    workspace_mirror: crate::LanWorkspaceMirrorStateDto,
+) -> LanRuntimeInboxDto {
     LanRuntimeInboxDto {
+        workspace_mirror,
         pairing_challenges: inbox
             .pairing_challenges()
             .iter()

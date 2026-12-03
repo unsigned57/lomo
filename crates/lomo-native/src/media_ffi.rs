@@ -1,37 +1,20 @@
-//! Stage-4 dark-build media FFI conversion surface (P4-09).
+//! Media and archive FFI conversions.
 //!
-//! Path-only commands: stage/finalize/promote/manifest/orphan, plus the archive wire DTOs.
-//! Archive export/import run through the session commands `session_export_archive` /
+//! Stage, finalize, promote and orphan operations pass paths and content facts.
+//! Legacy ZIP restore runs through the session command
 //! `session_import_archive` (lomo-application `archive_cmd`), not through standalone DTO
-//! wrappers — there is no session-less archive entry point. No full media-byte FFI. Business
-//! rules stay in `lomo-media` / `lomo-store`. Not wired into production Kotlin DI.
+//! wrappers. Image previews receive host-opened originals and return encoded derivatives.
 
 use std::path::{Path, PathBuf};
 
-use boltffi::data;
-use lomo_core::LomoError;
+use boltffi::{data, export};
 use lomo_media::{
-    ArtifactId, ContentDigest, MEDIA_DELETE_INTENT_DIR_NAME, MEDIA_TRASH_DIR_NAME, MediaMime,
-    MediaRelativePath, MediaSource, MediaStaged, PromotePlan, STAGE_DIR_NAME, StageLease,
-    StageLedger, StageOwnerKind, allocate_recording_target, finalize_recording, stage_directory,
-    stage_media, suggest_human_relative_path,
+    ArtifactId, ContentDigest, MediaMime, MediaRelativePath, MediaSource, MediaStaged, PromotePlan,
+    StageLease, StageLedger, StageOwnerKind, allocate_recording_target, finalize_recording,
+    stage_directory, stage_media, suggest_human_relative_path,
 };
-use lomo_workspace::MEDIA_ROOT_NAME;
 
 use crate::EngineError;
-
-fn boundary_err(code: &str, diagnostic: &str) -> LomoError {
-    match LomoError::from_platform_boundary(
-        lomo_core::ErrorCategory::Validation,
-        code,
-        lomo_core::RetryDisposition::Never,
-        None,
-        None,
-        diagnostic,
-    ) {
-        Ok(error) | Err(error) => error,
-    }
-}
 
 /// How the host supplied media bytes on disk (path only).
 #[data]
@@ -64,19 +47,6 @@ pub struct MediaPromotePlanDto {
     pub final_relative_path: String,
 }
 
-/// One committed media file for orphan sweep / manifest.
-///
-/// The digest is a byte-derived content identity; `size`/`modified_ms` are stat facts reported
-/// to the host and are never trusted as proof that content is unchanged.
-#[data]
-#[derive(Clone, Debug, Default)]
-pub struct MediaCommittedEntryDto {
-    pub digest: String,
-    pub absolute_path: String,
-    pub size: u64,
-    pub modified_ms: u64,
-}
-
 /// Trash entry for orphan sweep input/output.
 #[data]
 #[derive(Clone, Debug, Default)]
@@ -85,14 +55,6 @@ pub struct MediaTrashEntryDto {
     pub trash_path: String,
     pub trashed_at_ms: u64,
     pub expires_at_ms: u64,
-}
-
-/// Workspace media manifest snapshot (path + digest listing).
-#[data]
-#[derive(Clone, Debug, Default)]
-pub struct MediaManifestDto {
-    pub stage_dir_name: String,
-    pub entries: Vec<MediaCommittedEntryDto>,
 }
 
 /// Who currently holds staged bytes (owner vocabulary for the stage ledger).
@@ -143,15 +105,6 @@ pub struct MediaStageReleaseDto {
     pub artifact_id: String,
     pub remaining_leases: u64,
     pub bytes_deleted: bool,
-}
-
-/// Archive export result (path + schema).
-#[data]
-#[derive(Clone, Debug, Default)]
-pub struct ArchiveExportResultDto {
-    pub archive_path: String,
-    pub schema_version: u32,
-    pub entry_count: u64,
 }
 
 fn staged_to_dto(staged: MediaStaged) -> MediaStagedDto {
@@ -418,109 +371,6 @@ fn stage_release_to_dto(outcome: &lomo_media::StageRelease) -> MediaStageRelease
     }
 }
 
-/// Lists committed media files under `media/` (path + digest wire). No byte bodies.
-///
-/// Every entry's digest is re-derived by streaming the current bytes: a stat-only hint
-/// (path + size + mtime) can survive a byte swap (`cp -p`, coarse mtime granularity, explicit
-/// `utimens`), so host-held `verified_entries` are never consulted for content identity. The
-/// parameter stays on the wire so callers keep their manifest-cache call shape.
-///
-/// # Errors
-///
-/// Storage errors when walking the media tree fails.
-pub fn ffi_query_media_manifest(
-    workspace_root: &str,
-    verified_entries: Vec<MediaCommittedEntryDto>,
-) -> Result<MediaManifestDto, EngineError> {
-    // Verified host-held digests are not evidence of content identity; only the bytes are.
-    drop(verified_entries);
-    let root = Path::new(workspace_root);
-    let media_dir = root.join(MEDIA_ROOT_NAME);
-    let mut entries = Vec::new();
-    if media_dir.is_dir() {
-        collect_media_files(&media_dir, &mut entries)?;
-    }
-    Ok(MediaManifestDto {
-        stage_dir_name: STAGE_DIR_NAME.to_owned(),
-        entries,
-    })
-}
-
-fn collect_media_files(
-    dir: &Path,
-    out: &mut Vec<MediaCommittedEntryDto>,
-) -> Result<(), EngineError> {
-    let read = std::fs::read_dir(dir).map_err(|error| {
-        EngineError::from(boundary_err(
-            "media_manifest_walk_failed",
-            &format!("cannot read media dir: {error}"),
-        ))
-    })?;
-    for entry in read {
-        let entry = entry.map_err(|error| {
-            EngineError::from(boundary_err(
-                "media_manifest_entry_failed",
-                &format!("cannot read media entry: {error}"),
-            ))
-        })?;
-        let path = entry.path();
-        let file_type = entry.file_type().map_err(|error| {
-            EngineError::from(boundary_err(
-                "media_manifest_type_failed",
-                &format!("cannot stat media entry: {error}"),
-            ))
-        })?;
-        if file_type.is_dir() {
-            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            // Do not walk media-trash or stage dirs as committed live media.
-            if name == MEDIA_TRASH_DIR_NAME
-                || name == STAGE_DIR_NAME
-                || name == MEDIA_DELETE_INTENT_DIR_NAME
-            {
-                continue;
-            }
-            collect_media_files(&path, out)?;
-        } else if file_type.is_file() {
-            let metadata = std::fs::metadata(&path).map_err(|error| {
-                EngineError::from(boundary_err(
-                    "media_manifest_type_failed",
-                    &format!("cannot stat media entry: {error}"),
-                ))
-            })?;
-            let size = metadata.len();
-            // A platform that cannot report mtime fails the walk; a pre-epoch timestamp maps
-            // to 0 so the weak hint simply never matches and the file is rehashed.
-            let modified_ms = match metadata.modified() {
-                Ok(time) => time
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_or(0, |duration| {
-                        u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
-                    }),
-                Err(error) => {
-                    return Err(EngineError::from(boundary_err(
-                        "media_manifest_type_failed",
-                        &format!("cannot stat media entry: {error}"),
-                    )));
-                }
-            };
-            let absolute_path = path.to_string_lossy().into_owned();
-            // Content identity tracks bytes, not stat pairs: always rehash.
-            let digest = ContentDigest::stream_from_path(&path)
-                .map_err(EngineError::from)?
-                .0
-                .as_str()
-                .to_owned();
-            out.push(MediaCommittedEntryDto {
-                digest,
-                absolute_path,
-                size,
-                modified_ms,
-            });
-        }
-    }
-    Ok(())
-}
-
 /// Converts promote plan DTOs for memo apply (`pending_promotes` wire).
 ///
 /// # Errors
@@ -530,4 +380,106 @@ pub fn pending_promotes_from_ffi(
     plans: &[MediaPromotePlanDto],
 ) -> Result<Vec<PromotePlan>, EngineError> {
     plans.iter().map(promote_plan_from_dto).collect()
+}
+
+/// Metadata and the requested preview bytes; the original stays behind the host file handle.
+#[data]
+#[derive(Clone, Debug)]
+pub struct ImagePreviewDto {
+    pub content_blake3: String,
+    pub width: u32,
+    pub height: u32,
+    pub thumbhash: Vec<u8>,
+    pub webp: Vec<u8>,
+}
+
+/// One-shot host descriptor transport for SAF file handles.
+#[export]
+#[derive(Debug)]
+pub struct ImagePreviewDescriptor {
+    receiver: lomo_platform_fs::DescriptorReceiver,
+}
+
+#[export]
+impl ImagePreviewDescriptor {
+    /// Prepares a local endpoint for the host's already-open file.
+    ///
+    /// # Errors
+    /// Returns platform failures if handle transfer is unavailable.
+    pub fn open() -> Result<Self, EngineError> {
+        let receiver = lomo_platform_fs::DescriptorReceiver::open().map_err(EngineError::from)?;
+        Ok(Self { receiver })
+    }
+
+    /// Abstract socket address exposed to the Android platform adapter.
+    #[must_use]
+    pub fn socket_name(&self) -> String {
+        self.receiver.name().to_owned()
+    }
+}
+
+#[export]
+impl crate::LomoEngine {
+    /// Resolves one image thumbnail from an original held open by the platform.
+    ///
+    /// # Errors
+    /// Returns structured source, decoding, and cache failures.
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "BoltFFI requires owned wire strings"
+    )]
+    pub fn image_preview(
+        &self,
+        source_key: String,
+        source_path: String,
+        grid: bool,
+    ) -> Result<ImagePreviewDto, EngineError> {
+        crate::session_ffi::with_session(self, |session| {
+            session.image_preview(
+                &source_key,
+                Path::new(&source_path),
+                image_preview_tier(grid),
+            )
+        })
+        .map(image_preview_to_ffi)
+    }
+
+    /// Decodes an original from a descriptor already transferred by the host.
+    ///
+    /// # Errors
+    /// Returns structured descriptor, decoding and cache failures.
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "BoltFFI requires owned wire strings"
+    )]
+    pub fn image_preview_from_descriptor(
+        &self,
+        source_key: String,
+        descriptor: &ImagePreviewDescriptor,
+        grid: bool,
+    ) -> Result<ImagePreviewDto, EngineError> {
+        let source = descriptor.receiver.receive().map_err(EngineError::from)?;
+        crate::session_ffi::with_session(self, |session| {
+            session.image_preview_from_file(&source_key, source, image_preview_tier(grid))
+        })
+        .map(image_preview_to_ffi)
+    }
+}
+
+const fn image_preview_tier(grid: bool) -> lomo_store::ImagePreviewTier {
+    if grid {
+        lomo_store::ImagePreviewTier::Grid
+    } else {
+        lomo_store::ImagePreviewTier::Preview
+    }
+}
+
+fn image_preview_to_ffi(preview: lomo_store::CachedImagePreview) -> ImagePreviewDto {
+    ImagePreviewDto {
+        content_blake3: preview.metadata.content_blake3,
+        width: preview.metadata.width,
+        height: preview.metadata.height,
+        thumbhash: preview.metadata.thumbhash,
+        webp: preview.webp,
+    }
 }

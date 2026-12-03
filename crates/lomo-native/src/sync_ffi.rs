@@ -6,27 +6,31 @@
 //! git2).
 
 use std::{
+    collections::BTreeMap,
     path::Path,
     sync::{Arc, OnceLock},
     time::Duration,
 };
 
 use boltffi::{data, export};
-use lomo_application::{UpdateMemoRequest, WorkspaceSession};
+use lomo_application::{SessionSyncSnapshot, UpdateMemoRequest, WorkspaceSession};
 use lomo_core::{
-    self as core, EphemeralSecretVault, ErrorCategory, LomoError, OperationId, RetryDisposition,
-    SecretLeaseId, SecretMaterial, SharedSecretVault,
+    self as core, EphemeralSecretVault, ErrorCategory, LomoError, OperationId,
+    RelativeWorkspacePath, RetryDisposition, SecretLeaseId, SecretMaterial, SharedSecretVault,
 };
+use lomo_store::SyncLocalInventory;
 use lomo_sync::{
     self as sync, ConflictPage, ConflictPathRecord, ConflictPathStatus, ConflictResolution,
-    ConflictSession, ConflictSessionPresence, ConflictSessionState, RemoteSyncPort,
-    ResolvedLocalPullMutation, StoreLocalSnapshotPort, SyncBackendConfig, SyncBackendKind,
-    SyncCyclePlanSummary, SyncPaths, advance_baseline_after_local_pull,
+    ConflictSession, ConflictSessionPresence, ConflictSessionState, DiskLocalSnapshotPort,
+    LocalSyncPort, PartitionLocalPort, RemoteSyncPort, ResolvedLocalPullMutation,
+    StoreLocalSnapshotPort, SyncBackendConfig, SyncBackendKind, SyncCyclePlanSummary,
+    SyncPartition, SyncPartitionSelection, SyncPaths, advance_baseline_after_local_pull,
     collect_resolved_local_pull_mutations, connect_sync_remote_port, list_sync_conflicts,
-    read_baseline, read_conflict_artifact, read_conflict_session_state, read_cycle_state,
+    read_baseline_under, read_conflict_artifact, read_conflict_session_state, read_cycle_state,
     request_sync_cycle_cancel, reset_sync_control_tree, resolve_sync_conflicts,
-    run_composed_sync_cycle, run_composed_sync_cycle_with_local_port,
-    run_composed_sync_cycle_with_ports, run_composed_sync_cycle_with_remote_port,
+    run_composed_flat_sync_cycle, run_composed_partitioned_sync_cycle, run_composed_sync_cycle,
+    run_composed_sync_cycle_with_local_port, run_composed_sync_cycle_with_ports,
+    run_composed_sync_cycle_with_remote_port,
 };
 use lomo_workspace::MemoId;
 
@@ -86,6 +90,30 @@ fn private_sync_paths(workspace: &Path, state: &Path) -> SyncPaths {
     let mut paths = SyncPaths::for_control_root(state);
     paths.workspace_root = workspace.to_path_buf();
     paths
+}
+
+fn private_media_sync_paths(
+    workspace: &Path,
+    state: &Path,
+    config: &SyncBackendConfig,
+) -> SyncPaths {
+    let identity = lomo_workspace::RemoteIdentityDigest::from_canonical_config_bytes(
+        config.canonical_identity().as_bytes(),
+    );
+    let mut paths = SyncPaths::for_media_provider(state, &identity);
+    paths.workspace_root = workspace.to_path_buf();
+    paths
+}
+
+fn media_backend_config(config: &SyncBackendConfigDto) -> Result<SyncBackendConfig, EngineError> {
+    let config = backend_config_from_dto(config)?;
+    if matches!(config.kind(), SyncBackendKind::WebDav | SyncBackendKind::S3) {
+        return Ok(config);
+    }
+    Err(EngineError::from(boundary_err(
+        "sync_media_provider_invalid",
+        "attachment sync requires WebDAV or S3",
+    )))
 }
 
 fn acquire_workspace_cycle_lock(
@@ -449,21 +477,24 @@ pub fn sync_list_conflicts(
     cursor: u32,
     limit: u32,
 ) -> Result<SyncConflictPageDto, EngineError> {
-    if workspace_root.is_empty() || workspace_root.len() > 4096 {
-        return Err(EngineError::from(boundary_err(
-            "sync_ffi_workspace_root_invalid",
-            "workspace_root must be 1..=4096 bytes",
-        )));
-    }
+    let workspace = require_workspace_root(&workspace_root)?;
+    let paths = private_sync_paths(workspace, Path::new(&private_state_root));
+    list_conflicts_at(&paths, cursor, limit)
+}
+
+fn list_conflicts_at(
+    paths: &SyncPaths,
+    cursor: u32,
+    limit: u32,
+) -> Result<SyncConflictPageDto, EngineError> {
     if limit == 0 || limit as usize > sync::MAX_CONFLICT_PAGE_ITEMS {
         return Err(EngineError::from(resource_limit_err(
             "sync_ffi_conflict_page_limit",
             "conflict page limit must be 1..=100",
         )));
     }
-    let paths = private_sync_paths(Path::new(&workspace_root), Path::new(&private_state_root));
     let page =
-        list_sync_conflicts(&paths, cursor as usize, limit as usize).map_err(EngineError::from)?;
+        list_sync_conflicts(paths, cursor as usize, limit as usize).map_err(EngineError::from)?;
     page_to_dto(page).map_err(EngineError::from)
 }
 
@@ -570,12 +601,16 @@ pub fn sync_resolve_conflicts(
     expected_revision: u64,
     resolutions: Vec<SyncConflictResolutionDto>,
 ) -> Result<SyncConflictResolveResultDto, EngineError> {
-    if workspace_root.is_empty() || workspace_root.len() > 4096 {
-        return Err(EngineError::from(boundary_err(
-            "sync_ffi_workspace_root_invalid",
-            "workspace_root must be 1..=4096 bytes",
-        )));
-    }
+    let workspace = require_workspace_root(&workspace_root)?;
+    let paths = private_sync_paths(workspace, Path::new(&private_state_root));
+    resolve_conflicts_at(&paths, expected_revision, &resolutions)
+}
+
+fn resolve_conflicts_at(
+    paths: &SyncPaths,
+    expected_revision: u64,
+    resolutions: &[SyncConflictResolutionDto],
+) -> Result<SyncConflictResolveResultDto, EngineError> {
     if resolutions.is_empty() {
         return Err(EngineError::from(boundary_err(
             "sync_ffi_resolution_batch_empty",
@@ -605,9 +640,8 @@ pub fn sync_resolve_conflicts(
         .map(resolution_from_dto)
         .collect::<Result<Vec<_>, _>>()
         .map_err(EngineError::from)?;
-    let paths = private_sync_paths(Path::new(&workspace_root), Path::new(&private_state_root));
     let result =
-        resolve_sync_conflicts(&paths, expected_revision, &mapped).map_err(EngineError::from)?;
+        resolve_sync_conflicts(paths, expected_revision, &mapped).map_err(EngineError::from)?;
     Ok(SyncConflictResolveResultDto {
         session_id: result.session.session_id,
         conflict_revision: result.session.conflict_revision,
@@ -796,7 +830,12 @@ fn reject_stray_backend_field(field: &str, value: &str) -> Result<(), EngineErro
 /// empty — a mixed shape is a wire contract violation, not a silent default. `identity` is the
 /// non-secret username / access key id; the secret always travels via `secret_lease_id`.
 fn backend_config_from_dto(dto: &SyncBackendConfigDto) -> Result<SyncBackendConfig, EngineError> {
-    let kind = parse_backend_kind(&dto.backend_kind)?;
+    let include_small_media = dto.backend_kind.trim() == "git_small_media";
+    let kind = if include_small_media {
+        SyncBackendKind::Git
+    } else {
+        parse_backend_kind(&dto.backend_kind)?
+    };
     let dataset_id = dto.remote_dataset_id.trim().to_owned();
 
     match kind {
@@ -857,6 +896,7 @@ fn backend_config_from_dto(dto: &SyncBackendConfigDto) -> Result<SyncBackendConf
                 branch: dto.git_branch.trim().to_owned(),
                 author_name: dto.git_author_name.trim().to_owned(),
                 author_email: dto.git_author_email.trim().to_owned(),
+                include_small_media,
                 remote_dataset_id: dataset_id,
             })
         }
@@ -902,6 +942,7 @@ pub fn sync_run_cycle(
         &secret_lease_id,
         apply_remote,
         None,
+        false,
     )
 }
 
@@ -945,7 +986,116 @@ impl LomoEngine {
             &secret_lease_id,
             apply_remote,
             Some(session.as_ref()),
+            false,
         )
+    }
+
+    /// Audits cold partitions on a constrained background schedule.
+    ///
+    /// # Errors
+    /// Backend, workspace, or audit failure.
+    #[expect(clippy::needless_pass_by_value, reason = "BoltFFI instance wire type")]
+    pub fn sync_run_cold_audit(
+        &self,
+        workspace_root: String,
+        config: SyncBackendConfigDto,
+        secret_lease_id: String,
+    ) -> Result<SyncCyclePlanSummaryDto, EngineError> {
+        require_engine_direct_workspace(self, Path::new(&workspace_root))?;
+        media_backend_config(&config)?;
+        let session = crate::session_ffi::session_arc(self)?;
+        execute_composed_sync_cycle(
+            &workspace_root,
+            session.private_state_dir(),
+            &config,
+            &secret_lease_id,
+            true,
+            Some(session.as_ref()),
+            true,
+        )
+    }
+
+    /// Runs the attachment lane against a configured object provider.
+    ///
+    /// # Errors
+    /// Invalid provider, workspace mismatch, or attachment cycle failure.
+    #[expect(clippy::needless_pass_by_value, reason = "BoltFFI instance wire type")]
+    pub fn sync_run_media_cycle(
+        &self,
+        workspace_root: String,
+        config: SyncBackendConfigDto,
+        secret_lease_id: String,
+        apply_remote: bool,
+        cold_audit: bool,
+    ) -> Result<SyncCyclePlanSummaryDto, EngineError> {
+        let workspace = require_workspace_root(&workspace_root)?;
+        require_engine_direct_workspace(self, workspace)?;
+        let config = media_backend_config(&config)?;
+        let session = crate::session_ffi::session_arc(self)?;
+        execute_media_cycle(
+            workspace,
+            &session,
+            &config,
+            &secret_lease_id,
+            apply_remote,
+            cold_audit,
+        )
+    }
+
+    /// Lists the object provider's conflict frontier independently of Git.
+    ///
+    /// # Errors
+    /// Workspace mismatch, invalid cursor or corrupt media-lane state.
+    #[expect(clippy::needless_pass_by_value, reason = "BoltFFI instance wire type")]
+    pub fn sync_media_conflicts(
+        &self,
+        workspace_root: String,
+        config: SyncBackendConfigDto,
+        cursor: u32,
+        limit: u32,
+    ) -> Result<SyncConflictPageDto, EngineError> {
+        let workspace = require_workspace_root(&workspace_root)?;
+        require_engine_direct_workspace(self, workspace)?;
+        let session = crate::session_ffi::session_arc(self)?;
+        let paths = private_media_sync_paths(
+            workspace,
+            session.private_state_dir(),
+            &media_backend_config(&config)?,
+        );
+        list_conflicts_at(&paths, cursor, limit)
+    }
+
+    /// Records explicit conflict choices for attachments.
+    ///
+    /// # Errors
+    /// Workspace mismatch, invalid attachment choices or a stale conflict fence.
+    #[expect(clippy::needless_pass_by_value, reason = "BoltFFI instance wire type")]
+    pub fn sync_resolve_media_conflicts(
+        &self,
+        workspace_root: String,
+        config: SyncBackendConfigDto,
+        expected_revision: u64,
+        choices: Vec<SyncConflictResolutionDto>,
+    ) -> Result<SyncConflictResolveResultDto, EngineError> {
+        let workspace = require_workspace_root(&workspace_root)?;
+        require_engine_direct_workspace(self, workspace)?;
+        if choices.iter().any(|choice| {
+            !sync::is_sync_media_path(&choice.path)
+                || choice.kind == "merged_body"
+                || choice.merged_body.is_some()
+        }) {
+            return Err(EngineError::from(boundary_err(
+                "sync_media_conflict_choice_invalid",
+                "attachment conflicts require a choice between complete byte candidates",
+            )));
+        }
+        let session = crate::session_ffi::session_arc(self)?;
+        let paths = private_media_sync_paths(
+            workspace,
+            session.private_state_dir(),
+            &media_backend_config(&config)?,
+        );
+        resolve_conflicts_at(&paths, expected_revision, &choices)
     }
 }
 
@@ -1077,8 +1227,13 @@ pub fn sync_probe_backend(
             .map_err(EngineError::from)?
     };
     let capabilities = remote.remote_capabilities().map_err(EngineError::from)?;
-    let listing = remote.list_remote_pages().map_err(EngineError::from)?;
-    let listed_entry_count = listing.pages.iter().map(Vec::len).sum::<usize>();
+    let mut listed_entry_count = 0_usize;
+    let listing = remote
+        .visit_remote_pages(&mut |page| {
+            listed_entry_count += page.len();
+            Ok(())
+        })
+        .map_err(EngineError::from)?;
     let snapshot_revision_present = listing.snapshot_revision.is_some();
 
     let probed_at_ms = std::time::SystemTime::now()
@@ -1185,6 +1340,15 @@ fn connect_git_port(
         author_email.trim(),
         Duration::from_secs(30),
     )
+    .map(|adapter| adapter.with_sync_scope(git_sync_scope(config)))
+}
+
+const fn git_sync_scope(config: &SyncBackendConfig) -> lomo_git::GitSyncScope {
+    if config.git_includes_small_media() {
+        lomo_git::GitSyncScope::TextAndSmallMedia
+    } else {
+        lomo_git::GitSyncScope::TextOnly
+    }
 }
 
 /// Resolves a process-local secret lease into owned material (empty lease id → `None`).
@@ -1200,6 +1364,142 @@ fn resolve_secret_material(secret_lease_id: &str) -> Result<Option<Vec<u8>>, Eng
     Ok(Some(material.as_bytes().to_vec()))
 }
 
+fn workspace_sync_directory(path: &str) -> bool {
+    path == ".trash" || path.split('/').all(|component| !component.starts_with('.'))
+}
+
+fn attachment_directory(path: &str) -> bool {
+    matches!(path.split('/').next(), Some("images" | "voice" | "media"))
+}
+
+fn execute_media_cycle(
+    workspace: &Path,
+    session: &WorkspaceSession,
+    config: &SyncBackendConfig,
+    secret_lease_id: &str,
+    apply_remote: bool,
+    cold_audit: bool,
+) -> Result<SyncCyclePlanSummaryDto, EngineError> {
+    let shared = SyncPaths::for_media_control_root(session.private_state_dir());
+    let _workspace_media_lock = acquire_workspace_cycle_lock(&shared)?;
+    let paths = private_media_sync_paths(workspace, session.private_state_dir(), config);
+    let _cycle_lock = acquire_workspace_cycle_lock(&paths)?;
+    let partitioned = session.workspace_layout_mode().map_err(EngineError::from)?
+        == Some(lomo_workspace::WorkspaceLayoutMode::Sharded);
+    let secret = resolve_secret_material(secret_lease_id)?;
+    let remote = connect_sync_remote_port(workspace, &paths, config, secret.as_deref())
+        .map_err(EngineError::from)?;
+    let remote = sync::MediaSyncPort::new(remote.as_ref()).map_err(EngineError::from)?;
+    let summary = if partitioned {
+        let local = workspace_partition_snapshot(session, true).map_err(EngineError::from)?;
+        let selection = sync_partition_selection(session, cold_audit)?;
+        run_composed_partitioned_sync_cycle(
+            &paths,
+            config,
+            &local,
+            &remote,
+            selection,
+            apply_remote,
+        )
+    } else {
+        let local = disk_local_snapshot(
+            session,
+            sync::is_sync_media_path,
+            sync::is_sync_media_directory,
+        )?;
+        run_composed_flat_sync_cycle(&paths, config, &local, &remote, apply_remote)
+    }
+    .map_err(EngineError::from)?;
+    if apply_remote {
+        apply_resolved_local_pulls_via_session(&paths, session, sync::is_sync_media_path)?;
+    }
+    Ok(cycle_summary_to_dto(summary))
+}
+
+fn local_snapshot_port(
+    snapshot: SessionSyncSnapshot,
+) -> Result<StoreLocalSnapshotPort, EngineError> {
+    StoreLocalSnapshotPort::from_store_snapshot(
+        snapshot.generation.as_str(),
+        snapshot.documents.into_iter().map(|entry| {
+            (
+                entry.path.as_str().to_owned(),
+                entry.fingerprint.as_str().to_owned(),
+            )
+        }),
+    )
+    .map_err(EngineError::from)
+}
+
+fn disk_local_snapshot(
+    session: &WorkspaceSession,
+    includes: impl Fn(&str) -> bool,
+    descend: impl Fn(&str) -> bool,
+) -> Result<DiskLocalSnapshotPort, EngineError> {
+    let inventory = SyncLocalInventory::open().map_err(EngineError::from)?;
+    let generation = session
+        .visit_sync_workspace_files(includes, descend, |fact| {
+            record_local_fact(&inventory, &fact)
+        })
+        .map_err(EngineError::from)?;
+    Ok(DiskLocalSnapshotPort::new(&generation, inventory))
+}
+
+fn record_local_fact(
+    inventory: &SyncLocalInventory,
+    fact: &lomo_application::SyncDocumentFact,
+) -> Result<(), LomoError> {
+    let path = fact.path.as_str();
+    let partition = SyncPartition::for_path(path);
+    inventory.record(
+        path,
+        partition.as_ref().map_or("", SyncPartition::prefix),
+        fact.fingerprint.as_str(),
+    )
+}
+
+fn workspace_partition_snapshot(
+    session: &WorkspaceSession,
+    media_only: bool,
+) -> Result<impl LocalSyncPort + '_, LomoError> {
+    let mut directories = BTreeMap::new();
+    let generation = session.observe_sync_directories(|path, entry| {
+        if (!media_only || attachment_directory(path))
+            && let Some(partition) = SyncPartition::for_directory(path)
+        {
+            let handle = entry.document_handle().as_str();
+            directories.insert(
+                partition,
+                format!(
+                    "{}:{handle}:{}",
+                    handle.len(),
+                    entry.evidence().fingerprint()
+                ),
+            );
+        }
+        Ok(matches!(path, "images" | "voice" | "media"))
+    })?;
+    let includes = if media_only {
+        sync::is_sync_media_path
+    } else {
+        sync::is_owned_sync_user_path
+    };
+    Ok(PartitionLocalPort::new(
+        generation,
+        directories,
+        move |partitions: &[SyncPartition], inventory: &SyncLocalInventory| {
+            let roots = partitions
+                .iter()
+                .map(|partition| {
+                    RelativeWorkspacePath::parse(partition.prefix().trim_end_matches('/'))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            session
+                .visit_sync_subtrees(&roots, includes, |fact| record_local_fact(inventory, &fact))
+        },
+    ))
+}
+
 fn execute_composed_sync_cycle(
     workspace_root: &str,
     private_state_root: &Path,
@@ -1207,6 +1507,7 @@ fn execute_composed_sync_cycle(
     secret_lease_id: &str,
     apply_remote: bool,
     session: Option<&WorkspaceSession>,
+    cold_audit: bool,
 ) -> Result<SyncCyclePlanSummaryDto, EngineError> {
     let workspace = require_workspace_root(workspace_root)?;
     let config = backend_config_from_dto(config_dto)?;
@@ -1221,25 +1522,60 @@ fn execute_composed_sync_cycle(
     }
 
     let summary = if let Some(session) = session {
-        let snapshot = session
-            .snapshot_sync_documents()
-            .map_err(EngineError::from)?;
-        let local = StoreLocalSnapshotPort::from_store_snapshot(
-            snapshot.generation.as_str(),
-            snapshot.documents.into_iter().map(|entry| {
-                (
-                    entry.path.as_str().to_owned(),
-                    entry.fingerprint.as_str().to_owned(),
-                )
-            }),
-        )
-        .map_err(EngineError::from)?;
+        let partitioned = matches!(config.kind(), SyncBackendKind::WebDav | SyncBackendKind::S3)
+            && session.workspace_layout_mode().map_err(EngineError::from)?
+                == Some(lomo_workspace::WorkspaceLayoutMode::Sharded);
         if matches!(config, SyncBackendConfig::Git { .. }) {
+            let scope = git_sync_scope(&config);
+            let local = local_snapshot_port(
+                session
+                    .snapshot_sync_workspace_files(
+                        |path| scope.includes_path(path),
+                        |path| {
+                            workspace_sync_directory(path)
+                                && (config.git_includes_small_media()
+                                    || !attachment_directory(path))
+                        },
+                    )
+                    .map_err(EngineError::from)?,
+            )?;
             let remote =
                 connect_git_port(&paths, &config, secret_ref).map_err(EngineError::from)?;
             run_composed_sync_cycle_with_ports(&paths, &config, &local, &remote, apply_remote)
                 .map_err(EngineError::from)?
+        } else if matches!(config.kind(), SyncBackendKind::WebDav | SyncBackendKind::S3) {
+            if partitioned {
+                let local =
+                    workspace_partition_snapshot(session, false).map_err(EngineError::from)?;
+                let remote = connect_sync_remote_port(workspace, &paths, &config, secret_ref)
+                    .map_err(EngineError::from)?;
+                let selection = sync_partition_selection(session, cold_audit)?;
+                run_composed_partitioned_sync_cycle(
+                    &paths,
+                    &config,
+                    &local,
+                    remote.as_ref(),
+                    selection,
+                    apply_remote,
+                )
+                .map_err(EngineError::from)?
+            } else {
+                let local = disk_local_snapshot(
+                    session,
+                    sync::is_owned_sync_user_path,
+                    workspace_sync_directory,
+                )?;
+                let remote = connect_sync_remote_port(workspace, &paths, &config, secret_ref)
+                    .map_err(EngineError::from)?;
+                run_composed_flat_sync_cycle(&paths, &config, &local, remote.as_ref(), apply_remote)
+                    .map_err(EngineError::from)?
+            }
         } else {
+            let local = local_snapshot_port(
+                session
+                    .snapshot_sync_documents()
+                    .map_err(EngineError::from)?,
+            )?;
             run_composed_sync_cycle_with_local_port(
                 &paths,
                 &config,
@@ -1258,9 +1594,34 @@ fn execute_composed_sync_cycle(
     };
 
     if apply_remote && let Some(session) = session {
-        apply_resolved_local_pulls_via_session(&paths, session)?;
+        apply_resolved_local_pulls_via_session(&paths, session, |path| {
+            config.kind() != SyncBackendKind::Git || git_sync_scope(&config).includes_path(path)
+        })?;
     }
     Ok(cycle_summary_to_dto(summary))
+}
+
+fn sync_partition_selection(
+    session: &WorkspaceSession,
+    cold_audit: bool,
+) -> Result<SyncPartitionSelection, EngineError> {
+    if cold_audit {
+        Ok(SyncPartitionSelection::scheduled_audit())
+    } else {
+        let date = session
+            .current_workspace_date()
+            .map_err(EngineError::from)?;
+        let year = u16::try_from(date.year()).map_err(|error| {
+            EngineError::from(boundary_err(
+                "invalid_sync_partition_date",
+                &error.to_string(),
+            ))
+        })?;
+        Ok(SyncPartitionSelection::Hot {
+            year,
+            month: date.month(),
+        })
+    }
 }
 
 fn refuse_sessionless_local_pulls(paths: &SyncPaths) -> Result<(), EngineError> {
@@ -1334,20 +1695,22 @@ fn workspace_paths_match(left: &Path, right: &Path) -> Result<bool, EngineError>
 fn apply_resolved_local_pulls_via_session(
     paths: &SyncPaths,
     session: &WorkspaceSession,
+    includes: impl Fn(&str) -> bool,
 ) -> Result<(), EngineError> {
     let conflict = match read_conflict_session_state(paths).map_err(EngineError::from)? {
         ConflictSessionState::Absent => return Ok(()),
         ConflictSessionState::Present(session_state) => session_state,
     };
-    let mutations =
+    let mut mutations =
         collect_resolved_local_pull_mutations(paths, &conflict).map_err(EngineError::from)?;
+    mutations.retain(|mutation| includes(&mutation.path));
     if mutations.is_empty() {
         return Ok(());
     }
     for mutation in &mutations {
         apply_one_local_pull(session, &conflict, mutation)?;
     }
-    let baseline = read_baseline(paths).map_err(EngineError::from)?;
+    let baseline = read_baseline_under(paths, Some(&[])).map_err(EngineError::from)?;
     advance_baseline_after_local_pull(paths, conflict.conflict_revision, baseline, &mutations)
         .map_err(EngineError::from)?;
     Ok(())
@@ -1368,6 +1731,17 @@ fn apply_one_local_pull(
                 "local pull path is not part of the durable conflict session",
             ))
         })?;
+    if sync::is_sync_media_path(&mutation.path) {
+        let path = RelativeWorkspacePath::parse(&mutation.path).map_err(EngineError::from)?;
+        return session
+            .publish_sync_attachment(
+                &path,
+                record.local_digest.as_deref(),
+                &mutation.content_digest,
+                &mutation.body,
+            )
+            .map_err(EngineError::from);
+    }
     let planning_fingerprint = record.local_digest.as_deref().ok_or_else(|| {
         EngineError::from(boundary_err(
             "conflict_local_pull_local_digest_missing",

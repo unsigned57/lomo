@@ -10,16 +10,64 @@
 //! A connection-scoped rejection (malformed frame, authentication, refused input) never kills the
 //! pump; it is counted with a diagnostic so the platform can observe hostile input.
 
-use std::net::SocketAddr;
+use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use lomo_core::ErrorCategory;
-use lomo_lan::{FrameStream, LanServiceManager};
+use boltffi::data;
+use lomo_application::WorkspaceSession;
+use lomo_core::{ErrorCategory, LomoError, RetryDisposition};
+use lomo_lan::{
+    DeviceId, FrameKind, FrameStream, LanFrame, LanServiceManager, LanSessionId,
+    WorkspaceMirrorSession,
+};
 
-use crate::{EngineError, EngineFailure};
+use crate::{EngineError, EngineFailure, lan_library::LibraryReceiver};
+
+/// Receiver-owned status of the explicitly approved workspace transfer.
+#[data]
+#[derive(Clone, Debug, Default)]
+pub enum LanWorkspaceMirrorStateDto {
+    #[default]
+    Idle,
+    Awaiting {
+        peer_id: String,
+    },
+    Receiving {
+        session_id: String,
+    },
+    Cancelling,
+    Complete {
+        session_id: String,
+        projection_revision: u64,
+    },
+    Failed {
+        session_id: String,
+        failure: EngineFailure,
+    },
+}
+
+enum MirrorInbox {
+    Idle,
+    Armed {
+        peer_id: DeviceId,
+        destination: Arc<WorkspaceSession>,
+        deadline_ms: i64,
+    },
+    Receiving {
+        session_id: LanSessionId,
+        socket: TcpStream,
+    },
+    Cancelling {
+        session_id: LanSessionId,
+    },
+    Complete {
+        session_id: LanSessionId,
+        result: Result<u64, EngineFailure>,
+    },
+}
 
 /// One sticky pump failure. A service restart clears it, so a failure stored by a previous
 /// service epoch can never be confused with a new one.
@@ -36,6 +84,8 @@ pub struct LanInboxPump {
     failure: Arc<Mutex<Option<PumpFailure>>>,
     rejected_connections: Arc<AtomicU64>,
     last_rejection: Arc<Mutex<Option<String>>>,
+    mirror: Arc<Mutex<MirrorInbox>>,
+    outgoing_mirror: Mutex<Option<Arc<OutgoingMirror>>>,
     thread: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -49,6 +99,8 @@ impl LanInboxPump {
             failure: Arc::new(Mutex::new(None)),
             rejected_connections: Arc::new(AtomicU64::new(0)),
             last_rejection: Arc::new(Mutex::new(None)),
+            mirror: Arc::new(Mutex::new(MirrorInbox::Idle)),
+            outgoing_mirror: Mutex::new(None),
             thread: Mutex::new(None),
         }
     }
@@ -73,6 +125,7 @@ impl LanInboxPump {
             failure: Arc::clone(&self.failure),
             rejected_connections: Arc::clone(&self.rejected_connections),
             last_rejection: Arc::clone(&self.last_rejection),
+            mirror: Arc::clone(&self.mirror),
             workers: Arc::new(AtomicUsize::new(0)),
         });
         let handle = thread::Builder::new()
@@ -92,6 +145,12 @@ impl LanInboxPump {
 
     pub fn stop(&self) {
         self.stop.store(true, Ordering::SeqCst);
+        if let Err(failure) = self.cancel_mirror() {
+            self.record_failure(failure);
+        }
+        if let Err(failure) = self.stop_outgoing_mirror() {
+            self.record_failure(failure);
+        }
         self.bump();
         let handle = match self.thread.lock() {
             Ok(mut thread) => thread.take(),
@@ -115,6 +174,141 @@ impl LanInboxPump {
             self.signal.1.notify_all();
             drop(guard);
         }
+    }
+
+    pub fn begin_outgoing_mirror(&self) -> Result<OutgoingMirrorLease<'_>, EngineError> {
+        let mut active = self
+            .outgoing_mirror
+            .lock()
+            .map_err(|_poisoned| pump_lock_poisoned())?;
+        if self.stop.load(Ordering::Acquire) || active.is_some() {
+            return Err(EngineError::from(lomo_lan::lan_permission(
+                "lan_mirror_sender_busy",
+                "the active listener cannot start another workspace transfer",
+            )));
+        }
+        let sender = Arc::new(OutgoingMirror {
+            cancelled: AtomicBool::new(false),
+            socket: Mutex::new(None),
+        });
+        *active = Some(Arc::clone(&sender));
+        drop(active);
+        Ok(OutgoingMirrorLease {
+            sender,
+            owner: &self.outgoing_mirror,
+        })
+    }
+
+    fn stop_outgoing_mirror(&self) -> Result<(), EngineError> {
+        let active = self
+            .outgoing_mirror
+            .lock()
+            .map_err(|_poisoned| pump_lock_poisoned())?;
+        if let Some(sender) = &*active {
+            sender.cancelled.store(true, Ordering::Release);
+            let socket = sender
+                .socket
+                .lock()
+                .map_err(|_poisoned| pump_lock_poisoned())?;
+            if let Some(socket) = &*socket {
+                shutdown_mirror_socket(socket)?;
+            }
+        }
+        drop(active);
+        Ok(())
+    }
+
+    pub fn arm_mirror(
+        &self,
+        peer_id: DeviceId,
+        destination: Arc<WorkspaceSession>,
+    ) -> Result<(), EngineError> {
+        let mut mirror = self
+            .mirror
+            .lock()
+            .map_err(|_poisoned| pump_lock_poisoned())?;
+        if self.stop.load(Ordering::SeqCst)
+            || matches!(
+                *mirror,
+                MirrorInbox::Receiving { .. } | MirrorInbox::Cancelling { .. }
+            )
+        {
+            return Err(EngineError::from(lomo_lan::lan_permission(
+                "lan_mirror_receiver_unavailable",
+                "the active listener cannot arm another workspace transfer",
+            )));
+        }
+        *mirror = MirrorInbox::Armed {
+            peer_id,
+            destination,
+            deadline_ms: unix_now_ms().saturating_add(30 * 60 * 1000),
+        };
+        drop(mirror);
+        self.bump();
+        Ok(())
+    }
+
+    pub fn cancel_mirror(&self) -> Result<(), EngineError> {
+        let mut mirror = self
+            .mirror
+            .lock()
+            .map_err(|_poisoned| pump_lock_poisoned())?;
+        match &*mirror {
+            MirrorInbox::Receiving { session_id, socket } => {
+                shutdown_mirror_socket(socket)?;
+                *mirror = MirrorInbox::Cancelling {
+                    session_id: session_id.clone(),
+                };
+            }
+            MirrorInbox::Cancelling { .. } => return Ok(()),
+            MirrorInbox::Idle | MirrorInbox::Armed { .. } | MirrorInbox::Complete { .. } => {
+                *mirror = MirrorInbox::Idle;
+            }
+        }
+        drop(mirror);
+        self.bump();
+        Ok(())
+    }
+
+    pub fn mirror_snapshot(&self) -> Result<(u64, LanWorkspaceMirrorStateDto), EngineError> {
+        let mut mirror = self
+            .mirror
+            .lock()
+            .map_err(|_poisoned| pump_lock_poisoned())?;
+        let expired = matches!(&*mirror, MirrorInbox::Armed { deadline_ms, .. } if *deadline_ms <= unix_now_ms());
+        if expired {
+            *mirror = MirrorInbox::Idle;
+        }
+        let snapshot = match &*mirror {
+            MirrorInbox::Idle => LanWorkspaceMirrorStateDto::Idle,
+            MirrorInbox::Armed { peer_id, .. } => LanWorkspaceMirrorStateDto::Awaiting {
+                peer_id: peer_id.as_str().to_owned(),
+            },
+            MirrorInbox::Receiving { session_id, .. } => LanWorkspaceMirrorStateDto::Receiving {
+                session_id: session_id.as_str().to_owned(),
+            },
+            MirrorInbox::Cancelling { .. } => LanWorkspaceMirrorStateDto::Cancelling,
+            MirrorInbox::Complete {
+                session_id,
+                result: Ok(projection_revision),
+            } => LanWorkspaceMirrorStateDto::Complete {
+                session_id: session_id.as_str().to_owned(),
+                projection_revision: *projection_revision,
+            },
+            MirrorInbox::Complete {
+                session_id,
+                result: Err(failure),
+            } => LanWorkspaceMirrorStateDto::Failed {
+                session_id: session_id.as_str().to_owned(),
+                failure: failure.clone(),
+            },
+        };
+        if expired {
+            self.bump();
+        }
+        let generation = self.generation.load(Ordering::SeqCst);
+        drop(mirror);
+        Ok((generation, snapshot))
     }
 
     /// Connection-scoped rejection telemetry for the current pump lifetime.
@@ -216,6 +410,67 @@ impl LanInboxPump {
     }
 }
 
+fn shutdown_mirror_socket(socket: &TcpStream) -> Result<(), EngineError> {
+    if let Err(error) = socket.shutdown(Shutdown::Both)
+        && error.kind() != std::io::ErrorKind::NotConnected
+    {
+        return Err(EngineError::from(lomo_lan::lan_network(
+            "lan_mirror_cancel_failed",
+            &error.to_string(),
+            RetryDisposition::Transient,
+        )));
+    }
+    Ok(())
+}
+
+struct OutgoingMirror {
+    cancelled: AtomicBool,
+    socket: Mutex<Option<TcpStream>>,
+}
+
+pub struct OutgoingMirrorLease<'a> {
+    sender: Arc<OutgoingMirror>,
+    owner: &'a Mutex<Option<Arc<OutgoingMirror>>>,
+}
+
+impl OutgoingMirrorLease<'_> {
+    pub fn require_active(&self) -> Result<(), LomoError> {
+        if self.sender.cancelled.load(Ordering::Acquire) {
+            return Err(lomo_lan::lan_permission(
+                "lan_mirror_stopped",
+                "the sending service was stopped",
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn register(&self, socket: &TcpStream) -> Result<(), EngineError> {
+        let mut active = self
+            .sender
+            .socket
+            .lock()
+            .map_err(|_poisoned| pump_lock_poisoned())?;
+        self.require_active().map_err(EngineError::from)?;
+        *active = Some(socket.try_clone().map_err(|error| {
+            EngineError::from(lomo_lan::lan_network(
+                "lan_mirror_socket_clone",
+                &error.to_string(),
+                RetryDisposition::Transient,
+            ))
+        })?);
+        drop(active);
+        Ok(())
+    }
+}
+
+impl Drop for OutgoingMirrorLease<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut owner) = self.owner.lock() {
+            *owner = None;
+        }
+    }
+}
+
 impl Drop for LanInboxPump {
     fn drop(&mut self) {
         self.stop();
@@ -231,6 +486,7 @@ struct ListenerContext {
     failure: Arc<Mutex<Option<PumpFailure>>>,
     rejected_connections: Arc<AtomicU64>,
     last_rejection: Arc<Mutex<Option<String>>>,
+    mirror: Arc<Mutex<MirrorInbox>>,
     /// Live connection workers; bounded by `MAX_INBOUND_CONNECTIONS`.
     workers: Arc<AtomicUsize>,
 }
@@ -301,7 +557,7 @@ fn listener_loop(context: &Arc<ListenerContext>) {
 /// Admits one accepted connection under the inbound bound, then hands it to its own worker.
 fn spawn_connection(
     context: &Arc<ListenerContext>,
-    stream: FrameStream<std::net::TcpStream>,
+    stream: FrameStream<TcpStream>,
     peer_address: SocketAddr,
 ) {
     let live = context.workers.fetch_add(1, Ordering::SeqCst);
@@ -337,7 +593,7 @@ fn spawn_connection(
 /// off-lock. The loop ends on close, stop, a protocol rejection or a service fault.
 fn connection_loop(
     context: &Arc<ListenerContext>,
-    mut stream: FrameStream<std::net::TcpStream>,
+    mut stream: FrameStream<TcpStream>,
     peer_address: SocketAddr,
 ) {
     let _slot = WorkerSlot::new(context);
@@ -357,6 +613,12 @@ fn connection_loop(
                 return;
             }
         };
+        if frame.kind() == FrameKind::WorkspaceMirror {
+            if let Err(error) = handle_mirror(context, stream, frame) {
+                record_rejection(context, &error);
+            }
+            return;
+        }
         let reply = match context.lan.lock() {
             Ok(mut manager) => manager.handle_inbound_frame(peer_address, &frame, unix_now_ms()),
             Err(_poisoned) => {
@@ -388,10 +650,93 @@ fn connection_loop(
     }
 }
 
+fn handle_mirror(
+    context: &ListenerContext,
+    stream: FrameStream<TcpStream>,
+    frame: LanFrame,
+) -> Result<(), LomoError> {
+    let socket = stream.into_inner();
+    let (id, destination, claims) = {
+        let mut mirror = context
+            .mirror
+            .lock()
+            .map_err(|_poisoned| mirror_lock_error())?;
+        let MirrorInbox::Armed {
+            peer_id,
+            destination,
+            deadline_ms,
+        } = &*mirror
+        else {
+            return Err(lomo_lan::lan_permission(
+                "lan_mirror_not_approved",
+                "no workspace transfer is authorized",
+            ));
+        };
+        if *deadline_ms <= unix_now_ms() {
+            *mirror = MirrorInbox::Idle;
+            return Err(lomo_lan::lan_permission(
+                "lan_mirror_approval_expired",
+                "workspace transfer authorization has expired",
+            ));
+        }
+        let (id, claims) = context
+            .lan
+            .lock()
+            .map_err(|_poisoned| mirror_lock_error())?
+            .claim_inbound_workspace_mirror(peer_id, &frame)?;
+        let destination = Arc::clone(destination);
+        *mirror = MirrorInbox::Receiving {
+            session_id: id.clone(),
+            socket: socket.try_clone().map_err(|error| {
+                lomo_lan::lan_network(
+                    "lan_mirror_socket_clone",
+                    &error.to_string(),
+                    RetryDisposition::Transient,
+                )
+            })?,
+        };
+        drop(mirror);
+        (id, destination, claims)
+    };
+    notify(&context.generation, &context.signal);
+    let mut target = LibraryReceiver::new(destination);
+    let receive = WorkspaceMirrorSession::socket_deadlines()
+        .and_then(|deadlines| FrameStream::new(socket).with_deadlines(deadlines))
+        .and_then(|stream| claims.receive_prefetched(stream, frame, &mut target))
+        .and_then(|()| target.published_revision());
+    let mut mirror = context
+        .mirror
+        .lock()
+        .map_err(|_poisoned| mirror_lock_error())?;
+    match &*mirror {
+        MirrorInbox::Receiving { session_id, .. } if *session_id == id => {
+            *mirror = MirrorInbox::Complete {
+                session_id: id,
+                result: receive.map_err(|error| engine_failure(EngineError::from(error))),
+            };
+        }
+        MirrorInbox::Cancelling { session_id, .. } if *session_id == id => {
+            *mirror = MirrorInbox::Idle;
+        }
+        MirrorInbox::Idle
+        | MirrorInbox::Armed { .. }
+        | MirrorInbox::Receiving { .. }
+        | MirrorInbox::Cancelling { .. }
+        | MirrorInbox::Complete { .. } => (),
+    }
+    drop(mirror);
+    notify(&context.generation, &context.signal);
+    Ok(())
+}
+
+fn mirror_lock_error() -> LomoError {
+    lomo_lan::lan_storage("lan_mirror_lock", "a workspace mirror lock was poisoned")
+}
+
 /// A peer that closes after real work and an idle-channel deadline are ordinary connection
 /// lifecycle. A connection that never produced one valid frame — port scans, truncated
 /// garbage, zero-byte probes — is a connection-scoped rejection the platform can observe.
-fn is_connection_close(error: &lomo_core::LomoError, handled: usize) -> bool {
+fn is_connection_close(error: &LomoError, handled: usize) -> bool {
     match error.code() {
         "lan_deadline_exceeded" => true,
         "lan_frame_incomplete" => handled > 0,
@@ -417,7 +762,7 @@ fn store_failure(slot: &Arc<Mutex<Option<PumpFailure>>>, error: EngineError) {
 
 /// A rejection is inbox-visible telemetry: waiters must wake only after the count and
 /// diagnostic are stored, never between accept and classification.
-fn record_rejection(context: &Arc<ListenerContext>, error: &lomo_core::LomoError) {
+fn record_rejection(context: &Arc<ListenerContext>, error: &LomoError) {
     context.rejected_connections.fetch_add(1, Ordering::SeqCst);
     if let Ok(mut guard) = context.last_rejection.lock() {
         *guard = Some(format!("{}: {}", error.code(), error.diagnostic()));
@@ -428,7 +773,7 @@ fn record_rejection(context: &Arc<ListenerContext>, error: &lomo_core::LomoError
 /// A connection-scoped rejection is any inbound error that does not damage the service itself.
 /// Storage, corruption and internal faults are service-level: they become the sticky pump
 /// failure instead of a per-connection count.
-const fn error_is_service_fault(error: &lomo_core::LomoError) -> bool {
+const fn error_is_service_fault(error: &LomoError) -> bool {
     matches!(
         error.category(),
         ErrorCategory::Storage | ErrorCategory::Internal | ErrorCategory::Corruption

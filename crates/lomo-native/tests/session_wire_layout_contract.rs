@@ -44,6 +44,8 @@ mod tests {
         bytes.extend_from_slice(&u32::try_from(zone.len()).unwrap_or(u32::MAX).to_le_bytes());
         bytes.extend_from_slice(zone.as_bytes());
         packed_civil_date(as_of, &mut bytes);
+        bytes.push(1);
+        bytes.extend_from_slice(&90_u32.to_le_bytes());
 
         let decoded = wire::decode::<SessionStatisticsSnapshot>(&bytes);
 
@@ -51,6 +53,7 @@ mod tests {
         if let Ok(snapshot) = decoded {
             assert_eq!(snapshot.zone, zone);
             assert_eq!(snapshot.as_of, as_of);
+            assert_eq!(snapshot.recent_days, Some(90));
         }
     }
 

@@ -80,9 +80,9 @@ mod tests {
     use lomo_core::{CapabilityToken, PlatformActionExecutor};
     use lomo_native::{
         EngineConfig, EngineError, LomoEngine, PlatformActionBatch, PlatformBatchHost,
-        PlatformBatchResult, SessionCreateMemoRequest, SessionDeleteMemoRequest,
-        SessionUpdateMemoRequest, StoreInvalidationScope, StoreMemoFilters, StoreMemoQuery,
-        StoreMemoSort, StorePageCursor, WorkspaceDescriptor,
+        PlatformBatchResult, SafDocCacheEntry, SafDocCacheHandle, SessionCreateMemoRequest,
+        SessionDeleteMemoRequest, SessionUpdateMemoRequest, StoreInvalidationScope,
+        StoreMemoFilters, StoreMemoQuery, StoreMemoSort, StorePageCursor, WorkspaceDescriptor,
     };
     use lomo_platform_fs::FsPlatformActionExecutor;
     use tempfile::tempdir;
@@ -551,7 +551,7 @@ mod tests {
             .clone()
             .test_ok("must page when more rows exist");
         assert!(
-            cursor.encoded.split('|').count() == 8,
+            cursor.encoded.split('|').count() == 10,
             "cursor wire form: {}",
             cursor.encoded
         );
@@ -664,6 +664,7 @@ mod tests {
             "fp|none|0|1|1|id|not-u64|1",
             "fp|none|0|1|1|id|1|not-u32",
             "fp|none|0|1|1|id|1|1|extra",
+            "fp|none|0|1|1|id|1|1|x|3",
         ] {
             let err = engine
                 .query_memos(
@@ -799,7 +800,7 @@ mod tests {
     fn query_gallery_page_ffi_round_trip_contract() {
         let (_unattached_tmp, _unattached_ws, unattached) = open_engine_without_session();
         let unattached_err = unattached
-            .query_gallery_page(None, 10, None, false)
+            .query_gallery_page(None, 10, None, false, false)
             .test_err("unattached session");
         assert_eq!(unattached_err.code(), "workspace_session_unavailable");
 
@@ -818,7 +819,7 @@ mod tests {
         index_workspace(&engine);
 
         let initial = engine
-            .query_gallery_page(None, 10, None, false)
+            .query_gallery_page(None, 10, None, false, false)
             .test_ok("initial gallery page");
         let by_path = initial
             .items
@@ -844,7 +845,7 @@ mod tests {
             .test_ok("trash g7");
 
         let full = engine
-            .query_gallery_page(None, 10, None, false)
+            .query_gallery_page(None, 10, None, false, false)
             .test_ok("full gallery after pin and trash");
         assert_eq!(
             full.items
@@ -872,7 +873,7 @@ mod tests {
         );
 
         let page1 = engine
-            .query_gallery_page(None, 2, None, false)
+            .query_gallery_page(None, 2, None, false, false)
             .test_ok("gallery page 1");
         assert!(page1.prev_cursor.is_none());
         let cursor1 = page1.next_cursor.clone().test_ok("page 1 next_cursor");
@@ -886,7 +887,7 @@ mod tests {
         );
 
         let page2 = engine
-            .query_gallery_page(Some(cursor1.clone()), 2, None, false)
+            .query_gallery_page(Some(cursor1.clone()), 2, None, false, false)
             .test_ok("gallery page 2");
         assert!(page2.next_cursor.is_none());
         let cursor2_prev = page2.prev_cursor.clone().test_ok("page 2 prev_cursor");
@@ -900,7 +901,7 @@ mod tests {
         );
 
         let back = engine
-            .query_gallery_page(Some(cursor2_prev), 2, None, true)
+            .query_gallery_page(Some(cursor2_prev), 2, None, true, false)
             .test_ok("gallery backward page");
         assert!(back.prev_cursor.is_none());
         assert!(back.next_cursor.is_some());
@@ -913,7 +914,7 @@ mod tests {
         );
 
         let anchored = engine
-            .query_gallery_page(None, 2, Some(second.memo_id.clone()), false)
+            .query_gallery_page(None, 2, Some(second.memo_id.clone()), false, false)
             .test_ok("gallery anchor page");
         assert!(anchored.prev_cursor.is_some());
         assert!(anchored.next_cursor.is_some());
@@ -932,6 +933,7 @@ mod tests {
                 2,
                 Some(second.memo_id.clone()),
                 false,
+                false,
             )
             .test_err("mixed cursor and identity");
         assert_eq!(mixed.code(), "invalid_page_start");
@@ -944,7 +946,7 @@ mod tests {
             })
             .test_ok("pin g3 advances revision");
         let stale = engine
-            .query_gallery_page(Some(cursor1), 2, None, false)
+            .query_gallery_page(Some(cursor1), 2, None, false, false)
             .test_err("stale gallery cursor after mutation");
         assert_eq!(stale.code(), "stale_cursor");
     }
@@ -1117,5 +1119,99 @@ mod tests {
                 })
                 .test_ok("trash wave1 item");
         }
+    }
+
+    #[test]
+    fn saf_doc_cache_handle_binds_to_session_store_and_survives_rebuild() {
+        let temporary = tempdir().test_ok("bootstrap temp");
+        let bootstrap_control = temporary.path().join("control");
+        let bootstrap_exchange = temporary.path().join("exchange");
+        fs::create_dir_all(&bootstrap_control).test_ok("create bootstrap control");
+        fs::create_dir_all(&bootstrap_exchange).test_ok("create bootstrap exchange");
+        let bootstrap = LomoEngine::open(EngineConfig {
+            control_root: bootstrap_control.display().to_string(),
+            exchange_root: bootstrap_exchange.display().to_string(),
+            workspace: None,
+            bootstrap_deadline_millis: 30_000,
+        })
+        .test_ok("bootstrap open");
+        let Err(err) = bootstrap.saf_doc_cache_root() else {
+            panic!("bootstrap engine without workspace rejects saf_doc_cache_root");
+        };
+        assert_eq!(err.code(), "workspace_not_selected");
+        drop(bootstrap);
+
+        let (saf_tmp, saf_engine) = open_saf_engine(
+            "saf-cache-ffi-id",
+            "saf-cache-tok",
+            &[("2026_10_01.md", "- 10:00:00\nsaf cached memo\n")],
+        );
+        let cache_root = saf_engine
+            .saf_doc_cache_root()
+            .test_ok("saf_doc_cache_root");
+        let handle = SafDocCacheHandle::open(cache_root).test_ok("open SafDocCacheHandle");
+        let tree = "content://com.android.externalstorage.documents/tree/primary%3ALomo".to_owned();
+        handle
+            .upsert_batch(vec![
+                SafDocCacheEntry {
+                    tree_uri: tree.clone(),
+                    parent_doc_id: "root".to_owned(),
+                    display_name: "images".to_owned(),
+                    relative_path: "images".to_owned(),
+                    document_id: "doc-images".to_owned(),
+                    size_bytes: 0,
+                    last_modified_ms: 1_750_000_000_000,
+                    updated_at_ms: 1_750_000_001_000,
+                },
+                SafDocCacheEntry {
+                    tree_uri: tree.clone(),
+                    parent_doc_id: "doc-images".to_owned(),
+                    display_name: "pic.png".to_owned(),
+                    relative_path: "images/pic.png".to_owned(),
+                    document_id: "doc-pic".to_owned(),
+                    size_bytes: 4_096,
+                    last_modified_ms: 1_750_000_000_500,
+                    updated_at_ms: 1_750_000_001_500,
+                },
+            ])
+            .test_ok("upsert batch via FFI");
+
+        // Trigger a full workspace change + rebuild so store.db swaps atomically.
+        fs::write(
+            saf_tmp.path().join("saf-files/2026_10_02.md"),
+            "- 11:00:00\nsecond doc\n",
+        )
+        .test_ok("seed second saf doc");
+        saf_engine.start_rebuild(16).test_ok("saf rebuild");
+
+        let Some(preserved) = handle
+            .get(tree.clone(), "doc-images".to_owned(), "pic.png".to_owned())
+            .test_ok("get after rebuild")
+        else {
+            panic!("entry survives SAF rebuild");
+        };
+        assert_eq!(preserved.document_id, "doc-pic");
+        assert!(
+            handle
+                .get(tree.clone(), "root".to_owned(), "images".to_owned())
+                .test_ok("get root child")
+                .is_some()
+        );
+        handle
+            .delete_subtree(tree.clone(), "doc-images".to_owned())
+            .test_ok("delete subtree");
+        assert!(
+            handle
+                .get(tree.clone(), "root".to_owned(), "images".to_owned())
+                .test_ok("dir removed")
+                .is_none()
+        );
+        assert!(
+            handle
+                .get(tree.clone(), "doc-images".to_owned(), "pic.png".to_owned())
+                .test_ok("child removed")
+                .is_none()
+        );
+        handle.clear_tree(tree).test_ok("clear tree");
     }
 }

@@ -248,6 +248,16 @@ pub struct StoreMemoPage {
 
 #[data]
 #[derive(Clone, Debug)]
+pub struct StoreGalleryImageGeometry {
+    pub source_key: String,
+    pub width: u32,
+    pub height: u32,
+    pub placeholder_argb: Option<u32>,
+    pub thumbhash: Vec<u8>,
+}
+
+#[data]
+#[derive(Clone, Debug)]
 pub struct StoreGalleryItem {
     pub memo_id: String,
     pub source_path: String,
@@ -258,6 +268,8 @@ pub struct StoreGalleryItem {
     pub content_revision: u64,
     pub file_fingerprint: String,
     pub image_urls: Vec<String>,
+    pub layout_band_id: Option<String>,
+    pub primary_image_geometry: Option<StoreGalleryImageGeometry>,
 }
 
 #[data]
@@ -654,7 +666,7 @@ pub fn summary_to_ffi(s: store::MemoSummary) -> StoreMemoSummary {
 }
 
 pub fn encode_cursor(cursor: &PageCursor) -> String {
-    format!(
+    let mut encoded = format!(
         "{}|{}|{}|{}|{}|{}|{}|{}",
         cursor.query_fingerprint,
         cursor
@@ -666,7 +678,14 @@ pub fn encode_cursor(cursor: &PageCursor) -> String {
         cursor.sort_memo_id,
         cursor.high_water_revision,
         cursor.tokenizer_version
-    )
+    );
+    if let Some(position) = cursor.position {
+        encoded.push('|');
+        encoded.push_str(&position.ordinal.to_string());
+        encoded.push('|');
+        encoded.push_str(&position.total.to_string());
+    }
+    encoded
 }
 
 pub fn decode_cursor(encoded: &str) -> Result<PageCursor, EngineError> {
@@ -696,12 +715,19 @@ pub fn decode_cursor(encoded: &str) -> Result<PageCursor, EngineError> {
             "store page cursor encoding mismatch",
         )));
     };
-    if parts.len() != 8 {
-        return Err(EngineError::from(boundary_err(
-            "invalid_page_cursor",
-            "store page cursor encoding mismatch",
-        )));
-    }
+    let position = match parts.get(8..) {
+        Some([]) => None,
+        Some([ordinal, total]) => Some(lomo_store::PagePosition {
+            ordinal: parse_cursor_position(ordinal)?,
+            total: parse_cursor_position(total)?,
+        }),
+        _ => {
+            return Err(EngineError::from(boundary_err(
+                "invalid_page_cursor",
+                "store page cursor encoding mismatch",
+            )));
+        }
+    };
     let sort_rank_bits = if sort_rank == "none" {
         None
     } else {
@@ -755,6 +781,16 @@ pub fn decode_cursor(encoded: &str) -> Result<PageCursor, EngineError> {
         sort_memo_id: sort_memo_id.to_owned(),
         high_water_revision: high_water,
         tokenizer_version,
+        position,
+    })
+}
+
+fn parse_cursor_position(value: &str) -> Result<u64, EngineError> {
+    value.parse().map_err(|_error| {
+        EngineError::from(boundary_err(
+            "invalid_page_cursor",
+            "store page cursor position is not u64",
+        ))
     })
 }
 
@@ -802,6 +838,16 @@ fn gallery_row_to_ffi(row: store::GalleryRow) -> StoreGalleryItem {
         content_revision: row.content_revision,
         file_fingerprint: row.file_fingerprint,
         image_urls: row.image_urls,
+        layout_band_id: row.layout_band_id,
+        primary_image_geometry: row.primary_image_geometry.map(|geometry| {
+            StoreGalleryImageGeometry {
+                source_key: geometry.source_key,
+                width: geometry.width,
+                height: geometry.height,
+                placeholder_argb: geometry.placeholder_argb,
+                thumbhash: geometry.thumbhash,
+            }
+        }),
     }
 }
 
@@ -878,10 +924,75 @@ pub fn memo_filters_from_ffi(filters: StoreMemoFilters) -> MemoFilters {
         date_from_inclusive_ms: filters.date_from_inclusive_ms,
         date_until_exclusive_ms: filters.date_until_exclusive_ms,
         has_todo: filters.has_todo,
+        has_open_todo: None,
         has_attachment: filters.has_attachment,
         has_url: filters.has_url,
         pinned_only: filters.pinned_only,
         include_trash: filters.include_trash,
         trash_only: filters.trash_only,
+    }
+}
+
+/// Wire entry for cached SAF document handles backed by `store.db::saf_doc_cache`.
+#[data]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SafDocCacheEntry {
+    pub tree_uri: String,
+    pub parent_doc_id: String,
+    pub display_name: String,
+    pub relative_path: String,
+    pub document_id: String,
+    pub size_bytes: u64,
+    pub last_modified_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+/// A platform-observed logical path and readable image location.
+#[data]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MediaLocationEntry {
+    pub relative_path: String,
+    pub location: String,
+}
+
+/// An exact logical image path or a legacy basename request.
+#[data]
+pub struct MediaLocationLookup {
+    pub path: String,
+    pub basename: bool,
+}
+
+/// A provider-observed claim for one input within a media lookup page.
+#[data]
+pub struct MediaLocationClaim {
+    pub request_index: u32,
+    pub entry: MediaLocationEntry,
+}
+
+#[must_use]
+pub fn saf_doc_cache_entry_to_ffi(entry: store::SafDocCacheEntry) -> SafDocCacheEntry {
+    SafDocCacheEntry {
+        tree_uri: entry.tree_uri,
+        parent_doc_id: entry.parent_doc_id,
+        display_name: entry.display_name,
+        relative_path: entry.relative_path,
+        document_id: entry.document_id,
+        size_bytes: entry.size_bytes,
+        last_modified_ms: entry.last_modified_ms,
+        updated_at_ms: entry.updated_at_ms,
+    }
+}
+
+#[must_use]
+pub fn saf_doc_cache_entry_from_ffi(entry: SafDocCacheEntry) -> store::SafDocCacheEntry {
+    store::SafDocCacheEntry {
+        tree_uri: entry.tree_uri,
+        parent_doc_id: entry.parent_doc_id,
+        display_name: entry.display_name,
+        relative_path: entry.relative_path,
+        document_id: entry.document_id,
+        size_bytes: entry.size_bytes,
+        last_modified_ms: entry.last_modified_ms,
+        updated_at_ms: entry.updated_at_ms,
     }
 }

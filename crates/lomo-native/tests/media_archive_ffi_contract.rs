@@ -16,7 +16,7 @@
 //! Why this is not fitting the test to the implementation: independent user/private root fixtures lock the requested isolation.
 //!
 //! - Unit under test: `LomoEngine::{stage_media,finalize_recording,
-//!   query_media_manifest,media_orphan_sweep,session_export_archive,
+//!   media_orphan_sweep,
 //!   session_import_archive}` +
 //!   `StoreMemoCommand.pending_promotes` wire through `session_create_memo`
 //! - Owning layer: `lomo-native` (conversion only); rules in `lomo-media` / `lomo-store`
@@ -30,7 +30,6 @@
 //!   final path exists and the stage lease is consumed under the same operation-id.
 //! - Given promote plan on create via `pending_promotes`, when `session_create_memo` runs, then
 //!   body attachment path is present after promote under the same operation-id.
-//! - Given workspace with media, when `query_media_manifest` runs, then digests list without bytes.
 //! - Given export→inspect→activate, when activate completes, then live holds staging contents.
 //! - Given export of store-seeded memo, when `session_import_archive` runs on the bound
 //!   workspace, then rebuild projects the memo id and the previous generation is kept.
@@ -125,7 +124,7 @@ mod tests {
     }
 
     #[test]
-    fn stage_session_promote_and_manifest_path_only() {
+    fn stage_session_promote_consumes_staging_after_publish() {
         let tmp = tempdir().expect("tmp");
         let ws = tmp.path().join("ws");
         let control = tmp.path().join("control");
@@ -148,7 +147,7 @@ mod tests {
         assert!(Path::new(&staged.staging_path).is_file());
 
         let final_rel = format!("media/{}.png", staged.digest.get(..16).expect("digest"));
-        engine
+        let committed = engine
             .session_create_memo(
                 SessionCreateMemoRequest {
                     operation_id: "op-promote-ffi".to_owned(),
@@ -160,7 +159,7 @@ mod tests {
                     pending_promotes: vec![MediaPromotePlanDto {
                         operation_id: "op-promote-ffi".to_owned(),
                         staged: staged.clone(),
-                        final_relative_path: final_rel.clone(),
+                        final_relative_path: final_rel,
                     }],
                     chronology_epoch_ms: None,
                     date_format: None,
@@ -169,102 +168,20 @@ mod tests {
                 crate::create_observer::returned_commit_only(),
             )
             .test_ok("session promote");
-        assert!(ws.join(&final_rel).is_file());
+        let published_path = committed_attachment_path(&engine, committed.memo_id);
+        assert!(ws.join(&published_path).is_file());
         assert!(
             !Path::new(&staged.staging_path).exists(),
             "stage consumed after promote"
         );
 
-        let manifest = engine
-            .query_media_manifest(ws.to_string_lossy().into_owned(), Vec::new())
-            .test_ok("manifest");
-        assert!(
-            manifest
-                .entries
-                .iter()
-                .any(|e| e.digest == staged.digest && Path::new(&e.absolute_path).is_file()),
-            "manifest lists promoted digest path"
-        );
-        assert_eq!(manifest.stage_dir_name, ".lomo-media-stage");
-    }
-
-    #[test]
-    fn manifest_never_trusts_host_supplied_digest_hints() {
-        let tmp = tempdir().expect("tmp");
-        let ws = tmp.path().join("ws");
-        let control = tmp.path().join("control");
-        let engine = open_engine(&ws, &control);
-        attach_posix_session(&engine, &ws, &control.join("exchange"));
-
-        let media_dir = ws.join("media");
-        fs::create_dir_all(&media_dir).expect("media dir");
-        let image = media_dir.join("stable.png");
-        write_bytes_for_tests(&image, PNG_1X1).expect("png");
-
-        let first = engine
-            .query_media_manifest(ws.to_string_lossy().into_owned(), Vec::new())
-            .test_ok("manifest");
-        let entry = first
-            .entries
-            .iter()
-            .find(|e| e.absolute_path == image.to_string_lossy())
-            .expect("committed entry")
-            .clone();
-        let true_digest = entry.digest.clone();
-        assert!(entry.size > 0 && entry.modified_ms > 0);
-
-        // `verified_entries` is retained on the wire for compatibility but is never
-        // authoritative: identity is always re-derived from current bytes, so a sentinel
-        // digest can never be echoed back even when size+mtime still match.
-        let sentinel = "f".repeat(64);
-        let hint = lomo_native::MediaCommittedEntryDto {
-            digest: sentinel.clone(),
-            absolute_path: entry.absolute_path.clone(),
-            size: entry.size,
-            modified_ms: entry.modified_ms,
-        };
-        let rehashed = engine
-            .query_media_manifest(ws.to_string_lossy().into_owned(), vec![hint])
-            .test_ok("manifest");
         assert_eq!(
-            rehashed
-                .entries
-                .iter()
-                .find(|e| e.absolute_path == entry.absolute_path)
-                .map(|e| e.digest.as_str()),
-            Some(true_digest.as_str()),
-            "host hint is not authoritative: the digest always comes from current bytes",
+            lomo_media::ContentDigest::stream_from_path(&ws.join(&published_path))
+                .expect("read final digest")
+                .0
+                .as_str(),
+            staged.digest,
         );
-
-        // A same-size byte swap that preserves the original mtime (cp -p / exFAT host
-        // shapes) must still produce a new digest — stat facts can never rescue a stale
-        // identity.
-        let swapped: Vec<u8> = PNG_1X1.iter().map(|b| b ^ 0xFF).collect();
-        write_bytes_for_tests(&image, &swapped).expect("swapped png");
-        fs::File::options()
-            .write(true)
-            .open(&image)
-            .expect("reopen image")
-            .set_modified(
-                std::time::UNIX_EPOCH + std::time::Duration::from_millis(entry.modified_ms),
-            )
-            .expect("restore mtime");
-        let preserved_stat_hint = lomo_native::MediaCommittedEntryDto {
-            digest: true_digest.clone(),
-            absolute_path: entry.absolute_path.clone(),
-            size: entry.size,
-            modified_ms: entry.modified_ms,
-        };
-        let after_swap = engine
-            .query_media_manifest(ws.to_string_lossy().into_owned(), vec![preserved_stat_hint])
-            .test_ok("manifest");
-        let updated = after_swap
-            .entries
-            .iter()
-            .find(|e| e.absolute_path == entry.absolute_path)
-            .expect("updated entry");
-        assert_ne!(updated.digest, sentinel);
-        assert_ne!(updated.digest, true_digest);
     }
 
     #[test]
@@ -301,7 +218,7 @@ mod tests {
                     pending_promotes: vec![MediaPromotePlanDto {
                         operation_id: "op-ffi-promote-memo".to_owned(),
                         staged,
-                        final_relative_path: final_rel.clone(),
+                        final_relative_path: final_rel,
                     }],
                     chronology_epoch_ms: None,
                     date_format: None,
@@ -315,58 +232,60 @@ mod tests {
             "session must mint CSPRNG memo ids, got {}",
             commit.memo_id
         );
-        assert!(
-            ws.join(&final_rel).is_file(),
-            "pending promote must land final attachment under same operation-id"
-        );
-        let snap = engine
-            .get_memo(commit.memo_id)
-            .test_ok("get")
+        let published_path = committed_attachment_path(&engine, commit.memo_id);
+        assert!(published_path.starts_with("images/"));
+        assert!(ws.join(published_path).is_file());
+    }
+
+    fn committed_attachment_path(engine: &LomoEngine, memo_id: String) -> String {
+        let memo = engine
+            .get_memo(memo_id)
+            .test_ok("read committed memo")
             .expect("memo present");
-        assert!(
-            snap.body.contains(&final_rel),
-            "body must reference promoted path"
-        );
+        let attachments = lomo_store::project_content_facts(&memo.body)
+            .test_ok("parse committed attachment")
+            .attachment_paths;
+        assert_eq!(attachments.len(), 1);
+        attachments.into_iter().next().expect("attachment path")
     }
 
     #[test]
-    fn session_export_archive_and_session_import_rebuild() {
+    fn session_import_legacy_zip_rebuilds_projection() {
         let tmp = tempdir().expect("tmp");
         let source = tmp.path().join("source");
         let control = tmp.path().join("control");
         let engine = open_engine(&source, &control);
         fs::create_dir_all(source.join("memos")).expect("memos");
-        fs::write(source.join("memos/2026_07_21.md"), "# archive seed #t").expect("seed markdown");
-        fs::create_dir_all(source.join("media")).expect("media");
-        write_bytes_for_tests(&source.join("media/shot.png"), PNG_1X1).expect("png");
-
-        // Export is session-owned: the target path is derived from the session exchange
-        // environment (`<exchange>/exports/<name>.zip`), never nominated by the caller.
-        attach_posix_session(&engine, &source, &control.join("exchange"));
-        let exported = engine
-            .session_export_archive(Some("round-trip".to_owned()), Vec::new())
-            .test_ok("export");
-        assert_eq!(exported.schema_version, 2);
-        assert!(exported.entry_count >= 1);
-        let archive = std::path::PathBuf::from(&exported.archive_path);
-        assert!(archive.is_file(), "export artifact must exist");
-        assert_eq!(
-            archive.parent().expect("export parent"),
-            control.join("exchange").join("exports")
-        );
-        assert_eq!(archive.file_name().expect("export name"), "round-trip.zip");
-
-        // Session-owned import→activate→rebuild generation switch over the bound
-        // workspace; the previous generation is kept at "<staging>.previous".
+        let archive = tmp.path().join("legacy.zip");
+        fs::write(
+            &archive,
+            include_bytes!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../fixtures/archive/legacy-workspace-v2.zip.fixture"
+            )),
+        )
+        .expect("write legacy ZIP fixture");
         let staging2 = tmp.path().join("staging2");
+        let restore = || {
+            engine
+                .session_import_archive(
+                    source.to_string_lossy().into_owned(),
+                    archive.to_string_lossy().into_owned(),
+                    staging2.to_string_lossy().into_owned(),
+                )
+                .map_err(Box::new)
+        };
+        assert_eq!(
+            restore()
+                .test_err("restore requires a bound session")
+                .code(),
+            "workspace_session_unavailable"
+        );
+        attach_posix_session(&engine, &source, &control.join("exchange"));
+
+        // Session-owned restore keeps the previous generation at "<staging>.previous".
         fs::write(source.join("memos/1999_01_01.md"), b"old generation").expect("old");
-        let rebuild = engine
-            .session_import_archive(
-                source.to_string_lossy().into_owned(),
-                archive.to_string_lossy().into_owned(),
-                staging2.to_string_lossy().into_owned(),
-            )
-            .test_ok("session import archive");
+        let rebuild = restore().test_ok("session import archive");
         assert!(
             rebuild.memos_indexed >= 1,
             "rebuild must project imported memos"
@@ -380,62 +299,6 @@ mod tests {
         assert!(
             !source.join("memos/1999_01_01.md").is_file(),
             "previous live generation must be swapped out"
-        );
-    }
-
-    #[test]
-    fn session_export_archive_requires_open_session_and_bare_file_name() {
-        let tmp = tempdir().expect("tmp");
-        let source = tmp.path().join("source");
-        let control = tmp.path().join("control");
-        let engine = open_engine(&source, &control);
-
-        // The export edge is session-gated: no unlocked path survives.
-        let error = engine
-            .session_export_archive(None, Vec::new())
-            .test_err("export without session");
-        assert_eq!(error.code(), "workspace_session_unavailable");
-
-        attach_posix_session(&engine, &source, &control.join("exchange"));
-
-        // No hint: the session mints the artifact name itself.
-        let generated = engine
-            .session_export_archive(None, Vec::new())
-            .test_ok("default-name export");
-        let generated_path = std::path::PathBuf::from(&generated.archive_path);
-        let generated_name = generated_path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .expect("generated name");
-        assert!(
-            generated_name.starts_with("lomo-archive-")
-                && generated_path
-                    .extension()
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("zip")),
-            "generated export name must follow lomo-archive-<token>.zip, got {generated_name}"
-        );
-        assert!(generated_path.is_file());
-
-        // Foreign path nominations are rejected at the edge; nothing is written.
-        for hint in [
-            "../escape",
-            "nested/out",
-            "a\\b",
-            "",
-            "   ",
-            ".hidden",
-            "..",
-            "bad name.zip",
-        ] {
-            let error = engine
-                .session_export_archive(Some(hint.to_owned()), Vec::new())
-                .test_err("foreign file name must be rejected");
-            assert_eq!(error.code(), "archive_export_name_invalid", "hint={hint:?}");
-        }
-        assert!(
-            !control.join("exchange").join("escape.zip").exists()
-                && !control.join("escape.zip").exists(),
-            "rejected hints must not leave artifacts behind"
         );
     }
 

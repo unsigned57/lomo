@@ -204,6 +204,7 @@ mod tests {
             document_handle: "root-document".to_owned(),
             kind: DocumentKind::Directory,
             mime_type: Some("inode/directory".to_owned()),
+            modified_at_ms: None,
             evidence: evidence(),
         };
         let relative_metadata = DocumentMetadata {
@@ -213,6 +214,7 @@ mod tests {
             document_handle: "provider:notes/a.md".to_owned(),
             kind: DocumentKind::File,
             mime_type: Some("text/markdown".to_owned()),
+            modified_at_ms: None,
             evidence: evidence(),
         };
         let outputs = [

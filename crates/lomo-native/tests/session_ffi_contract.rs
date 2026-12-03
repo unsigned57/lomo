@@ -458,6 +458,7 @@ mod tests {
                 cursor: None,
                 anchor: None,
                 backward: false,
+                count_ranks: true,
                 page_size: 20,
             })
             .test_ok("reindex user documents");
@@ -505,6 +506,7 @@ mod tests {
                 cursor: None,
                 anchor: None,
                 backward: false,
+                count_ranks: true,
                 page_size: 20,
             })
             .test_ok("trash query");
@@ -615,11 +617,23 @@ mod tests {
     }
 
     fn dated_markdown(workspace: &Path) -> String {
+        let mut directories = vec![workspace.to_path_buf()];
         let mut bodies = Vec::new();
-        for entry in fs::read_dir(workspace).test_ok("list workspace") {
-            let path = entry.test_ok("dir entry").path();
-            if path.extension().and_then(|ext| ext.to_str()) == Some("md") {
-                bodies.push(fs::read_to_string(&path).test_ok("read markdown"));
+        while let Some(directory) = directories.pop() {
+            for entry in fs::read_dir(directory).test_ok("list workspace") {
+                let path = entry.test_ok("dir entry").path();
+                if path.is_dir()
+                    && path
+                        .file_name()
+                        .and_then(std::ffi::OsStr::to_str)
+                        .is_some_and(|name| {
+                            name.len() == 4 && name.bytes().all(|byte| byte.is_ascii_digit())
+                        })
+                {
+                    directories.push(path);
+                } else if path.extension().and_then(|ext| ext.to_str()) == Some("md") {
+                    bodies.push(fs::read_to_string(&path).test_ok("read markdown"));
+                }
             }
         }
         assert_eq!(bodies.len(), 1, "expected one dated markdown document");
@@ -698,7 +712,7 @@ mod tests {
             .test_ok("get memo")
             .test_ok("created memo");
         assert_eq!(
-            loaded.summary.source_path, "2026-05-23.md",
+            loaded.summary.source_path, "2026/2026-05-23.md",
             "the host token must reach WorkspaceSessionConfig; default() would mint 2026_05_23.md"
         );
     }
@@ -746,7 +760,7 @@ mod tests {
             .get_memo(override_commit.memo_id)
             .test_ok("get override memo")
             .test_ok("override memo present");
-        assert_eq!(override_loaded.summary.source_path, "2026.05.23.md");
+        assert_eq!(override_loaded.summary.source_path, "2026/2026.05.23.md");
         assert_eq!(override_loaded.summary.time_part, "12:00");
 
         let bad_date_err = session
@@ -1012,15 +1026,16 @@ mod tests {
                 cursor: None,
                 anchor: None,
                 backward: false,
+                count_ranks: true,
                 page_size: 32,
             })
             .test_ok("fuzzy search");
         let SessionSearchOutcome::Ready { page } = outcome else {
             panic!("expected a ready search page, got {outcome:?}");
         };
-        assert_eq!(page.total, 1);
-        assert_eq!(page.items_before, 0);
-        assert_eq!(page.items_after, 0);
+        assert_eq!(page.total, Some(1));
+        assert_eq!(page.items_before, Some(0));
+        assert_eq!(page.items_after, Some(0));
         assert!(page.prev_cursor.is_none());
         assert!(
             page.items
@@ -1273,6 +1288,7 @@ mod tests {
                 cursor,
                 anchor,
                 backward,
+                count_ranks: true,
                 page_size: 2,
             })
             .test_ok("session_search")
@@ -1329,7 +1345,7 @@ mod tests {
             .clone();
         let anchored =
             ready_session_search(&session.engine, 4, None, Some(anchor_id.clone()), false);
-        assert_eq!(anchored.items_before, 2);
+        assert_eq!(anchored.items_before, Some(2));
         assert_eq!(
             anchored
                 .items

@@ -32,7 +32,7 @@ use crate::{
     StoreReminderPlan, StoreSafMemoProjection, StoreSidebarDateCount, StoreSidebarProjection,
     StoreSidebarTagCount, VerifiedAbsence, artifact_from_ffi, artifact_to_ffi, batch_to_ffi,
     evidence_from_ffi, evidence_to_ffi, failure_from_core, failure_to_core,
-    media_ffi::{ArchiveExportResultDto, MediaPromotePlanDto, pending_promotes_from_ffi},
+    media_ffi::{MediaPromotePlanDto, pending_promotes_from_ffi},
     result_from_ffi,
     store_ffi::{
         decode_cursor, encode_cursor, ffi_query_start, memo_page_to_ffi, memo_query_from_ffi,
@@ -172,6 +172,7 @@ pub struct SessionSearchRequest {
     pub cursor: Option<StorePageCursor>,
     pub anchor: Option<String>,
     pub backward: bool,
+    pub count_ranks: bool,
     pub page_size: u32,
 }
 
@@ -190,9 +191,9 @@ pub struct SessionSearchPage {
     pub items: Vec<SessionSearchHit>,
     pub next_cursor: Option<StorePageCursor>,
     pub prev_cursor: Option<StorePageCursor>,
-    pub items_before: u64,
-    pub items_after: u64,
-    pub total: u64,
+    pub items_before: Option<u64>,
+    pub items_after: Option<u64>,
+    pub total: Option<u64>,
 }
 
 #[data]
@@ -251,6 +252,7 @@ pub struct SessionRestoreRevisionRequest {
 pub struct SessionStatisticsSnapshot {
     pub zone: String,
     pub as_of: SessionCivilDate,
+    pub recent_days: Option<u32>,
 }
 
 #[data]
@@ -726,7 +728,41 @@ impl LomoEngine {
             backward: request.backward,
             page_size: PageSize::new(request.page_size).map_err(EngineError::from)?,
         };
-        with_session(self, |session| session.search(&inner)).map(search_outcome_to_ffi)
+        if request.count_ranks {
+            return with_session(self, |session| session.search(&inner)).map(search_outcome_to_ffi);
+        }
+        with_session(self, |session| session.search_window(&inner)).map(|outcome| match outcome {
+            SearchOutcome::Ready(page) => SessionSearchOutcome::Ready {
+                page: SessionSearchPage {
+                    query_epoch: inner.query_epoch,
+                    mode: request.mode,
+                    items: page
+                        .items
+                        .into_iter()
+                        .map(|summary| SessionSearchHit {
+                            score: lomo_application::search::rank_score(summary.rank),
+                            summary: summary_to_ffi(summary),
+                        })
+                        .collect(),
+                    next_cursor: page.next_cursor.map(|cursor| StorePageCursor {
+                        encoded: encode_cursor(&cursor),
+                    }),
+                    prev_cursor: page.prev_cursor.map(|cursor| StorePageCursor {
+                        encoded: encode_cursor(&cursor),
+                    }),
+                    items_before: None,
+                    items_after: None,
+                    total: None,
+                },
+            },
+            SearchOutcome::Discarded {
+                query_epoch,
+                active_epoch,
+            } => SessionSearchOutcome::Discarded {
+                query_epoch,
+                active_epoch,
+            },
+        })
     }
 
     /// Lazily materializes and synchronizes the local Tantivy search index ahead of queries.
@@ -739,6 +775,13 @@ impl LomoEngine {
             let _stats = session.warmup_search_index()?;
             Ok(())
         })
+    }
+
+    /// Runs the weekly projection integrity check from a host idle task when due.
+    /// # Errors
+    /// Returns corrupt cache and projection failures.
+    pub fn session_check_projection_integrity_if_due(&self) -> Result<bool, EngineError> {
+        with_session(self, WorkspaceSession::check_projection_integrity_if_due)
     }
 
     /// Aggregates Markdown task-list items from active memos.
@@ -822,7 +865,32 @@ impl LomoEngine {
         snapshot: SessionStatisticsSnapshot,
     ) -> Result<SessionStatistics, EngineError> {
         let inner = StatisticsSnapshot::new(snapshot.zone, civil_date_from_ffi(snapshot.as_of)?);
-        with_session(self, |session| session.statistics(&inner)).map(statistics_to_ffi)
+        let first_day = snapshot
+            .recent_days
+            .map(|days| {
+                if !(1..=366).contains(&days) {
+                    return Err(session_err(
+                        "invalid_statistics_window",
+                        "recent days must be between 1 and 366",
+                    ));
+                }
+                inner
+                    .as_of
+                    .checked_add_days(1 - i64::from(days))
+                    .map_err(LomoError::from)
+                    .map_err(EngineError::from)
+            })
+            .transpose()?;
+        with_session(self, |session| {
+            let mut stats = session.statistics(&inner)?;
+            if let Some(first_day) = first_day {
+                stats.memo_count_by_date = stats.memo_count_by_date.split_off(&first_day);
+                stats
+                    .memo_count_by_date
+                    .retain(|date, _| *date <= inner.as_of);
+            }
+            Ok(statistics_to_ffi(stats))
+        })
     }
 
     /// Lists durable history revisions for one memo.
@@ -1477,6 +1545,7 @@ fn metadata_to_ffi(value: &core::DocumentMetadata) -> DocumentMetadata {
         },
         mime_type: value.mime_type().map(str::to_owned),
         evidence: evidence_to_ffi(value.evidence()),
+        modified_at_ms: value.modified_at_ms(),
     }
 }
 
@@ -1559,6 +1628,7 @@ pub fn session_query_gallery_page(
     page_size: u32,
     start_memo_id: Option<String>,
     backward: bool,
+    whole_bands: bool,
 ) -> Result<crate::StoreGalleryPage, EngineError> {
     let page_size = PageSize::new(page_size).map_err(EngineError::from)?;
     let decoded_cursor = cursor
@@ -1572,7 +1642,7 @@ pub fn session_query_gallery_page(
     let start = ffi_query_start(decoded_cursor.as_ref(), start_memo_id, backward)
         .map_err(EngineError::from)?;
     with_session(engine, |session| {
-        session.query_gallery_page(start, page_size)
+        session.query_gallery_page(start, page_size, whole_bands)
     })
     .map(crate::store_ffi::gallery_page_to_ffi)
 }
@@ -1634,35 +1704,6 @@ pub fn session_rebuild_projection(engine: &LomoEngine) -> Result<StoreRebuildRes
     })
 }
 
-/// Exports the live workspace to a plaintext ZIP through the session-owned transaction lock.
-///
-/// The artifact path is derived inside `lomo-application` from the frozen session exchange
-/// environment (`<exchange>/exports/<name>.zip`); the wire carries only an optional bare
-/// file-name stem — hosts cannot nominate a filesystem location.
-///
-/// # Errors
-///
-/// Session, archive, or `archive_export_name_invalid` failures.
-pub fn session_export_archive(
-    engine: &LomoEngine,
-    file_name_hint: Option<&str>,
-    media_capabilities: &[String],
-) -> Result<ArchiveExportResultDto, EngineError> {
-    let capabilities = media_capabilities
-        .iter()
-        .map(|token| CapabilityToken::parse(token))
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(EngineError::from)?;
-    with_session(engine, |session| {
-        session.export_archive(file_name_hint, &capabilities)
-    })
-    .map(|result| ArchiveExportResultDto {
-        archive_path: result.archive_path.to_string_lossy().into_owned(),
-        schema_version: result.manifest.schema_version,
-        entry_count: result.manifest.entries.len() as u64,
-    })
-}
-
 /// Imports an archive over the live workspace through the session-owned generation switch:
 /// stage, activate, migrate legacy record trees, then rebuild the private projection.
 ///
@@ -1683,7 +1724,11 @@ pub fn session_import_archive(
             Path::new(staging_root),
         )
     })
-    .map(|result| StoreRebuildResult {
+    .map(archive_rebuild_to_ffi)
+}
+
+pub fn archive_rebuild_to_ffi(result: lomo_store::RebuildResult) -> StoreRebuildResult {
+    StoreRebuildResult {
         memos_indexed: result.memos_indexed,
         file_count: result.file_count,
         attachment_count: result.attachment_count,
@@ -1692,7 +1737,7 @@ pub fn session_import_archive(
         corrupt_lomo_isolated: result.corrupt_lomo_isolated,
         high_water_revision: result.high_water_revision,
         rewritten: result.rewritten,
-    })
+    }
 }
 
 pub fn session_commit_workspace_document_facts(
@@ -1748,9 +1793,9 @@ fn search_outcome_to_ffi(outcome: SearchOutcome) -> SessionSearchOutcome {
                 prev_cursor: page.prev_cursor.map(|cursor| StorePageCursor {
                     encoded: encode_cursor(&cursor),
                 }),
-                items_before: page.items_before,
-                items_after: page.items_after,
-                total: page.total,
+                items_before: Some(page.items_before),
+                items_after: Some(page.items_after),
+                total: Some(page.total),
             },
         },
         SearchOutcome::Discarded {

@@ -175,6 +175,7 @@ mod tests {
                                 document_handle: path.clone(),
                                 kind: DocumentKind::File,
                                 mime_type: None,
+                                modified_at_ms: None,
                                 evidence: ActionEvidence {
                                     length: bytes.len() as u64,
                                     digest: ContentDigest::Verified {
@@ -210,6 +211,7 @@ mod tests {
                                 document_handle: path.clone(),
                                 kind: DocumentKind::File,
                                 mime_type: None,
+                                modified_at_ms: None,
                                 evidence: ActionEvidence {
                                     length: bytes.len() as u64,
                                     digest: ContentDigest::Verified { hex: digest },
@@ -264,6 +266,7 @@ mod tests {
                         document_handle: path.to_owned(),
                         kind: DocumentKind::File,
                         mime_type: None,
+                        modified_at_ms: None,
                         evidence: ActionEvidence {
                             length: bytes.len() as u64,
                             digest: ContentDigest::Verified { hex: digest },
@@ -295,6 +298,7 @@ mod tests {
                         document_handle: path.to_owned(),
                         kind: DocumentKind::File,
                         mime_type: None,
+                        modified_at_ms: None,
                         evidence: ActionEvidence {
                             length: bytes.len() as u64,
                             digest: ContentDigest::Verified { hex: digest },
@@ -390,6 +394,7 @@ mod tests {
                 document_handle: relative.clone(),
                 kind,
                 mime_type: None,
+                modified_at_ms: None,
                 evidence: ActionEvidence {
                     length: bytes.len() as u64,
                     digest: if matches!(kind, DocumentKind::Directory) {
@@ -426,6 +431,7 @@ mod tests {
                 document_handle: relative.to_owned(),
                 kind,
                 mime_type: None,
+                modified_at_ms: None,
                 evidence: ActionEvidence {
                     length: bytes.len() as u64,
                     digest: if matches!(kind, DocumentKind::Directory) {

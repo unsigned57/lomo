@@ -29,9 +29,9 @@ serde_json.workspace = true
 
 [dev-dependencies]
 aws-lc-rs.workspace = true
-tempfile.workspace = true
 sha2.workspace = true
 git2.workspace = true
+tempfile.workspace = true
 lomo-workspace = { path = "../lomo-workspace" }
 lomo-media = { path = "../lomo-media" }
 lomo-sync = { path = "../lomo-sync" }

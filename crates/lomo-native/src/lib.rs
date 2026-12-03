@@ -20,6 +20,7 @@ use lomo_workspace::{self as workspace, workspace_driver_registry};
 
 // Public so BoltFFI type resolution can name `crate::media_ffi::*` wire DTOs from store_ffi.
 pub mod lan_ffi;
+mod lan_library;
 mod lan_pump;
 pub mod media_ffi;
 mod session_ffi;
@@ -36,10 +37,11 @@ pub use lan_ffi::{
     LanServiceSnapshotDto, LanSessionChallengeDto, LanSessionPhaseDto, LanSessionSnapshotDto,
     LanTransferShapeDto,
 };
+pub use lan_pump::LanWorkspaceMirrorStateDto;
 pub use media_ffi::{
-    ArchiveExportResultDto, MediaCommittedEntryDto, MediaManifestDto, MediaPromotePlanDto,
-    MediaSourceKind, MediaStageLeaseDto, MediaStageOwnerKindDto, MediaStageRecordDto,
-    MediaStageReleaseDto, MediaStagedDto, MediaTrashEntryDto, pending_promotes_from_ffi,
+    ImagePreviewDescriptor, ImagePreviewDto, MediaPromotePlanDto, MediaSourceKind,
+    MediaStageLeaseDto, MediaStageOwnerKindDto, MediaStageRecordDto, MediaStageReleaseDto,
+    MediaStagedDto, MediaTrashEntryDto, pending_promotes_from_ffi,
 };
 pub use session_ffi::{
     SessionCivilDate, SessionCivilTime, SessionCreateMemoRequest, SessionDateCount,
@@ -53,16 +55,16 @@ pub use session_ffi::{
     SessionWeeklyHourCount, batch_from_ffi, result_to_ffi,
 };
 pub use store_ffi::{
-    StoreGalleryItem, StoreGalleryPage, StoreInvalidationScope, StoreMemoBatchCommit,
-    StoreMemoBatchDelete, StoreMemoCommand, StoreMemoCommandKind, StoreMemoCommit,
-    StoreMemoDeleteTarget, StoreMemoDeletedMemo, StoreMemoFilters, StoreMemoHistoryPage,
-    StoreMemoHistoryRevision, StoreMemoPage, StoreMemoQuery, StoreMemoQueryBoundary,
-    StoreMemoSnapshot, StoreMemoSort, StoreMemoSortField, StoreMemoStatisticsRow, StoreMemoSummary,
-    StorePageCursor, StorePlannedAlarm, StoreRebuildResult, StoreReminderPlan,
-    StoreSafHistoryProjectionReference, StoreSafMemoCreateBegin, StoreSafMemoCreateBeginResult,
-    StoreSafMemoProjection, StoreSafMemoProjectionReference, StoreSafMemoRollbackResult,
-    StoreSafTrashProjectionReference, StoreSidebarDateCount, StoreSidebarProjection,
-    StoreSidebarTagCount, StoreSortDirection,
+    SafDocCacheEntry, StoreGalleryImageGeometry, StoreGalleryItem, StoreGalleryPage,
+    StoreInvalidationScope, StoreMemoBatchCommit, StoreMemoBatchDelete, StoreMemoCommand,
+    StoreMemoCommandKind, StoreMemoCommit, StoreMemoDeleteTarget, StoreMemoDeletedMemo,
+    StoreMemoFilters, StoreMemoHistoryPage, StoreMemoHistoryRevision, StoreMemoPage,
+    StoreMemoQuery, StoreMemoQueryBoundary, StoreMemoSnapshot, StoreMemoSort, StoreMemoSortField,
+    StoreMemoStatisticsRow, StoreMemoSummary, StorePageCursor, StorePlannedAlarm,
+    StoreRebuildResult, StoreReminderPlan, StoreSafHistoryProjectionReference,
+    StoreSafMemoCreateBegin, StoreSafMemoCreateBeginResult, StoreSafMemoProjection,
+    StoreSafMemoProjectionReference, StoreSafMemoRollbackResult, StoreSafTrashProjectionReference,
+    StoreSidebarDateCount, StoreSidebarProjection, StoreSidebarTagCount, StoreSortDirection,
 };
 pub use sync_ffi::{
     SyncBackendConfigDto, SyncBackendProbeDto, SyncConflictPageDto, SyncConflictPathDto,
@@ -433,6 +435,15 @@ pub struct WorkspaceHistoryScanPage {
 
 #[data]
 #[derive(Clone, Debug)]
+pub struct WorkspacePhysicalLayoutDto {
+    pub sharded: bool,
+    pub root_journals: u64,
+    pub flat_images: u64,
+    pub should_migrate: bool,
+}
+
+#[data]
+#[derive(Clone, Debug)]
 pub struct EngineConfig {
     pub control_root: String,
     pub exchange_root: String,
@@ -662,6 +673,7 @@ pub struct DocumentMetadata {
     pub kind: DocumentKind,
     pub mime_type: Option<String>,
     pub evidence: ActionEvidence,
+    pub modified_at_ms: Option<i64>,
 }
 
 #[data]
@@ -786,6 +798,34 @@ pub trait PlatformBatchHost: Send + Sync {
     /// Returns a structured engine error when the host cannot execute the batch or the result
     /// cannot be represented at the FFI boundary.
     fn execute(&self, batch: PlatformActionBatch) -> Result<PlatformBatchResult, EngineError>;
+}
+
+/// Copies one native-owned backup file between private staging and a selected folder.
+#[export]
+pub trait ArchiveFolderHost: Send + Sync {
+    /// Publishes an already written archive file under its Rust-owned name.
+    ///
+    /// # Errors
+    /// Destination rejects publication or a copy does not complete.
+    fn publish(&self, name: String, artifact: String) -> Result<(), EngineError>;
+
+    /// Copies a named backup file to a new private staging path.
+    ///
+    /// # Errors
+    /// The selected folder lacks the file, its size differs or the copy fails.
+    fn fetch(&self, name: String, artifact: String, max_bytes: u64) -> Result<(), EngineError>;
+
+    /// Opens a named file in the selected folder for sequential reads.
+    ///
+    /// # Errors
+    /// The selected folder lacks the file or its stream cannot be opened.
+    fn open_input(&self, name: String) -> Result<u64, EngineError>;
+
+    /// Reads up to one bounded block, returning an empty block at EOF.
+    ///
+    /// # Errors
+    /// Invalid handle, invalid block size or provider read failure.
+    fn read_input(&self, input_id: u64, max_bytes: u32) -> Result<Vec<u8>, EngineError>;
 }
 
 /// Observes the projection publications a memo create makes before its call returns.
@@ -918,6 +958,37 @@ impl LomoEngine {
     #[must_use]
     pub fn state(&self) -> EngineState {
         state_to_ffi(self.core.state())
+    }
+
+    /// Resolves the projection cache root (`<control_root>/session/<id>/cache`) so Android SAF
+    /// document caches share the active workspace's `store.db`.
+    ///
+    /// # Errors
+    ///
+    /// Returns validation errors if no workspace is bound or the resolved path is not valid UTF-8.
+    pub fn saf_doc_cache_root(&self) -> Result<String, EngineError> {
+        let Some(workspace) = &self.workspace else {
+            return Err(EngineError::from(static_boundary_error(
+                core::ErrorCategory::Validation,
+                "workspace_not_selected",
+                core::RetryDisposition::Never,
+                None,
+                "saf_doc_cache_root requires an active workspace",
+            )));
+        };
+        let layout = workspace::SessionLayout::for_control_root(
+            &self.control_root,
+            workspace.identity().as_str(),
+        );
+        layout.cache.to_str().map(str::to_owned).ok_or_else(|| {
+            EngineError::from(static_boundary_error(
+                core::ErrorCategory::Validation,
+                "invalid_path_utf8",
+                core::RetryDisposition::Never,
+                None,
+                "saf_doc_cache_root path is not valid UTF-8",
+            ))
+        })
     }
 
     /// Returns the Rust-owned payload coordinates used by the thin Android streaming adapter.
@@ -1096,15 +1167,15 @@ impl LomoEngine {
         last_generation: u64,
         timeout_ms: u64,
     ) -> Result<LanInboxWaitDto, EngineError> {
-        let generation = self
-            .lan_pump
+        self.lan_pump
             .await_generation(last_generation, Duration::from_millis(timeout_ms))?;
+        let (generation, mirror) = self.lan_pump.mirror_snapshot()?;
         let inbox = if generation > last_generation {
             let inbox = self
                 .lan_manager()?
                 .inbox(lan_pump::unix_now_ms())
                 .map_err(EngineError::from)?;
-            Some(lan_ffi::runtime_inbox_to_ffi(&inbox))
+            Some(lan_ffi::runtime_inbox_to_ffi(&inbox, mirror))
         } else {
             None
         };
@@ -1290,6 +1361,61 @@ impl LomoEngine {
                     "session is not authenticated",
                 ))
             })
+    }
+
+    /// Authorizes a workspace mirror from one mutually authenticated session.
+    ///
+    /// # Errors
+    /// Missing pair confirmation, inactive workspace, or an unavailable receiver.
+    #[expect(clippy::needless_pass_by_value, reason = "BoltFFI instance wire type")]
+    pub fn arm_workspace_mirror(&self, peer_id: String) -> Result<(), EngineError> {
+        self.lan_workspace_root()?;
+        let peer = lomo_lan::DeviceId::parse(&peer_id).map_err(EngineError::from)?;
+        self.lan_manager()?
+            .authorize_workspace_mirror_source(&peer)
+            .map_err(EngineError::from)?;
+        self.lan_pump
+            .arm_mirror(peer, session_ffi::session_arc(self)?)
+    }
+
+    /// Sends the workspace's portable files over a paired session.
+    ///
+    /// # Errors
+    /// Workspace, peer authorization, manifest or transport failures.
+    #[expect(clippy::needless_pass_by_value, reason = "BoltFFI instance wire type")]
+    pub fn send_workspace_mirror(&self, session_id: String) -> Result<(), EngineError> {
+        self.lan_workspace_root()?;
+        let sender = self.lan_pump.begin_outgoing_mirror()?;
+        let parsed = lan_ffi::session_id_from_ffi(&session_id).map_err(EngineError::from)?;
+        let (claims, address) = self
+            .lan_manager()?
+            .claim_outbound_workspace_mirror(&parsed)
+            .map_err(EngineError::from)?;
+        self.lan_pump.bump();
+        let mut source =
+            lan_library::LibrarySender::prepare(session_ffi::session_arc(self)?, || {
+                sender.require_active()
+            })
+            .map_err(EngineError::from)?;
+        sender.require_active().map_err(EngineError::from)?;
+        let deadline = Duration::from_secs(30);
+        let deadlines =
+            lomo_lan::WorkspaceMirrorSession::socket_deadlines().map_err(EngineError::from)?;
+        let stream =
+            lomo_lan::connect_peer(address, deadline, deadlines).map_err(EngineError::from)?;
+        let socket = stream.into_inner();
+        sender.register(&socket)?;
+        claims
+            .send(lomo_lan::FrameStream::new(socket), &mut source)
+            .map_err(EngineError::from)
+    }
+
+    /// Revokes incoming workspace authorization, closing a live transfer if it started.
+    ///
+    /// # Errors
+    /// Receiver lifecycle or socket failures.
+    pub fn cancel_workspace_mirror_receive(&self) -> Result<(), EngineError> {
+        self.lan_pump.cancel_mirror()
     }
 
     /// Validates and sends one batch plan through the authenticated Rust-owned session.
@@ -2013,8 +2139,16 @@ impl LomoEngine {
         page_size: u32,
         start_memo_id: Option<String>,
         backward: bool,
+        whole_bands: bool,
     ) -> Result<StoreGalleryPage, EngineError> {
-        session_ffi::session_query_gallery_page(self, cursor, page_size, start_memo_id, backward)
+        session_ffi::session_query_gallery_page(
+            self,
+            cursor,
+            page_size,
+            start_memo_id,
+            backward,
+            whole_bands,
+        )
     }
 
     /// Counts the rows accepted by the same predicate as `query_memos` without transferring them.
@@ -2198,43 +2332,6 @@ impl LomoEngine {
         media_ffi::ffi_release_stage_lease(&media_root, lease)
     }
 
-    /// Dark-build media manifest listing (paths + digests only).
-    ///
-    /// # Errors
-    ///
-    /// Storage walk errors.
-    #[expect(
-        clippy::needless_pass_by_value,
-        reason = "BoltFFI boundary requires owned String for foreign callers"
-    )]
-    pub fn query_media_manifest(
-        &self,
-        workspace_root: String,
-        verified_entries: Vec<MediaCommittedEntryDto>,
-    ) -> Result<MediaManifestDto, EngineError> {
-        media_ffi::ffi_query_media_manifest(&workspace_root, verified_entries)
-    }
-
-    /// Session-owned archive v2 export under the transaction lock.
-    ///
-    /// The artifact lands in the session-env export root (`<exchange>/exports/`); hosts supply
-    /// at most a bare file-name stem and can never nominate a filesystem path.
-    ///
-    /// # Errors
-    ///
-    /// No active workspace session, `archive_export_name_invalid`, or archive export errors.
-    #[expect(
-        clippy::needless_pass_by_value,
-        reason = "BoltFFI boundary requires owned String for foreign callers"
-    )]
-    pub fn session_export_archive(
-        &self,
-        file_name_hint: Option<String>,
-        media_capabilities: Vec<String>,
-    ) -> Result<ArchiveExportResultDto, EngineError> {
-        session_ffi::session_export_archive(self, file_name_hint.as_deref(), &media_capabilities)
-    }
-
     /// Imports an archive through the session-owned switch: stage, activate, migrate, rebuild.
     ///
     /// # Errors
@@ -2252,6 +2349,165 @@ impl LomoEngine {
     ) -> Result<StoreRebuildResult, EngineError> {
         session_ffi::session_import_archive(self, &workspace_root, &archive_path, &staging_root)
     }
+
+    /// Sends a complete annual backup to a platform folder one volume at a time.
+    ///
+    /// # Errors
+    /// Invalid capability, source drift or destination failure.
+    #[expect(clippy::needless_pass_by_value, reason = "BoltFFI callback ownership")]
+    pub fn session_export_archive_folder(
+        &self,
+        folder: Arc<dyn ArchiveFolderHost>,
+        media_capabilities: Vec<String>,
+        sealed_years: Vec<u16>,
+        compress_text: bool,
+    ) -> Result<u64, EngineError> {
+        let capabilities = media_capabilities
+            .iter()
+            .map(|token| core::CapabilityToken::parse(token))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(EngineError::from)?;
+        session_ffi::with_session(self, |session| {
+            session.export_archive_to_folder(
+                &capabilities,
+                &sealed_years,
+                compress_text,
+                |name, path, max_bytes| {
+                    folder
+                        .fetch(
+                            name.to_owned(),
+                            path.to_string_lossy().into_owned(),
+                            max_bytes,
+                        )
+                        .map_err(|error| archive_folder_error(&error))
+                },
+                |name, path| {
+                    folder
+                        .publish(name.to_owned(), path.to_string_lossy().into_owned())
+                        .map_err(|error| archive_folder_error(&error))
+                },
+            )
+        })
+    }
+
+    /// Verifies a platform folder backup and restores the mounted workspace.
+    ///
+    /// # Errors
+    /// Missing mount, bad archive or incomplete restoration.
+    #[expect(clippy::needless_pass_by_value, reason = "BoltFFI callback ownership")]
+    pub fn session_import_archive_folder(
+        &self,
+        folder: Arc<dyn ArchiveFolderHost>,
+    ) -> Result<StoreRebuildResult, EngineError> {
+        session_ffi::with_session(self, |session| {
+            let fetch = |name: &str, path: &std::path::Path, max_bytes| {
+                folder
+                    .fetch(
+                        name.to_owned(),
+                        path.to_string_lossy().into_owned(),
+                        max_bytes,
+                    )
+                    .map_err(|error| archive_folder_error(&error))
+            };
+            match &self.workspace {
+                Some(core::WorkspaceDescriptor::Direct { canonical_root, .. }) => {
+                    session.import_archive_from_folder(canonical_root, fetch)
+                }
+                Some(core::WorkspaceDescriptor::Saf { .. }) => session
+                    .restore_archive_through_capability(fetch, |name| {
+                        let handle = folder
+                            .open_input(name.to_owned())
+                            .map_err(|error| archive_folder_error(&error))?;
+                        Ok(ArchiveFolderInput {
+                            folder: folder.as_ref(),
+                            handle,
+                            eof: false,
+                        })
+                    }),
+                None => Err(lomo_application::error::validation(
+                    "archive_restore_workspace_required",
+                    "restore requires a mounted workspace",
+                )),
+            }
+        })
+        .map(session_ffi::archive_rebuild_to_ffi)
+    }
+
+    /// Observes the mounted layout and reports migration eligibility.
+    ///
+    /// # Errors
+    /// Workspace lifecycle, private state or incomplete listing.
+    pub fn session_workspace_physical_layout(
+        &self,
+    ) -> Result<WorkspacePhysicalLayoutDto, EngineError> {
+        session_ffi::with_session(self, |session| {
+            let health = session.workspace_layout_health()?;
+            Ok(WorkspacePhysicalLayoutDto {
+                sharded: health.mode == workspace::WorkspaceLayoutMode::Sharded,
+                root_journals: health.root_journals as u64,
+                flat_images: health.flat_images as u64,
+                should_migrate: health.should_migrate(),
+            })
+        })
+    }
+
+    /// Resumes or starts the session-owned layout migration and returns the published revision.
+    ///
+    /// # Errors
+    /// Workspace lifecycle, stale paths or publication errors.
+    pub fn session_migrate_workspace_layout(
+        &self,
+        available_bytes: Option<u64>,
+    ) -> Result<u64, EngineError> {
+        let destination = match &self.workspace {
+            Some(core::WorkspaceDescriptor::Direct { canonical_root, .. }) => {
+                lomo_application::WorkspaceLayoutDestination::Direct(canonical_root)
+            }
+            Some(core::WorkspaceDescriptor::Saf { .. }) | None => {
+                lomo_application::WorkspaceLayoutDestination::Provider { available_bytes }
+            }
+        };
+        session_ffi::with_session(self, |session| {
+            session.migrate_workspace_layout(destination)?;
+            Ok(session.projection_clock()?.core_revision)
+        })
+    }
+}
+
+struct ArchiveFolderInput<'a> {
+    folder: &'a dyn ArchiveFolderHost,
+    handle: u64,
+    eof: bool,
+}
+
+impl std::io::Read for ArchiveFolderInput<'_> {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        if self.eof || out.is_empty() {
+            return Ok(0);
+        }
+        let limit = out.len().min(64 * 1024);
+        let block_size = u32::try_from(limit).map_err(std::io::Error::other)?;
+        let bytes = self
+            .folder
+            .read_input(self.handle, block_size)
+            .map_err(|error| std::io::Error::other(error.to_string()))?;
+        let destination = out
+            .get_mut(..limit)
+            .and_then(|block| block.get_mut(..bytes.len()))
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "archive provider exceeded the requested block size",
+                )
+            })?;
+        self.eof = bytes.is_empty();
+        destination.copy_from_slice(&bytes);
+        Ok(bytes.len())
+    }
+}
+
+fn archive_folder_error(error: &EngineError) -> core::LomoError {
+    lomo_application::error::storage("archive_folder_io", error.to_string())
 }
 
 pub(crate) fn workspace_reminder_to_ffi(
@@ -2451,6 +2707,7 @@ pub fn metadata_from_ffi(value: DocumentMetadata) -> Result<core::DocumentMetada
         value.mime_type.as_deref(),
         evidence_from_ffi(&value.evidence)?,
     )
+    .map(|metadata| metadata.with_modified_at_ms(value.modified_at_ms))
     .map_err(EngineError::from)
 }
 
@@ -3563,4 +3820,212 @@ pub fn plan_reminder_token_mutation(
         ReminderTokenMutationKind::RecordFired => workspace::ReminderTokenMutation::RecordFired,
     };
     workspace::plan_reminder_token_mutation(&current_token, kind).map_err(EngineError::from)
+}
+
+/// Thread-safe `BoltFFI` handle to `saf_doc_cache` inside `<projection_root>/.lomo-sqlite/store.db`.
+#[export]
+pub struct SafDocCacheHandle {
+    store: Mutex<lomo_store::SafDocCacheStore>,
+}
+
+impl fmt::Debug for SafDocCacheHandle {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("SafDocCacheHandle")
+            .finish_non_exhaustive()
+    }
+}
+
+impl SafDocCacheHandle {
+    fn lock_store(&self) -> Result<MutexGuard<'_, lomo_store::SafDocCacheStore>, EngineError> {
+        self.store.lock().map_err(|_poison| {
+            EngineError::from(static_boundary_error(
+                core::ErrorCategory::Storage,
+                "saf_doc_cache_lock_poisoned",
+                core::RetryDisposition::AfterUserAction,
+                None,
+                "SafDocCacheHandle lock poisoned",
+            ))
+        })
+    }
+}
+
+#[export]
+impl SafDocCacheHandle {
+    /// Opens the persistent SAF document handle cache under `projection_root`.
+    ///
+    /// # Errors
+    /// Returns [`EngineError`] if `projection_root` is invalid or SQLite fails to open.
+    pub fn open(projection_root: String) -> Result<Self, EngineError> {
+        let store = lomo_store::SafDocCacheStore::open(PathBuf::from(projection_root).as_path())
+            .map_err(EngineError::from)?;
+        Ok(Self {
+            store: Mutex::new(store),
+        })
+    }
+
+    /// Clears abandoned image inventory rows before a new scan.
+    ///
+    /// # Errors
+    /// Surfaces a projection cache failure.
+    pub fn begin_media_location_scan(&self) -> Result<(), EngineError> {
+        self.lock_store()?
+            .begin_media_location_scan()
+            .map_err(EngineError::from)
+    }
+
+    /// Stages a bounded page of image locations in the projection.
+    ///
+    /// # Errors
+    /// Rejects invalid pages or surfaces a projection cache failure.
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "BoltFFI uses owned scanner tokens"
+    )]
+    pub fn append_media_locations(
+        &self,
+        scan: String,
+        rows: Vec<store_ffi::MediaLocationEntry>,
+    ) -> Result<(), EngineError> {
+        let rows = rows
+            .into_iter()
+            .map(|row| lomo_store::MediaLocation {
+                relative_path: row.relative_path,
+                location: row.location,
+            })
+            .collect::<Vec<_>>();
+        self.lock_store()?
+            .append_media_locations(&scan, &rows)
+            .map_err(EngineError::from)
+    }
+
+    /// Makes the staged inventory visible to exact-path and basename lookups.
+    ///
+    /// # Errors
+    /// Rejects an incomplete scan or surfaces a projection cache failure.
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "BoltFFI uses owned scanner tokens"
+    )]
+    pub fn publish_media_location_scan(&self, scan: String, count: u64) -> Result<(), EngineError> {
+        self.lock_store()?
+            .publish_media_location_scan(&scan, count)
+            .map_err(EngineError::from)
+    }
+
+    /// Resolves a page of exact paths and basename queries under one published inventory.
+    ///
+    /// # Errors
+    /// Surfaces a projection cache failure.
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "BoltFFI uses owned scanner tokens and paths"
+    )]
+    pub fn lookup_media_locations(
+        &self,
+        scan: String,
+        paths: Vec<store_ffi::MediaLocationLookup>,
+    ) -> Result<Vec<store_ffi::MediaLocationClaim>, EngineError> {
+        let queries: Vec<_> = paths
+            .iter()
+            .map(|query| (query.path.as_str(), query.basename))
+            .collect();
+        self.lock_store()?
+            .lookup_media_locations(&scan, &queries)
+            .map(|rows| {
+                rows.into_iter()
+                    .map(|(request_index, row)| store_ffi::MediaLocationClaim {
+                        request_index,
+                        entry: store_ffi::MediaLocationEntry {
+                            relative_path: row.relative_path,
+                            location: row.location,
+                        },
+                    })
+                    .collect()
+            })
+            .map_err(EngineError::from)
+    }
+
+    /// Reads one cached SAF child handle by `(tree_uri, parent_doc_id, display_name)`.
+    ///
+    /// # Errors
+    /// Returns [`EngineError`] on validation or SQLite error.
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "BoltFFI boundary requires owned String for foreign callers"
+    )]
+    pub fn get(
+        &self,
+        tree_uri: String,
+        parent_doc_id: String,
+        display_name: String,
+    ) -> Result<Option<SafDocCacheEntry>, EngineError> {
+        let mut guard = self.lock_store()?;
+        let found = guard
+            .get(&tree_uri, &parent_doc_id, &display_name)
+            .map_err(EngineError::from)?;
+        drop(guard);
+        Ok(found.map(store_ffi::saf_doc_cache_entry_to_ffi))
+    }
+
+    /// Batch-upserts SAF document handle entries atomically.
+    ///
+    /// # Errors
+    /// Returns [`EngineError`] on validation or SQLite error.
+    pub fn upsert_batch(&self, entries: Vec<SafDocCacheEntry>) -> Result<(), EngineError> {
+        let converted: Vec<lomo_store::SafDocCacheEntry> = entries
+            .into_iter()
+            .map(store_ffi::saf_doc_cache_entry_from_ffi)
+            .collect();
+        let mut guard = self.lock_store()?;
+        guard.upsert_batch(&converted).map_err(EngineError::from)
+    }
+
+    /// Deletes one cached SAF child handle by `(tree_uri, parent_doc_id, display_name)`.
+    ///
+    /// # Errors
+    /// Returns [`EngineError`] on validation or SQLite error.
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "BoltFFI boundary requires owned String for foreign callers"
+    )]
+    pub fn delete_entry(
+        &self,
+        tree_uri: String,
+        parent_doc_id: String,
+        display_name: String,
+    ) -> Result<(), EngineError> {
+        let mut guard = self.lock_store()?;
+        guard
+            .delete_entry(&tree_uri, &parent_doc_id, &display_name)
+            .map_err(EngineError::from)
+    }
+
+    /// Deletes cached entries matching `document_id` or parented by `document_id`.
+    ///
+    /// # Errors
+    /// Returns [`EngineError`] on validation or SQLite error.
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "BoltFFI boundary requires owned String for foreign callers"
+    )]
+    pub fn delete_subtree(&self, tree_uri: String, document_id: String) -> Result<(), EngineError> {
+        let mut guard = self.lock_store()?;
+        guard
+            .delete_subtree(&tree_uri, &document_id)
+            .map_err(EngineError::from)
+    }
+
+    /// Clears all cached SAF document handles for `tree_uri`.
+    ///
+    /// # Errors
+    /// Returns [`EngineError`] on validation or SQLite error.
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "BoltFFI boundary requires owned String for foreign callers"
+    )]
+    pub fn clear_tree(&self, tree_uri: String) -> Result<(), EngineError> {
+        let mut guard = self.lock_store()?;
+        guard.clear_tree(&tree_uri).map_err(EngineError::from)
+    }
 }

@@ -204,6 +204,7 @@ mod tests {
             document_handle: "fixture-document".to_owned(),
             kind: DocumentKind::Directory,
             mime_type: None,
+            modified_at_ms: None,
             evidence: ActionEvidence {
                 length: 0,
                 digest: ContentDigest::Unknown,
@@ -225,6 +226,7 @@ mod tests {
             document_handle: "fixture-document".to_owned(),
             kind,
             mime_type: None,
+            modified_at_ms: None,
             evidence: evidence(),
         };
         match action {
@@ -263,38 +265,10 @@ mod tests {
             },
             PlatformAction::Read { path, .. } => read_output(path),
             PlatformAction::WriteFromExchange { artifact, path, .. } => {
-                PlatformActionOutput::WriteComplete {
-                    metadata: DocumentMetadata {
-                        target: WorkspaceTarget::Relative { path: path.clone() },
-                        document_handle: path.clone(),
-                        kind: DocumentKind::File,
-                        mime_type: None,
-                        evidence: ActionEvidence {
-                            length: artifact.length,
-                            digest: ContentDigest::Verified {
-                                hex: artifact.digest.clone(),
-                            },
-                            fingerprint: "ffi-root-fingerprint".to_owned(),
-                        },
-                    },
-                }
+                write_output(path, artifact.length, &artifact.digest)
             }
             PlatformAction::ArtifactWrite { source, path, .. } => {
-                PlatformActionOutput::WriteComplete {
-                    metadata: DocumentMetadata {
-                        target: WorkspaceTarget::Relative { path: path.clone() },
-                        document_handle: path.clone(),
-                        kind: DocumentKind::File,
-                        mime_type: None,
-                        evidence: ActionEvidence {
-                            length: source.length,
-                            digest: ContentDigest::Verified {
-                                hex: source.digest.clone(),
-                            },
-                            fingerprint: "ffi-root-fingerprint".to_owned(),
-                        },
-                    },
-                }
+                write_output(path, source.length, &source.digest)
             }
             PlatformAction::Move { target, .. } => PlatformActionOutput::MoveComplete {
                 metadata: metadata(
@@ -313,6 +287,27 @@ mod tests {
         }
     }
 
+    fn write_output(path: &str, length: u64, digest: &str) -> PlatformActionOutput {
+        PlatformActionOutput::WriteComplete {
+            metadata: DocumentMetadata {
+                target: WorkspaceTarget::Relative {
+                    path: path.to_owned(),
+                },
+                document_handle: path.to_owned(),
+                kind: DocumentKind::File,
+                mime_type: None,
+                modified_at_ms: None,
+                evidence: ActionEvidence {
+                    length,
+                    digest: ContentDigest::Verified {
+                        hex: digest.to_owned(),
+                    },
+                    fingerprint: "ffi-root-fingerprint".to_owned(),
+                },
+            },
+        }
+    }
+
     fn read_output(path: &str) -> PlatformActionOutput {
         PlatformActionOutput::Read {
             source_metadata: DocumentMetadata {
@@ -322,6 +317,7 @@ mod tests {
                 document_handle: "fixture-document".to_owned(),
                 kind: DocumentKind::File,
                 mime_type: None,
+                modified_at_ms: None,
                 evidence: ActionEvidence {
                     length: 0,
                     digest: ContentDigest::Verified {
