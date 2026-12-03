@@ -247,10 +247,9 @@ impl RemoteSnapshot {
 
 /// Direction-neutral intent compiled from local/remote/baseline facts.
 ///
-/// In-memory pipeline value only — durable intent facts live in
-/// [`crate::conflict::ConflictPathRecord`] and the
-/// baseline/tombstone heads. No wire or durable serde surface exists for this type.
-#[derive(Clone, Debug, Eq, PartialEq)]
+/// Serializable for the private cycle spool. Durable intent facts live in conflict and baseline state.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "ProviderNeutralIntentWire")]
 pub enum ProviderNeutralIntent {
     /// Ensure remote has this path with this digest (upload / create).
     EnsurePresent {
@@ -284,6 +283,110 @@ pub enum ProviderNeutralIntent {
     /// so a conditional update is impossible without risking an unconditional overwrite. The
     /// intent is never published; it is recorded in the plan summary so the hold is surfaced.
     Hold { path: SyncPath, reason: HoldReason },
+}
+
+#[derive(Deserialize)]
+enum ProviderNeutralIntentWire {
+    EnsurePresent {
+        path: SyncPath,
+        digest: ContentDigest,
+        expected_remote_token: Option<String>,
+    },
+    EnsureAbsent {
+        path: SyncPath,
+        expected_remote_token: String,
+    },
+    PullPresent {
+        path: SyncPath,
+        digest: ContentDigest,
+        remote_token: Option<String>,
+    },
+    OpenConflict {
+        path: SyncPath,
+        local_digest: ContentDigest,
+        remote_digest: ContentDigest,
+        baseline_digest: Option<ContentDigest>,
+    },
+    ReportUnrecognized {
+        path: SyncPath,
+    },
+    Hold {
+        path: SyncPath,
+        reason: HoldReason,
+    },
+}
+
+impl TryFrom<ProviderNeutralIntentWire> for ProviderNeutralIntent {
+    type Error = LomoError;
+
+    fn try_from(wire: ProviderNeutralIntentWire) -> Result<Self, Self::Error> {
+        match wire {
+            ProviderNeutralIntentWire::EnsurePresent {
+                path,
+                digest,
+                expected_remote_token,
+            } => {
+                if expected_remote_token.as_deref().is_some_and(str::is_empty) {
+                    return Err(validation(
+                        "sync_intent_invalid",
+                        "expected_remote_token must not be empty",
+                    ));
+                }
+                Ok(Self::EnsurePresent {
+                    path,
+                    digest,
+                    expected_remote_token,
+                })
+            }
+            ProviderNeutralIntentWire::EnsureAbsent {
+                path,
+                expected_remote_token,
+            } => {
+                if expected_remote_token.is_empty() {
+                    return Err(validation(
+                        "sync_intent_invalid",
+                        "EnsureAbsent requires a non-empty expected_remote_token",
+                    ));
+                }
+                Ok(Self::EnsureAbsent {
+                    path,
+                    expected_remote_token,
+                })
+            }
+            ProviderNeutralIntentWire::PullPresent {
+                path,
+                digest,
+                remote_token,
+            } => {
+                if remote_token.as_deref().is_some_and(str::is_empty) {
+                    return Err(validation(
+                        "sync_intent_invalid",
+                        "remote_token must not be empty",
+                    ));
+                }
+                Ok(Self::PullPresent {
+                    path,
+                    digest,
+                    remote_token,
+                })
+            }
+            ProviderNeutralIntentWire::OpenConflict {
+                path,
+                local_digest,
+                remote_digest,
+                baseline_digest,
+            } => Ok(Self::OpenConflict {
+                path,
+                local_digest,
+                remote_digest,
+                baseline_digest,
+            }),
+            ProviderNeutralIntentWire::ReportUnrecognized { path } => {
+                Ok(Self::ReportUnrecognized { path })
+            }
+            ProviderNeutralIntentWire::Hold { path, reason } => Ok(Self::Hold { path, reason }),
+        }
+    }
 }
 
 /// Why a required remote mutation was held instead of published.
@@ -390,8 +493,8 @@ impl RemotePublishContract {
 
 /// Stage 3: compiled batch ready for adapter execution.
 ///
-/// In-memory pipeline value only — never serialized to wire or durable state.
-#[derive(Clone, Debug, Eq, PartialEq)]
+/// Serializable for the cycle's temporary page spool.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct PreparedRemoteBatch {
     pub atomicity: BatchAtomicity,
     pub intents: Vec<ProviderNeutralIntent>,
@@ -540,6 +643,9 @@ impl PreparedRemoteBatch {
 pub fn is_owned_sync_user_path(path: &str) -> bool {
     if path.is_empty() {
         return false;
+    }
+    if lomo_workspace::is_trash_record_path(path) {
+        return true;
     }
     if path
         .split(['/', '\\'])

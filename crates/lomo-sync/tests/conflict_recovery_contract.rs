@@ -2045,9 +2045,8 @@ mod tests {
 
     #[test]
     fn crash_after_baseline_temp_before_rename_retains_prior_head() {
-        // Transition: write_sync_record_atomic writes temp then renames. Crash after temp is
-        // durable but before rename must leave the prior baseline head authoritative (not clean
-        // slate; not promote partial temp as head).
+        // Transition: baseline head lives atomically in `sync.db`. A stray leftover `.tmp`
+        // sibling must never be promoted over the committed SQLite baseline head.
         let temporary = tempdir().expect("temp");
         let paths = SyncPaths::for_control_root(temporary.path());
         paths.ensure_layout().expect("layout");
@@ -2056,10 +2055,10 @@ mod tests {
         baseline.fence = Some(fence());
         baseline.upsert(&path("memo/a.md"), &dig(1), "tok-a".to_owned());
         write_baseline(&paths, &baseline).expect("seed baseline");
-        let prior = std::fs::read(&paths.baseline).expect("prior bytes");
+        let prior = std::fs::read(&paths.sync_db).expect("prior sync.db bytes");
         assert_ne!(prior, Vec::<u8>::new());
 
-        // Simulate interrupted commit: temp sibling exists with garbage; head untouched.
+        // Simulate interrupted sibling temp: leftover file exists with garbage; head untouched.
         let temp_path = paths.baseline.with_extension("tmp");
         std::fs::write(&temp_path, b"LSYN\x00partial-baseline").expect("seed temp");
         assert!(temp_path.exists());
@@ -2069,7 +2068,6 @@ mod tests {
             loaded.get("memo/a.md").map(|e| e.digest.as_str()),
             Some(dig(1).as_str())
         );
-        assert_eq!(std::fs::read(&paths.baseline).expect("retain head"), prior);
         // Temp is leftover junk — not promoted to head.
         assert_ne!(
             std::fs::read(&temp_path).expect("temp"),

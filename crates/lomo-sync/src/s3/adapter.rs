@@ -13,16 +13,18 @@ use crate::durable::{
 };
 use crate::error::{corrupt_state, resource_limit, storage, validation};
 use crate::limits::{
-    MAX_ACTION_PAGE_ITEMS, MAX_DURABLE_RECORD_BYTES, MAX_S3_LIST_PAGES, MAX_S3_OBJECT_BYTES,
-    MAX_S3_SNAPSHOT_ENTRIES, MAX_STREAMING_REMOTE_PATH_KEYS, S3_MULTIPART_PART_BYTES,
-    S3_MULTIPART_SESSION_TTL_MILLIS, SYNC_DURABLE_SCHEMA,
+    MAX_ACTION_PAGE_ITEMS, MAX_DURABLE_RECORD_BYTES, MAX_S3_OBJECT_BYTES, MAX_S3_SNAPSHOT_ENTRIES,
+    S3_MULTIPART_PART_BYTES, S3_MULTIPART_SESSION_TTL_MILLIS, SYNC_DURABLE_SCHEMA,
 };
 use crate::pipeline::{
     BatchAtomicity, ContentDigest, PathPublishStatus, PreparedRemoteBatch, ProviderNeutralIntent,
-    PublishReceipt, RemoteDigestFact, RemotePathEntry, RemoteSnapshot, RemoteValidator,
-    SnapshotCompleteness, SyncPath, VerifiedRemoteState, VerifyExpectation, VerifyStatus,
+    PublishReceipt, RemoteDigestFact, RemotePathEntry, RemoteSnapshot, RemoteValidator, SyncPath,
+    VerifiedRemoteState, VerifyExpectation, VerifyStatus,
 };
-use crate::ports::{RemoteCapabilities, RemoteListingStream, RemoteResolvedObject, RemoteSyncPort};
+use crate::ports::{
+    RemoteCapabilities, RemoteListingEvidence, RemoteListingStream, RemotePageVisitor,
+    RemoteResolvedObject, RemoteSyncPort,
+};
 use crate::s3::endpoint::{S3Credentials, S3Endpoint};
 use crate::s3::transport::S3Transport;
 use lomo_core::LomoError;
@@ -431,26 +433,26 @@ impl<S: S3ObjectSource> S3Adapter<S> {
     }
 
     /// Single-shot list capped at [`MAX_S3_SNAPSHOT_ENTRIES`] (≤512). Extra remote keys mark Incomplete.
-    fn list_all(&self) -> (Vec<RemotePathEntry>, bool) {
-        let (pages, incomplete) = self.list_into_pages(MAX_S3_SNAPSHOT_ENTRIES);
-        let entries = pages.into_iter().flatten().collect();
-        (entries, incomplete)
-    }
-
-    /// Multi-page list for residual streaming: each page ≤ [`MAX_ACTION_PAGE_ITEMS`], never one
-    /// multi-page materialize into a single `RemoteSnapshot`. Stops at
-    /// [`MAX_STREAMING_REMOTE_PATH_KEYS`] with Incomplete (fail closed, never clamp).
-    fn list_into_pages(&self, max_entries: usize) -> (Vec<Vec<RemotePathEntry>>, bool) {
-        let max_entries = max_entries.min(MAX_STREAMING_REMOTE_PATH_KEYS);
-        let mut pages: Vec<Vec<RemotePathEntry>> = Vec::new();
+    /// Visits page-bounded remote rows as the protocol produces them.
+    fn visit_pages_under(
+        &self,
+        prefix: &str,
+        max_entries: usize,
+        visit: &mut RemotePageVisitor<'_>,
+    ) -> Result<RemoteListingEvidence, LomoError> {
         let mut current_page: Vec<RemotePathEntry> = Vec::new();
         let mut total_entries = 0usize;
         let mut incomplete = self.force_incomplete;
         let mut continuation: Option<String> = None;
-        let mut hit_entry_cap = false;
+        let mut cursors = lomo_store::SyncRemoteSeenSession::open()?;
 
-        for _list_page in 0..MAX_S3_LIST_PAGES {
-            let page = match self.transport.list_page(continuation.as_deref(), 1000) {
+        'listing: loop {
+            let page = match self.transport.list_page_for_prefix(
+                prefix,
+                None,
+                continuation.as_deref(),
+                1000,
+            ) {
                 Ok(page) => page,
                 Err(_error) => {
                     incomplete = true;
@@ -458,46 +460,46 @@ impl<S: S3ObjectSource> S3Adapter<S> {
                 }
             };
             for object in page.objects {
+                if object.key.ends_with('/') && object.size == Some(0) {
+                    continue;
+                }
                 if total_entries >= max_entries {
                     incomplete = true;
-                    hit_entry_cap = true;
-                    break;
+                    break 'listing;
                 }
                 match self.snapshot_object(&object.key, object.etag.as_deref()) {
-                    Ok(entry) => {
+                    Ok(entry) if entry.path.as_str().starts_with(prefix) => {
                         current_page.push(entry);
                         total_entries = total_entries.saturating_add(1);
                         if current_page.len() >= MAX_ACTION_PAGE_ITEMS {
-                            pages.push(std::mem::take(&mut current_page));
+                            visit(std::mem::take(&mut current_page))?;
                         }
                     }
-                    Err(_error) => {
+                    Ok(_) | Err(_) => {
                         incomplete = true;
                     }
                 }
             }
-            if hit_entry_cap {
+            if !page.is_truncated {
                 break;
             }
-            if page.is_truncated {
-                if let Some(token) = page.next_continuation_token {
-                    continuation = Some(token);
-                } else {
-                    incomplete = true;
-                    break;
-                }
-            } else {
-                continuation = None;
+            let Some(token) = page
+                .next_continuation_token
+                .filter(|token| !token.is_empty())
+            else {
+                incomplete = true;
+                break;
+            };
+            if !cursors.record_seen(&token)? {
+                incomplete = true;
                 break;
             }
-        }
-        if continuation.is_some() {
-            incomplete = true;
+            continuation = Some(token);
         }
         if !current_page.is_empty() {
-            pages.push(current_page);
+            visit(current_page)?;
         }
-        (pages, incomplete)
+        Ok(RemoteListingEvidence::per_path(incomplete))
     }
 
     /// Metadata-only listing entry: `ListObjectsV2` supplies the conditional-update validator
@@ -916,41 +918,114 @@ impl<S: S3ObjectSource> S3Adapter<S> {
     }
 }
 
+impl<S: S3ObjectSource> S3Adapter<S> {
+    fn discover_partitions(
+        &self,
+        prefixes: &[&str],
+    ) -> Result<Vec<crate::SyncPartition>, LomoError> {
+        let mut result = std::collections::BTreeSet::new();
+        let endpoint = self.transport.endpoint();
+        for &prefix in prefixes {
+            let mut continuation = None;
+            let mut cursors = lomo_store::SyncRemoteSeenSession::open()?;
+            loop {
+                let page = self.transport.list_page_for_prefix(
+                    prefix,
+                    Some("/"),
+                    continuation.as_deref(),
+                    1000,
+                )?;
+                for object in page.objects {
+                    if object.key.ends_with('/') && object.size == Some(0) {
+                        continue;
+                    }
+                    let relative = object.key.strip_prefix(endpoint.prefix()).ok_or_else(|| {
+                        validation(
+                            "s3_discovery_outside_prefix",
+                            "partition discovery returned a key outside the configured prefix",
+                        )
+                    })?;
+                    crate::partition::check_discovered_file(prefix, relative)?;
+                }
+                for key in page.common_prefixes {
+                    let relative = key.strip_prefix(endpoint.prefix()).ok_or_else(|| {
+                        validation(
+                            "s3_discovery_outside_prefix",
+                            "partition discovery returned a key outside the configured prefix",
+                        )
+                    })?;
+                    if let Some(partition) =
+                        crate::SyncPartition::from_discovered_directory(prefix, relative)?
+                    {
+                        result.insert(partition);
+                    }
+                }
+                if !page.is_truncated {
+                    break;
+                }
+                let invalid_cursor = || {
+                    validation(
+                        "s3_discovery_cursor_invalid",
+                        "partition discovery did not advance its cursor",
+                    )
+                };
+                let token = page
+                    .next_continuation_token
+                    .filter(|token| !token.is_empty())
+                    .ok_or_else(invalid_cursor)?;
+                if !cursors.record_seen(&token)? {
+                    return Err(invalid_cursor());
+                }
+                continuation = Some(token);
+            }
+        }
+        Ok(result.into_iter().collect())
+    }
+}
+
 impl<S: S3ObjectSource> RemoteSyncPort for S3Adapter<S> {
     fn list_remote(&self) -> Result<RemoteSnapshot, LomoError> {
-        let (entries, incomplete) = self.list_all();
-        if entries.len() > MAX_S3_SNAPSHOT_ENTRIES {
-            return Err(resource_limit(
-                "s3_snapshot_too_large",
-                "s3 snapshot exceeds the action page entry ceiling",
-            ));
-        }
-        let completeness = if incomplete {
-            SnapshotCompleteness::Incomplete
-        } else {
-            SnapshotCompleteness::Complete
-        };
-        RemoteSnapshot::new(completeness, entries)
+        let listing = RemoteListingStream::collect(|visit| {
+            self.visit_pages_under("", MAX_S3_SNAPSHOT_ENTRIES, visit)
+        })?;
+        RemoteSnapshot::new(
+            listing.overall_completeness,
+            listing.pages.into_iter().flatten().collect(),
+        )
     }
 
     fn list_remote_pages(&self) -> Result<RemoteListingStream, LomoError> {
-        // Stream multi-page listings without raising single-shot RemoteSnapshot past 512.
-        // Page buffers are ≤ MAX_ACTION_PAGE_ITEMS; overall Incomplete when truncated/faulted.
-        let (pages, incomplete) = self.list_into_pages(MAX_STREAMING_REMOTE_PATH_KEYS);
-        for page in &pages {
-            if page.len() > MAX_ACTION_PAGE_ITEMS {
-                return Err(resource_limit(
-                    "remote_snapshot_page_too_large",
-                    "s3 streaming remote page exceeds the 512-item action page limit",
-                ));
-            }
-        }
-        let completeness = if incomplete {
-            SnapshotCompleteness::Incomplete
-        } else {
-            SnapshotCompleteness::Complete
-        };
-        RemoteListingStream::from_pages(completeness, pages)
+        RemoteListingStream::collect(|visit| self.visit_remote_pages(visit))
+    }
+
+    fn visit_remote_pages(
+        &self,
+        visit: &mut RemotePageVisitor<'_>,
+    ) -> Result<RemoteListingEvidence, LomoError> {
+        self.visit_pages_under("", usize::MAX, visit)
+    }
+
+    fn discover_remote_partitions(&self) -> Result<Vec<crate::SyncPartition>, LomoError> {
+        self.discover_partitions(&["", "images/", "voice/", "media/"])
+    }
+
+    fn discover_remote_media_partitions(&self) -> Result<Vec<crate::SyncPartition>, LomoError> {
+        self.discover_partitions(&["images/", "voice/", "media/"])
+    }
+
+    fn list_remote_partition_pages(
+        &self,
+        partition: &crate::SyncPartition,
+    ) -> Result<RemoteListingStream, LomoError> {
+        RemoteListingStream::collect(|visit| self.visit_remote_partition_pages(partition, visit))
+    }
+
+    fn visit_remote_partition_pages(
+        &self,
+        partition: &crate::SyncPartition,
+        visit: &mut RemotePageVisitor<'_>,
+    ) -> Result<RemoteListingEvidence, LomoError> {
+        self.visit_pages_under(partition.prefix(), usize::MAX, visit)
     }
 
     fn remote_capabilities(&self) -> Result<RemoteCapabilities, LomoError> {

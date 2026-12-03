@@ -1807,14 +1807,166 @@ mod tests {
     // B-14 P-50: quick-xml multistatus contracts (entity / CDATA / malformed).
     // ------------------------------------------------------------------
 
-    /// Given a multistatus `href` carrying a predefined entity, when the snapshot is parsed, then
-    /// the entry path is the decoded text (`a&amp;b` → `a&b`).
+    #[test]
+    fn hot_sync_does_not_list_remote_only_historical_partitions_but_cold_audit_discovers_them() {
+        use lomo_sync::{
+            StoreLocalSnapshotPort, SyncBackendConfig, SyncPartitionSelection, SyncPaths,
+            run_composed_partitioned_sync_cycle,
+        };
+
+        let server = FaultServer::start();
+        server.put_object("2026/2026_11_01.md", b"recent remote");
+        server.put_object("2000/2000_01_01.md", b"historical remote");
+        let dir = tempdir().expect("temp");
+        let adapter = connect_map_source(
+            &server.base_url(),
+            "user",
+            "secret-pass",
+            dir.path(),
+            MapObjectSource::default(),
+            Duration::from_secs(5),
+        )
+        .expect("connect");
+        let paths = SyncPaths::for_control_root(dir.path());
+        let config = SyncBackendConfig::WebDav {
+            endpoint_url: server.base_url(),
+            username: "user".to_owned(),
+            remote_dataset_id: "partition-contract".to_owned(),
+        };
+        let generation = WorkspaceGenerationId::mint().expect("generation");
+        let local = StoreLocalSnapshotPort::from_store_snapshot(
+            generation.as_str(),
+            std::iter::empty::<(String, String)>(),
+        )
+        .expect("empty local replica");
+        let hot = run_composed_partitioned_sync_cycle(
+            &paths,
+            &config,
+            &local,
+            &adapter,
+            SyncPartitionSelection::Hot {
+                year: 2026,
+                month: 11,
+            },
+            false,
+        )
+        .expect("hot pass");
+        assert_eq!(hot.remote_listed_count, 1);
+        let cold = run_composed_partitioned_sync_cycle(
+            &paths,
+            &config,
+            &local,
+            &adapter,
+            SyncPartitionSelection::Cold { limit: 1 },
+            false,
+        )
+        .expect("cold pass");
+        assert_eq!(cold.remote_listed_count, 1);
+        assert_eq!(cold.pull_present_count, 1);
+    }
+
+    #[test]
+    fn first_sharded_sync_rejects_a_remote_still_using_flat_journals() {
+        use lomo_sync::{
+            StoreLocalSnapshotPort, SyncBackendConfig, SyncPartitionSelection, SyncPaths,
+            run_composed_partitioned_sync_cycle,
+        };
+
+        let server = FaultServer::start();
+        server.put_object("2025_11_01.md", b"legacy journal");
+        let (dir, adapter) = adapter_with(&server, MapObjectSource::default());
+        let paths = SyncPaths::for_control_root(dir.path());
+        let config = SyncBackendConfig::WebDav {
+            endpoint_url: server.base_url(),
+            username: "user".to_owned(),
+            remote_dataset_id: "remote-legacy-layout".to_owned(),
+        };
+        let generation = WorkspaceGenerationId::mint().expect("generation");
+        let local = StoreLocalSnapshotPort::from_store_snapshot(
+            generation.as_str(),
+            std::iter::empty::<(String, String)>(),
+        )
+        .expect("workspace");
+        let error = run_composed_partitioned_sync_cycle(
+            &paths,
+            &config,
+            &local,
+            &adapter,
+            SyncPartitionSelection::Hot {
+                year: 2026,
+                month: 11,
+            },
+            true,
+        )
+        .expect_err("flat remote layout must not start a sharded dataset");
+        assert_eq!(error.code(), "remote_workspace_layout_conflict");
+    }
+
+    #[test]
+    fn partition_listing_streams_a_valid_multistatus_over_two_mebibytes() {
+        let server = FaultServer::start();
+        server.put_object("images/2026-11/0.png", b"seed collection");
+        let mut body = String::from(r#"<d:multistatus xmlns:d="DAV:">"#);
+        for index in 0..2200 {
+            use std::fmt::Write;
+            write!(
+                body,
+                "<d:response><d:href>/dav/images/2026-11/{index}.png</d:href><d:propstat><d:prop><d:getetag>{}</d:getetag></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>",
+                "x".repeat(900)
+            ).expect("XML response");
+        }
+        body.push_str("</d:multistatus>");
+        assert!(body.len() > 2 * 1_048_576);
+        server.set_faults(FaultConfig {
+            multistatus_body_override: Some(body),
+            ..FaultConfig::default()
+        });
+        let dir = tempdir().expect("temp");
+        let adapter = connect_map_source(
+            &server.base_url(),
+            "user",
+            "secret-pass",
+            dir.path(),
+            MapObjectSource::default(),
+            Duration::from_secs(5),
+        )
+        .expect("connect");
+        let partition = lomo_sync::SyncPartition::parse("images/2026-11").expect("partition");
+        let mut observed = 0;
+        let listing = adapter
+            .visit_remote_partition_pages(&partition, &mut |page| {
+                if page.len() > MAX_ACTION_PAGE_ITEMS
+                    || !page.iter().all(|row| partition.contains(row.path.as_str()))
+                {
+                    return Err(lomo_sync::sync_validation(
+                        "unexpected_listing_page",
+                        "outside page contract",
+                    ));
+                }
+                observed += page.len();
+                Ok(())
+            })
+            .expect("list partition");
+        assert_eq!(listing.completeness, SnapshotCompleteness::Complete);
+        assert_eq!(observed, 2200);
+        let failure = adapter
+            .visit_remote_partition_pages(&partition, &mut |_| {
+                Err(lomo_sync::sync_storage(
+                    "listing_sink_refused_page",
+                    "temporary storage stopped",
+                ))
+            })
+            .expect_err("a callback failure must escape the parser");
+        assert_eq!(failure.code(), "listing_sink_refused_page");
+    }
+
+    /// The entry path decodes the predefined ampersand entity.
     #[test]
     fn multistatus_decodes_predefined_entities_in_href() {
         let server = FaultServer::start();
         server.set_faults(FaultConfig {
             multistatus_body_override: Some(String::from(
-                r#"<?xml version="1.0"?><d:multistatus xmlns:d="DAV:"><d:response><d:href>/dav/memo/a&amp;b.md</d:href><d:propstat><d:prop><d:getetag>"e1"</d:getetag><d:getcontentlength>3</d:getcontentlength></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"#,
+                r#"<?xml version="1.0"?><d:multistatus xmlns:d="DAV:"><d:response><d:href>/dav/a&amp;b.md</d:href><d:propstat><d:prop><d:getetag>"e1"</d:getetag><d:getcontentlength>3</d:getcontentlength></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"#,
             )),
             ..FaultConfig::default()
         });
@@ -1822,7 +1974,7 @@ mod tests {
         let snap = adapter.list_remote().expect("list");
         assert_eq!(
             snap.entries[0].path.as_str(),
-            "memo/a&b.md",
+            "a&b.md",
             "predefined entity must decode to text content: {:?}",
             snap.entries
         );
@@ -1834,7 +1986,7 @@ mod tests {
         let server = FaultServer::start();
         server.set_faults(FaultConfig {
             multistatus_body_override: Some(String::from(
-                r#"<?xml version="1.0"?><d:multistatus xmlns:d="DAV:"><d:response><d:href><![CDATA[/dav/memo/c.md]]></d:href><d:propstat><d:prop><d:getetag>"e2"</d:getetag><d:getcontentlength>4</d:getcontentlength></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"#,
+                r#"<?xml version="1.0"?><d:multistatus xmlns:d="DAV:"><d:response><d:href><![CDATA[/dav/c.md]]></d:href><d:propstat><d:prop><d:getetag>"e2"</d:getetag><d:getcontentlength>4</d:getcontentlength></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"#,
             )),
             ..FaultConfig::default()
         });
@@ -1842,7 +1994,7 @@ mod tests {
         let snap = adapter.list_remote().expect("list");
         assert_eq!(
             snap.entries[0].path.as_str(),
-            "memo/c.md",
+            "c.md",
             "CDATA content must decode to text content: {:?}",
             snap.entries
         );

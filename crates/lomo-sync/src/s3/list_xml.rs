@@ -21,6 +21,7 @@ pub struct ListedObject {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ListObjectsPage {
     pub objects: Vec<ListedObject>,
+    pub common_prefixes: Vec<String>,
     pub is_truncated: bool,
     pub next_continuation_token: Option<String>,
 }
@@ -67,6 +68,7 @@ pub fn parse_list_objects_v2(body: &[u8]) -> Result<ListObjectsPage, LomoError> 
     else {
         return Ok(ListObjectsPage {
             objects: Vec::new(),
+            common_prefixes: Vec::new(),
             is_truncated: false,
             next_continuation_token: None,
         });
@@ -108,8 +110,26 @@ pub fn parse_list_objects_v2(body: &[u8]) -> Result<ListObjectsPage, LomoError> 
         });
     }
 
+    let mut prefixes = Vec::new();
+    root.find_all("CommonPrefixes", false, &mut prefixes);
+    let common_prefixes = prefixes
+        .into_iter()
+        .map(|element| {
+            element
+                .find_first("Prefix", false)
+                .map(|prefix| prefix.trimmed_text().to_owned())
+                .ok_or_else(|| {
+                    validation(
+                        "s3_list_prefix_missing",
+                        "CommonPrefixes is missing its Prefix",
+                    )
+                })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+
     Ok(ListObjectsPage {
         objects,
+        common_prefixes,
         is_truncated,
         next_continuation_token,
     })

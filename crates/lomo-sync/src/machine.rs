@@ -13,13 +13,12 @@ use crate::conflict::{
     merge_conflicts_into_session, read_conflict_session_state,
 };
 use crate::durable::{
-    BaselineEntry, BaselineHead, SessionKind, SyncIdentityFence, SyncPaths, SyncSession,
-    TombstoneEntry, TombstoneSet, read_baseline, read_session, write_baseline, write_session,
+    BaselineBatchOp, BaselineEntry, BaselineHead, SessionKind, SyncIdentityFence, SyncPaths,
+    SyncSession, TombstoneEntry, TombstoneSet, apply_baseline_delta, apply_baseline_delta_in_store,
+    read_session, write_session,
 };
 use crate::error::{resource_limit, validation};
-use crate::limits::{
-    MAX_ACTION_PAGE_ITEMS, MAX_STREAMING_INTERMEDIATE_INTENTS, MAX_STREAMING_REMOTE_PATH_KEYS,
-};
+use crate::limits::MAX_ACTION_PAGE_ITEMS;
 use crate::pipeline::{
     BatchAtomicity, ContentDigest, HoldReason, PreparedRemoteBatch, ProviderNeutralIntent,
     PublishReceipt, RemoteDigestFact, RemotePathEntry, RemotePublishContract, RemoteSnapshot,
@@ -51,7 +50,7 @@ pub struct SyncCycleResult {
 /// materialize into one `RemoteSnapshot`. Apply (when requested) publishes **each** intent page in
 /// order under the same verify-before-baseline rules; a mid-stream verify failure stops further
 /// pages and leaves baseline advanced only for already-verified paths.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Debug)]
 pub struct StreamingSyncCycleResult {
     /// Streaming plan outcome (paged intents; never one giant batch).
     pub plan: StreamingPlanOutcome,
@@ -115,12 +114,12 @@ pub struct SyncCyclePlanSummary {
 ///
 /// Host scale contracts assert:
 /// - each intent page is ≤ [`MAX_ACTION_PAGE_ITEMS`]
-/// - remote key working set is bounded by [`MAX_STREAMING_REMOTE_PATH_KEYS`]
+/// - remote key working set is tracked via `SyncRemoteSeenSession` (SQLite `TEMP TABLE`)
 /// - no single in-memory remote snapshot holds more than one page of entries at once
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Debug)]
 pub struct StreamingPlanOutcome {
     /// Durable action pages (each ≤ 512 intents). Empty pages are never produced.
-    pub intent_pages: Vec<PreparedRemoteBatch>,
+    pub intent_pages: IntentPages,
     /// Distinct remote path keys observed across all pages (path strings only).
     pub remote_path_key_count: usize,
     /// Peak remote entries held in the page buffer during the scan.
@@ -135,59 +134,167 @@ pub struct StreamingPlanOutcome {
 impl StreamingPlanOutcome {
     /// Total intents across all pages (sum of page lengths).
     #[must_use]
-    pub fn total_intent_count(&self) -> usize {
-        self.intent_pages
-            .iter()
-            .map(|page| page.intents.len())
-            .sum()
+    pub const fn total_intent_count(&self) -> usize {
+        self.intent_pages.counts.total
     }
 
     /// Total `EnsureAbsent` intents across all pages.
     #[must_use]
-    pub fn ensure_absent_count(&self) -> usize {
-        self.intent_pages
-            .iter()
-            .map(PreparedRemoteBatch::ensure_absent_count)
-            .sum()
+    pub const fn ensure_absent_count(&self) -> usize {
+        self.intent_pages.counts.ensure_absent
     }
 
     /// Total `EnsurePresent` intents across all pages.
     #[must_use]
-    pub fn ensure_present_count(&self) -> usize {
-        self.intent_pages
-            .iter()
-            .map(PreparedRemoteBatch::ensure_present_count)
-            .sum()
+    pub const fn ensure_present_count(&self) -> usize {
+        self.intent_pages.counts.ensure_present
     }
 
     /// Total `OpenConflict` intents across all pages.
     #[must_use]
-    pub fn open_conflict_count(&self) -> usize {
-        self.intent_pages
-            .iter()
-            .map(PreparedRemoteBatch::open_conflict_count)
-            .sum()
+    pub const fn open_conflict_count(&self) -> usize {
+        self.intent_pages.counts.open_conflict
     }
 
     /// Total `PullPresent` intents across all pages.
     #[must_use]
-    pub fn pull_present_count(&self) -> usize {
-        self.intent_pages
-            .iter()
-            .map(PreparedRemoteBatch::pull_present_count)
-            .sum()
+    pub const fn pull_present_count(&self) -> usize {
+        self.intent_pages.counts.pull_present
     }
 
     /// True when every intent page respects its atomicity ceiling.
     #[must_use]
-    pub fn pages_within_limit(&self) -> bool {
-        self.intent_pages.iter().all(|page| {
-            let ceiling = match page.atomicity {
-                BatchAtomicity::PerPath => MAX_ACTION_PAGE_ITEMS,
-                BatchAtomicity::WholeBatchRef => crate::limits::MAX_WHOLE_BATCH_INTENTS,
-            };
-            page.intents.len() <= ceiling
+    pub const fn pages_within_limit(&self) -> bool {
+        self.intent_pages.counts.max_page_len <= self.intent_pages.page_limit
+    }
+}
+
+#[derive(Debug, Default)]
+struct IntentCounts {
+    total: usize,
+    ensure_present: usize,
+    ensure_absent: usize,
+    pull_present: usize,
+    open_conflict: usize,
+    hold: usize,
+    max_page_len: usize,
+}
+
+#[derive(Debug)]
+pub struct IntentPages {
+    spool: lomo_store::SyncListingPages,
+    count: usize,
+    counts: IntentCounts,
+    page_limit: usize,
+}
+
+impl IntentPages {
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.count
+    }
+
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = Result<PreparedRemoteBatch, LomoError>> + '_ {
+        self.spool.iter().map(|payload| {
+            serde_json::from_slice(&payload?)
+                .map_err(|error| validation("sync_intent_page_decode", &error.to_string()))
         })
+    }
+
+    /// # Errors
+    /// The first spool page cannot be read or decoded.
+    pub fn first(&self) -> Result<Option<PreparedRemoteBatch>, LomoError> {
+        self.iter().next().transpose()
+    }
+
+    fn open(atomicity: BatchAtomicity) -> Result<Self, LomoError> {
+        let page_limit = match atomicity {
+            BatchAtomicity::PerPath => MAX_ACTION_PAGE_ITEMS,
+            BatchAtomicity::WholeBatchRef => crate::limits::MAX_WHOLE_BATCH_INTENTS,
+        };
+        Ok(Self {
+            spool: lomo_store::SyncListingPages::open()?,
+            count: 0,
+            counts: IntentCounts::default(),
+            page_limit,
+        })
+    }
+
+    fn append(&mut self, batch: &PreparedRemoteBatch) -> Result<(), LomoError> {
+        let payload = serde_json::to_vec(batch)
+            .map_err(|error| validation("sync_intent_page_encode", &error.to_string()))?;
+        self.spool.append(&payload)?;
+        self.count += 1;
+        self.counts.total += batch.intents.len();
+        self.counts.ensure_present += batch.ensure_present_count();
+        self.counts.ensure_absent += batch.ensure_absent_count();
+        self.counts.pull_present += batch.pull_present_count();
+        self.counts.open_conflict += batch.open_conflict_count();
+        self.counts.hold += batch.hold_count();
+        self.counts.max_page_len = self.counts.max_page_len.max(batch.intents.len());
+        Ok(())
+    }
+
+    fn conflicts(&self) -> Result<Vec<ProviderNeutralIntent>, LomoError> {
+        let mut conflicts = Vec::with_capacity(self.counts.open_conflict);
+        for batch in self.iter() {
+            conflicts.extend(
+                batch?
+                    .intents
+                    .into_iter()
+                    .filter(|intent| matches!(intent, ProviderNeutralIntent::OpenConflict { .. })),
+            );
+        }
+        Ok(conflicts)
+    }
+}
+
+struct IntentPageWriter {
+    pages: IntentPages,
+    pending: Vec<ProviderNeutralIntent>,
+    contract: RemotePublishContract,
+}
+
+impl IntentPageWriter {
+    fn new(contract: RemotePublishContract) -> Result<Self, LomoError> {
+        Ok(Self {
+            pages: IntentPages::open(contract.atomicity)?,
+            pending: Vec::new(),
+            contract,
+        })
+    }
+
+    fn push(&mut self, intent: ProviderNeutralIntent) -> Result<(), LomoError> {
+        self.pending.push(intent);
+        match self.contract.atomicity {
+            BatchAtomicity::PerPath if self.pending.len() == MAX_ACTION_PAGE_ITEMS => self.flush(),
+            BatchAtomicity::WholeBatchRef
+                if self.pending.len() > crate::limits::MAX_WHOLE_BATCH_INTENTS =>
+            {
+                self.flush()
+            }
+            BatchAtomicity::PerPath | BatchAtomicity::WholeBatchRef => Ok(()),
+        }
+    }
+
+    fn flush(&mut self) -> Result<(), LomoError> {
+        let batch = PreparedRemoteBatch::from_contract(
+            self.contract.clone(),
+            std::mem::take(&mut self.pending),
+        )?;
+        self.pages.append(&batch)
+    }
+
+    fn finish(mut self) -> Result<IntentPages, LomoError> {
+        if !self.pending.is_empty() {
+            self.flush()?;
+        }
+        Ok(self.pages)
     }
 }
 
@@ -332,9 +439,8 @@ pub fn plan_intents_with_atomicity(
 ///
 /// # Errors
 ///
-/// Resource-limit when remote key working set exceeds [`MAX_STREAMING_REMOTE_PATH_KEYS`], when a
-/// page exceeds the action page ceiling, or when a compiled intent page would exceed the ceiling
-/// (should not occur if page splits are correct). Validation on path/digest parse failures.
+/// Resource-limit when a remote page or compiled intent page exceeds [`MAX_ACTION_PAGE_ITEMS`].
+/// Validation on duplicate remote paths across pages or path/digest parse failures.
 pub fn plan_intents_streaming<I>(
     session_kind: SessionKind,
     local: &LocalSnapshot,
@@ -390,8 +496,8 @@ where
         && baseline.is_established();
     let per_path_cas = matches!(contract.atomicity, BatchAtomicity::PerPath);
 
-    let mut remote_path_keys: BTreeSet<String> = BTreeSet::new();
-    let mut intents: Vec<ProviderNeutralIntent> = Vec::new();
+    let mut remote_seen = lomo_store::SyncRemoteSeenSession::open()?;
+    let mut intents = IntentPageWriter::new(contract)?;
     let mut conflict_remote_entries: Vec<RemotePathEntry> = Vec::new();
     let mut peak_remote_page_entries: usize = 0;
 
@@ -407,17 +513,11 @@ where
 
         for entry in &page_entries {
             let path_s = entry.path.as_str();
-            if !remote_path_keys.insert(path_s.to_owned()) {
+            if !remote_seen.record_seen(path_s)? {
                 // Duplicate path across pages: fail closed (corrupt/unstable listing).
                 return Err(validation(
                     "streaming_remote_duplicate_path",
                     "streaming remote listing repeated a path across pages",
-                ));
-            }
-            if remote_path_keys.len() > MAX_STREAMING_REMOTE_PATH_KEYS {
-                return Err(resource_limit(
-                    "streaming_remote_path_keys_too_large",
-                    "streaming remote path-key working set exceeds the 100k limit",
                 ));
             }
             if let Some(intent) = plan_remote_entry(
@@ -428,41 +528,34 @@ where
                 may_delete,
                 per_path_cas,
             )? {
-                push_streaming_intent(
-                    &mut intents,
-                    intent,
-                    Some(entry),
-                    &mut conflict_remote_entries,
-                )?;
+                if matches!(intent, ProviderNeutralIntent::OpenConflict { .. }) {
+                    conflict_remote_entries.push(entry.clone());
+                }
+                intents.push(intent)?;
             }
         }
-        // Page entries drop here — only keys remain. Peak buffer = max page size, not full set.
+        // Page entries drop here — only keys remain in the SQLite temp index.
     }
 
     // Local-only paths (not observed on any remote page).
     for entry in &local.entries {
         let path_s = entry.path.as_str();
-        if remote_path_keys.contains(path_s) {
+        if remote_seen.contains(path_s)? {
             continue;
         }
         if baseline_index.contains_key(path_s) {
             continue;
         }
-        push_streaming_intent(
-            &mut intents,
-            ProviderNeutralIntent::EnsurePresent {
-                path: entry.path.clone(),
-                digest: entry.digest.clone(),
-                expected_remote_token: None,
-            },
-            None,
-            &mut conflict_remote_entries,
-        )?;
+        intents.push(ProviderNeutralIntent::EnsurePresent {
+            path: entry.path.clone(),
+            digest: entry.digest.clone(),
+            expected_remote_token: None,
+        })?;
     }
 
     // Baseline paths missing remotely → delete-vs-edit / EnsureAbsent under hard gates.
     for base_entry in &baseline.entries {
-        if remote_path_keys.contains(base_entry.path.as_str()) {
+        if remote_seen.contains(base_entry.path.as_str())? {
             continue;
         }
         let path = SyncPath::parse(&base_entry.path)?;
@@ -475,64 +568,18 @@ where
             Some(base_entry.remote_token.as_str()),
             may_delete,
         )? {
-            push_streaming_intent(&mut intents, intent, None, &mut conflict_remote_entries)?;
+            intents.push(intent)?;
         }
     }
 
-    let intent_pages = split_intents_into_pages(&intents, contract)?;
+    let intent_pages = intents.finish()?;
     Ok(StreamingPlanOutcome {
         intent_pages,
-        remote_path_key_count: remote_path_keys.len(),
+        remote_path_key_count: remote_seen.count()?,
         peak_remote_page_entries,
         completeness: overall_completeness,
         conflict_remote_entries,
     })
-}
-
-fn push_streaming_intent(
-    intents: &mut Vec<ProviderNeutralIntent>,
-    intent: ProviderNeutralIntent,
-    listing_entry: Option<&RemotePathEntry>,
-    conflict_remote_entries: &mut Vec<RemotePathEntry>,
-) -> Result<(), LomoError> {
-    if intents.len() >= MAX_STREAMING_INTERMEDIATE_INTENTS {
-        return Err(resource_limit(
-            "streaming_intermediate_intents_too_large",
-            "streaming intermediate intent accumulation exceeds the path-key ceiling",
-        ));
-    }
-    if matches!(intent, ProviderNeutralIntent::OpenConflict { .. })
-        && let Some(entry) = listing_entry
-    {
-        conflict_remote_entries.push(entry.clone());
-    }
-    intents.push(intent);
-    Ok(())
-}
-
-fn split_intents_into_pages(
-    intents: &[ProviderNeutralIntent],
-    contract: RemotePublishContract,
-) -> Result<Vec<PreparedRemoteBatch>, LomoError> {
-    if intents.is_empty() {
-        return Ok(Vec::new());
-    }
-    match contract.atomicity {
-        BatchAtomicity::WholeBatchRef => Ok(vec![PreparedRemoteBatch::from_contract(
-            contract,
-            intents.to_vec(),
-        )?]),
-        BatchAtomicity::PerPath => {
-            let mut pages = Vec::new();
-            for chunk in intents.chunks(MAX_ACTION_PAGE_ITEMS) {
-                pages.push(PreparedRemoteBatch::from_contract(
-                    RemotePublishContract::per_path(),
-                    chunk.to_vec(),
-                )?);
-            }
-            Ok(pages)
-        }
-    }
 }
 
 /// True when the listing proves the remote still holds baseline bytes: either the strong validator
@@ -725,7 +772,10 @@ pub fn run_sync_cycle(
     apply_remote: bool,
     conflict_bodies: Option<&ConflictBodySource>,
 ) -> Result<SyncCycleResult, LomoError> {
-    let local_snap = local.snapshot()?;
+    let local_snap = scoped_local_snapshot(local, remote)?;
+    baseline
+        .entries
+        .retain(|entry| remote.includes_path(&entry.path));
     revalidate_durable_fences(session, &local_snap, &baseline)?;
     if apply_remote && let Some(sync_paths) = paths {
         // Durable cancel gates the pending resolved-conflict publish too — it is a remote
@@ -734,17 +784,19 @@ pub fn run_sync_cycle(
         execute_pending_resolved_remote_apply(sync_paths, session, remote)?;
     }
     let mut remote_snap = remote.list_remote()?;
+    remote_snap
+        .entries
+        .retain(|entry| remote.includes_path(entry.path.as_str()));
     let mut resolved = ResolvedObjectCache::new(remote);
     let mut tombstones = paths
-        .map(crate::durable::read_tombstones)
+        .map(|paths| crate::durable::read_tombstones_under(paths, remote.partition_scope()))
         .transpose()?
         .unwrap_or_else(TombstoneSet::empty);
-    resolve_listing_digests(
-        &mut resolved,
-        remote_snap.entries.iter_mut(),
-        &local_snap,
-        &baseline,
-        &tombstones,
+    tombstones
+        .entries
+        .retain(|entry| remote.includes_path(&entry.path));
+    resolve_listing_digests(&mut resolved, &local_snap, &baseline, &tombstones)(
+        &mut remote_snap.entries,
     )?;
     let remote = &resolved;
     if let Some(sync_paths) = paths {
@@ -752,7 +804,7 @@ pub fn run_sync_cycle(
             session,
             sync_paths,
             &local_snap,
-            &remote_snap.entries,
+            remote_snap.entries.iter().map(Ok),
             remote_snap.completeness,
             &baseline,
             &mut tombstones,
@@ -799,10 +851,11 @@ pub fn run_sync_cycle(
     if let Some(sync_paths) = paths {
         refuse_if_cancel_requested(sync_paths, 0)?;
     }
-    let (receipt, verified) = publish_and_verify(remote, &batch, &local_snap, &remote_snap)?;
+    let (receipt, verified) = publish_and_verify(remote, &batch, &local_snap, &remote_snap, true)?;
     let baseline_advanced = advance_baseline_after_verify(
         session,
         paths,
+        None,
         conflict_session.as_ref(),
         &verified,
         &mut baseline,
@@ -839,38 +892,64 @@ pub fn run_sync_cycle_streaming(
     session: &SyncSession,
     local: &dyn LocalSyncPort,
     remote: &dyn RemoteSyncPort,
-    mut baseline: BaselineHead,
+    baseline: BaselineHead,
     paths: Option<&SyncPaths>,
     apply_remote: bool,
     conflict_bodies: Option<&ConflictBodySource>,
 ) -> Result<StreamingSyncCycleResult, LomoError> {
-    let local_snap = local.snapshot()?;
+    run_streaming_scope(
+        session,
+        local,
+        remote,
+        baseline,
+        StreamingScope {
+            paths,
+            apply_remote,
+            completed_pages: 0,
+            staged_tombstones: None,
+        },
+        conflict_bodies,
+    )
+}
+
+struct StreamingScope<'a> {
+    paths: Option<&'a SyncPaths>,
+    apply_remote: bool,
+    completed_pages: u32,
+    staged_tombstones: Option<TombstoneSet>,
+}
+
+fn run_streaming_scope(
+    session: &SyncSession,
+    local: &dyn LocalSyncPort,
+    remote: &dyn RemoteSyncPort,
+    mut baseline: BaselineHead,
+    scope: StreamingScope<'_>,
+    conflict_bodies: Option<&ConflictBodySource>,
+) -> Result<StreamingSyncCycleResult, LomoError> {
+    let paths = scope.paths;
+    let local_snap = scoped_local_snapshot(local, remote)?;
+    baseline
+        .entries
+        .retain(|entry| remote.includes_path(&entry.path));
     let local_entry_count = count_u32(local_snap.entries.len())?;
     revalidate_durable_fences(session, &local_snap, &baseline)?;
-    let mut tombstones = paths
-        .map(crate::durable::read_tombstones)
-        .transpose()?
-        .unwrap_or_else(TombstoneSet::empty);
-    if apply_remote && let Some(sync_paths) = paths {
-        // Durable cancel gates the pending resolved-conflict publish too — it is a remote
-        // publication like any plan page.
-        refuse_if_cancel_requested(sync_paths, 0)?;
-        execute_pending_resolved_remote_apply(sync_paths, session, remote)?;
-    }
+    let mut tombstones = prepare_streaming_tombstones(
+        session,
+        remote,
+        paths,
+        scope.apply_remote,
+        scope.completed_pages,
+        scope.staged_tombstones,
+    )?;
     let facts = observe_streaming_listing(remote, &local_snap, &baseline, &tombstones)?;
-    let remote_listed_count = facts.listed_count_u32()?;
-    let listing = facts.listing;
-    let overall_completeness = listing.overall_completeness;
-    let publish_contract = facts.publish_contract;
-    let remote_view = facts.remote_view;
-    let resolved = facts.resolved;
-    let remote = &resolved;
+    let overall_completeness = facts.remote_view.completeness;
     if let Some(sync_paths) = paths {
         record_observed_user_deletes(
             session,
             sync_paths,
             &local_snap,
-            listing.pages.iter().flatten(),
+            listing_entries(&facts.listing),
             overall_completeness,
             &baseline,
             &mut tombstones,
@@ -880,33 +959,36 @@ pub fn run_sync_cycle_streaming(
     let plan = plan_intents_streaming_with_atomicity(
         session.kind,
         &local_snap,
-        listing.into_page_iter(),
+        listing_pages(&facts.listing),
         overall_completeness,
         &baseline,
         &tombstones,
-        publish_contract.clone(),
+        facts.publish_contract.clone(),
     )?;
 
-    // Recovery merge is single-shot path only for now (tombstone revive under Incremental).
-    // Streaming residual keeps plan pages pure; recovery EnsureAbsent is folded into first page when
-    // the single-shot remote view can observe the path (host hermetic fakes).
+    // Fold observable delete recovery into the first intent page.
     let recovery_intents = collect_pending_delete_recovery(
         session,
         &local_snap,
-        &remote_view,
+        &facts.remote_view,
         &baseline,
         &tombstones,
     )?;
 
-    let first_page_batch = first_streaming_batch(&plan, publish_contract, recovery_intents)?;
+    let first_page_batch = first_streaming_batch(&plan, facts.publish_contract, recovery_intents)?;
 
-    let loaded_bodies =
-        owned_conflict_bodies_for_streaming_plan(conflict_bodies, paths, session, &plan, remote)?;
+    let loaded_bodies = owned_conflict_bodies_for_streaming_plan(
+        conflict_bodies,
+        paths,
+        session,
+        &plan,
+        &facts.resolved,
+    )?;
     let bodies = conflict_bodies.or(loaded_bodies.as_ref());
     let conflict_session =
         materialize_or_load_streaming_conflict_session(session, paths, &plan, bodies)?;
 
-    if !apply_remote {
+    if !scope.apply_remote {
         return Ok(StreamingSyncCycleResult {
             plan,
             first_page_batch,
@@ -918,20 +1000,22 @@ pub fn run_sync_cycle_streaming(
             baseline,
             conflict_session,
             local_entry_count,
-            remote_listed_count,
+            remote_listed_count: count_u32(facts.listed_count)?,
         });
     }
 
     let mut apply_request = StreamingApplyRequest {
         session,
-        remote,
+        remote: &facts.resolved,
         local_snap: &local_snap,
-        remote_view: &remote_view,
+        remote_view: &facts.remote_view,
+        listing: &facts.listing,
         paths,
         conflict_session: conflict_session.as_ref(),
         plan: &plan,
         first_page_batch: &first_page_batch,
         baseline: &mut baseline,
+        completed_pages: scope.completed_pages,
     };
     let applied = apply_streaming_intent_pages(&mut apply_request)?;
 
@@ -946,8 +1030,38 @@ pub fn run_sync_cycle_streaming(
         baseline,
         conflict_session,
         local_entry_count,
-        remote_listed_count,
+        remote_listed_count: count_u32(facts.listed_count)?,
     })
+}
+
+fn prepare_streaming_tombstones(
+    session: &SyncSession,
+    remote: &dyn RemoteSyncPort,
+    paths: Option<&SyncPaths>,
+    apply_remote: bool,
+    completed_pages: u32,
+    staged: Option<TombstoneSet>,
+) -> Result<TombstoneSet, LomoError> {
+    let indexed = staged.is_some();
+    let mut tombstones = match staged {
+        Some(staged) => staged,
+        None => paths
+            .map(|paths| crate::durable::read_tombstones_under(paths, remote.partition_scope()))
+            .transpose()?
+            .unwrap_or_else(TombstoneSet::empty),
+    };
+    tombstones
+        .entries
+        .retain(|entry| remote.includes_path(&entry.path));
+    if apply_remote
+        && !indexed
+        && let Some(paths) = paths
+    {
+        // The same durable cancellation fence applies to recovered remote publications.
+        refuse_if_cancel_requested(paths, completed_pages)?;
+        execute_pending_resolved_remote_apply(paths, session, remote)?;
+    }
+    Ok(tombstones)
 }
 
 /// First apply batch: the plan's first intent page (or an empty contract batch) with pending
@@ -957,14 +1071,13 @@ fn first_streaming_batch(
     publish_contract: RemotePublishContract,
     recovery_intents: Vec<ProviderNeutralIntent>,
 ) -> Result<PreparedRemoteBatch, LomoError> {
-    match plan.intent_pages.first() {
+    match plan.intent_pages.first()? {
         None => {
             let mut empty = PreparedRemoteBatch::from_contract(publish_contract, Vec::new())?;
             merge_recovery_ensure_absent(&mut empty, recovery_intents);
             Ok(empty)
         }
-        Some(first) => {
-            let mut first = first.clone();
+        Some(mut first) => {
             merge_recovery_ensure_absent(&mut first, recovery_intents);
             Ok(first)
         }
@@ -976,11 +1089,13 @@ struct StreamingApplyRequest<'a> {
     remote: &'a dyn RemoteSyncPort,
     local_snap: &'a LocalSnapshot,
     remote_view: &'a RemoteSnapshot,
+    listing: &'a lomo_store::SyncListingPages,
     paths: Option<&'a SyncPaths>,
     conflict_session: Option<&'a ConflictSession>,
     plan: &'a StreamingPlanOutcome,
     first_page_batch: &'a PreparedRemoteBatch,
     baseline: &'a mut BaselineHead,
+    completed_pages: u32,
 }
 
 struct StreamingApplyOutcome {
@@ -996,14 +1111,8 @@ fn apply_streaming_intent_pages(
 ) -> Result<StreamingApplyOutcome, LomoError> {
     // Multi-page apply residual: each page uses the same verify-before-baseline rules.
     // Empty plan still runs the (possibly recovery-merged) first batch once.
-    let batches_to_apply: Vec<PreparedRemoteBatch> = if request.plan.intent_pages.is_empty() {
-        vec![request.first_page_batch.clone()]
-    } else {
-        let mut batches = Vec::with_capacity(request.plan.intent_pages.len());
-        batches.push(request.first_page_batch.clone());
-        batches.extend(request.plan.intent_pages.iter().skip(1).cloned());
-        batches
-    };
+    let batches_to_apply = std::iter::once(Ok(request.first_page_batch.clone()))
+        .chain(request.plan.intent_pages.iter().skip(1));
 
     let mut combined_path_results = Vec::new();
     let mut combined_verify = Vec::new();
@@ -1011,24 +1120,31 @@ fn apply_streaming_intent_pages(
     let mut baseline_advanced = false;
     let mut any_receipt = false;
 
+    let mut sync_store = request
+        .paths
+        .map(|paths| {
+            paths.ensure_layout()?;
+            lomo_store::SyncStateStore::open(&paths.root)
+        })
+        .transpose()?;
+
     if let Some(paths) = request.paths {
         crate::cycle_state::note_sync_cycle_applying(paths)?;
     }
-    for batch in &batches_to_apply {
-        if let Some(paths) = request.paths
-            && crate::cycle_state::sync_cycle_cancel_requested(paths)?
-        {
-            crate::cycle_state::mark_sync_cycle_cancelled(paths, pages_applied)?;
-            return Err(crate::error::cancelled(
-                crate::cycle_state::CYCLE_CANCELLED_CODE,
-                "durable cancel request observed between publication pages",
-            ));
+    for (page_index, batch) in batches_to_apply.enumerate() {
+        let batch = batch?;
+        if let Some(paths) = request.paths {
+            refuse_if_cancel_requested(
+                paths,
+                request.completed_pages.saturating_add(pages_applied),
+            )?;
         }
         let (receipt, verified) = publish_and_verify(
             request.remote,
-            batch,
+            &batch,
             request.local_snap,
             request.remote_view,
+            page_index == 0,
         )?;
         if let Some(published) = receipt {
             any_receipt = true;
@@ -1039,6 +1155,7 @@ fn apply_streaming_intent_pages(
         let page_advanced = advance_baseline_after_verify(
             request.session,
             request.paths,
+            sync_store.as_mut(),
             request.conflict_session,
             &verified,
             request.baseline,
@@ -1049,6 +1166,18 @@ fn apply_streaming_intent_pages(
             // Fail closed: do not publish subsequent pages after verify failure.
             break;
         }
+    }
+
+    if combined_verify
+        .iter()
+        .all(|result| !matches!(result, VerifyStatus::Failed { .. }))
+    {
+        baseline_advanced |= confirm_later_listing_pages(
+            request,
+            sync_store.as_mut(),
+            &mut combined_verify,
+            request.completed_pages.saturating_add(pages_applied),
+        )?;
     }
 
     let receipt = if any_receipt {
@@ -1069,20 +1198,92 @@ fn apply_streaming_intent_pages(
     })
 }
 
+fn confirm_later_listing_pages(
+    request: &mut StreamingApplyRequest<'_>,
+    mut store: Option<&mut lomo_store::SyncStateStore>,
+    combined_verify: &mut Vec<VerifyStatus>,
+    pages_applied: u32,
+) -> Result<bool, LomoError> {
+    let local_by_path: HashMap<&str, &ContentDigest> = request
+        .local_snap
+        .entries
+        .iter()
+        .map(|entry| (entry.path.as_str(), &entry.digest))
+        .collect();
+    let mut advanced = false;
+    for page in listing_pages(request.listing).skip(1) {
+        let page = page?;
+        if let Some(paths) = request.paths {
+            refuse_if_cancel_requested(paths, pages_applied)?;
+        }
+        let expectations =
+            same_byte_expectations(&page, &local_by_path, &HashSet::new()).collect::<Vec<_>>();
+        let verified = verify_owned_expectations(request.remote, &expectations)?;
+        if !verified.all_verified() {
+            combined_verify.extend(verified.results);
+            break;
+        }
+        advanced |= advance_baseline_after_verify(
+            request.session,
+            request.paths,
+            store.as_deref_mut(),
+            request.conflict_session,
+            &verified,
+            request.baseline,
+        )?;
+        combined_verify.extend(verified.results);
+    }
+    Ok(advanced)
+}
+
 /// Listing facts collected before the streaming plan: the (digest-resolved) pages, the first-page
 /// remote view, the publish contract, and the resolved-body cache that backs `load_object`.
 struct StreamingListingFacts<'r> {
-    listing: crate::ports::RemoteListingStream,
+    listing: lomo_store::SyncListingPages,
+    listed_count: usize,
     remote_view: RemoteSnapshot,
     publish_contract: RemotePublishContract,
     resolved: ResolvedObjectCache<'r>,
 }
 
-impl StreamingListingFacts<'_> {
-    /// Total remote entries across all listing pages (durable status fact).
-    fn listed_count_u32(&self) -> Result<u32, LomoError> {
-        count_u32(self.listing.pages.iter().flatten().count())
+fn listing_pages(
+    listing: &lomo_store::SyncListingPages,
+) -> impl Iterator<Item = Result<Vec<RemotePathEntry>, LomoError>> + '_ {
+    listing.iter().map(|payload| {
+        serde_json::from_slice(&payload?)
+            .map_err(|error| validation("sync_listing_page_decode", &error.to_string()))
+    })
+}
+
+fn listing_entries(
+    listing: &lomo_store::SyncListingPages,
+) -> impl Iterator<Item = Result<RemotePathEntry, LomoError>> + '_ {
+    listing_pages(listing).flat_map(|page| match page {
+        Ok(entries) => entries.into_iter().map(Ok).collect(),
+        Err(error) => vec![Err(error)],
+    })
+}
+
+fn encode_listing_page(page: &[RemotePathEntry]) -> Result<Vec<u8>, LomoError> {
+    if page.len() > MAX_ACTION_PAGE_ITEMS {
+        return Err(resource_limit(
+            "remote_snapshot_page_too_large",
+            "streaming remote page exceeds the action page limit",
+        ));
     }
+    serde_json::to_vec(page)
+        .map_err(|error| validation("sync_listing_page_encode", &error.to_string()))
+}
+
+fn scoped_local_snapshot(
+    local: &dyn LocalSyncPort,
+    remote: &dyn RemoteSyncPort,
+) -> Result<LocalSnapshot, LomoError> {
+    let mut snapshot = local.snapshot_under(remote.partition_scope())?;
+    snapshot
+        .entries
+        .retain(|entry| remote.includes_path(entry.path.as_str()));
+    Ok(snapshot)
 }
 
 /// Lists remote pages and resolves metadata-only digests for the paths the planner must decide
@@ -1093,30 +1294,52 @@ fn observe_streaming_listing<'r>(
     baseline: &BaselineHead,
     tombstones: &TombstoneSet,
 ) -> Result<StreamingListingFacts<'r>, LomoError> {
-    let mut listing = remote.list_remote_pages()?;
-    let publish_contract = RemotePublishContract::from_atomicity(
-        remote.batch_atomicity(),
-        listing.snapshot_revision.clone(),
-    );
-    // Resolve metadata-only listing digests for the paths the planner must decide on bytes.
+    let mut listing = lomo_store::SyncListingPages::open()?;
+    let mut seen = lomo_store::SyncRemoteSeenSession::open()?;
+    let mut listed_count = 0;
+    let evidence = remote.visit_remote_pages(&mut |mut page| {
+        page.retain(|entry| remote.includes_path(entry.path.as_str()));
+        if !page.is_empty() {
+            for entry in &page {
+                if !seen.record_seen(entry.path.as_str())? {
+                    return Err(validation(
+                        "streaming_remote_duplicate_path",
+                        "streaming remote listing repeated a path",
+                    ));
+                }
+            }
+            listing.append(&encode_listing_page(&page)?)?;
+            listed_count += page.len();
+        }
+        Ok(())
+    })?;
+    drop(seen);
+    let publish_contract =
+        RemotePublishContract::from_atomicity(remote.batch_atomicity(), evidence.snapshot_revision);
+    // Resolve only after listing finishes. A provider can serve a GET over the same
+    // connection after a streamed response is drained.
     let mut resolved = ResolvedObjectCache::new(remote);
-    resolve_listing_digests(
-        &mut resolved,
-        listing.pages.iter_mut().flatten(),
-        local_snap,
-        baseline,
-        tombstones,
-    )?;
-    // First page view only for conflict materialize / same-byte verify helpers (page-bounded).
-    // Empty listing → empty entries (domain-empty, not a silent default of missing data).
-    let first_page_entries = listing.pages.first().cloned().unwrap_or_else(Vec::new);
+    let mut first_page = Vec::new();
+    {
+        let mut resolve = resolve_listing_digests(&mut resolved, local_snap, baseline, tombstones);
+        for (index, page) in listing_pages(&listing).enumerate() {
+            let mut page = page?;
+            if resolve(&mut page)? {
+                listing.replace(index, &encode_listing_page(&page)?)?;
+            }
+            if index == 0 {
+                first_page = page;
+            }
+        }
+    }
     let remote_view = RemoteSnapshot {
-        completeness: listing.overall_completeness,
-        entries: first_page_entries,
+        completeness: evidence.completeness,
+        entries: first_page,
         snapshot_revision: publish_contract.snapshot_revision.clone(),
     };
     Ok(StreamingListingFacts {
         listing,
+        listed_count,
         remote_view,
         publish_contract,
         resolved,
@@ -1133,17 +1356,17 @@ fn observe_streaming_listing<'r>(
 /// planner's `PullPresent` fallback stands and no tombstone is written. Non-validation failures
 /// (e.g. tombstone persistence) propagate: a tombstone that cannot persist must not silently
 /// degrade into a pull.
-fn record_observed_user_deletes<'a, I>(
+fn record_observed_user_deletes<T>(
     session: &SyncSession,
     paths: &SyncPaths,
     local_snap: &LocalSnapshot,
-    remote_entries: I,
+    remote_entries: impl IntoIterator<Item = Result<T, LomoError>>,
     remote_completeness: SnapshotCompleteness,
     baseline: &BaselineHead,
     tombstones: &mut TombstoneSet,
 ) -> Result<(), LomoError>
 where
-    I: IntoIterator<Item = &'a RemotePathEntry>,
+    T: std::borrow::Borrow<RemotePathEntry>,
 {
     let local_paths: BTreeSet<&str> = local_snap
         .entries
@@ -1157,6 +1380,8 @@ where
         .map(|entry| entry.path.clone())
         .collect();
     for entry in remote_entries {
+        let entry = entry?;
+        let entry = entry.borrow();
         let path = entry.path.as_str();
         if !crate::pipeline::is_owned_sync_user_path(path)
             || tombstone_paths.contains(path)
@@ -1282,11 +1507,8 @@ fn owned_conflict_bodies_for_streaming_plan(
         return Ok(None);
     }
     let existing = read_fenced_conflict_session(sync_paths, &session.fence)?;
-    let planned = planned_open_conflict_facts(
-        plan.intent_pages
-            .iter()
-            .flat_map(|page| page.intents.iter()),
-    );
+    let intents = plan.intent_pages.conflicts()?;
+    let planned = planned_open_conflict_facts(intents.iter());
     if let ConflictSessionState::Present(existing) = &existing
         && session_covers_open_facts(existing, &planned)
     {
@@ -1298,12 +1520,9 @@ fn owned_conflict_bodies_for_streaming_plan(
         ConflictSessionState::Present(session) => Some(session),
         ConflictSessionState::Absent => None,
     };
-    let needing: Vec<ProviderNeutralIntent> = plan
-        .intent_pages
-        .iter()
-        .flat_map(|page| page.intents.iter())
+    let needing: Vec<ProviderNeutralIntent> = intents
+        .into_iter()
         .filter(|intent| intent_needs_conflict_bodies(intent, existing_session))
-        .cloned()
         .collect();
     if needing.is_empty() {
         return Ok(Some(ConflictBodySource::empty()));
@@ -1370,15 +1589,16 @@ fn execute_pending_resolved_remote_apply(
     // fence must never drive remote publication.
     crate::recovery::assert_fence_for_revival(&conflict.fence, &session.fence)?;
     let needs_remote = conflict.paths.iter().any(|record| {
-        matches!(
-            record.status,
-            ConflictPathStatus::ResolvedKeepLocal | ConflictPathStatus::ResolvedMerged
-        )
+        remote.includes_path(&record.path)
+            && matches!(
+                record.status,
+                ConflictPathStatus::ResolvedKeepLocal | ConflictPathStatus::ResolvedMerged
+            )
     });
     if !needs_remote {
         return Ok(());
     }
-    let baseline = read_baseline(paths)?;
+    let baseline = crate::durable::read_baseline_under(paths, remote.partition_scope())?;
     apply_resolved_conflicts_remote(paths, conflict.conflict_revision, remote, baseline)?;
     Ok(())
 }
@@ -1495,11 +1715,8 @@ fn materialize_or_load_streaming_conflict_session(
             ConflictSessionState::Present(existing) => Ok(Some(existing)),
         };
     }
-    let planned = planned_open_conflict_facts(
-        plan.intent_pages
-            .iter()
-            .flat_map(|page| page.intents.iter()),
-    );
+    let intents = plan.intent_pages.conflicts()?;
+    let planned = planned_open_conflict_facts(intents.iter());
     let existing = read_fenced_conflict_session(sync_paths, &session.fence)?;
     if let ConflictSessionState::Present(existing) = &existing
         && session_covers_open_facts(existing, &planned)
@@ -1508,12 +1725,6 @@ fn materialize_or_load_streaming_conflict_session(
     }
     let conflict_session_id = crate::conflict::conflict_session_id(&session.session_id);
     let remote_tokens = conflict_remote_tokens(plan.conflict_remote_entries.iter());
-    let intents: Vec<ProviderNeutralIntent> = plan
-        .intent_pages
-        .iter()
-        .flat_map(|page| page.intents.iter())
-        .cloned()
-        .collect();
     merge_conflicts_into_session(
         sync_paths,
         &session.fence,
@@ -1583,6 +1794,7 @@ fn publish_and_verify(
     batch: &PreparedRemoteBatch,
     local_snap: &LocalSnapshot,
     remote_snap: &RemoteSnapshot,
+    include_same_byte_confirm: bool,
 ) -> Result<(Option<PublishReceipt>, VerifiedRemoteState), LomoError> {
     // Remote mutations only: EnsurePresent / EnsureAbsent. OpenConflict / PullPresent /
     // ReportUnrecognized never publish (adapters would Skip; hollow conflict must not pretend apply).
@@ -1637,56 +1849,102 @@ fn publish_and_verify(
     // `advance_baseline_after_local_pull` after the host lands the bytes.
     //
     // Same-byte paths may establish baseline after verify of remote presence (no publish needed):
-    // local digest == remote digest means the bytes exist on both sides already.
-    let local_by_path: HashMap<&str, &ContentDigest> = local_snap
-        .entries
-        .iter()
-        .map(|entry| (entry.path.as_str(), &entry.digest))
-        .collect();
-    for entry in &remote_snap.entries {
-        if let Some(local_digest) = local_by_path.get(entry.path.as_str()).copied()
-            && entry
-                .digest
-                .known()
-                .is_some_and(|digest| digest.as_str() == local_digest.as_str())
-            && !expected_paths_seen.contains(entry.path.as_str())
-        {
-            expected_paths_seen.insert(entry.path.as_str().to_owned());
-            verify_expectations.push(VerifyExpectation {
-                path: entry.path.clone(),
-                expected_digest: Some(local_digest.clone()),
-                expected_token: entry.validator.strong_token().map(str::to_owned),
-            });
-        }
+    // local digest == remote digest means the bytes exist on both sides already. Execute only on
+    // the initial page so multi-page apply never rebuilds an O(|local|) lookup map per page.
+    if include_same_byte_confirm && !remote_snap.entries.is_empty() {
+        let local_by_path: HashMap<&str, &ContentDigest> = local_snap
+            .entries
+            .iter()
+            .map(|entry| (entry.path.as_str(), &entry.digest))
+            .collect();
+        verify_expectations.extend(same_byte_expectations(
+            &remote_snap.entries,
+            &local_by_path,
+            &expected_paths_seen,
+        ));
     }
 
-    let verified = if verify_expectations.is_empty() {
-        VerifiedRemoteState {
-            results: Vec::new(),
-        }
-    } else {
-        let mut verified = remote.verify(&verify_expectations)?;
-        // Only results for paths this cycle actually asked to verify are authoritative — a port
-        // cannot inject a verified fact for an unrequested path into baseline advancement.
-        let expected_paths: BTreeSet<&str> = verify_expectations
-            .iter()
-            .map(|expectation| expectation.path.as_str())
-            .collect();
-        verified.results.retain(|result| {
-            expected_paths.contains(match result {
-                VerifyStatus::Verified { path, .. }
-                | VerifyStatus::AbsentVerified { path }
-                | VerifyStatus::Failed { path, .. } => path.as_str(),
-            })
-        });
-        verified
-    };
+    let verified = verify_owned_expectations(remote, &verify_expectations)?;
     Ok((receipt, verified))
+}
+
+fn same_byte_expectations<'a>(
+    entries: &'a [RemotePathEntry],
+    local_by_path: &'a HashMap<&str, &ContentDigest>,
+    expected_paths_seen: &'a HashSet<String>,
+) -> impl Iterator<Item = VerifyExpectation> + 'a {
+    entries.iter().filter_map(|entry| {
+        let local_digest = local_by_path.get(entry.path.as_str()).copied()?;
+        if entry.digest.known() != Some(local_digest)
+            || expected_paths_seen.contains(entry.path.as_str())
+        {
+            return None;
+        }
+        Some(VerifyExpectation {
+            path: entry.path.clone(),
+            expected_digest: Some(local_digest.clone()),
+            expected_token: entry.validator.strong_token().map(str::to_owned),
+        })
+    })
+}
+
+fn verify_owned_expectations(
+    remote: &dyn RemoteSyncPort,
+    expectations: &[VerifyExpectation],
+) -> Result<VerifiedRemoteState, LomoError> {
+    if expectations.is_empty() {
+        return Ok(VerifiedRemoteState {
+            results: Vec::new(),
+        });
+    }
+    let mut verified = remote.verify(expectations)?;
+    // Only explicitly requested paths can advance the baseline.
+    let expected_paths: BTreeSet<&str> = expectations
+        .iter()
+        .map(|expectation| expectation.path.as_str())
+        .collect();
+    verified.results.retain(|result| {
+        expected_paths.contains(match result {
+            VerifyStatus::Verified { path, .. }
+            | VerifyStatus::AbsentVerified { path }
+            | VerifyStatus::Failed { path, .. } => path.as_str(),
+        })
+    });
+    Ok(verified)
+}
+
+pub fn collect_verified_baseline_delta(
+    conflict_session: Option<&ConflictSession>,
+    verified: &VerifiedRemoteState,
+) -> (Vec<(SyncPath, ContentDigest, String)>, Vec<String>) {
+    let mut upserts = Vec::new();
+    let mut removals = Vec::new();
+    for result in &verified.results {
+        match result {
+            VerifyStatus::Verified {
+                path,
+                digest,
+                remote_token,
+            } if may_advance_baseline_for_path(conflict_session, path.as_str()) => {
+                upserts.push((path.clone(), digest.clone(), remote_token.clone()));
+            }
+            VerifyStatus::AbsentVerified { path }
+                if may_advance_baseline_for_path(conflict_session, path.as_str()) =>
+            {
+                removals.push(path.as_str().to_owned());
+            }
+            VerifyStatus::Verified { .. }
+            | VerifyStatus::AbsentVerified { .. }
+            | VerifyStatus::Failed { .. } => {}
+        }
+    }
+    (upserts, removals)
 }
 
 fn advance_baseline_after_verify(
     session: &SyncSession,
     paths: Option<&SyncPaths>,
+    store: Option<&mut lomo_store::SyncStateStore>,
     conflict_session: Option<&ConflictSession>,
     verified: &VerifiedRemoteState,
     baseline: &mut BaselineHead,
@@ -1694,28 +1952,22 @@ fn advance_baseline_after_verify(
     if !verified.all_verified() {
         return Ok(false);
     }
-    let baseline_advanced =
-        baseline.apply_batch(verified.results.iter().filter_map(|result| match result {
-            VerifyStatus::Verified {
+    let (upserts, removals) = collect_verified_baseline_delta(conflict_session, verified);
+    if upserts.is_empty() && removals.is_empty() {
+        return Ok(false);
+    }
+    let baseline_advanced = baseline.apply_batch(
+        upserts
+            .iter()
+            .map(|(path, digest, token)| BaselineBatchOp::Upsert {
                 path,
                 digest,
-                remote_token,
-            } => may_advance_baseline_for_path(conflict_session, path.as_str()).then(|| {
-                crate::durable::BaselineBatchOp::Upsert {
-                    path,
-                    digest,
-                    remote_token: remote_token.clone(),
-                }
-            }),
-            VerifyStatus::AbsentVerified { path } => {
-                may_advance_baseline_for_path(conflict_session, path.as_str()).then(|| {
-                    crate::durable::BaselineBatchOp::Remove {
-                        path: path.as_str(),
-                    }
-                })
-            }
-            VerifyStatus::Failed { .. } => None,
-        }));
+                remote_token: token.clone(),
+            })
+            .chain(removals.iter().map(|path| BaselineBatchOp::Remove {
+                path: path.as_str(),
+            })),
+    );
     // Fence + durable write only when at least one path actually advanced. Empty verify
     // results make `all_verified()` true vacuously — do not invent "established" baseline
     // (PreconditionFailed / no-op apply must leave is_established false).
@@ -1724,7 +1976,26 @@ fn advance_baseline_after_verify(
             baseline.fence = Some(session.fence.clone());
         }
         if let Some(sync_paths) = paths {
-            write_baseline(sync_paths, baseline)?;
+            let delta_upserts: Vec<BaselineEntry> = upserts
+                .iter()
+                .map(|(path, digest, token)| BaselineEntry {
+                    path: path.as_str().to_owned(),
+                    digest: digest.as_str().to_owned(),
+                    remote_token: token.clone(),
+                })
+                .collect();
+            let removal_refs: Vec<&str> = removals.iter().map(String::as_str).collect();
+            if let Some(open_store) = store {
+                apply_baseline_delta_in_store(
+                    sync_paths,
+                    open_store,
+                    baseline,
+                    &delta_upserts,
+                    &removal_refs,
+                )?;
+            } else {
+                apply_baseline_delta(sync_paths, baseline, &delta_upserts, &removal_refs)?;
+            }
         }
     }
     // Held-only open/skip paths leave baseline bytes on disk unchanged (no write).
@@ -1917,7 +2188,7 @@ pub fn inspect_sync_cycle_plan_with_ports(
         ));
     }
     let session = read_session(paths)?;
-    let baseline = read_baseline(paths)?;
+    let baseline = crate::durable::read_baseline_under(paths, remote.partition_scope())?;
 
     let result = run_sync_cycle_streaming(
         &session,
@@ -1928,7 +2199,14 @@ pub fn inspect_sync_cycle_plan_with_ports(
         apply_remote,
         conflict_bodies,
     )?;
+    summarize_streaming_scope(paths, &session, &result)
+}
 
+fn summarize_streaming_scope(
+    paths: &SyncPaths,
+    session: &SyncSession,
+    result: &StreamingSyncCycleResult,
+) -> Result<SyncCyclePlanSummary, LomoError> {
     let (open_conflict_paths, conflict_revision) = match read_conflict_session_state(paths)? {
         ConflictSessionState::Absent => (0, None),
         ConflictSessionState::Present(conflict) => (
@@ -1942,32 +2220,25 @@ pub fn inspect_sync_cycle_plan_with_ports(
         ),
     };
 
-    let ensure_present_count = count_u32(streaming_intent_count(
-        &result,
-        PreparedRemoteBatch::ensure_present_count,
-    ))?;
-    let ensure_absent_count = count_u32(streaming_intent_count(
-        &result,
-        PreparedRemoteBatch::ensure_absent_count,
-    ))?;
-    let pull_present_count = count_u32(streaming_intent_count(
-        &result,
-        PreparedRemoteBatch::pull_present_count,
-    ))?;
-    let open_conflict_count = count_u32(streaming_intent_count(
-        &result,
-        PreparedRemoteBatch::open_conflict_count,
-    ))?;
-    let hold_count = count_u32(streaming_intent_count(
-        &result,
-        PreparedRemoteBatch::hold_count,
-    ))?;
+    let planned_first_absences = result
+        .plan
+        .intent_pages
+        .first()?
+        .map_or(0, |page| page.ensure_absent_count());
+    let ensure_absent_count = count_u32(
+        result.plan.ensure_absent_count() - planned_first_absences
+            + result.first_page_batch.ensure_absent_count(),
+    )?;
+    let ensure_present_count = count_u32(result.plan.ensure_present_count())?;
+    let pull_present_count = count_u32(result.plan.pull_present_count())?;
+    let open_conflict_count = count_u32(result.plan.open_conflict_count())?;
+    let hold_count = count_u32(result.plan.intent_pages.counts.hold)?;
 
     let retry_disposition =
-        disposition_for_streaming_result(&result, open_conflict_paths, open_conflict_count);
+        disposition_for_streaming_result(result, open_conflict_paths, open_conflict_count);
 
     Ok(SyncCyclePlanSummary {
-        session_id: session.session_id,
+        session_id: session.session_id.clone(),
         session_kind: session.kind,
         session_revision: session.session_revision,
         baseline_established: result.baseline.is_established(),
@@ -2102,6 +2373,8 @@ pub enum SyncBackendConfig {
         author_name: String,
         /// Commit author email.
         author_email: String,
+        /// Admission policy for attachments on this branch.
+        include_small_media: bool,
         /// Opaque remote dataset id for the durable identity fence.
         remote_dataset_id: String,
     },
@@ -2125,6 +2398,18 @@ impl SyncBackendConfig {
             Self::S3 { .. } => SyncBackendKind::S3,
             Self::Git { .. } => SyncBackendKind::Git,
         }
+    }
+
+    /// Whether Git may carry attachments within the adapter's byte budgets.
+    #[must_use]
+    pub const fn git_includes_small_media(&self) -> bool {
+        matches!(
+            self,
+            Self::Git {
+                include_small_media: true,
+                ..
+            }
+        )
     }
 
     /// Opaque remote dataset id carried by every variant.
@@ -2178,6 +2463,7 @@ impl SyncBackendConfig {
                 author_name,
                 author_email,
                 remote_dataset_id,
+                ..
             } => format!(
                 "kind=Git\nremote={remote_url}\nuser={username}\nbranch={branch}\nauthor={author_name}\nemail={author_email}\ndataset={remote_dataset_id}\n"
             ),
@@ -2342,6 +2628,475 @@ pub fn run_composed_sync_cycle_with_local_port(
     })
 }
 
+/// Runs one selected hot or cold audit against a sharded object-provider dataset.
+///
+/// Cold audits discover remote-only partitions before selecting the oldest cursors. Local
+/// observations and baseline comparisons may mark a historical partition dirty for a hot pass.
+/// # Errors
+/// Invalid provider, partition state, local fences or remote evidence fail closed.
+pub fn run_composed_partitioned_sync_cycle(
+    paths: &SyncPaths,
+    config: &SyncBackendConfig,
+    local: &dyn LocalSyncPort,
+    remote: &dyn RemoteSyncPort,
+    selection: crate::SyncPartitionSelection,
+    apply_remote: bool,
+) -> Result<SyncCyclePlanSummary, LomoError> {
+    if !matches!(config.kind(), SyncBackendKind::WebDav | SyncBackendKind::S3) {
+        return Err(validation(
+            "invalid_partition_sync_backend",
+            "partitioned cycles require WebDAV or S3",
+        ));
+    }
+    compose_with_local(paths, config, local, apply_remote, |paths| {
+        let mut state = lomo_store::SyncStateStore::open(&paths.root)?;
+        let mut states = state
+            .list_partition_states()?
+            .into_iter()
+            .map(|entry| {
+                let partition = crate::SyncPartition::parse(&entry.partition_key)?;
+                Ok((partition, entry))
+            })
+            .collect::<Result<BTreeMap<_, _>, LomoError>>()?;
+        states.retain(|partition, _| remote.includes_partition(partition));
+        let dirty = local.dirty_partitions(paths, &mut state)?;
+        let layout_unobserved =
+            apply_remote && state.read_meta("last_partition_cycle_ms")?.is_none();
+        let discovered = if layout_unobserved
+            || matches!(selection, crate::SyncPartitionSelection::Cold { .. })
+        {
+            remote.discover_remote_partitions()?
+        } else {
+            Vec::new()
+        };
+        for partition in discovered
+            .into_iter()
+            .chain(dirty.iter().cloned())
+            .filter(|partition| remote.includes_partition(partition))
+        {
+            let partition_key = partition.prefix().to_owned();
+            let dirty_flag = dirty.contains(&partition);
+            let row = states
+                .entry(partition)
+                .or_insert(lomo_store::SyncPartitionState {
+                    partition_key,
+                    last_remote_audit_ms: 0,
+                    dirty_flag,
+                    remote_count: 0,
+                });
+            row.dirty_flag |= dirty_flag;
+            if apply_remote {
+                state.upsert_partition_state(row)?;
+            }
+        }
+        let mut selected =
+            crate::select_sync_partitions(selection, &states.into_values().collect::<Vec<_>>())?;
+        selected.retain(|partition| remote.includes_partition(partition));
+        selected.sort_unstable();
+        let observed_at = jiff::Timestamp::now().as_millisecond();
+        let cycle = IndexedSyncCycle::open(paths, local, remote)?;
+        let mut summary =
+            cycle.inspect_window(Vec::new(), SnapshotCompleteness::Complete, false, 0)?;
+        let mut complete = true;
+        for partition in selected {
+            let publish = apply_remote && summary.retry_disposition != "transient";
+            let (result, remote_count) =
+                cycle.inspect_scope(&state, Some(&partition), publish, summary.pages_applied)?;
+            complete &= remote_count.is_some();
+            if publish && let Some(remote_count) = remote_count {
+                let unsettled = result.retry_disposition == "transient"
+                    || result.open_conflict_count > 0
+                    || result.hold_count > 0
+                    || result.pull_present_count > 0;
+                if !unsettled {
+                    local.record_completed_partition(&partition, &mut state)?;
+                }
+                state.upsert_partition_state(&lomo_store::SyncPartitionState {
+                    partition_key: partition.prefix().to_owned(),
+                    last_remote_audit_ms: observed_at,
+                    dirty_flag: unsettled && dirty.contains(&partition),
+                    remote_count: u64::from(remote_count),
+                })?;
+            }
+            merge_partition_summary(&mut summary, &result)?;
+        }
+        if apply_remote && complete && summary.retry_disposition != "transient" {
+            let key = "last_partition_cycle_ms";
+            if matches!(selection, crate::SyncPartitionSelection::Cold { .. })
+                || state.read_meta(key)?.is_none()
+            {
+                state.write_meta(key, &observed_at.to_string())?;
+            }
+        }
+        summary.baseline_entry_count = count_u32(state.count_baseline()?)?;
+        Ok(summary)
+    })
+}
+
+/// Runs a complete flat-workspace cloud audit through disk-backed keyset pages.
+/// # Errors
+/// Invalid backend, local fence, durable evidence or verified remote operation.
+pub fn run_composed_flat_sync_cycle(
+    paths: &SyncPaths,
+    config: &SyncBackendConfig,
+    local: &dyn LocalSyncPort,
+    remote: &dyn RemoteSyncPort,
+    apply_remote: bool,
+) -> Result<SyncCyclePlanSummary, LomoError> {
+    if !matches!(config.kind(), SyncBackendKind::WebDav | SyncBackendKind::S3) {
+        return Err(validation(
+            "invalid_flat_sync_backend",
+            "indexed flat cycles require WebDAV or S3",
+        ));
+    }
+    compose_with_local(paths, config, local, apply_remote, |paths| {
+        let state = lomo_store::SyncStateStore::open(&paths.root)?;
+        let (mut summary, _) = IndexedSyncCycle::open(paths, local, remote)?.inspect_scope(
+            &state,
+            None,
+            apply_remote,
+            0,
+        )?;
+        summary.baseline_entry_count = count_u32(state.count_baseline()?)?;
+        Ok(summary)
+    })
+}
+
+struct IndexedSyncCycle<'a> {
+    session: SyncSession,
+    paths: &'a SyncPaths,
+    local: &'a dyn LocalSyncPort,
+    remote: &'a dyn RemoteSyncPort,
+    baseline: BaselineHead,
+    tombstones: TombstoneSet,
+}
+
+impl<'a> IndexedSyncCycle<'a> {
+    fn open(
+        paths: &'a SyncPaths,
+        local: &'a dyn LocalSyncPort,
+        remote: &'a dyn RemoteSyncPort,
+    ) -> Result<Self, LomoError> {
+        Ok(Self {
+            session: read_session(paths)?,
+            paths,
+            local,
+            remote,
+            baseline: crate::durable::read_baseline_under(paths, Some(&[]))?,
+            tombstones: crate::durable::read_tombstones_under(paths, Some(&[]))?,
+        })
+    }
+
+    fn inspect_scope(
+        &self,
+        state: &lomo_store::SyncStateStore,
+        partition: Option<&crate::SyncPartition>,
+        apply_remote: bool,
+        completed_pages: u32,
+    ) -> Result<(SyncCyclePlanSummary, Option<u32>), LomoError> {
+        use lomo_store::{SyncScopeInventory, SyncScopedFact};
+
+        if apply_remote {
+            refuse_if_cancel_requested(self.paths, completed_pages)?;
+            self.apply_resolved_paths(state, partition, completed_pages)?;
+        }
+        let inventory = SyncScopeInventory::open()?;
+        let mut local_ingest = inventory.ingest(SyncScopedFact::Local)?;
+        let mut local_fact = |path: String, digest: String| {
+            if self.remote.includes_path(&path) && !local_ingest.record(&path, &digest)? {
+                return Err(validation(
+                    "duplicate_local_sync_path",
+                    "local listing repeated a path",
+                ));
+            }
+            Ok(())
+        };
+        match partition {
+            Some(partition) => self
+                .local
+                .visit_partition_facts(partition, &mut local_fact)?,
+            None => self.local.visit_sync_facts(&mut local_fact)?,
+        }
+        inventory.stage_durable(state, partition.map(crate::SyncPartition::prefix))?;
+
+        let evidence = self.stage_remote(&inventory, partition)?;
+        let page_size = count_u32(MAX_ACTION_PAGE_ITEMS)?;
+        let mut total =
+            self.inspect_window(Vec::new(), evidence.completeness, false, completed_pages)?;
+        let mut cursor = String::new();
+        loop {
+            let rows = inventory.page(&cursor, page_size)?;
+            let Some(last) = rows.last() else { break };
+            cursor.clone_from(&last.path);
+            let publish = apply_remote && total.retry_disposition != "transient";
+            let end = completed_pages.saturating_add(total.pages_applied);
+            let result = self.inspect_window(rows, evidence.completeness, publish, end)?;
+            merge_partition_summary(&mut total, &result)?;
+        }
+        let count = (evidence.completeness == SnapshotCompleteness::Complete)
+            .then_some(total.remote_listed_count);
+        Ok((total, count))
+    }
+
+    fn stage_remote(
+        &self,
+        inventory: &lomo_store::SyncScopeInventory,
+        partition: Option<&crate::SyncPartition>,
+    ) -> Result<crate::RemoteListingEvidence, LomoError> {
+        let mut remote_ingest = inventory.ingest(lomo_store::SyncScopedFact::Remote)?;
+        let mut visit_page = |page: Vec<RemotePathEntry>| {
+            if page.len() > MAX_ACTION_PAGE_ITEMS {
+                return Err(resource_limit(
+                    "remote_snapshot_page_too_large",
+                    "streaming remote page exceeds the action page limit",
+                ));
+            }
+            for entry in page {
+                let path = entry.path.as_str();
+                if partition.is_some_and(|partition| !partition.contains(path)) {
+                    return Err(validation(
+                        "invalid_partition_listing",
+                        "remote partition contains out-of-scope evidence",
+                    ));
+                }
+                if !self.remote.includes_path(path) {
+                    continue;
+                }
+                let record = serde_json::to_string(&entry)
+                    .map_err(|error| validation("sync_listing_page_encode", &error.to_string()))?;
+                if !remote_ingest.record(path, &record)? {
+                    return Err(validation(
+                        "streaming_remote_duplicate_path",
+                        "streaming remote listing repeated a path across pages",
+                    ));
+                }
+            }
+            Ok(())
+        };
+        let evidence = match partition {
+            Some(partition) => self
+                .remote
+                .visit_remote_partition_pages(partition, &mut visit_page)?,
+            None => self.remote.visit_remote_pages(&mut visit_page)?,
+        };
+        if evidence.snapshot_revision.is_some()
+            || self.remote.batch_atomicity() != BatchAtomicity::PerPath
+        {
+            return Err(validation(
+                "invalid_indexed_listing",
+                "indexed synchronization requires per-path CAS without a whole-batch revision",
+            ));
+        }
+
+        Ok(evidence)
+    }
+
+    fn apply_resolved_paths(
+        &self,
+        state: &lomo_store::SyncStateStore,
+        partition: Option<&crate::SyncPartition>,
+        completed_pages: u32,
+    ) -> Result<(), LomoError> {
+        let ConflictSessionState::Present(conflict) = read_conflict_session_state(self.paths)?
+        else {
+            return Ok(());
+        };
+        crate::recovery::assert_fence_for_revival(&conflict.fence, &self.session.fence)?;
+        let pending = conflict.paths.into_iter().filter(|record| {
+            partition.is_none_or(|partition| partition.contains(&record.path))
+                && self.remote.includes_path(&record.path)
+                && matches!(
+                    record.status,
+                    ConflictPathStatus::ResolvedKeepLocal | ConflictPathStatus::ResolvedMerged
+                )
+        });
+        let mut pending = pending.peekable();
+        while pending.peek().is_some() {
+            refuse_if_cancel_requested(self.paths, completed_pages)?;
+            let mut baseline = self.baseline.clone();
+            let mut paths = BTreeSet::new();
+            for record in pending.by_ref().take(MAX_ACTION_PAGE_ITEMS) {
+                if let Some(entry) = state.baseline_payload(&record.path)? {
+                    baseline
+                        .entries
+                        .push(decode_baseline_evidence(&record.path, &entry)?);
+                }
+                paths.insert(record.path);
+            }
+            let remote = crate::partition::WindowRemote {
+                remote: self.remote,
+                paths,
+                entries: Vec::new(),
+                completeness: SnapshotCompleteness::Incomplete,
+            };
+            apply_resolved_conflicts_remote(
+                self.paths,
+                conflict.conflict_revision,
+                &remote,
+                baseline,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn inspect_window(
+        &self,
+        rows: Vec<lomo_store::SyncScopedPath>,
+        completeness: SnapshotCompleteness,
+        apply_remote: bool,
+        completed_pages: u32,
+    ) -> Result<SyncCyclePlanSummary, LomoError> {
+        let mut baseline = self.baseline.clone();
+        let mut tombstones = self.tombstones.clone();
+        let mut local_facts = Vec::new();
+        let mut remote = crate::partition::WindowRemote {
+            remote: self.remote,
+            paths: BTreeSet::new(),
+            entries: Vec::new(),
+            completeness,
+        };
+        for row in rows {
+            if !self.remote.includes_path(&row.path) {
+                continue;
+            }
+            if let Some(entry) = row.local {
+                local_facts.push((row.path.clone(), entry));
+            }
+            if let Some(entry) = row.remote {
+                let entry: RemotePathEntry = decode_scope_evidence(&entry)?;
+                check_scope_path(&row.path, entry.path.as_str())?;
+                remote.entries.push(entry);
+            }
+            if let Some(entry) = row.baseline {
+                baseline
+                    .entries
+                    .push(decode_baseline_evidence(&row.path, &entry)?);
+            }
+            if let Some(entry) = row.tombstone {
+                let entry: TombstoneEntry = decode_scope_evidence(&entry)?;
+                check_scope_path(&row.path, &entry.path)?;
+                tombstones.entries.push(entry);
+            }
+            remote.paths.insert(row.path);
+        }
+        let local = StoreLocalSnapshotPort::from_store_snapshot(
+            &self.session.fence.workspace_generation,
+            local_facts,
+        )?;
+        let result = run_streaming_scope(
+            &self.session,
+            &local,
+            &remote,
+            baseline,
+            StreamingScope {
+                paths: Some(self.paths),
+                apply_remote,
+                completed_pages,
+                staged_tombstones: Some(tombstones),
+            },
+            None,
+        )?;
+        let mut summary = summarize_streaming_scope(self.paths, &self.session, &result)?;
+        if streaming_requires_replan(&result) {
+            summary.retry_disposition = "transient";
+        }
+        Ok(summary)
+    }
+}
+
+fn decode_baseline_evidence(path: &str, encoded: &str) -> Result<BaselineEntry, LomoError> {
+    let entry: BaselineEntry = decode_scope_evidence(encoded)?;
+    check_scope_path(path, &entry.path)?;
+    Ok(entry)
+}
+
+fn decode_scope_evidence<T: serde::de::DeserializeOwned>(encoded: &str) -> Result<T, LomoError> {
+    serde_json::from_str(encoded).map_err(|error| {
+        crate::error::corrupt_state("sync_partition_evidence_invalid", &error.to_string())
+    })
+}
+
+fn check_scope_path(path: &str, evidence_path: &str) -> Result<(), LomoError> {
+    if path == evidence_path {
+        Ok(())
+    } else {
+        Err(crate::error::corrupt_state(
+            "sync_partition_evidence_path_mismatch",
+            "staged synchronization evidence names a different path",
+        ))
+    }
+}
+
+fn merge_partition_summary(
+    total: &mut SyncCyclePlanSummary,
+    partition: &SyncCyclePlanSummary,
+) -> Result<(), LomoError> {
+    for (destination, value) in [
+        (
+            &mut total.ensure_present_count,
+            partition.ensure_present_count,
+        ),
+        (
+            &mut total.ensure_absent_count,
+            partition.ensure_absent_count,
+        ),
+        (&mut total.pull_present_count, partition.pull_present_count),
+        (
+            &mut total.open_conflict_count,
+            partition.open_conflict_count,
+        ),
+        (&mut total.hold_count, partition.hold_count),
+        (&mut total.pages_applied, partition.pages_applied),
+        (&mut total.local_entry_count, partition.local_entry_count),
+        (
+            &mut total.remote_listed_count,
+            partition.remote_listed_count,
+        ),
+    ] {
+        *destination = destination.checked_add(value).ok_or_else(|| {
+            validation(
+                "sync_cycle_count_overflow",
+                "cycle plan count exceeds u32 wire limit",
+            )
+        })?;
+    }
+    total.baseline_established |= partition.baseline_established;
+    total.baseline_advanced |= partition.baseline_advanced;
+    total.open_conflict_paths = partition.open_conflict_paths;
+    total.conflict_revision = partition.conflict_revision;
+    if partition.retry_disposition == "transient" {
+        total.retry_disposition = "transient";
+    }
+    Ok(())
+}
+
+pub fn dirty_sync_partitions(
+    paths: &SyncPaths,
+    state: &mut lomo_store::SyncStateStore,
+    mut local: LocalSnapshot,
+) -> Result<BTreeSet<crate::SyncPartition>, LomoError> {
+    local
+        .entries
+        .sort_unstable_by(|a, b| a.path.as_str().cmp(b.path.as_str()));
+    let mut local = local.entries.into_iter().peekable();
+    let mut dirty = BTreeSet::new();
+    crate::durable::visit_baseline_digests(paths, state, |path, digest| {
+        while let Some(incoming) = local.next_if(|entry| entry.path.as_str() < path.as_str()) {
+            dirty.extend(crate::SyncPartition::for_path(incoming.path.as_str()));
+        }
+        let current = local.next_if(|entry| entry.path.as_str() == path);
+        if current
+            .as_ref()
+            .is_none_or(|entry| entry.digest.as_str() != digest)
+        {
+            dirty.extend(crate::SyncPartition::for_path(&path));
+        }
+        Ok(())
+    })?;
+    dirty.extend(local.filter_map(|entry| crate::SyncPartition::for_path(entry.path.as_str())));
+    Ok(dirty)
+}
+
 fn compose_with_local(
     paths: &SyncPaths,
     config: &SyncBackendConfig,
@@ -2349,14 +3104,13 @@ fn compose_with_local(
     apply_remote: bool,
     run: impl FnOnce(&SyncPaths) -> Result<SyncCyclePlanSummary, LomoError>,
 ) -> Result<SyncCyclePlanSummary, LomoError> {
-    let snapshot = local.snapshot()?;
-    let generation = snapshot.workspace_generation.as_deref().ok_or_else(|| {
+    let generation = local.workspace_generation()?.ok_or_else(|| {
         validation(
             "local_snapshot_generation_empty",
             "sync requires an owner-issued workspace generation",
         )
     })?;
-    ensure_session_for_composition(paths, generation, config)?;
+    ensure_session_for_composition(paths, &generation, config)?;
     run_cycle_with_record(paths, config.kind(), apply_remote, || run(paths))
 }
 
@@ -2543,17 +3297,6 @@ fn session_record_exists(paths: &SyncPaths) -> Result<bool, LomoError> {
     })
 }
 
-fn streaming_intent_count(
-    result: &StreamingSyncCycleResult,
-    count: fn(&PreparedRemoteBatch) -> usize,
-) -> usize {
-    let mut total = count(&result.first_page_batch);
-    for page in result.plan.intent_pages.iter().skip(1) {
-        total += count(page);
-    }
-    total
-}
-
 fn disposition_for_streaming_result(
     result: &StreamingSyncCycleResult,
     open_conflict_paths: u32,
@@ -2562,18 +3305,21 @@ fn disposition_for_streaming_result(
     if open_conflict_paths > 0 || open_conflict_count > 0 {
         return "after_user_action";
     }
-    if let Some(receipt) = result.receipt.as_ref()
-        && PreparedRemoteBatch::receipt_requires_replan(receipt)
-    {
-        return "transient";
-    }
-    if let Some(verified) = result.verified.as_ref()
-        && !verified.all_verified()
-        && !verified.results.is_empty()
-    {
+    if streaming_requires_replan(result) {
         return "transient";
     }
     "after_user_action"
+}
+
+fn streaming_requires_replan(result: &StreamingSyncCycleResult) -> bool {
+    result
+        .receipt
+        .as_ref()
+        .is_some_and(PreparedRemoteBatch::receipt_requires_replan)
+        || result
+            .verified
+            .as_ref()
+            .is_some_and(|verified| !verified.all_verified())
 }
 
 fn count_u32(value: usize) -> Result<u32, LomoError> {
@@ -2698,16 +3444,12 @@ impl RemoteSyncPort for ResolvedObjectCache<'_> {
 /// [`crate::ports::RemoteSyncPort::resolve_remote_object`] once, and the body is retained in
 /// `cache` for downstream `load_object` reuse. An object that vanishes between listing and
 /// resolution fails the cycle closed; the next listing converges.
-fn resolve_listing_digests<'a, I>(
-    cache: &mut ResolvedObjectCache<'_>,
-    entries: I,
-    local_snap: &LocalSnapshot,
-    baseline: &BaselineHead,
-    tombstones: &TombstoneSet,
-) -> Result<(), LomoError>
-where
-    I: IntoIterator<Item = &'a mut RemotePathEntry>,
-{
+fn resolve_listing_digests<'a>(
+    cache: &'a mut ResolvedObjectCache<'_>,
+    local_snap: &'a LocalSnapshot,
+    baseline: &'a BaselineHead,
+    tombstones: &'a TombstoneSet,
+) -> impl FnMut(&mut [RemotePathEntry]) -> Result<bool, LomoError> + 'a {
     let local_map: BTreeMap<&str, &ContentDigest> = local_snap
         .entries
         .iter()
@@ -2715,27 +3457,33 @@ where
         .collect();
     let baseline_index = baseline.path_index();
     let tombstone_index = tombstones.path_index();
-    for entry in entries {
-        let path_str = entry.path.as_str();
-        let base = baseline_index.get(path_str).copied();
-        let remote_proven_unchanged = remote_entry_proven_unchanged(entry, base);
-        let local_present = local_map.contains_key(path_str);
-        if entry.digest.known().is_some()
-            || remote_path_in_sync(entry, &local_map, base)
-            || (local_present && remote_proven_unchanged && !tombstone_index.contains_key(path_str))
-        {
-            continue;
+    move |entries| {
+        let mut resolved = false;
+        for entry in entries {
+            let path_str = entry.path.as_str();
+            let base = baseline_index.get(path_str).copied();
+            let remote_proven_unchanged = remote_entry_proven_unchanged(entry, base);
+            let local_present = local_map.contains_key(path_str);
+            if entry.digest.known().is_some()
+                || remote_path_in_sync(entry, &local_map, base)
+                || (local_present
+                    && remote_proven_unchanged
+                    && !tombstone_index.contains_key(path_str))
+            {
+                continue;
+            }
+            let Some(object) = cache.inner.resolve_remote_object(&entry.path)? else {
+                return Err(validation(
+                    "remote_object_vanished",
+                    "remote object listed but vanished before digest resolution",
+                ));
+            };
+            entry.digest = RemoteDigestFact::Known(object.digest.clone());
+            cache.insert_bounded(entry.path.as_str().to_owned(), object);
+            resolved = true;
         }
-        let Some(object) = cache.inner.resolve_remote_object(&entry.path)? else {
-            return Err(validation(
-                "remote_object_vanished",
-                "remote object listed but vanished before digest resolution",
-            ));
-        };
-        entry.digest = RemoteDigestFact::Known(object.digest.clone());
-        cache.insert_bounded(entry.path.as_str().to_owned(), object);
+        Ok(resolved)
     }
-    Ok(())
 }
 
 /// Revalidates the durable sync identity fence against the live cycle facts.

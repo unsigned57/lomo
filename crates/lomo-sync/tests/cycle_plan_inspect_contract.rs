@@ -704,6 +704,7 @@ mod tests {
         std::fs::create_dir_all(&workspace).expect("ws");
         let _store = Store::open(&workspace).expect("open");
         let config = SyncBackendConfig::Git {
+            include_small_media: false,
             remote_url: "https://example.com/repo.git".into(),
             username: String::new(),
             branch: "main".into(),
@@ -757,6 +758,7 @@ mod tests {
         .expect("git adapter");
 
         let config = SyncBackendConfig::Git {
+            include_small_media: false,
             remote_url: bare.to_string_lossy().into_owned(),
             username: String::new(),
             branch: "main".into(),
@@ -814,6 +816,7 @@ mod tests {
         .expect("git adapter");
 
         let config = SyncBackendConfig::Git {
+            include_small_media: false,
             remote_url: bare.to_string_lossy().into_owned(),
             username: String::new(),
             branch: "main".into(),

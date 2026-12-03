@@ -4,7 +4,7 @@
 //! - Owning layer: `lomo-sync` (planner + residual cycle entry; no production DI)
 //! - Priority tier: P0 (P5-11 scale residual host close + cycle integration + multi-page apply)
 //! - Capability: hermetic 10k-class streaming snapshot/plan with bounded page buffers,
-//!   path-key working set limits, intent page splits, intermediate intent ceiling, and
+//!   path-key deduplication, intent page splits, and
 //!   fail-closed oversize — never full multi-page remote payload materialize. Host residual
 //!   cycle consumes paged listings via `RemoteSyncPort::list_remote_pages` (not `BoltFFI` empty
 //!   ports). Wave-12: multi-page apply under residual cycle (each intent page publish+verify;
@@ -21,14 +21,12 @@
 //!   then `ensure_absent_count` 0 (partial listing never deletes).
 //! - Given a remote page with `MAX_ACTION_PAGE_ITEMS`+1 entries, when streamed, then
 //!   `resource_limit` `remote_snapshot_page_too_large`.
-//! - Given path-key working set would exceed `MAX_STREAMING_REMOTE_PATH_KEYS`, when streamed,
-//!   then `resource_limit` `streaming_remote_path_keys_too_large`.
+//! - Given more than 100,000 remote paths, planning includes every path.
 //! - Given duplicate path across two pages, when streamed, then validation
 //!   `streaming_remote_duplicate_path`.
 //! - Given multi-page remote listing on hermetic fake port, when `run_sync_cycle_streaming`
 //!   plan-only, then `list_pages` is consumed, intent pages ≤ 512, peak page ≤ 512, and no
 //!   single-shot multi-page materialize into `RemoteSnapshot`.
-//! - Given Intermediate intent accumulation bound equals path-key ceiling (budget lock).
 //! - Given multi-page local-only `EnsurePresent` + `apply_remote`, when streaming cycle runs, then
 //!   every intent page is published/verified in order (`pages_applied` == intent page count).
 //! - Given multi-page apply where first page verify fails, when streaming cycle runs, then
@@ -45,7 +43,7 @@
 //! `list_pages` / publish call counts, page-scoped receipt lengths.
 //!
 //! TDD proof: fails before `plan_intents_streaming` exists (compile) / before page splits
-//! (single oversize batch) / before key ceiling (silent growth) / before cycle wiring /
+//! (single oversize batch) / before cycle wiring /
 //! before multi-page apply loop (first-page-only residual) / before later-page conflict
 //! materialize / before page-scoped fake receipt filter.
 //!
@@ -67,11 +65,11 @@ mod tests {
     use lomo_core::ErrorCategory;
     use lomo_sync::{
         BaselineHead, ConflictBodySource, ContentDigest, FakeLocalPort, FakeRemotePort,
-        LocalPathEntry, LocalSnapshot, MAX_ACTION_PAGE_ITEMS, MAX_STREAMING_INTERMEDIATE_INTENTS,
-        MAX_STREAMING_REMOTE_PATH_KEYS, PublishReceipt, RemoteDigestFact, RemoteListingStream,
-        RemotePathEntry, RemoteSnapshot, RemoteValidator, SCALE_HOST_PATH_COUNT, SessionKind,
-        SnapshotCompleteness, SyncIdentityFence, SyncPath, SyncPaths, SyncSession, TombstoneSet,
-        VerifiedRemoteState, error_category, plan_intents_streaming, run_sync_cycle_streaming,
+        LocalPathEntry, LocalSnapshot, MAX_ACTION_PAGE_ITEMS, PublishReceipt, RemoteDigestFact,
+        RemoteListingStream, RemotePathEntry, RemoteSnapshot, RemoteValidator,
+        SCALE_HOST_PATH_COUNT, SessionKind, SnapshotCompleteness, SyncIdentityFence, SyncPath,
+        SyncPaths, SyncSession, TombstoneSet, VerifiedRemoteState, error_category,
+        plan_intents_streaming, run_sync_cycle_streaming,
     };
     use lomo_workspace::{RemoteDatasetId, RemoteIdentityDigest, WorkspaceGenerationId};
     use tempfile::tempdir;
@@ -119,10 +117,9 @@ mod tests {
 
     #[test]
     fn scale_host_path_count_budget_is_locked_at_10k() {
-        // Budget lock: residual contracts must not silently shrink the 10k-class gate.
+        // Budget lock: residual contracts must not silently shrink the 10k-class gate or page cap.
         assert_eq!(SCALE_HOST_PATH_COUNT, 10_000);
         assert_eq!(MAX_ACTION_PAGE_ITEMS, 512);
-        assert_eq!(MAX_STREAMING_REMOTE_PATH_KEYS, 100_000);
         const {
             assert!(
                 SCALE_HOST_PATH_COUNT > MAX_ACTION_PAGE_ITEMS,
@@ -164,6 +161,7 @@ mod tests {
         let expected_pages = SCALE_HOST_PATH_COUNT.div_ceil(MAX_ACTION_PAGE_ITEMS);
         assert_eq!(outcome.intent_pages.len(), expected_pages);
         for (idx, page) in outcome.intent_pages.iter().enumerate() {
+            let page = page.expect("read intent page");
             assert!(
                 page.intents.len() <= MAX_ACTION_PAGE_ITEMS,
                 "page {idx} oversized: {}",
@@ -264,15 +262,15 @@ mod tests {
     }
 
     #[test]
-    fn streaming_path_key_ceiling_fails_closed() {
+    fn streaming_over_100k_remote_paths_streams_without_key_ceiling_cliff() {
         let local = LocalSnapshot {
             entries: Vec::new(),
             workspace_generation: None,
         };
-        // Page at MAX_ACTION_PAGE_ITEMS; stop at ceiling+1 keys via lazy page iterator
-        // (only one page of entries is materialized at a time).
-        let total = MAX_STREAMING_REMOTE_PATH_KEYS + 1;
-        let err = plan_intents_streaming(
+        // SQLite temp-table SyncRemoteSeenSession removes the legacy 100k key cliff while
+        // keeping every remote and intent page <= MAX_ACTION_PAGE_ITEMS (512).
+        let total = 105_000_usize;
+        let outcome = plan_intents_streaming(
             SessionKind::Incremental,
             &local,
             remote_pages(total, MAX_ACTION_PAGE_ITEMS, 5),
@@ -280,9 +278,11 @@ mod tests {
             &BaselineHead::empty(),
             &TombstoneSet::empty(),
         )
-        .expect_err("key ceiling");
-        assert_eq!(error_category(&err), ErrorCategory::ResourceLimit);
-        assert_eq!(err.code(), "streaming_remote_path_keys_too_large");
+        .expect("over 100k keys stream via sync_remote_seen without cliff");
+        assert_eq!(outcome.remote_path_key_count, total);
+        assert_eq!(outcome.peak_remote_page_entries, MAX_ACTION_PAGE_ITEMS);
+        assert!(outcome.pages_within_limit());
+        assert_eq!(outcome.pull_present_count(), total);
     }
 
     #[test]
@@ -346,11 +346,28 @@ mod tests {
     }
 
     #[test]
-    fn intermediate_intent_ceiling_matches_path_key_ceiling() {
-        // Budget lock: intermediate intent accumulation must not silently grow past path keys.
+    fn streaming_over_100k_local_only_intents_splits_into_512_item_pages() {
+        let total = 102_000_usize;
+        let local_entries: Vec<_> = (0..total).map(|i| local_entry(i, 6)).collect();
+        let local = LocalSnapshot {
+            entries: local_entries,
+            workspace_generation: None,
+        };
+        let empty_stream = std::iter::empty::<Result<Vec<RemotePathEntry>, lomo_core::LomoError>>();
+        let outcome = plan_intents_streaming(
+            SessionKind::FirstTakeover,
+            &local,
+            empty_stream,
+            SnapshotCompleteness::Complete,
+            &BaselineHead::empty(),
+            &TombstoneSet::empty(),
+        )
+        .expect("over 100k local intents stream cleanly in 512-item pages");
+        assert!(outcome.pages_within_limit());
+        assert_eq!(outcome.ensure_present_count(), total);
         assert_eq!(
-            MAX_STREAMING_INTERMEDIATE_INTENTS,
-            MAX_STREAMING_REMOTE_PATH_KEYS
+            outcome.intent_pages.len(),
+            total.div_ceil(MAX_ACTION_PAGE_ITEMS)
         );
     }
 
@@ -414,6 +431,7 @@ mod tests {
                 .plan
                 .intent_pages
                 .first()
+                .expect("read first intent page")
                 .map_or(0, |p| p.intents.len())
         );
     }
@@ -495,6 +513,55 @@ mod tests {
         assert_eq!(result.plan.completeness, SnapshotCompleteness::Incomplete);
         assert_eq!(result.first_page_batch.ensure_absent_count(), 0);
         assert_eq!(result.pages_applied, 0);
+    }
+
+    #[test]
+    fn takeover_establishes_a_verified_same_byte_baseline_on_later_listing_pages() {
+        let temp = tempdir().expect("tempdir");
+        let paths = SyncPaths::for_control_root(temp.path());
+        let later = remote_entry(1, 7);
+        let local = FakeLocalPort {
+            entries: vec![LocalPathEntry {
+                path: later.path.clone(),
+                digest: dig(7),
+            }],
+        };
+        let stream = RemoteListingStream::from_pages(
+            SnapshotCompleteness::Complete,
+            vec![vec![remote_entry(0, 1)], vec![later.clone()]],
+        )
+        .expect("stream");
+        let remote = FakeRemotePort::new(
+            RemoteSnapshot::new(SnapshotCompleteness::Complete, Vec::new()).expect("snapshot"),
+            PublishReceipt {
+                path_results: Vec::new(),
+            },
+            VerifiedRemoteState {
+                results: vec![lomo_sync::VerifyStatus::Verified {
+                    path: later.path.clone(),
+                    digest: dig(7),
+                    remote_token: "tok-1".to_owned(),
+                }],
+            },
+        )
+        .with_listing_pages(stream);
+        let session = SyncSession::new(fence(), SessionKind::FirstTakeover, "later-baseline")
+            .expect("session");
+
+        let result = run_sync_cycle_streaming(
+            &session,
+            &local,
+            &remote,
+            BaselineHead::empty(),
+            Some(&paths),
+            true,
+            None,
+        )
+        .expect("streaming takeover");
+        assert!(result.baseline_advanced);
+        let committed = lomo_sync::read_baseline(&paths).expect("read durable baseline");
+        assert!(committed.get(later.path.as_str()).is_some());
+        assert_eq!(remote.publish_call_count(), 0);
     }
 
     // --- Wave-12: multi-page apply residual under run_sync_cycle_streaming ---
@@ -803,5 +870,136 @@ mod tests {
         assert_eq!(result.plan.intent_pages.len(), 1);
         assert_eq!(result.first_page_batch.open_conflict_count(), 1);
         assert!(result.conflict_session.is_none());
+    }
+
+    fn full_apply_remote(total: usize, seed: u8) -> FakeRemotePort {
+        let path_results: Vec<_> = (0..total)
+            .map(|i| {
+                (
+                    path(&format!("memo/local-{i:05}.md")),
+                    lomo_sync::PathPublishStatus::Applied {
+                        new_token: format!("tok-{i}"),
+                    },
+                )
+            })
+            .collect();
+        let verify_results: Vec<_> = (0..total)
+            .map(|i| lomo_sync::VerifyStatus::Verified {
+                path: path(&format!("memo/local-{i:05}.md")),
+                digest: dig(seed),
+                remote_token: format!("tok-{i}"),
+            })
+            .collect();
+        FakeRemotePort::new(
+            RemoteSnapshot::new(SnapshotCompleteness::Complete, Vec::new()).expect("snap"),
+            PublishReceipt { path_results },
+            VerifiedRemoteState {
+                results: verify_results,
+            },
+        )
+        .with_listing_pages(
+            RemoteListingStream::from_pages(SnapshotCompleteness::Complete, Vec::new())
+                .expect("stream"),
+        )
+    }
+
+    #[test]
+    fn run_sync_cycle_streaming_persists_multi_page_apply_to_sync_db_and_reopens() {
+        let total = MAX_ACTION_PAGE_ITEMS * 2 + 17;
+        let local = FakeLocalPort {
+            entries: (0..total).map(|i| local_entry(i, 4)).collect(),
+        };
+        let remote = full_apply_remote(total, 4);
+        let temporary = tempdir().expect("temp");
+        let paths = SyncPaths::for_control_root(temporary.path());
+        paths.ensure_layout().expect("layout");
+        let session = SyncSession::new(fence(), SessionKind::FirstTakeover, "durable-multi-page")
+            .expect("session");
+        let result = run_sync_cycle_streaming(
+            &session,
+            &local,
+            &remote,
+            BaselineHead::empty(),
+            Some(&paths),
+            true,
+            None,
+        )
+        .expect("durable multi-page apply");
+
+        assert_eq!(result.pages_applied, 3);
+        assert!(result.baseline_advanced);
+        assert_eq!(
+            result.baseline_entry_count,
+            u32::try_from(total).expect("u32")
+        );
+
+        let reopened_baseline = lomo_sync::read_baseline(&paths).expect("reopen baseline");
+        assert_eq!(reopened_baseline.entries.len(), total);
+        let updated_path = path(&format!("memo/local-{:05}.md", total - 1));
+        assert_eq!(
+            reopened_baseline
+                .get(updated_path.as_str())
+                .map(|entry| entry.remote_token.as_str()),
+            Some(format!("tok-{}", total - 1).as_str())
+        );
+
+        let mut updated_local_entries: Vec<_> = (0..total).map(|i| local_entry(i, 4)).collect();
+        updated_local_entries.last_mut().expect("last").digest = dig(9);
+        let remote_entries: Vec<_> = (0..total)
+            .map(|i| RemotePathEntry {
+                path: path(&format!("memo/local-{i:05}.md")),
+                digest: RemoteDigestFact::Known(dig(4)),
+                validator: RemoteValidator::Strong(format!("tok-{i}")),
+            })
+            .collect();
+        let remote_pages: Vec<Vec<_>> = remote_entries
+            .chunks(MAX_ACTION_PAGE_ITEMS)
+            .map(<[RemotePathEntry]>::to_vec)
+            .collect();
+        let remote2 = FakeRemotePort::new(
+            RemoteSnapshot::new(SnapshotCompleteness::Complete, Vec::new()).expect("snap"),
+            PublishReceipt {
+                path_results: vec![(
+                    updated_path.clone(),
+                    lomo_sync::PathPublishStatus::Applied {
+                        new_token: "tok-updated".to_owned(),
+                    },
+                )],
+            },
+            VerifiedRemoteState {
+                results: vec![lomo_sync::VerifyStatus::Verified {
+                    path: updated_path.clone(),
+                    digest: dig(9),
+                    remote_token: "tok-updated".to_owned(),
+                }],
+            },
+        )
+        .with_listing_pages(
+            RemoteListingStream::from_pages(SnapshotCompleteness::Complete, remote_pages)
+                .expect("stream2"),
+        );
+        let session2 =
+            SyncSession::new(fence(), SessionKind::Incremental, "durable-inc-2").expect("s2");
+        let result2 = run_sync_cycle_streaming(
+            &session2,
+            &FakeLocalPort {
+                entries: updated_local_entries,
+            },
+            &remote2,
+            reopened_baseline,
+            Some(&paths),
+            true,
+            None,
+        )
+        .expect("incremental update");
+        assert!(result2.baseline_advanced);
+        let reloaded2 = lomo_sync::read_baseline(&paths).expect("reload 2");
+        assert_eq!(reloaded2.entries.len(), total);
+        assert_eq!(
+            reloaded2
+                .get(updated_path.as_str())
+                .map(|entry| entry.remote_token.as_str()),
+            Some("tok-updated")
+        );
     }
 }

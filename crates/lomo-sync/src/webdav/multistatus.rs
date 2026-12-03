@@ -1,14 +1,13 @@
 //! Fail-closed Multi-Status (207) XML parser for `WebDAV` `PROPFIND`, over `quick-xml`
 //! (B-14 P-50).
 //!
-//! Rejects `DOCTYPE` / entity declarations, oversized bodies, malformed structure, and
-//! illegal hrefs. Cheap byte-level guards run before the event parser; local-name matching
-//! stays namespace-insensitive and ASCII case-insensitive like the old walker.
+//! Retains one resource at a time and rejects malformed structure, entities and illegal hrefs.
 
-use crate::error::{resource_limit, validation};
-use crate::limits::MAX_WEBDAV_MULTISTATUS_BYTES;
+use std::io::BufRead;
+
+use crate::error::validation;
 use crate::webdav::endpoint::WebDavEndpoint;
-use crate::xml::{XmlElement, parse_document};
+use crate::xml::{XmlElement, XmlNode, XmlWalker, read_element};
 use lomo_core::LomoError;
 
 /// One successful resource from a Multi-Status response.
@@ -20,67 +19,55 @@ pub struct MultistatusResource {
     pub content_length: Option<u64>,
 }
 
-/// Parses a 207 Multi-Status body into resource entries under `endpoint`.
-///
-/// # Errors
-///
-/// - Resource-limit when the body exceeds [`MAX_WEBDAV_MULTISTATUS_BYTES`]
-/// - Validation when `DOCTYPE`/entities appear, XML is malformed, or hrefs are illegal
-pub fn parse_multistatus(
+/// Visits successful resources in a Multi-Status response as they arrive.
+pub fn visit_multistatus(
     endpoint: &WebDavEndpoint,
-    body: &[u8],
-) -> Result<Vec<MultistatusResource>, LomoError> {
-    if body.len() > MAX_WEBDAV_MULTISTATUS_BYTES {
-        return Err(resource_limit(
-            "webdav_multistatus_too_large",
-            "webdav multi-status body exceeds the 2 MiB limit",
-        ));
-    }
-    let text = std::str::from_utf8(body).map_err(|_error| {
+    body: impl BufRead,
+    mut visit: impl FnMut(MultistatusResource) -> Result<(), LomoError>,
+) -> Result<(), LomoError> {
+    let malformed = || {
         validation(
-            "webdav_multistatus_not_utf8",
-            "webdav multi-status body must be UTF-8",
+            "webdav_multistatus_xml_malformed",
+            "expected a WebDAV multistatus with response children",
         )
-    })?;
-    // Fail closed on DTD / entity expansion vectors before any structural walk.
-    let lower = text.to_ascii_lowercase();
-    if lower.contains("<!doctype")
-        || lower.contains("<!entity")
-        || lower.contains("<!element")
-        || lower.contains("&xxe")
-    {
-        return Err(validation(
-            "webdav_xml_entities_forbidden",
-            "webdav multi-status must not declare DTD or entities",
-        ));
-    }
-    if text.matches('<').count() > 50_000 {
-        return Err(resource_limit(
-            "webdav_xml_too_many_tags",
-            "webdav multi-status tag count exceeds the safety ceiling",
-        ));
-    }
-
-    let Some(root) = parse_document(
-        text,
+    };
+    let mut walker = XmlWalker::new(
+        body,
         "webdav_multistatus_xml_malformed",
         "webdav multi-status body is malformed XML",
         "webdav_xml_entities_forbidden",
         "webdav multi-status must not declare DTD or entities",
-    )?
-    else {
-        return Ok(Vec::new());
-    };
-
-    let mut responses = Vec::new();
-    root.find_all("response", true, &mut responses);
-    let mut resources = Vec::new();
-    for response_element in responses {
-        if let Some(resource) = parse_response(endpoint, response_element)? {
-            resources.push(resource);
+    );
+    let mut root_open = false;
+    let mut root_closed = false;
+    while let Some(node) = walker.next()? {
+        match node {
+            XmlNode::Start(local) if !root_open && local.eq_ignore_ascii_case("multistatus") => {
+                root_open = true;
+            }
+            XmlNode::Empty(local) if !root_open && local.eq_ignore_ascii_case("multistatus") => {
+                root_closed = true;
+            }
+            XmlNode::Start(local) if root_open && !root_closed => {
+                let is_response = local.eq_ignore_ascii_case("response");
+                let element = read_element(&mut walker, local)?;
+                if is_response && let Some(resource) = parse_response(endpoint, &element)? {
+                    visit(resource)?;
+                }
+            }
+            XmlNode::Empty(local)
+                if root_open && !root_closed && !local.eq_ignore_ascii_case("response") => {}
+            XmlNode::End(_) if root_open && !root_closed => root_closed = true,
+            XmlNode::Text(text) if text.trim().is_empty() => {}
+            XmlNode::Start(_) | XmlNode::Empty(_) | XmlNode::End(_) | XmlNode::Text(_) => {
+                return Err(malformed());
+            }
         }
     }
-    Ok(resources)
+    if !root_closed {
+        return Err(malformed());
+    }
+    Ok(())
 }
 
 fn parse_response(
@@ -101,9 +88,12 @@ fn parse_response(
         // Illegal / off-origin / traversal hrefs fail the whole snapshot closed.
         Err(error) => return Err(error),
     };
-    let Some(prop_element) = first_successful_prop(response_element) else {
-        return Ok(None);
-    };
+    let prop_element = first_successful_prop(response_element).ok_or_else(|| {
+        validation(
+            "webdav_listing_resource_unverified",
+            "PROPFIND did not return a successful property set for this resource",
+        )
+    })?;
     let is_directory = prop_element.find_first("collection", true).is_some()
         || prop_element
             .find_first("resourcetype", true)

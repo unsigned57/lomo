@@ -145,6 +145,65 @@ mod tests {
         .expect("adapter")
     }
 
+    #[test]
+    fn text_only_git_cycle_leaves_existing_media_outside_its_baseline_and_plan() {
+        let dir = tempdir().expect("roots");
+        let bare = dir.path().join("remote.git");
+        let mirror = dir.path().join("local.git");
+        init_bare(&bare);
+        let media = SyncPath::parse("images/2025-01/old.png").expect("media path");
+        seed_remote_with_file(&bare, media.as_str(), b"existing image");
+        let note = SyncPath::parse("2026/2026_11_01.md").expect("journal path");
+        let mut objects = MapGitObjectSource::default();
+        objects
+            .objects
+            .insert(note.as_str().to_owned(), b"new journal".to_vec());
+        let adapter = adapter_mirror(&bare, &mirror, objects);
+        let session = lomo_sync::SyncSession::new(fence(), SessionKind::Incremental, "scope-cycle")
+            .expect("session");
+        let mut baseline = BaselineHead::empty();
+        baseline.fence = Some(session.fence.clone());
+        let digest = digest_of(b"existing image");
+        baseline.upsert(&media, &digest, "old-media-token".to_owned());
+        let local = lomo_sync::FakeLocalPort {
+            entries: vec![
+                LocalPathEntry {
+                    path: media.clone(),
+                    digest,
+                },
+                LocalPathEntry {
+                    path: note.clone(),
+                    digest: digest_of(b"new journal"),
+                },
+            ],
+        };
+        let result = lomo_sync::run_sync_cycle_streaming(
+            &session, &local, &adapter, baseline, None, true, None,
+        )
+        .expect("text-only plan");
+        assert_eq!(result.plan.ensure_present_count(), 1);
+        assert!(result.baseline.get(media.as_str()).is_none());
+
+        let repo = Repository::open_bare(&bare).expect("remote");
+        let tip = repo
+            .find_reference("refs/heads/main")
+            .expect("main")
+            .peel_to_commit()
+            .expect("commit");
+        let tree = tip.tree().expect("tree");
+        let media_entry = tree
+            .get_path(Path::new(media.as_str()))
+            .expect("media still on Git remote");
+        assert_eq!(
+            repo.find_blob(media_entry.id())
+                .expect("media blob")
+                .content(),
+            b"existing image"
+        );
+        tree.get_path(Path::new(note.as_str()))
+            .expect("journal published");
+    }
+
     fn whole_batch(
         intents: Vec<ProviderNeutralIntent>,
         expected_snapshot_token: Option<String>,

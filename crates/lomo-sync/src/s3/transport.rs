@@ -1,6 +1,6 @@
 //! Reqwest/Rustls path-style S3 transport (redirect `Policy::none`; `SigV4` signed).
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -94,7 +94,22 @@ impl S3Transport {
         continuation: Option<&str>,
         max_keys: u32,
     ) -> Result<ListObjectsPage, LomoError> {
-        let url = self.endpoint.list_url(continuation, max_keys)?;
+        self.list_page_for_prefix("", None, continuation, max_keys)
+    }
+
+    pub(crate) fn list_page_for_prefix(
+        &self,
+        relative_prefix: &str,
+        delimiter: Option<&str>,
+        continuation: Option<&str>,
+        max_keys: u32,
+    ) -> Result<ListObjectsPage, LomoError> {
+        let url = self.endpoint.list_url_for_prefix(
+            relative_prefix,
+            delimiter,
+            continuation,
+            max_keys,
+        )?;
         let response = self.signed_request(Method::GET, &url, Vec::new(), None, false)?;
         if !response.status().is_success() {
             return Err(map_status_response("LIST", &response));
@@ -507,20 +522,24 @@ fn read_body_limited(response: Response, limit: usize, label: &str) -> Result<Ve
             &format!("s3 {label} body exceeds the configured limit"),
         ));
     }
-    let bytes = response.bytes().map_err(|error| {
-        network(
-            "s3_body_read_failed",
-            &format!("s3 {label} body read failed: {error}"),
-            RetryDisposition::Transient,
-        )
-    })?;
+    let mut bytes = Vec::new();
+    // behavior-contract: bounded-io-ok: the Take reader permits at most limit + 1 bytes.
+    Read::take(response, (limit as u64).saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|error| {
+            network(
+                "s3_body_read_failed",
+                &format!("s3 {label} body read failed: {error}"),
+                RetryDisposition::Transient,
+            )
+        })?;
     if bytes.len() > limit {
         return Err(resource_limit(
             "s3_body_too_large",
             &format!("s3 {label} body exceeds the configured limit"),
         ));
     }
-    Ok(bytes.to_vec())
+    Ok(bytes)
 }
 
 fn map_status_response(method: &str, response: &Response) -> LomoError {

@@ -226,6 +226,16 @@ impl S3Endpoint {
     ///
     /// Validation when the URL cannot be joined.
     pub fn list_url(&self, continuation: Option<&str>, max_keys: u32) -> Result<Url, LomoError> {
+        self.list_url_for_prefix("", None, continuation, max_keys)
+    }
+
+    pub(crate) fn list_url_for_prefix(
+        &self,
+        relative_prefix: &str,
+        delimiter: Option<&str>,
+        continuation: Option<&str>,
+        max_keys: u32,
+    ) -> Result<Url, LomoError> {
         debug_assert!(
             matches!(
                 self.style,
@@ -246,8 +256,11 @@ impl S3Endpoint {
             let mut pairs = url.query_pairs_mut();
             pairs.append_pair("list-type", "2");
             pairs.append_pair("max-keys", &max_keys.to_string());
-            if !self.prefix.is_empty() {
-                pairs.append_pair("prefix", &self.prefix);
+            if !self.prefix.is_empty() || !relative_prefix.is_empty() {
+                pairs.append_pair("prefix", &format!("{}{relative_prefix}", self.prefix));
+            }
+            if let Some(delimiter) = delimiter {
+                pairs.append_pair("delimiter", delimiter);
             }
             if let Some(token) = continuation {
                 pairs.append_pair("continuation-token", token);

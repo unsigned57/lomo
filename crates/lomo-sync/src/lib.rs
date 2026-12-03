@@ -19,6 +19,8 @@ mod durable;
 mod error;
 mod limits;
 mod machine;
+mod media_scope;
+mod partition;
 mod pipeline;
 mod ports;
 mod recovery;
@@ -54,8 +56,8 @@ pub use cycle_state::{
 pub use durable::{
     BaselineEntry, BaselineHead, SYNC_RECORD_MAGIC, SessionKind, SyncIdentityFence, SyncPaths,
     SyncSession, TombstoneEntry, TombstoneSet, decode_sync_record, encode_sync_record,
-    read_baseline, read_session, read_sync_record, read_tombstones, write_baseline, write_session,
-    write_sync_record_atomic, write_tombstones,
+    read_baseline, read_baseline_under, read_session, read_sync_record, read_tombstones,
+    write_baseline, write_session, write_sync_record_atomic, write_tombstones,
 };
 pub use error::{
     authentication as sync_authentication, busy as sync_busy, conflict as sync_conflict,
@@ -64,23 +66,23 @@ pub use error::{
 };
 pub use limits::{
     BASELINE_SHARD_COUNT, MAX_ACTION_PAGE_ITEMS, MAX_CONFLICT_ARTIFACT_BYTES,
-    MAX_CONFLICT_PAGE_ITEMS, MAX_DURABLE_RECORD_BYTES, MAX_S3_LIST_BODY_BYTES, MAX_S3_LIST_PAGES,
-    MAX_S3_MULTIPART_PARTS, MAX_S3_OBJECT_BYTES, MAX_S3_SNAPSHOT_ENTRIES,
-    MAX_STREAMING_INTERMEDIATE_INTENTS, MAX_STREAMING_REMOTE_PATH_KEYS, MAX_SYNC_PATH_BYTES,
-    MAX_WEBDAV_MULTISTATUS_BYTES, MAX_WEBDAV_OBJECT_BYTES, MAX_WEBDAV_SNAPSHOT_ENTRIES,
-    MAX_WEBDAV_TRAVERSAL_DEPTH, MAX_WHOLE_BATCH_INTENTS, S3_MULTIPART_PART_BYTES,
-    SCALE_HOST_PATH_COUNT, SYNC_DURABLE_SCHEMA,
+    MAX_CONFLICT_PAGE_ITEMS, MAX_DURABLE_RECORD_BYTES, MAX_S3_LIST_BODY_BYTES,
+    MAX_S3_MULTIPART_PARTS, MAX_S3_OBJECT_BYTES, MAX_S3_SNAPSHOT_ENTRIES, MAX_SYNC_PATH_BYTES,
+    MAX_WEBDAV_OBJECT_BYTES, MAX_WEBDAV_SNAPSHOT_ENTRIES, MAX_WEBDAV_TRAVERSAL_DEPTH,
+    MAX_WHOLE_BATCH_INTENTS, S3_MULTIPART_PART_BYTES, SCALE_HOST_PATH_COUNT, SYNC_DURABLE_SCHEMA,
 };
 pub use machine::{
-    StreamingPlanOutcome, StreamingSyncCycleResult, SyncBackendConfig, SyncBackendKind,
-    SyncCyclePlanSummary, SyncCycleResult, apply_with_verify, connect_sync_remote_port,
-    first_takeover_preflight, inspect_sync_cycle_plan, inspect_sync_cycle_plan_with_ports,
-    migration_preflight, plan_intents, plan_intents_streaming,
+    IntentPages, StreamingPlanOutcome, StreamingSyncCycleResult, SyncBackendConfig,
+    SyncBackendKind, SyncCyclePlanSummary, SyncCycleResult, apply_with_verify,
+    connect_sync_remote_port, first_takeover_preflight, inspect_sync_cycle_plan,
+    inspect_sync_cycle_plan_with_ports, migration_preflight, plan_intents, plan_intents_streaming,
     plan_intents_streaming_with_atomicity, plan_intents_with_atomicity,
-    reject_if_migration_class_emitted_delete, run_composed_sync_cycle,
+    reject_if_migration_class_emitted_delete, run_composed_flat_sync_cycle,
+    run_composed_partitioned_sync_cycle, run_composed_sync_cycle,
     run_composed_sync_cycle_with_local_port, run_composed_sync_cycle_with_ports,
     run_composed_sync_cycle_with_remote_port, run_sync_cycle, run_sync_cycle_streaming,
 };
+pub use media_scope::{MediaSyncPort, is_sync_media_directory, is_sync_media_path};
 pub use pipeline::{
     BatchAtomicity, ContentDigest, HoldReason, PathPublishStatus, PipelineStage,
     PreparedRemoteBatch, ProviderNeutralIntent, PublishReceipt, RemoteDigestFact, RemotePathEntry,
@@ -88,8 +90,9 @@ pub use pipeline::{
     VerifiedRemoteState, VerifyExpectation, VerifyStatus, is_owned_sync_user_path,
 };
 pub use ports::{
-    FakeLocalPort, FakePublishedBody, FakeRemotePort, LocalPathEntry, LocalSnapshot, LocalSyncPort,
-    MapRemoteObjectSource, RemoteListingStream, RemoteResolvedObject, RemoteSyncPort,
+    DiskLocalSnapshotPort, FakeLocalPort, FakePublishedBody, FakeRemotePort, LocalPathEntry,
+    LocalSnapshot, LocalSyncPort, MapRemoteObjectSource, PartitionLocalPort, RemoteListingEvidence,
+    RemoteListingStream, RemotePageVisitor, RemoteResolvedObject, RemoteSyncPort,
     StoreLocalSnapshotPort,
 };
 pub use recovery::{
@@ -122,3 +125,5 @@ use lomo_core::{ErrorCategory, LomoError};
 pub const fn error_category(error: &LomoError) -> ErrorCategory {
     error.category()
 }
+
+pub use partition::{SyncPartition, SyncPartitionSelection, select_sync_partitions};

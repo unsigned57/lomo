@@ -1,6 +1,7 @@
 //! `RemoteSyncPort` implementation for `WebDAV` (protocol adapter only).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
@@ -10,17 +11,20 @@ use url::Url;
 
 use crate::error::{resource_limit, storage, validation};
 use crate::limits::{
-    MAX_ACTION_PAGE_ITEMS, MAX_STREAMING_REMOTE_PATH_KEYS, MAX_WEBDAV_OBJECT_BYTES,
-    MAX_WEBDAV_SNAPSHOT_ENTRIES, MAX_WEBDAV_TRAVERSAL_DEPTH,
+    MAX_ACTION_PAGE_ITEMS, MAX_WEBDAV_OBJECT_BYTES, MAX_WEBDAV_SNAPSHOT_ENTRIES,
+    MAX_WEBDAV_TRAVERSAL_DEPTH,
 };
 use crate::pipeline::{
     BatchAtomicity, ContentDigest, PathPublishStatus, PreparedRemoteBatch, ProviderNeutralIntent,
-    PublishReceipt, RemoteDigestFact, RemotePathEntry, RemoteSnapshot, RemoteValidator,
-    SnapshotCompleteness, SyncPath, VerifiedRemoteState, VerifyExpectation, VerifyStatus,
+    PublishReceipt, RemoteDigestFact, RemotePathEntry, RemoteSnapshot, RemoteValidator, SyncPath,
+    VerifiedRemoteState, VerifyExpectation, VerifyStatus,
 };
-use crate::ports::{RemoteCapabilities, RemoteListingStream, RemoteResolvedObject, RemoteSyncPort};
+use crate::ports::{
+    RemoteCapabilities, RemoteListingEvidence, RemoteListingStream, RemotePageVisitor,
+    RemoteResolvedObject, RemoteSyncPort,
+};
 use crate::webdav::endpoint::{WebDavCredentials, WebDavEndpoint};
-use crate::webdav::multistatus::{MultistatusResource, parse_multistatus};
+use crate::webdav::multistatus::{MultistatusResource, visit_multistatus};
 use crate::webdav::transport::WebDavTransport;
 use lomo_core::LomoError;
 
@@ -118,35 +122,29 @@ impl<S: WebDavObjectSource> WebDavAdapter<S> {
     }
 
     /// Single-shot list capped at [`MAX_WEBDAV_SNAPSHOT_ENTRIES`] (≤512). Extra remote keys mark Incomplete.
-    fn list_all(&self) -> (Vec<RemotePathEntry>, bool) {
-        let (pages, incomplete) = self.list_into_pages(MAX_WEBDAV_SNAPSHOT_ENTRIES);
-        let entries = pages.into_iter().flatten().collect();
-        (entries, incomplete)
-    }
-
-    /// Multi-page list for residual streaming: each page ≤ [`MAX_ACTION_PAGE_ITEMS`], never one
-    /// multi-page materialize into a single `RemoteSnapshot`. Stops at
-    /// [`MAX_STREAMING_REMOTE_PATH_KEYS`] with Incomplete (fail closed, never clamp).
-    fn list_into_pages(&self, max_entries: usize) -> (Vec<Vec<RemotePathEntry>>, bool) {
-        let max_entries = max_entries.min(MAX_STREAMING_REMOTE_PATH_KEYS);
-        let mut pages: Vec<Vec<RemotePathEntry>> = Vec::new();
+    /// Visits page-bounded remote rows as the protocol produces them.
+    fn visit_pages_under(
+        &self,
+        root: &Url,
+        max_entries: usize,
+        visit: &mut RemotePageVisitor<'_>,
+    ) -> Result<RemoteListingEvidence, LomoError> {
         let mut current_page: Vec<RemotePathEntry> = Vec::new();
         let mut total_entries = 0usize;
         let mut incomplete = self.force_incomplete;
-        let root = self.transport.endpoint().url().clone();
-        let _walked: Result<(), LomoError> = self.collect_into_pages(
-            &root,
+        self.collect_into_pages(
+            root,
             0,
             max_entries,
-            &mut pages,
+            visit,
             &mut current_page,
             &mut total_entries,
             &mut incomplete,
-        );
+        )?;
         if !current_page.is_empty() {
-            pages.push(current_page);
+            visit(current_page)?;
         }
-        (pages, incomplete)
+        Ok(RemoteListingEvidence::per_path(incomplete))
     }
 
     #[expect(
@@ -158,7 +156,7 @@ impl<S: WebDavObjectSource> WebDavAdapter<S> {
         collection_url: &Url,
         depth: usize,
         max_entries: usize,
-        pages: &mut Vec<Vec<RemotePathEntry>>,
+        visit: &mut RemotePageVisitor<'_>,
         current_page: &mut Vec<RemotePathEntry>,
         total_entries: &mut usize,
         incomplete: &mut bool,
@@ -173,52 +171,76 @@ impl<S: WebDavObjectSource> WebDavAdapter<S> {
         }
         let body = match self.transport.propfind(collection_url, 1) {
             Ok(bytes) => bytes,
+            Err(error)
+                if depth == 0
+                    && collection_url != self.transport.endpoint().url()
+                    && error.code() == "webdav_not_found" =>
+            {
+                return Ok(());
+            }
             Err(_error) => {
                 // Any subtree failure → incomplete snapshot (no delete derivation).
                 *incomplete = true;
                 return Ok(());
             }
         };
-        let resources = match parse_multistatus(self.transport.endpoint(), &body) {
-            Ok(list) => list,
-            Err(_error) => {
-                *incomplete = true;
+        let mut child_dirs = BTreeSet::new();
+        let endpoint = self.transport.endpoint();
+        let mut consumer_failure = None;
+        let listed = visit_multistatus(endpoint, BufReader::new(body), |resource| {
+            let href = if resource.is_directory {
+                format!("{}/", resource.relative_path)
+            } else {
+                resource.relative_path.clone()
+            };
+            let child_url = endpoint.resolve_path(&href)?;
+            if resource.is_directory && child_url == *collection_url {
                 return Ok(());
             }
-        };
-
-        let mut child_dirs: Vec<(String, Url)> = Vec::new();
-        for resource in resources {
-            if *total_entries >= max_entries {
-                *incomplete = true;
-                break;
+            {
+                let is_child = child_url
+                    .path()
+                    .strip_prefix(collection_url.path())
+                    .is_some_and(|name| {
+                        !name.trim_end_matches('/').is_empty()
+                            && !name.trim_end_matches('/').contains('/')
+                    });
+                if !is_child {
+                    return Err(validation(
+                        "webdav_listing_outside_collection",
+                        "Depth=1 listing returned a path outside its immediate children",
+                    ));
+                }
             }
             if resource.is_directory {
-                if let Ok(child_url) = self
-                    .transport
-                    .endpoint()
-                    .resolve_path(&format!("{}/", resource.relative_path))
-                    && child_url.as_str() != collection_url.as_str()
+                child_dirs.insert(child_url);
+            } else if *total_entries < max_entries {
+                current_page.push(Self::snapshot_file(&resource)?);
+                *total_entries = total_entries.saturating_add(1);
+                if current_page.len() == MAX_ACTION_PAGE_ITEMS
+                    && let Err(error) = visit(std::mem::take(current_page))
                 {
-                    child_dirs.push((resource.relative_path, child_url));
+                    consumer_failure = Some(error.clone());
+                    return Err(error);
                 }
-                continue;
+            } else {
+                *incomplete = true;
+                return Err(resource_limit(
+                    "webdav_snapshot_too_large",
+                    "webdav snapshot exceeds the action page entry ceiling",
+                ));
             }
-            match Self::snapshot_file(&resource) {
-                Ok(entry) => {
-                    current_page.push(entry);
-                    *total_entries = total_entries.saturating_add(1);
-                    if current_page.len() >= MAX_ACTION_PAGE_ITEMS {
-                        pages.push(std::mem::take(current_page));
-                    }
-                }
-                Err(_error) => {
-                    *incomplete = true;
-                }
-            }
+            Ok(())
+        });
+        if let Some(error) = consumer_failure {
+            return Err(error);
+        }
+        if listed.is_err() {
+            *incomplete = true;
+            return Ok(());
         }
 
-        for (_path, child_url) in child_dirs {
+        for child_url in child_dirs {
             if *total_entries >= max_entries {
                 *incomplete = true;
                 break;
@@ -227,7 +249,7 @@ impl<S: WebDavObjectSource> WebDavAdapter<S> {
                 &child_url,
                 depth + 1,
                 max_entries,
-                pages,
+                visit,
                 current_page,
                 total_entries,
                 incomplete,
@@ -377,12 +399,20 @@ impl<S: WebDavObjectSource> WebDavAdapter<S> {
         let url = self.transport.endpoint().resolve_path(path.as_str())?;
         match self.transport.propfind(&url, 0) {
             Ok(body) => {
-                let resource = parse_multistatus(self.transport.endpoint(), &body)?
-                    .into_iter()
-                    .next();
-                Ok(ObservedRemote::Present {
-                    etag: resource.and_then(|entry| entry.etag),
-                })
+                let mut observed = ObservedRemote::Missing;
+                visit_multistatus(
+                    self.transport.endpoint(),
+                    BufReader::new(body),
+                    |resource| {
+                        if resource.relative_path == path.as_str() {
+                            observed = ObservedRemote::Present {
+                                etag: resource.etag,
+                            };
+                        }
+                        Ok(())
+                    },
+                )?;
+                Ok(observed)
             }
             Err(error) if error.code() == "webdav_not_found" => Ok(ObservedRemote::Missing),
             Err(error) => Err(error),
@@ -507,41 +537,89 @@ fn etag_validator(etag: Option<&str>) -> RemoteValidator {
     }
 }
 
+impl<S: WebDavObjectSource> WebDavAdapter<S> {
+    fn discover_partitions(
+        &self,
+        prefixes: &[&str],
+    ) -> Result<Vec<crate::SyncPartition>, LomoError> {
+        let endpoint = self.transport.endpoint();
+        let mut partitions = BTreeSet::new();
+        for &prefix in prefixes {
+            let directory = endpoint.resolve_path(prefix)?;
+            let body = match self.transport.propfind(&directory, 1) {
+                Ok(body) => body,
+                Err(error) if !prefix.is_empty() && error.code() == "webdav_not_found" => continue,
+                Err(error) => return Err(error),
+            };
+            visit_multistatus(endpoint, BufReader::new(body), |resource| {
+                if resource.is_directory {
+                    if let Some(partition) = crate::SyncPartition::from_discovered_directory(
+                        prefix,
+                        &resource.relative_path,
+                    )? {
+                        partitions.insert(partition);
+                    }
+                } else {
+                    crate::partition::check_discovered_file(prefix, &resource.relative_path)?;
+                }
+                Ok(())
+            })?;
+        }
+        Ok(partitions.into_iter().collect())
+    }
+}
+
 impl<S: WebDavObjectSource> RemoteSyncPort for WebDavAdapter<S> {
     fn list_remote(&self) -> Result<RemoteSnapshot, LomoError> {
-        let (entries, incomplete) = self.list_all();
-        if entries.len() > MAX_WEBDAV_SNAPSHOT_ENTRIES {
-            return Err(resource_limit(
-                "webdav_snapshot_too_large",
-                "webdav snapshot exceeds the action page entry ceiling",
-            ));
-        }
-        let completeness = if incomplete {
-            SnapshotCompleteness::Incomplete
-        } else {
-            SnapshotCompleteness::Complete
-        };
-        RemoteSnapshot::new(completeness, entries)
+        let listing = RemoteListingStream::collect(|visit| {
+            self.visit_pages_under(
+                self.transport.endpoint().url(),
+                MAX_WEBDAV_SNAPSHOT_ENTRIES,
+                visit,
+            )
+        })?;
+        RemoteSnapshot::new(
+            listing.overall_completeness,
+            listing.pages.into_iter().flatten().collect(),
+        )
     }
 
     fn list_remote_pages(&self) -> Result<RemoteListingStream, LomoError> {
-        // Stream multi-page listings without raising single-shot RemoteSnapshot past 512.
-        // Page buffers are ≤ MAX_ACTION_PAGE_ITEMS; overall Incomplete when truncated/faulted.
-        let (pages, incomplete) = self.list_into_pages(MAX_STREAMING_REMOTE_PATH_KEYS);
-        for page in &pages {
-            if page.len() > MAX_ACTION_PAGE_ITEMS {
-                return Err(resource_limit(
-                    "remote_snapshot_page_too_large",
-                    "webdav streaming remote page exceeds the 512-item action page limit",
-                ));
-            }
-        }
-        let completeness = if incomplete {
-            SnapshotCompleteness::Incomplete
-        } else {
-            SnapshotCompleteness::Complete
-        };
-        RemoteListingStream::from_pages(completeness, pages)
+        RemoteListingStream::collect(|visit| self.visit_remote_pages(visit))
+    }
+
+    fn visit_remote_pages(
+        &self,
+        visit: &mut RemotePageVisitor<'_>,
+    ) -> Result<RemoteListingEvidence, LomoError> {
+        self.visit_pages_under(self.transport.endpoint().url(), usize::MAX, visit)
+    }
+
+    fn discover_remote_partitions(&self) -> Result<Vec<crate::SyncPartition>, LomoError> {
+        self.discover_partitions(&["", "images/", "voice/", "media/"])
+    }
+
+    fn discover_remote_media_partitions(&self) -> Result<Vec<crate::SyncPartition>, LomoError> {
+        self.discover_partitions(&["images/", "voice/", "media/"])
+    }
+
+    fn list_remote_partition_pages(
+        &self,
+        partition: &crate::SyncPartition,
+    ) -> Result<RemoteListingStream, LomoError> {
+        RemoteListingStream::collect(|visit| self.visit_remote_partition_pages(partition, visit))
+    }
+
+    fn visit_remote_partition_pages(
+        &self,
+        partition: &crate::SyncPartition,
+        visit: &mut RemotePageVisitor<'_>,
+    ) -> Result<RemoteListingEvidence, LomoError> {
+        self.visit_pages_under(
+            &self.transport.endpoint().resolve_path(partition.prefix())?,
+            usize::MAX,
+            visit,
+        )
     }
 
     fn remote_capabilities(&self) -> Result<RemoteCapabilities, LomoError> {

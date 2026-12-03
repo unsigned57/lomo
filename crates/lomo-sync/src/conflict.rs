@@ -24,7 +24,7 @@ use crate::limits::{
 use crate::pipeline::{
     ContentDigest, PathPublishStatus, PreparedRemoteBatch, ProviderNeutralIntent, PublishReceipt,
     RemotePathEntry, RemotePublishContract, RemoteSnapshot, SyncPath, VerifiedRemoteState,
-    VerifyExpectation, VerifyStatus,
+    VerifyExpectation,
 };
 use crate::ports::RemoteSyncPort;
 use lomo_core::LomoError;
@@ -536,16 +536,7 @@ pub fn resolve_sync_conflicts(
     expected_revision: u64,
     resolutions: &[ConflictResolution],
 ) -> Result<ConflictResolveResult, LomoError> {
-    let mut session = read_conflict_session(paths)?;
-    if session.conflict_revision != expected_revision {
-        return Err(conflict(
-            "conflict_revision_stale",
-            &format!(
-                "expected conflict revision {expected_revision} but durable session is at {}",
-                session.conflict_revision
-            ),
-        ));
-    }
+    let mut session = read_conflict_revision(paths, expected_revision)?;
     if resolutions.is_empty() {
         return Err(validation(
             "conflict_resolution_empty",
@@ -708,6 +699,23 @@ pub fn encode_conflict_session(session: &ConflictSession) -> Result<Vec<u8>, Lom
         )
     })?;
     encode_sync_record(SYNC_DURABLE_SCHEMA, &body)
+}
+
+fn read_conflict_revision(
+    paths: &SyncPaths,
+    expected_revision: u64,
+) -> Result<ConflictSession, LomoError> {
+    let session = read_conflict_session(paths)?;
+    if session.conflict_revision != expected_revision {
+        return Err(conflict(
+            "conflict_revision_stale",
+            &format!(
+                "expected conflict revision {expected_revision} but durable session is at {}",
+                session.conflict_revision
+            ),
+        ));
+    }
+    Ok(session)
 }
 
 /// Resolves conflict artifact directory for a workspace (test/inspect).
@@ -1427,16 +1435,11 @@ pub fn apply_resolved_conflicts_remote(
     remote: &dyn RemoteSyncPort,
     mut baseline: crate::durable::BaselineHead,
 ) -> Result<ConflictApplyRemoteResult, LomoError> {
-    let session = read_conflict_session(paths)?;
-    if session.conflict_revision != expected_revision {
-        return Err(conflict(
-            "conflict_revision_stale",
-            &format!(
-                "expected conflict revision {expected_revision} but durable session is at {}",
-                session.conflict_revision
-            ),
-        ));
-    }
+    let mut session = read_conflict_revision(paths, expected_revision)?;
+
+    session
+        .paths
+        .retain(|record| remote.includes_path(&record.path));
 
     // Body wire first: fail closed before any remote publish when KeepLocal/Merged artifacts are
     // missing or digest-mismatched.
@@ -1494,30 +1497,37 @@ pub fn apply_resolved_conflicts_remote(
 
     let mut baseline_advanced = false;
     if verified.all_verified() {
-        baseline_advanced =
-            baseline.apply_batch(verified.results.iter().filter_map(|result| match result {
-                VerifyStatus::Verified {
-                    path,
-                    digest,
-                    remote_token,
-                } => may_advance_baseline_for_path(Some(&session), path.as_str()).then(|| {
-                    crate::durable::BaselineBatchOp::Upsert {
+        let (upserts, removals) =
+            crate::machine::collect_verified_baseline_delta(Some(&session), &verified);
+        baseline_advanced = baseline.apply_batch(
+            upserts
+                .iter()
+                .map(
+                    |(path, digest, token)| crate::durable::BaselineBatchOp::Upsert {
                         path,
                         digest,
-                        remote_token: remote_token.clone(),
-                    }
-                }),
-                VerifyStatus::AbsentVerified { path } => {
-                    may_advance_baseline_for_path(Some(&session), path.as_str()).then(|| {
-                        crate::durable::BaselineBatchOp::Remove {
+                        remote_token: token.clone(),
+                    },
+                )
+                .chain(
+                    removals
+                        .iter()
+                        .map(|path| crate::durable::BaselineBatchOp::Remove {
                             path: path.as_str(),
-                        }
-                    })
-                }
-                VerifyStatus::Failed { .. } => None,
-            }));
+                        }),
+                ),
+        );
         if baseline_advanced {
-            crate::durable::write_baseline(paths, &baseline)?;
+            let delta_upserts: Vec<crate::durable::BaselineEntry> = upserts
+                .iter()
+                .map(|(path, digest, token)| crate::durable::BaselineEntry {
+                    path: path.as_str().to_owned(),
+                    digest: digest.as_str().to_owned(),
+                    remote_token: token.clone(),
+                })
+                .collect();
+            let removal_refs: Vec<&str> = removals.iter().map(String::as_str).collect();
+            crate::durable::apply_baseline_delta(paths, &baseline, &delta_upserts, &removal_refs)?;
         }
     }
 
@@ -1697,16 +1707,8 @@ pub fn advance_baseline_after_local_pull(
     mut baseline: crate::durable::BaselineHead,
     applied: &[ResolvedLocalPullMutation],
 ) -> Result<crate::durable::BaselineHead, LomoError> {
-    let session = read_conflict_session(paths)?;
-    if session.conflict_revision != expected_revision {
-        return Err(conflict(
-            "conflict_revision_stale",
-            &format!(
-                "expected conflict revision {expected_revision} but durable session is at {}",
-                session.conflict_revision
-            ),
-        ));
-    }
+    let session = read_conflict_revision(paths, expected_revision)?;
+    let mut delta_upserts = Vec::with_capacity(applied.len());
     for mutation in applied {
         let record = session
             .paths
@@ -1762,10 +1764,15 @@ pub fn advance_baseline_after_local_pull(
                 "local pull baseline advance requires a durable remote token for the path",
             ));
         };
-        baseline.upsert(&path, &digest, token);
+        baseline.upsert(&path, &digest, token.clone());
+        delta_upserts.push(crate::durable::BaselineEntry {
+            path: path.as_str().to_owned(),
+            digest: digest.as_str().to_owned(),
+            remote_token: token,
+        });
     }
-    if !applied.is_empty() {
-        crate::durable::write_baseline(paths, &baseline)?;
+    if !delta_upserts.is_empty() {
+        crate::durable::apply_baseline_delta(paths, &baseline, &delta_upserts, &[])?;
     }
     Ok(baseline)
 }

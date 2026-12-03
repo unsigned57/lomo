@@ -102,7 +102,12 @@ impl WebDavEndpoint {
                 .map(|segment| utf8_percent_encode(segment, SEGMENT_ENCODE_SET).to_string())
                 .collect::<Vec<_>>()
                 .join("/");
-            self.root.join(&encoded).map_err(|_error| {
+            let reference = if relative.ends_with('/') {
+                format!("{encoded}/")
+            } else {
+                encoded
+            };
+            self.root.join(&reference).map_err(|_error| {
                 validation(
                     "webdav_path_join_failed",
                     "webdav path could not be joined under the endpoint root",

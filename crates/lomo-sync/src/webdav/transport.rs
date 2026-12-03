@@ -11,7 +11,7 @@ use reqwest::{Method, StatusCode, Url};
 use sha2::{Digest, Sha256};
 
 use crate::error::{network, resource_limit, storage, validation};
-use crate::limits::{MAX_WEBDAV_MULTISTATUS_BYTES, MAX_WEBDAV_OBJECT_BYTES};
+use crate::limits::MAX_WEBDAV_OBJECT_BYTES;
 use crate::ports::RemoteCapabilities;
 use crate::webdav::endpoint::{WebDavCredentials, WebDavEndpoint};
 use crate::webdav::status_map::map_http_status;
@@ -89,12 +89,12 @@ impl WebDavTransport {
         &self.endpoint
     }
 
-    /// `PROPFIND` with Depth header; returns raw Multi-Status body bytes.
+    /// `PROPFIND` with Depth header; opens the Multi-Status body stream.
     ///
     /// # Errors
     ///
     /// Structured HTTP/network/validation errors from the wire.
-    pub fn propfind(&self, url: &Url, depth: u32) -> Result<Vec<u8>, LomoError> {
+    pub fn propfind(&self, url: &Url, depth: u32) -> Result<Response, LomoError> {
         let method = Method::from_bytes(b"PROPFIND").map_err(|_error| {
             network(
                 "webdav_method_invalid",
@@ -116,7 +116,7 @@ impl WebDavTransport {
             .map_err(|error| transport_err(&error))?;
         let status = response.status();
         if status == StatusCode::MULTI_STATUS || status.is_success() {
-            return read_body_limited(response, MAX_WEBDAV_MULTISTATUS_BYTES, "multistatus");
+            return Ok(response);
         }
         Err(map_status_response("PROPFIND", &response))
     }
@@ -394,31 +394,6 @@ fn optional_header_str(value: &HeaderValue) -> Option<&str> {
         Ok(text) => Some(text),
         Err(_) => None,
     }
-}
-
-fn read_body_limited(response: Response, limit: usize, label: &str) -> Result<Vec<u8>, LomoError> {
-    if let Some(length) = response.content_length()
-        && length > limit as u64
-    {
-        return Err(resource_limit(
-            "webdav_body_too_large",
-            &format!("webdav {label} body exceeds the configured limit"),
-        ));
-    }
-    let bytes = response.bytes().map_err(|error| {
-        network(
-            "webdav_body_read_failed",
-            &format!("webdav {label} body read failed: {error}"),
-            RetryDisposition::Transient,
-        )
-    })?;
-    if bytes.len() > limit {
-        return Err(resource_limit(
-            "webdav_body_too_large",
-            &format!("webdav {label} body exceeds the configured limit"),
-        ));
-    }
-    Ok(bytes.to_vec())
 }
 
 fn map_status_response(method: &str, response: &Response) -> LomoError {

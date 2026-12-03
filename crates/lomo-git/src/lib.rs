@@ -22,7 +22,7 @@ mod lock;
 mod mirror;
 mod redaction;
 
-pub use adapter::{GitAdapter, connect_map_git_source, connect_workspace_git};
+pub use adapter::{GitAdapter, GitSyncScope, connect_map_git_source, connect_workspace_git};
 pub use endpoint::{
     GitCredentials, GitEndpoint, GitLocalMode, GitObjectSource, GitObjectStream,
     MapGitConnectParams, MapGitObjectSource, WorkspaceFileGitObjectSource, validate_git_remote_url,

@@ -38,7 +38,7 @@ mod tests {
     use std::path::Path;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-    use lomo_git::{WorkspaceFileGitObjectSource, connect_workspace_git};
+    use lomo_git::{GitSyncScope, WorkspaceFileGitObjectSource, connect_workspace_git};
     use lomo_sync::{
         BatchAtomicity, ContentDigest, PathPublishStatus, PreparedRemoteBatch,
         ProviderNeutralIntent, PublishReceipt, RemoteSyncPort, SyncPath, VerifiedRemoteState,
@@ -210,7 +210,8 @@ mod tests {
             "smoke@lomo.invalid",
             SMOKE_TIMEOUT,
         )
-        .expect("git adapter must connect with the supplied smoke credentials");
+        .expect("git adapter must connect with the supplied smoke credentials")
+        .with_sync_scope(GitSyncScope::TextAndSmallMedia);
 
         adapter
             .list_remote()

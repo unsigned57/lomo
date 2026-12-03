@@ -67,12 +67,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 &TombstoneSet::empty(),
             )?;
             let millis = start.elapsed().as_secs_f64() * 1_000.0;
-            if plan
-                .intent_pages
-                .iter()
-                .any(|page| !page.intents.is_empty())
-                || plan.remote_path_key_count != count
-            {
+            if !plan.intent_pages.is_empty() || plan.remote_path_key_count != count {
                 return Err(
                     io::Error::other("idle planner did not preserve all matching paths").into(),
                 );

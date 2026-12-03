@@ -380,7 +380,7 @@ mod tests {
     fn write_list(
         stream: &mut TcpStream,
         store: &Mutex<HashMap<String, StoredObject>>,
-        _prefix_filter: &str,
+        prefix_filter: &str,
         query: &str,
         fault: &FaultConfig,
     ) -> std::io::Result<()> {
@@ -403,6 +403,8 @@ mod tests {
             Ok(guard) => guard.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
             Err(_) => return write_status(stream, 500, b"store-lock", ""),
         };
+        let prefix = query_value(query, "prefix").unwrap_or_else(|| prefix_filter.to_owned());
+        keys.retain(|(key, _)| key.starts_with(&prefix));
         keys.sort_by(|a, b| a.0.cmp(&b.0));
 
         // continuation-token is a simple index string (malformed → start at 0)
@@ -1137,6 +1139,31 @@ mod tests {
         // the ETag is the conditional-update validator, never the content digest.
         assert_eq!(entry.digest, RemoteDigestFact::Unresolved);
         assert_eq!(entry.validator.strong_token(), Some(etag.as_str()));
+    }
+
+    #[test]
+    fn partition_listing_keeps_s3_continuation_tokens_inside_the_selected_prefix() {
+        let server = FaultServer::start();
+        server.put_object("lomo/images/2026-11/a.png", b"a");
+        server.put_object("lomo/images/2026-11/b.png", b"b");
+        server.put_object("lomo/images/2026-10/c.png", b"c");
+        server.set_faults(FaultConfig {
+            list_page_size: 1,
+            ..FaultConfig::default()
+        });
+        let (_dir, adapter) = adapter_with(&server, MapS3ObjectSource::default());
+        let partition = lomo_sync::SyncPartition::parse("images/2026-11").expect("partition");
+        let listing = adapter
+            .list_remote_partition_pages(&partition)
+            .expect("list partition");
+        assert_eq!(listing.overall_completeness, SnapshotCompleteness::Complete);
+        let paths: Vec<_> = listing
+            .pages
+            .iter()
+            .flatten()
+            .map(|entry| entry.path.as_str())
+            .collect();
+        assert_eq!(paths, ["images/2026-11/a.png", "images/2026-11/b.png"]);
     }
 
     #[test]

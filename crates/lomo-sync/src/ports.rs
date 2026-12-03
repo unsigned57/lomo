@@ -4,7 +4,7 @@
 //! writes belong to `lomo-application::WorkspaceSession` at the host/FFI edge. This module only
 //! bridges coarse snapshot facts into the planner and never writes user Markdown/media.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 
 use sha2::{Digest, Sha256};
@@ -17,6 +17,10 @@ use crate::pipeline::{
     VerifyExpectation,
 };
 use lomo_core::LomoError;
+use lomo_store::{SyncLocalInventory, SyncStateStore};
+use lomo_workspace::WorkspaceGenerationId;
+
+use crate::{SyncPartition, SyncPaths};
 
 /// Local workspace facts visible to the planner (path + digest only; no full-byte load).
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -75,10 +79,273 @@ pub trait LocalSyncPort {
     ///
     /// Storage / validation errors from the local owner.
     fn snapshot(&self) -> Result<LocalSnapshot, LomoError>;
+
+    /// Reads only the selected partitions where the local owner supports scoped reads.
+    ///
+    /// # Errors
+    /// Local snapshot or storage failures.
+    fn snapshot_under(
+        &self,
+        partitions: Option<&[SyncPartition]>,
+    ) -> Result<LocalSnapshot, LomoError> {
+        let mut snapshot = self.snapshot()?;
+        if let Some(partitions) = partitions {
+            snapshot.entries.retain(|entry| {
+                SyncPartition::for_path(entry.path.as_str())
+                    .is_some_and(|partition| partitions.contains(&partition))
+            });
+        }
+        Ok(snapshot)
+    }
+
+    /// # Errors
+    /// The local snapshot cannot be read.
+    fn workspace_generation(&self) -> Result<Option<String>, LomoError> {
+        self.snapshot()
+            .map(|snapshot| snapshot.workspace_generation)
+    }
+
+    /// Visits only local facts in the selected partition for the indexed planner.
+    ///
+    /// # Errors
+    /// Local snapshot, scratch storage or visitor failure.
+    fn visit_partition_facts(
+        &self,
+        partition: &SyncPartition,
+        visit: &mut dyn FnMut(String, String) -> Result<(), LomoError>,
+    ) -> Result<(), LomoError> {
+        for entry in self
+            .snapshot_under(Some(std::slice::from_ref(partition)))?
+            .entries
+        {
+            visit(
+                entry.path.as_str().to_owned(),
+                entry.digest.as_str().to_owned(),
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Streams the local evidence of a flat workspace into a bounded comparison.
+    /// # Errors
+    /// Local snapshot, scratch storage or visitor failure.
+    fn visit_sync_facts(
+        &self,
+        visit: &mut dyn FnMut(String, String) -> Result<(), LomoError>,
+    ) -> Result<(), LomoError> {
+        for entry in self.snapshot()?.entries {
+            visit(
+                entry.path.as_str().to_owned(),
+                entry.digest.as_str().to_owned(),
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Returns local differences without introducing negative evidence for omitted paths.
+    ///
+    /// # Errors
+    /// Snapshot or baseline read failure.
+    fn dirty_partitions(
+        &self,
+        paths: &SyncPaths,
+        state: &mut SyncStateStore,
+    ) -> Result<BTreeSet<SyncPartition>, LomoError> {
+        crate::machine::dirty_sync_partitions(paths, state, self.snapshot()?)
+    }
+
+    /// Publishes an optional local directory witness after a complete, settled audit.
+    ///
+    /// # Errors
+    /// Durable partition storage failure.
+    fn record_completed_partition(
+        &self,
+        _partition: &SyncPartition,
+        _state: &mut SyncStateStore,
+    ) -> Result<(), LomoError> {
+        Ok(())
+    }
+}
+
+/// Local planner port over file-backed, immutable snapshot facts.
+pub struct DiskLocalSnapshotPort {
+    generation: String,
+    inventory: SyncLocalInventory,
+}
+
+impl DiskLocalSnapshotPort {
+    #[must_use]
+    pub fn new(generation: &WorkspaceGenerationId, inventory: SyncLocalInventory) -> Self {
+        Self {
+            generation: generation.as_str().to_owned(),
+            inventory,
+        }
+    }
+}
+
+impl LocalSyncPort for DiskLocalSnapshotPort {
+    fn snapshot(&self) -> Result<LocalSnapshot, LomoError> {
+        self.snapshot_under(None)
+    }
+
+    fn snapshot_under(
+        &self,
+        partitions: Option<&[SyncPartition]>,
+    ) -> Result<LocalSnapshot, LomoError> {
+        let mut entries = Vec::new();
+        let mut append = |path: String, digest: String| {
+            entries.push(LocalPathEntry {
+                path: SyncPath::parse(&path)?,
+                digest: ContentDigest::parse(&digest)?,
+            });
+            Ok(())
+        };
+        if let Some(partitions) = partitions {
+            for partition in partitions {
+                self.inventory
+                    .visit(Some(partition.prefix()), &mut append)?;
+            }
+        } else {
+            self.inventory.visit(None, append)?;
+        }
+        Ok(LocalSnapshot {
+            entries,
+            workspace_generation: Some(self.generation.clone()),
+        })
+    }
+
+    fn workspace_generation(&self) -> Result<Option<String>, LomoError> {
+        Ok(Some(self.generation.clone()))
+    }
+
+    fn visit_sync_facts(
+        &self,
+        visit: &mut dyn FnMut(String, String) -> Result<(), LomoError>,
+    ) -> Result<(), LomoError> {
+        self.inventory.visit(None, visit)
+    }
+
+    fn dirty_partitions(
+        &self,
+        paths: &SyncPaths,
+        state: &mut SyncStateStore,
+    ) -> Result<BTreeSet<SyncPartition>, LomoError> {
+        let _migrated = crate::durable::ensure_baseline_migrated(paths, state)?;
+        let mut dirty = BTreeSet::new();
+        self.inventory.visit_changes(state, |path| {
+            dirty.extend(SyncPartition::for_path(path));
+            Ok(())
+        })?;
+        Ok(dirty)
+    }
+}
+
+/// Combines bounded directory observations with a loader for selected subtrees.
+pub struct PartitionLocalPort<F> {
+    generation: WorkspaceGenerationId,
+    directories: BTreeMap<SyncPartition, String>,
+    load: F,
+}
+
+impl<F> PartitionLocalPort<F>
+where
+    F: Fn(&[SyncPartition], &SyncLocalInventory) -> Result<(), LomoError>,
+{
+    #[must_use]
+    pub const fn new(
+        generation: WorkspaceGenerationId,
+        directories: BTreeMap<SyncPartition, String>,
+        load: F,
+    ) -> Self {
+        Self {
+            generation,
+            directories,
+            load,
+        }
+    }
+}
+
+impl<F> LocalSyncPort for PartitionLocalPort<F>
+where
+    F: Fn(&[SyncPartition], &SyncLocalInventory) -> Result<(), LomoError>,
+{
+    fn snapshot(&self) -> Result<LocalSnapshot, LomoError> {
+        let partitions = self.directories.keys().cloned().collect::<Vec<_>>();
+        self.snapshot_under(Some(&partitions))
+    }
+
+    fn snapshot_under(
+        &self,
+        partitions: Option<&[SyncPartition]>,
+    ) -> Result<LocalSnapshot, LomoError> {
+        let Some(partitions) = partitions else {
+            return self.snapshot();
+        };
+        let inventory = SyncLocalInventory::open()?;
+        (self.load)(partitions, &inventory)?;
+        DiskLocalSnapshotPort::new(&self.generation, inventory).snapshot_under(Some(partitions))
+    }
+
+    fn workspace_generation(&self) -> Result<Option<String>, LomoError> {
+        Ok(Some(self.generation.as_str().to_owned()))
+    }
+
+    fn visit_partition_facts(
+        &self,
+        partition: &SyncPartition,
+        visit: &mut dyn FnMut(String, String) -> Result<(), LomoError>,
+    ) -> Result<(), LomoError> {
+        let inventory = SyncLocalInventory::open()?;
+        (self.load)(std::slice::from_ref(partition), &inventory)?;
+        inventory.visit(Some(partition.prefix()), visit)
+    }
+
+    fn dirty_partitions(
+        &self,
+        _paths: &SyncPaths,
+        state: &mut SyncStateStore,
+    ) -> Result<BTreeSet<SyncPartition>, LomoError> {
+        let mut previous = state
+            .local_partition_observations()?
+            .into_iter()
+            .map(|(key, value)| Ok((SyncPartition::parse(&key)?, value)))
+            .collect::<Result<BTreeMap<_, _>, LomoError>>()?;
+        let mut dirty = BTreeSet::new();
+        for (partition, observation) in &self.directories {
+            if previous.remove(partition).as_ref() != Some(observation) {
+                dirty.insert(partition.clone());
+            }
+        }
+        dirty.extend(previous.into_keys());
+        Ok(dirty)
+    }
+
+    fn record_completed_partition(
+        &self,
+        partition: &SyncPartition,
+        state: &mut SyncStateStore,
+    ) -> Result<(), LomoError> {
+        state.update_local_partition_observation(
+            partition.prefix(),
+            self.directories.get(partition).map(String::as_str),
+        )
+    }
 }
 
 /// Remote transport port: list + execute prepared batch + verify.
 pub trait RemoteSyncPort {
+    /// Whether this provider owns the path in the current cycle.
+    ///
+    /// Excluded paths cannot supply evidence for absence or enter the plan.
+    fn includes_path(&self, _path: &str) -> bool {
+        true
+    }
+
+    /// Whether a sharded directory is owned by this provider in the current lane.
+    fn includes_partition(&self, _partition: &SyncPartition) -> bool {
+        true
+    }
+
     /// Lists remote objects (may be incomplete).
     ///
     /// Default single-shot path remains page-bounded via [`RemoteSnapshot::new`]. Host residual
@@ -101,6 +368,67 @@ pub trait RemoteSyncPort {
     fn list_remote_pages(&self) -> Result<RemoteListingStream, LomoError> {
         let snap = self.list_remote()?;
         Ok(RemoteListingStream::from_single_snapshot(snap))
+    }
+
+    /// Visits bounded listing pages and returns the evidence covering the whole enumeration.
+    ///
+    /// # Errors
+    /// Reports provider and consumer failures. A failed consumer terminates the enumeration.
+    fn visit_remote_pages(
+        &self,
+        visit: &mut RemotePageVisitor<'_>,
+    ) -> Result<RemoteListingEvidence, LomoError> {
+        self.list_remote_pages()?.visit(visit)
+    }
+
+    /// Prefixes that own the current listing. An unrestricted adapter loads all baseline paths.
+    fn partition_scope(&self) -> Option<&[SyncPartition]> {
+        None
+    }
+
+    /// Discovers shard directories without listing the user objects inside them.
+    ///
+    /// # Errors
+    /// Reports failed or unsupported discovery.
+    fn discover_remote_partitions(&self) -> Result<Vec<SyncPartition>, LomoError> {
+        Err(validation(
+            "remote_partition_discovery_unsupported",
+            "provider cannot discover partitions",
+        ))
+    }
+
+    /// Discovers attachment shards while allowing a transport to skip the document root.
+    ///
+    /// # Errors
+    /// Reports failed or unsupported discovery.
+    fn discover_remote_media_partitions(&self) -> Result<Vec<SyncPartition>, LomoError> {
+        self.discover_remote_partitions()
+    }
+
+    /// Lists only the directory or object prefix of a sharded workspace partition.
+    ///
+    /// # Errors
+    /// Returns an error if the provider cannot establish a partition listing.
+    fn list_remote_partition_pages(
+        &self,
+        _partition: &SyncPartition,
+    ) -> Result<RemoteListingStream, LomoError> {
+        Err(validation(
+            "remote_partition_listing_unsupported",
+            "this provider does not support partition listings",
+        ))
+    }
+
+    /// Visits pages for one shard without retaining other partitions.
+    ///
+    /// # Errors
+    /// Reports provider and consumer failures.
+    fn visit_remote_partition_pages(
+        &self,
+        partition: &SyncPartition,
+        visit: &mut RemotePageVisitor<'_>,
+    ) -> Result<RemoteListingEvidence, LomoError> {
+        self.list_remote_partition_pages(partition)?.visit(visit)
     }
 
     /// Atomicity this adapter will accept at [`Self::publish`].
@@ -190,7 +518,50 @@ pub struct RemoteListingStream {
     pub snapshot_revision: Option<String>,
 }
 
+pub type RemotePageVisitor<'a> = dyn FnMut(Vec<RemotePathEntry>) -> Result<(), LomoError> + 'a;
+
+/// Completeness and CAS authority of an entire streamed listing.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RemoteListingEvidence {
+    pub completeness: SnapshotCompleteness,
+    pub snapshot_revision: Option<String>,
+}
+
+impl RemoteListingEvidence {
+    #[must_use]
+    pub const fn per_path(incomplete: bool) -> Self {
+        Self {
+            completeness: if incomplete {
+                SnapshotCompleteness::Incomplete
+            } else {
+                SnapshotCompleteness::Complete
+            },
+            snapshot_revision: None,
+        }
+    }
+}
+
 impl RemoteListingStream {
+    pub(crate) fn collect(
+        run: impl FnOnce(&mut RemotePageVisitor<'_>) -> Result<RemoteListingEvidence, LomoError>,
+    ) -> Result<Self, LomoError> {
+        let mut pages = Vec::new();
+        let evidence = run(&mut |page| {
+            pages.push(page);
+            Ok(())
+        })?;
+        Self::from_pages_with_revision(evidence.completeness, pages, evidence.snapshot_revision)
+    }
+
+    fn visit(self, visit: &mut RemotePageVisitor<'_>) -> Result<RemoteListingEvidence, LomoError> {
+        for page in self.pages {
+            visit(page)?;
+        }
+        Ok(RemoteListingEvidence {
+            completeness: self.overall_completeness,
+            snapshot_revision: self.snapshot_revision,
+        })
+    }
     /// Builds a stream from a single already page-bounded snapshot (default adapter fallback).
     #[must_use]
     pub fn from_single_snapshot(snapshot: RemoteSnapshot) -> Self {

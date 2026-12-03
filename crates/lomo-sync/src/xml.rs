@@ -12,7 +12,9 @@
 //!   element, or EOF inside an open element are all malformed.
 //! - [`MAX_XML_DEPTH`] caps element nesting so hostile depth cannot exhaust the stack.
 
-use crate::error::validation;
+use std::io::{self, BufRead, Read};
+
+use crate::error::{resource_limit, validation};
 use lomo_core::LomoError;
 use quick_xml::events::Event;
 use quick_xml::reader::Reader;
@@ -96,7 +98,7 @@ pub fn parse_document(
     entities_message: &'static str,
 ) -> Result<Option<XmlElement>, LomoError> {
     let mut walker = XmlWalker::new(
-        text,
+        text.as_bytes(),
         malformed_code,
         malformed_message,
         entities_code,
@@ -122,7 +124,10 @@ pub fn parse_document(
 
 /// Reads one open element's subtree; `walker` is positioned just after its start tag.
 /// EOF inside the element is rejected by the walker's depth tracking.
-fn read_element(walker: &mut XmlWalker<'_>, local: String) -> Result<XmlElement, LomoError> {
+pub fn read_element(
+    walker: &mut XmlWalker<impl BufRead>,
+    local: String,
+) -> Result<XmlElement, LomoError> {
     let mut element = XmlElement {
         local,
         ..XmlElement::default()
@@ -148,8 +153,10 @@ fn read_element(walker: &mut XmlWalker<'_>, local: String) -> Result<XmlElement,
 /// Fail-closed, depth-tracking event stream over [`quick_xml::reader::Reader`].
 ///
 /// Error codes/messages are caller-provided so each protocol surface keeps its contract.
-pub struct XmlWalker<'a> {
-    reader: Reader<&'a [u8]>,
+pub struct XmlWalker<R> {
+    reader: Reader<XmlInput<R>>,
+    buffer: Vec<u8>,
+    record_start: u64,
     depth: u32,
     root_done: bool,
     malformed_code: &'static str,
@@ -158,18 +165,23 @@ pub struct XmlWalker<'a> {
     entities_message: &'static str,
 }
 
-impl<'a> XmlWalker<'a> {
+impl<R: BufRead> XmlWalker<R> {
     /// Creates a walker over `text`. No event is emitted until [`Self::next`].
     #[must_use]
     pub fn new(
-        text: &'a str,
+        input: R,
         malformed_code: &'static str,
         malformed_message: &'static str,
         entities_code: &'static str,
         entities_message: &'static str,
     ) -> Self {
         Self {
-            reader: Reader::from_str(text),
+            reader: Reader::from_reader(XmlInput {
+                input,
+                remaining: MAX_XML_RECORD_BYTES,
+            }),
+            buffer: Vec::new(),
+            record_start: 0,
             depth: 0,
             root_done: false,
             malformed_code,
@@ -186,7 +198,18 @@ impl<'a> XmlWalker<'a> {
     /// `malformed_code` on structural errors; `entities_code` on DTD/entity vectors.
     pub fn next(&mut self) -> Result<Option<XmlNode>, LomoError> {
         loop {
-            match self.reader.read_event() {
+            if self.depth <= 1 {
+                self.record_start = self.reader.buffer_position();
+            }
+            let consumed = self
+                .reader
+                .buffer_position()
+                .saturating_sub(self.record_start);
+            let consumed = usize::try_from(consumed)
+                .map_err(|error| resource_limit("sync_xml_record_too_large", &error.to_string()))?;
+            self.reader.get_mut().remaining = MAX_XML_RECORD_BYTES.saturating_sub(consumed);
+            self.buffer.clear();
+            match self.reader.read_event_into(&mut self.buffer) {
                 Ok(Event::Start(start)) => {
                     if self.root_done {
                         return Err(self.malformed());
@@ -227,7 +250,11 @@ impl<'a> XmlWalker<'a> {
                     return Ok(Some(XmlNode::Text(cdata.xml10_content().into_owned())));
                 }
                 Ok(Event::GeneralRef(reference)) => {
-                    return self.resolve_reference(&reference);
+                    return Self::resolve_reference(
+                        &reference,
+                        self.entities_code,
+                        self.entities_message,
+                    );
                 }
                 Ok(Event::DocType(_)) => return Err(self.entities()),
                 Ok(Event::Decl(_) | Event::PI(_) | Event::Comment(_)) => {}
@@ -237,6 +264,12 @@ impl<'a> XmlWalker<'a> {
                     }
                     return Ok(None);
                 }
+                Err(_) if self.reader.get_ref().remaining == 0 => {
+                    return Err(resource_limit(
+                        "sync_xml_record_too_large",
+                        "sync XML record exceeds its byte bound",
+                    ));
+                }
                 Err(_error) => return Err(self.malformed()),
             }
         }
@@ -245,8 +278,9 @@ impl<'a> XmlWalker<'a> {
     /// Resolves a `&name;` reference: predefined XML entities and numeric character
     /// references decode; anything else is an undeclared entity and fails closed.
     fn resolve_reference(
-        &self,
         reference: &quick_xml::events::BytesRef<'_>,
+        entities_code: &'static str,
+        entities_message: &'static str,
     ) -> Result<Option<XmlNode>, LomoError> {
         if let Some(resolved) = quick_xml::escape::resolve_predefined_entity(reference) {
             return Ok(Some(XmlNode::Text(resolved.to_owned())));
@@ -254,11 +288,11 @@ impl<'a> XmlWalker<'a> {
         if reference.is_char_ref() {
             match reference.resolve_char_ref() {
                 Ok(Some(character)) => return Ok(Some(XmlNode::Text(character.to_string()))),
-                Ok(None) => return Err(self.entities()),
-                Err(_error) => return Err(self.entities()),
+                Ok(None) => return Err(validation(entities_code, entities_message)),
+                Err(_error) => return Err(validation(entities_code, entities_message)),
             }
         }
-        Err(self.entities())
+        Err(validation(entities_code, entities_message))
     }
 
     fn malformed(&self) -> LomoError {
@@ -267,5 +301,43 @@ impl<'a> XmlWalker<'a> {
 
     fn entities(&self) -> LomoError {
         validation(self.entities_code, self.entities_message)
+    }
+}
+
+// Keep a single element (including an unterminated XML token) bounded independently
+// of the number of sibling records in the response.
+const MAX_XML_RECORD_BYTES: usize = 2 * 1_048_576;
+
+struct XmlInput<R> {
+    input: R,
+    remaining: usize,
+}
+
+impl<R: BufRead> Read for XmlInput<R> {
+    fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+        let limit = output.len().min(self.remaining);
+        let bounded = output
+            .get_mut(..limit)
+            .ok_or_else(|| io::Error::other("invalid XML read length"))?;
+        let count = self.input.read(bounded)?;
+        self.remaining -= count;
+        Ok(count)
+    }
+}
+
+impl<R: BufRead> BufRead for XmlInput<R> {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        if self.remaining == 0 {
+            return Err(io::Error::other("XML record limit reached"));
+        }
+        let input = self.input.fill_buf()?;
+        input
+            .get(..input.len().min(self.remaining))
+            .ok_or_else(|| io::Error::other("invalid XML buffer length"))
+    }
+
+    fn consume(&mut self, amount: usize) {
+        self.input.consume(amount);
+        self.remaining -= amount;
     }
 }

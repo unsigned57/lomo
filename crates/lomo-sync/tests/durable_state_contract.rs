@@ -186,3 +186,164 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[expect(
+    clippy::expect_used,
+    reason = "sync.db contract tests fail closed with panics"
+)]
+mod sync_db_durable_tests {
+    use std::fs;
+
+    use lomo_core::ErrorCategory;
+    use lomo_store::SyncStateStore;
+    use lomo_sync::{
+        BaselineHead, ContentDigest, MAX_DURABLE_RECORD_BYTES, SYNC_DURABLE_SCHEMA,
+        SyncIdentityFence, SyncPath, SyncPaths, TombstoneEntry, TombstoneSet, read_baseline,
+        read_tombstones, write_baseline, write_sync_record_atomic, write_tombstones,
+    };
+    use lomo_workspace::{RemoteDatasetId, RemoteIdentityDigest, WorkspaceGenerationId};
+    use tempfile::tempdir;
+
+    fn sample_fence() -> SyncIdentityFence {
+        SyncIdentityFence::from_parts(
+            &WorkspaceGenerationId::parse(&"11".repeat(32)).expect("gen"),
+            &RemoteDatasetId::parse("ds-syncdb").expect("ds"),
+            &RemoteIdentityDigest::parse(&"22".repeat(32)).expect("remote"),
+        )
+    }
+
+    #[test]
+    fn large_baseline_and_tombstones_exceeding_one_mib_persist_via_sync_db() {
+        let dir = tempdir().expect("tempdir");
+        let paths = SyncPaths::for_control_root(dir.path());
+
+        let mut head = BaselineHead::empty();
+        head.fence = Some(sample_fence());
+        for i in 0..10_500_usize {
+            let p = SyncPath::parse(&format!("memo/year-2026/entry-{i:06}.md")).expect("path");
+            let d = ContentDigest::parse(&format!("{i:064x}")).expect("digest");
+            head.upsert(&p, &d, format!("etag-{i:06}"));
+        }
+        assert!(
+            serde_json::to_string(&head).expect("json").len() > MAX_DURABLE_RECORD_BYTES,
+            "baseline fixture must exceed legacy 1 MiB JSON cliff"
+        );
+
+        let mut tombstones = TombstoneSet::empty();
+        for i in 0..8_500_usize {
+            tombstones.entries.push(TombstoneEntry {
+                path: format!("memo/deleted/doc-{i:06}.md"),
+                remote_dataset_id: "ds-syncdb".to_owned(),
+                content_digest: format!("{i:064x}"),
+            });
+        }
+        assert!(
+            serde_json::to_string(&tombstones).expect("json").len() > MAX_DURABLE_RECORD_BYTES,
+            "tombstones fixture must exceed legacy 1 MiB JSON cliff"
+        );
+
+        write_baseline(&paths, &head).expect("write large baseline to sync.db");
+        write_tombstones(&paths, &tombstones).expect("write large tombstones to sync.db");
+        assert!(paths.sync_db.exists());
+        assert!(!paths.baseline.exists());
+        assert!(!paths.tombstones.exists());
+
+        let reopened = SyncPaths::for_control_root(dir.path());
+        let loaded_head = read_baseline(&reopened).expect("read large baseline");
+        assert_eq!(loaded_head.fence, head.fence);
+        assert_eq!(loaded_head.entries.len(), 10_500);
+        assert_eq!(
+            loaded_head
+                .get("memo/year-2026/entry-010499.md")
+                .map(|e| e.remote_token.as_str()),
+            Some("etag-010499")
+        );
+
+        let loaded_tombstones = read_tombstones(&reopened).expect("read large tombstones");
+        assert_eq!(loaded_tombstones.entries.len(), 8_500);
+        assert!(loaded_tombstones.contains_path("memo/deleted/doc-008499.md"));
+    }
+
+    #[test]
+    fn legacy_rec_files_migrate_once_into_sync_db_and_corrupt_rec_fails_closed() {
+        let dir = tempdir().expect("tempdir");
+        let paths = SyncPaths::for_control_root(dir.path());
+        paths.ensure_layout().expect("layout");
+
+        let mut head = BaselineHead::empty();
+        head.fence = Some(sample_fence());
+        head.upsert(
+            &SyncPath::parse("memo/legacy.md").expect("path"),
+            &ContentDigest::parse(&"aa".repeat(32)).expect("digest"),
+            "tok-legacy".to_owned(),
+        );
+        let mut tombstones = TombstoneSet::empty();
+        tombstones.entries.push(TombstoneEntry {
+            path: "memo/legacy-gone.md".to_owned(),
+            remote_dataset_id: "ds-syncdb".to_owned(),
+            content_digest: "bb".repeat(32),
+        });
+
+        write_sync_record_atomic(
+            &paths.baseline,
+            SYNC_DURABLE_SCHEMA,
+            &serde_json::to_string(&head).expect("json"),
+        )
+        .expect("write legacy baseline.rec");
+        write_sync_record_atomic(
+            &paths.tombstones,
+            SYNC_DURABLE_SCHEMA,
+            &serde_json::to_string(&tombstones).expect("json"),
+        )
+        .expect("write legacy tombstones.rec");
+
+        assert_eq!(
+            read_baseline(&paths)
+                .expect("migrate baseline")
+                .entries
+                .len(),
+            1
+        );
+        assert_eq!(
+            read_tombstones(&paths)
+                .expect("migrate tombstones")
+                .entries
+                .len(),
+            1
+        );
+        assert!(paths.sync_db.exists());
+
+        fs::remove_file(&paths.baseline).expect("drop legacy baseline.rec");
+        fs::remove_file(&paths.tombstones).expect("drop legacy tombstones.rec");
+        assert_eq!(
+            read_baseline(&paths)
+                .expect("read from sync.db")
+                .get("memo/legacy.md")
+                .map(|e| e.remote_token.as_str()),
+            Some("tok-legacy")
+        );
+        assert!(
+            read_tombstones(&paths)
+                .expect("read tombstones from sync.db")
+                .contains_path("memo/legacy-gone.md")
+        );
+
+        let corrupt_dir = tempdir().expect("corrupt dir");
+        let corrupt_paths = SyncPaths::for_control_root(corrupt_dir.path());
+        corrupt_paths.ensure_layout().expect("layout");
+        fs::write(&corrupt_paths.baseline, b"BADMAGIC").expect("corrupt legacy baseline.rec");
+        let legacy_err =
+            read_baseline(&corrupt_paths).expect_err("corrupt legacy rec must fail closed");
+        assert_eq!(legacy_err.category(), ErrorCategory::Corruption);
+
+        let mut store = SyncStateStore::open(&paths.root).expect("open sync.db");
+        store
+            .write_meta("baseline_meta", "{not-json")
+            .expect("corrupt baseline meta");
+        drop(store);
+        let db_err = read_baseline(&paths).expect_err("corrupt sync.db meta must fail closed");
+        assert_eq!(db_err.category(), ErrorCategory::Corruption);
+        assert_eq!(db_err.code(), "baseline_payload_invalid");
+    }
+}

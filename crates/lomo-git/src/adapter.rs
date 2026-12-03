@@ -37,6 +37,32 @@ const MAX_GIT_MIRROR_BYTES: u64 = 2 * 1_073_741_824;
 /// Push staging namespace; leased per publish and reconciled at connect.
 const PUSH_STAGING_GLOB: &str = "refs/lomo/push/*";
 
+/// Which user content Git carries. The default keeps media available to an object provider.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum GitSyncScope {
+    /// Sync Markdown documents and recoverable Markdown trash.
+    #[default]
+    TextOnly,
+    /// Also sync attachments within Git's object, batch and mirror byte budgets.
+    TextAndSmallMedia,
+}
+
+impl GitSyncScope {
+    /// Tests whether this scope admits a workspace path.
+    #[must_use]
+    pub fn includes_path(self, path: &str) -> bool {
+        if !lomo_sync::is_owned_sync_user_path(path) {
+            return false;
+        }
+        let media = matches!(path.split('/').next(), Some("media" | "images" | "voice"));
+        if media {
+            self == Self::TextAndSmallMedia
+        } else {
+            lomo_sync::is_markdown_sync_path(path)
+        }
+    }
+}
+
 /// The remote tip pinned for a cycle.
 #[derive(Default)]
 enum CycleTip {
@@ -105,6 +131,7 @@ pub struct GitAdapter<S: GitObjectSource> {
     max_object_bytes: u64,
     batch_object_budget: u64,
     mirror_disk_budget: u64,
+    scope: GitSyncScope,
 }
 
 impl<S: GitObjectSource> GitAdapter<S> {
@@ -140,7 +167,37 @@ impl<S: GitObjectSource> GitAdapter<S> {
             max_object_bytes: MAX_GIT_OBJECT_BYTES,
             batch_object_budget: MAX_GIT_BATCH_OBJECT_BYTES,
             mirror_disk_budget: MAX_GIT_MIRROR_BYTES,
+            scope: GitSyncScope::default(),
         })
+    }
+
+    /// Selects the content allowed in this adapter's listings and mutations.
+    #[must_use]
+    pub const fn with_sync_scope(mut self, scope: GitSyncScope) -> Self {
+        self.scope = scope;
+        self
+    }
+
+    fn require_in_scope(&self, path: &SyncPath) -> Result<(), LomoError> {
+        if self.scope.includes_path(path.as_str()) {
+            Ok(())
+        } else {
+            Err(validation(
+                "git_path_outside_scope",
+                "Git sync path is outside its configured content scope",
+            ))
+        }
+    }
+
+    fn require_batch_in_scope(&self, batch: &PreparedRemoteBatch) -> Result<(), LomoError> {
+        for intent in &batch.intents {
+            if let ProviderNeutralIntent::EnsurePresent { path, .. }
+            | ProviderNeutralIntent::EnsureAbsent { path, .. } = intent
+            {
+                self.require_in_scope(path)?;
+            }
+        }
+        Ok(())
     }
 
     /// Diagnostic counters for this adapter's cycle.
@@ -365,17 +422,27 @@ impl<S: GitObjectSource> GitAdapter<S> {
             .map_err(|error| from_git2("git_tree_lookup_failed", &error))?;
         let mut entries = Vec::new();
         let walk_result = tree.walk(TreeWalkMode::PreOrder, |root, entry| {
-            if entry.kind() != Some(ObjectType::Blob) {
-                return TreeWalkResult::Ok;
-            }
             let Ok(name) = entry.name() else {
                 return TreeWalkResult::Ok;
             };
+            if entry.kind() == Some(ObjectType::Tree)
+                && root.is_empty()
+                && self.scope == GitSyncScope::TextOnly
+                && matches!(name, "media" | "images" | "voice")
+            {
+                return TreeWalkResult::Skip;
+            }
+            if entry.kind() != Some(ObjectType::Blob) {
+                return TreeWalkResult::Ok;
+            }
             let path_str = if root.is_empty() {
                 name.to_owned()
             } else {
                 format!("{root}{name}")
             };
+            if !self.scope.includes_path(&path_str) {
+                return TreeWalkResult::Ok;
+            }
             let Ok(sync_path) = SyncPath::parse(&path_str) else {
                 return TreeWalkResult::Ok;
             };
@@ -470,6 +537,7 @@ impl<S: GitObjectSource> GitAdapter<S> {
     /// Reads one remote blob at the cycle's pinned remote tip: `(body bytes, blob oid)` when
     /// present.
     fn read_remote_blob(&self, path: &SyncPath) -> Result<Option<(Vec<u8>, String)>, LomoError> {
+        self.require_in_scope(path)?;
         let Some(tip) = self.cycle_tip()? else {
             return Ok(None);
         };
@@ -721,6 +789,10 @@ impl<S: GitObjectSource> GitAdapter<S> {
 }
 
 impl<S: GitObjectSource> RemoteSyncPort for GitAdapter<S> {
+    fn includes_path(&self, path: &str) -> bool {
+        self.scope.includes_path(path)
+    }
+
     fn list_remote(&self) -> Result<RemoteSnapshot, LomoError> {
         let tip = self.cycle_tip()?;
         let snapshot_revision = tip.map(|oid| oid.to_string());
@@ -793,6 +865,7 @@ impl<S: GitObjectSource> RemoteSyncPort for GitAdapter<S> {
                 "git adapter only executes WholeBatchRef batches",
             ));
         }
+        self.require_batch_in_scope(batch)?;
         self.cycle_tip()?;
 
         // CAS anchor: compare the planner's expected snapshot token against the *live* remote tip
@@ -900,6 +973,9 @@ impl<S: GitObjectSource> RemoteSyncPort for GitAdapter<S> {
     }
 
     fn verify(&self, expectations: &[VerifyExpectation]) -> Result<VerifiedRemoteState, LomoError> {
+        for expectation in expectations {
+            self.require_in_scope(&expectation.path)?;
+        }
         let tip = self.cycle_tip()?;
         self.with_repo(|repo| {
             let tree = tip

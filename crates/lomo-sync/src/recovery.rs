@@ -12,8 +12,8 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use crate::durable::{
-    BaselineHead, SessionKind, SyncIdentityFence, SyncPaths, TombstoneSet, read_tombstones,
-    write_tombstones,
+    BaselineHead, SessionKind, SyncIdentityFence, SyncPaths, TombstoneEntry, TombstoneSet,
+    upsert_tombstone,
 };
 use crate::error::{storage, validation};
 use crate::pipeline::{
@@ -162,13 +162,14 @@ pub fn record_user_delete_tombstone_first(
             )
         })?;
 
-    let mut tombstones = read_tombstones(request.paths)?;
-    tombstones.upsert(
-        request.path.as_str(),
-        &request.fence.remote_dataset_id,
-        request.content_digest.as_str(),
-    );
-    write_tombstones(request.paths, &tombstones)?;
+    upsert_tombstone(
+        request.paths,
+        &TombstoneEntry {
+            path: request.path.as_str().to_owned(),
+            remote_dataset_id: request.fence.remote_dataset_id.clone(),
+            content_digest: request.content_digest.as_str().to_owned(),
+        },
+    )?;
 
     Ok(ProviderNeutralIntent::EnsureAbsent {
         path: request.path.clone(),
@@ -567,11 +568,16 @@ pub fn assert_fence_for_revival(
 ///
 /// Storage when removal fails.
 pub fn reset_sync_control_tree(paths: &SyncPaths) -> Result<(), LomoError> {
+    let wal_path = sqlite_sidecar_path(&paths.sync_db, "-wal");
+    let shm_path = sqlite_sidecar_path(&paths.sync_db, "-shm");
     for path in [
         &paths.session,
         &paths.baseline,
         &paths.tombstones,
         &paths.conflicts,
+        &paths.sync_db,
+        &wal_path,
+        &shm_path,
     ] {
         if path.exists() {
             fs::remove_file(path).map_err(|err| {
@@ -603,5 +609,12 @@ pub fn reset_sync_control_tree(paths: &SyncPaths) -> Result<(), LomoError> {
 #[must_use]
 pub fn path_is_sync_control(workspace_root: &Path, candidate: &Path) -> bool {
     let root = SyncPaths::for_control_root(workspace_root).root;
-    candidate.starts_with(root)
+    let media = SyncPaths::for_media_control_root(workspace_root).root;
+    candidate.starts_with(root) || candidate.starts_with(media)
+}
+
+fn sqlite_sidecar_path(db_path: &Path, suffix: &str) -> std::path::PathBuf {
+    let mut os = db_path.as_os_str().to_os_string();
+    os.push(suffix);
+    std::path::PathBuf::from(os)
 }
