@@ -12,6 +12,7 @@ import com.lomo.domain.repository.AudioPlaybackResolverRepository
 import com.lomo.domain.repository.EngineReadinessRepository
 import com.lomo.domain.repository.LanShareService
 import com.lomo.domain.repository.VoiceRecordingRepository
+import com.lomo.domain.repository.WorkspaceMirrorService
 import org.koin.android.ext.koin.androidContext
 import org.koin.core.qualifier.named
 import org.koin.dsl.bind
@@ -21,7 +22,7 @@ val mediaShareModule = module {
     single { AudioRecorder(androidContext(), get()) } bind VoiceRecordingRepository::class
     single {
         val session = get<EngineReadinessRepository>()
-        AudioPlaybackUriResolverImpl(androidContext(), { session.mount.value }, get())
+        AudioPlaybackUriResolverImpl({ session.mount.value }, get(), get())
     } bind AudioPlaybackResolverRepository::class
 
     single<LanDeviceKey> { AndroidLanDeviceKey() }
@@ -35,7 +36,7 @@ val mediaShareModule = module {
             scope = get(named("ApplicationScope")),
         )
     }
-    single<LanShareService> {
+    single {
         RustLanShareService(
             context = androidContext(),
             preferences = get(),
@@ -46,4 +47,6 @@ val mediaShareModule = module {
             dispatcherProvider = get(),
         )
     }
+    single<LanShareService> { get<RustLanShareService>() }
+    single<WorkspaceMirrorService> { get<RustLanShareService>() }
 }

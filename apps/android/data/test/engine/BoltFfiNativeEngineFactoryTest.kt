@@ -259,5 +259,150 @@ class BoltFfiNativeEngineFactoryTest : DataFunSpec() {
             normalizeEngineTimeZone(java.time.ZoneId.of("Z")) shouldBe "UTC"
             normalizeEngineTimeZone(java.time.ZoneId.of("Australia/Sydney")) shouldBe "Australia/Sydney"
         }
+
+        test(
+            "given handleStore when openAdapter mounts workspace then it binds safDocCacheRoot before openSession and unbinds on close",
+        ) {
+            val filesDir = kotlin.io.path.createTempDirectory("lomo-engine-saf-store").toFile()
+            val readExecutor = Executors.newSingleThreadExecutor()
+            try {
+                val grant = CapabilityRegistry().registerDirect(rootPath = filesDir)
+                val request = NativeEngineOpenRequest.forAppFilesDir(filesDir).copy(
+                    workspace = NativeWorkspaceSelection.Direct(grant),
+                    dateFormat = "yyyy_MM_dd",
+                )
+                val executor = AndroidPlatformActionExecutor(
+                    access = PlatformActionAccess { error("Direct bootstrap needs no platform action") },
+                    currentTimeMillis = { 1_000L },
+                    readExecutor = readExecutor,
+                )
+                val events = mutableListOf<String>()
+                val l2Delegate = object : SafDocumentHandleStore {
+                    override fun get(treeUri: String, parentDocId: String, displayName: String) = null
+                    override fun upsertBatch(treeUri: String, parentDocId: String, children: List<SafCachedChild>) =
+                        Unit
+                    override fun deleteEntry(treeUri: String, parentDocId: String, displayName: String) = Unit
+                    override fun deleteSubtree(treeUri: String, documentId: String) = Unit
+                    override fun clearTree(treeUri: String) = Unit
+                    override fun close() {
+                        events += "unbind-close"
+                    }
+                }
+                val handleStore = BindableSafDocumentHandleStore { root ->
+                    events += "bind:$root"
+                    l2Delegate
+                }
+                val engine = mockk<LomoEngine>()
+                every { engine.safDocCacheRoot() } returns "/tmp/projection-cache"
+                every { engine.state() } returns EngineState.Ready(0uL, 1uL)
+                every { engine.openWorkspaceSession(any(), any(), any(), any()) } answers {
+                    events += "openWorkspaceSession"
+                    SessionOpenResult(deviceId = "device", projectionRevision = 1uL, projectionVerified = true)
+                }
+                every { engine.stopLanService() } returns LanServiceSnapshotDto(LanServicePhaseDto.STOPPED, null)
+                every { engine.shutdown(any()) } returns ShutdownOutcome.COMPLETED
+                every { engine.close() } returns Unit
+
+                mockkObject(LomoEngine.Companion) {
+                    every { LomoEngine.open(any()) } returns engine
+                    BoltFfiNativeEngineFactory.openAdapter(
+                        request,
+                        executor,
+                        StoreInvalidationBus(),
+                        handleStore,
+                    ).use { adapter ->
+                        adapter.readiness.value shouldBe EngineReadiness.Ready
+                    }
+                }
+                events shouldBe listOf(
+                    "bind:/tmp/projection-cache",
+                    "openWorkspaceSession",
+                    "unbind-close",
+                )
+            } finally {
+                readExecutor.shutdownNow()
+                filesDir.deleteRecursively()
+            }
+        }
+
+        test(
+            "given workspace switch when candidate opens before old engine closes then old close never unbinds candidate store",
+        ) {
+            val filesDir = kotlin.io.path.createTempDirectory("lomo-engine-saf-switch").toFile()
+            val readExecutor = Executors.newSingleThreadExecutor()
+            try {
+                val grant = CapabilityRegistry().registerDirect(rootPath = filesDir)
+                val request = NativeEngineOpenRequest.forAppFilesDir(filesDir).copy(
+                    workspace = NativeWorkspaceSelection.Direct(grant),
+                    dateFormat = "yyyy_MM_dd",
+                )
+                val executor = AndroidPlatformActionExecutor(
+                    access = PlatformActionAccess { error("Direct bootstrap needs no platform action") },
+                    currentTimeMillis = { 1_000L },
+                    readExecutor = readExecutor,
+                )
+                val openStores = linkedMapOf<String, SafCachedChild>()
+                val handleStore = BindableSafDocumentHandleStore { root ->
+                    val cached = SafCachedChild(displayName = "doc.md", documentId = "id:$root")
+                    openStores[root] = cached
+                    object : SafDocumentHandleStore {
+                        private var closed = false
+                        override fun get(treeUri: String, parentDocId: String, displayName: String) =
+                            if (closed) null else cached
+
+                        override fun upsertBatch(treeUri: String, parentDocId: String, children: List<SafCachedChild>) =
+                            Unit
+
+                        override fun deleteEntry(treeUri: String, parentDocId: String, displayName: String) = Unit
+                        override fun deleteSubtree(treeUri: String, documentId: String) = Unit
+                        override fun clearTree(treeUri: String) = Unit
+                        override fun close() {
+                            closed = true
+                            openStores.remove(root)
+                        }
+                    }
+                }
+
+                fun stubEngine(cacheRoot: String): LomoEngine {
+                    val engine = mockk<LomoEngine>()
+                    every { engine.safDocCacheRoot() } returns cacheRoot
+                    every { engine.state() } returns EngineState.Ready(0uL, 1uL)
+                    every { engine.openWorkspaceSession(any(), any(), any(), any()) } returns
+                        SessionOpenResult(deviceId = "device", projectionRevision = 1uL, projectionVerified = true)
+                    every { engine.stopLanService() } returns LanServiceSnapshotDto(LanServicePhaseDto.STOPPED, null)
+                    every { engine.shutdown(any()) } returns ShutdownOutcome.COMPLETED
+                    every { engine.close() } returns Unit
+                    return engine
+                }
+
+                val engineA = stubEngine("/tmp/cache-a")
+                val engineB = stubEngine("/tmp/cache-b")
+                val failingEngineC = stubEngine("/tmp/cache-c").also {
+                    every { it.openWorkspaceSession(any(), any(), any(), any()) } throws
+                        IllegalStateException("candidate open failed")
+                }
+
+                mockkObject(LomoEngine.Companion) {
+                    every { LomoEngine.open(any()) } returnsMany listOf(engineA, engineB, failingEngineC)
+                    val adapterA =
+                        BoltFfiNativeEngineFactory.openAdapter(request, executor, StoreInvalidationBus(), handleStore)
+                    val adapterB =
+                        BoltFfiNativeEngineFactory.openAdapter(request, executor, StoreInvalidationBus(), handleStore)
+
+                    adapterA.close()
+                    handleStore.get("tree", "root", "doc.md")?.documentId shouldBe "id:/tmp/cache-b"
+
+                    io.kotest.assertions.throwables.shouldThrow<IllegalStateException> {
+                        BoltFfiNativeEngineFactory.openAdapter(request, executor, StoreInvalidationBus(), handleStore)
+                    }
+                    handleStore.get("tree", "root", "doc.md") shouldBe null
+                    openStores shouldBe emptyMap()
+                    adapterB.close()
+                }
+            } finally {
+                readExecutor.shutdownNow()
+                filesDir.deleteRecursively()
+            }
+        }
     }
 }

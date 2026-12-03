@@ -57,6 +57,8 @@ internal interface SessionNativeBridge {
         error("session search warmup is not expected")
     }
 
+    fun sessionCheckProjectionIntegrityIfDue(): Boolean = error("projection integrity check is not expected")
+
     fun sessionListTasks(): List<SessionTaskItem> = error("session tasks are not expected")
 
     fun sessionListTasksLimited(limit: UInt): List<SessionTaskItem> = error("session tasks limited are not expected")

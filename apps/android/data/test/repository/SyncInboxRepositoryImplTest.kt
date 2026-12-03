@@ -58,8 +58,6 @@ package com.lomo.data.repository
  */
 
 import android.content.Context
-import com.lomo.data.engine.media.MediaCommittedEntry
-import com.lomo.data.engine.media.MediaManifest
 import com.lomo.data.engine.media.MediaPort
 import com.lomo.data.engine.media.MediaSourceKind
 import com.lomo.data.engine.media.MediaStageLease
@@ -467,9 +465,6 @@ private class RecordingStageLedgerMediaPort : MediaPort {
 
     override fun finalizeRecording(mediaRoot: String, recordingPath: String, humanNameHint: String): MediaStagedFacts =
         error("recording is not exercised by the inbox test")
-
-    override fun queryMediaManifest(workspaceRoot: String, verifiedEntries: List<MediaCommittedEntry>): MediaManifest =
-        MediaManifest(stageDirName = ".lomo-media-stage", entries = emptyList())
 
     override fun sessionMediaOrphanSweep(
         nowMs: Long?,

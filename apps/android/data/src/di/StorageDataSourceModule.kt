@@ -13,7 +13,7 @@ import org.koin.dsl.bind
 import org.koin.dsl.module
 
 val storageDataSourceModule = module {
-    single { FileStorageBackendResolver(androidContext(), get(), get()) }
+    single { FileStorageBackendResolver(androidContext(), get(), get(), get()) }
     // Bind workspace config separately from markdown/media writers. DirectorySettings (used by
     // ManagedEngineSession) only needs WorkspaceConfigSource; routing it through FileDataSourceImpl
     // also constructed FileMarkdown/Media delegates, which require WorkspaceMutationLease, which

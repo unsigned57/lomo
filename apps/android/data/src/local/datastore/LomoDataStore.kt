@@ -493,6 +493,16 @@ class LomoDataStore private constructor(private val dataStore: DataStore<Prefere
         dispatcher: CoroutineDispatcher,
     ) : this(LomoAppDataStoreHolder.instance(context, dispatcher))
 
+    internal val gitMediaSyncProvider = dataStore.stringFlow(
+        key = LomoDataStoreKeys.GIT_MEDIA_SYNC_PROVIDER,
+        flowName = "git_media_sync_provider",
+        default = "Disabled",
+    )
+
+    internal suspend fun setGitMediaSyncProvider(provider: String) {
+        dataStore.editPreferences { this[LomoDataStoreKeys.GIT_MEDIA_SYNC_PROVIDER] = provider }
+    }
+
     fun settingValueFlow(descriptor: SettingDescriptor): Flow<SettingValue> =
         when (val defaultValue = descriptor.defaultValue) {
             is SettingValue.Bool ->
@@ -604,6 +614,7 @@ class LomoDataStore private constructor(private val dataStore: DataStore<Prefere
 }
 
 internal object LomoDataStoreKeys {
+    val GIT_MEDIA_SYNC_PROVIDER = stringPreferencesKey("git_media_sync_provider")
     val ROOT_URI = stringPreferencesKey(PreferenceKeys.ROOT_URI)
     val ROOT_DIRECTORY = stringPreferencesKey(PreferenceKeys.ROOT_DIRECTORY)
     val ROOT_LOCATION = stringPreferencesKey(PreferenceKeys.ROOT_LOCATION)

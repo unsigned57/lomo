@@ -31,9 +31,10 @@ internal suspend fun EnginePerfProbe.mediaClassify(intent: Intent, run: String):
     var expectedImages: List<String>? = null
     repeat(samples) {
         val t0 = System.nanoTime()
-        val selector = ImageEntrySelector<String>(classifier) { name -> name }
+        val images = mutableListOf<String>()
+        val selector = ImageEntrySelector<String>(classifier, { name -> name }) { name -> images += name }
         names.forEach(selector::offer)
-        val images = selector.finish()
+        selector.finish()
         times.put(elapsedMs(t0))
         // The single-name owner entry over the same names, in the same process: the reference
         // for both the selection and the cost of one call per file.

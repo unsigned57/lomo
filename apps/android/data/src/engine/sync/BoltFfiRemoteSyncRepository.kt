@@ -1,5 +1,6 @@
 package com.lomo.data.engine.sync
 
+import com.lomo.data.engine.ManagedEngineSession
 import com.lomo.data.engine.SessionNativeBridge
 import com.lomo.nativebridge.EngineError
 import com.lomo.nativebridge.SyncBackendConfigDto as BridgeBackendConfig
@@ -24,7 +25,7 @@ class BoltFfiRemoteSyncRepository(private val bridge: SyncNativeBridge) : Remote
     override fun listConflicts(workspaceRoot: String, cursor: Int, limit: Int): RemoteSyncConflictPage {
         require(cursor >= 0) { "conflict list cursor must be non-negative" }
         require(limit > 0) { "conflict list limit must be positive" }
-        return mapBoundary {
+        return mapNativeSyncFailure {
             bridge
                 .listConflicts(
                     workspaceRoot = workspaceRoot,
@@ -41,7 +42,7 @@ class BoltFfiRemoteSyncRepository(private val bridge: SyncNativeBridge) : Remote
     ): RemoteSyncConflictResolveResult {
         require(expectedRevision >= 0) { "expected conflict revision must be non-negative" }
         require(resolutions.isNotEmpty()) { "resolution batch must be non-empty" }
-        return mapBoundary {
+        return mapNativeSyncFailure {
             bridge
                 .resolveConflicts(
                     workspaceRoot = workspaceRoot,
@@ -54,7 +55,7 @@ class BoltFfiRemoteSyncRepository(private val bridge: SyncNativeBridge) : Remote
     override fun issueSecretLease(secretBytes: ByteArray, ttlMillis: Long): RemoteSyncSecretLease {
         require(secretBytes.isNotEmpty()) { "secret material must be non-empty" }
         require(ttlMillis > 0) { "secret lease TTL must be positive" }
-        return mapBoundary {
+        return mapNativeSyncFailure {
             bridge
                 .issueSecretLease(
                     secretBytes = secretBytes,
@@ -65,14 +66,14 @@ class BoltFfiRemoteSyncRepository(private val bridge: SyncNativeBridge) : Remote
 
     override fun probeSecretLease(leaseId: String): Int {
         require(leaseId.isNotBlank()) { "lease id must be non-blank" }
-        return mapBoundary {
+        return mapNativeSyncFailure {
             bridge.probeSecretLease(leaseId).toInt()
         }
     }
 
     override fun revokeSecretLease(leaseId: String) {
         require(leaseId.isNotBlank()) { "lease id must be non-blank" }
-        mapBoundary {
+        mapNativeSyncFailure {
             bridge.revokeSecretLease(leaseId)
         }
     }
@@ -80,41 +81,48 @@ class BoltFfiRemoteSyncRepository(private val bridge: SyncNativeBridge) : Remote
     override fun runCycle(request: RemoteSyncCycleRequest): RemoteSyncCyclePlanSummary {
         require(request.workspaceRoot.isNotBlank()) { "workspace root must be non-blank" }
         require(request.backendKind.isNotBlank()) { "backend kind must be non-blank" }
-        return mapBoundary {
-            bridge
-                .runCycle(
+        return mapNativeSyncFailure {
+            if (request.coldAudit) {
+                (bridge as EngineOwnedSyncNativeBridge).runColdAudit(
+                    workspaceRoot = request.workspaceRoot.trim(),
+                    config = request.toBridgeConfig(),
+                    secretLeaseId = request.secretLeaseId.orEmpty(),
+                ).toFacts()
+            } else {
+                bridge.runCycle(
                     workspaceRoot = request.workspaceRoot.trim(),
                     config = request.toBridgeConfig(),
                     secretLeaseId = request.secretLeaseId.orEmpty(),
                     applyRemote = request.applyRemote,
                 ).toFacts()
+            }
         }
     }
 
     override fun loadWorkspaceGeneration(workspaceRoot: String): String {
         require(workspaceRoot.isNotBlank()) { "workspace root must be non-blank" }
-        return mapBoundary {
+        return mapNativeSyncFailure {
             bridge.loadWorkspaceGeneration(workspaceRoot = workspaceRoot.trim())
         }
     }
 
     override fun resetControlTree(workspaceRoot: String) {
         require(workspaceRoot.isNotBlank()) { "workspace root must be non-blank" }
-        mapBoundary {
+        mapNativeSyncFailure {
             bridge.resetControlTree(workspaceRoot = workspaceRoot.trim())
         }
     }
 
     override fun cycleStatus(workspaceRoot: String): RemoteSyncCycleStatus {
         require(workspaceRoot.isNotBlank()) { "workspace root must be non-blank" }
-        return mapBoundary {
+        return mapNativeSyncFailure {
             bridge.cycleStatus(workspaceRoot = workspaceRoot.trim()).toFacts()
         }
     }
 
     override fun requestCancel(workspaceRoot: String): RemoteSyncCycleStatus {
         require(workspaceRoot.isNotBlank()) { "workspace root must be non-blank" }
-        return mapBoundary {
+        return mapNativeSyncFailure {
             bridge.requestCancel(workspaceRoot = workspaceRoot.trim()).toFacts()
         }
     }
@@ -122,7 +130,7 @@ class BoltFfiRemoteSyncRepository(private val bridge: SyncNativeBridge) : Remote
     override fun probeBackend(request: RemoteSyncCycleRequest): RemoteSyncBackendProbe {
         require(request.workspaceRoot.isNotBlank()) { "workspace root must be non-blank" }
         require(request.backendKind.isNotBlank()) { "backend kind must be non-blank" }
-        return mapBoundary {
+        return mapNativeSyncFailure {
             bridge
                 .probeBackend(
                     workspaceRoot = request.workspaceRoot.trim(),
@@ -217,6 +225,9 @@ internal class EngineOwnedSyncNativeBridge(
     private val engine: SessionNativeBridge,
     private val freeFunctions: SyncNativeBridge,
 ) : SyncNativeBridge by freeFunctions {
+    fun runColdAudit(workspaceRoot: String, config: BridgeBackendConfig, secretLeaseId: String): BridgeCyclePlan =
+        (engine as ManagedEngineSession).runColdSyncAudit(workspaceRoot, config, secretLeaseId)
+
     override fun runCycle(
         workspaceRoot: String,
         config: BridgeBackendConfig,
@@ -230,7 +241,7 @@ internal class EngineOwnedSyncNativeBridge(
     )
 }
 
-private inline fun <T> mapBoundary(block: () -> T): T = try {
+internal inline fun <T> mapNativeSyncFailure(block: () -> T): T = try {
     block()
 } catch (error: EngineError.Failure) {
     val failure = error.failure

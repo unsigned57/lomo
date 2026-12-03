@@ -429,7 +429,7 @@ class ContentResolverPlatformDocumentsGatewayTest : DataFunSpec() {
                     pageSize = 16u,
                 )
 
-            page.items.map { it.documentId } shouldBe rows.map { it.id }
+            page.items.map { it.documentId } shouldBe rows.map { it.id }.sorted()
             page.items.forEach { it.digest shouldBe null }
             fixture.childrenQueryCount shouldBe 1
             fixture.inputStreamOpenCount shouldBe 0
@@ -970,19 +970,254 @@ class ContentResolverPlatformDocumentsGatewayTest : DataFunSpec() {
             buildTreeDocumentUri(bareRaw, treeUri, DOCUMENT_ID) shouldBe builtDoc
             buildTreeChildDocumentsUri(bareRaw, treeUri, ROOT_DOCUMENT_ID) shouldBe builtChildren
         }
+
+        test(
+            "given L2 handleStore when cold gateway stats or ensuresDirectory or moves then cached handles avoid directory listings and invalidate when stale",
+        ) {
+            val l2 = InMemorySafDocumentHandleStore()
+            val warmFixture = ResolverFixture(FILE_BYTES, handleStore = l2)
+            warmFixture.stubSiblingDocuments(
+                listOf(
+                    ListingRow(DIR_DOCUMENT_ID, DIR_NAME, mime = DocumentsContract.Document.MIME_TYPE_DIR, size = 0L),
+                    ListingRow(DOCUMENT_ID, FILE_NAME, mime = "text/markdown", size = FILE_BYTES.size.toLong()),
+                ),
+            )
+            // Populate L2 via listChildren on first session.
+            warmFixture.gateway.listChildren(
+                TREE_URI,
+                WorkspaceTarget.Root,
+                cursor = null,
+                pageSize = 10u,
+            ).items.size shouldBe 2
+            warmFixture.childrenQueryCount shouldBe 1
+
+            // New cold gateway instance shares only L2 handleStore (empty L1).
+            val coldFixture = ResolverFixture(FILE_BYTES, handleStore = l2)
+            val dirUri = mockk<Uri>()
+            every {
+                DocumentsContract.buildDocumentUriUsingTree(
+                    coldFixture.publicRootUri,
+                    DIR_DOCUMENT_ID,
+                )
+            } returns dirUri
+            every { coldFixture.publicResolver.query(dirUri, any<Array<String>>(), null, null, null) } answers {
+                coldFixture.directoryCursorPublic(DIR_DOCUMENT_ID, DIR_NAME)
+            }
+            every { DocumentsContract.findDocumentPath(coldFixture.publicResolver, dirUri) } returns
+                stubDocumentPath(ROOT_DOCUMENT_ID, DIR_DOCUMENT_ID)
+            coldFixture.stubSingleDocQuery(DOCUMENT_ID, FILE_NAME)
+
+            // Stat + ensureDirectory resolve from L2 + live document query with zero childrenUri listings!
+            coldFixture.gateway.stat(
+                TREE_URI,
+                WorkspaceTarget.Relative(FILE_NAME),
+                SnapshotDigestMode.METADATA_ONLY,
+            )?.documentId shouldBe DOCUMENT_ID
+            coldFixture.gateway.ensureDirectory(TREE_URI, DIR_NAME).documentId shouldBe DIR_DOCUMENT_ID
+            coldFixture.childrenQueryCount shouldBe 0
+
+            // When L2 cached child becomes stale on provider, lookup invalidates L2 and falls back live.
+            every {
+                coldFixture.publicResolver.query(
+                    coldFixture.publicDocumentUri,
+                    any<Array<String>>(),
+                    null,
+                    null,
+                    null,
+                )
+            } returns null
+            val freshDocId = "primary:Lomo/2026_08_06-fresh.md"
+            val freshDocUri = mockk<Uri>()
+            every {
+                DocumentsContract.buildDocumentUriUsingTree(
+                    coldFixture.publicRootUri,
+                    freshDocId,
+                )
+            } returns freshDocUri
+            every { coldFixture.publicResolver.query(freshDocUri, any<Array<String>>(), null, null, null) } answers {
+                coldFixture.documentSnapshotCursorPublic(
+                    ListingRow(freshDocId, FILE_NAME, size = FILE_BYTES.size.toLong()),
+                )
+            }
+            coldFixture.stubListingPublic(ListingRow(freshDocId, FILE_NAME))
+
+            coldFixture.gateway.stat(
+                TREE_URI,
+                WorkspaceTarget.Relative(FILE_NAME),
+                SnapshotDigestMode.METADATA_ONLY,
+            )?.documentId shouldBe freshDocId
+            coldFixture.childrenQueryCount shouldBe 1
+            l2.get(TREE_URI, ROOT_DOCUMENT_ID, FILE_NAME)?.documentId shouldBe freshDocId
+        }
+
+        test(
+            "given cached file moved to another folder keeping id and name when deleting then findDocumentPath mismatch prevents deleting moved file",
+        ) {
+            val l2 = InMemorySafDocumentHandleStore()
+            val fixture = ResolverFixture(FILE_BYTES, handleStore = l2)
+            fixture.stubSiblingDocuments(
+                listOf(
+                    ListingRow(DIR_DOCUMENT_ID, DIR_NAME, mime = DocumentsContract.Document.MIME_TYPE_DIR, size = 0L),
+                ),
+            )
+            val dirUri = DocumentsContract.buildDocumentUriUsingTree(fixture.publicRootUri, DIR_DOCUMENT_ID)
+            val dirChildrenUri = mockk<Uri>()
+            every {
+                DocumentsContract.buildChildDocumentsUriUsingTree(fixture.publicRootUri, DIR_DOCUMENT_ID)
+            } returns dirChildrenUri
+            every {
+                DocumentsContract.findDocumentPath(fixture.publicResolver, dirUri)
+            } returns stubDocumentPath(ROOT_DOCUMENT_ID, DIR_DOCUMENT_ID)
+            var dirListCount = 0
+            every {
+                fixture.publicResolver.query(dirChildrenUri, any<Array<String>>(), null, null, null)
+            } answers {
+                dirListCount += 1
+                if (dirListCount == 1) {
+                    listingCursor(listOf(ListingRow(DOCUMENT_ID, FILE_NAME)))
+                } else {
+                    FakeCursor(ContentResolverPlatformDocumentsGateway.DOCUMENT_PROJECTION, emptyList())
+                }
+            }
+
+            fixture.gateway.listChildren(TREE_URI, WorkspaceTarget.Relative(DIR_NAME), cursor = null, pageSize = 10u)
+                .items.single().documentId shouldBe DOCUMENT_ID
+
+            // Provider moves DOCUMENT_ID to another folder while keeping the same ID and displayName.
+            every {
+                fixture.publicResolver.query(fixture.publicDocumentUri, any<Array<String>>(), null, null, null)
+            } answers {
+                fixture.documentSnapshotCursorPublic(ListingRow(DOCUMENT_ID, FILE_NAME))
+            }
+            every {
+                DocumentsContract.findDocumentPath(fixture.publicResolver, fixture.publicDocumentUri)
+            } returns stubDocumentPath("primary:Lomo/elsewhere", DOCUMENT_ID)
+            var deletedCount = 0
+            every { DocumentsContract.deleteDocument(fixture.publicResolver, fixture.publicDocumentUri) } answers {
+                deletedCount += 1
+                true
+            }
+
+            fixture.gateway.delete(TREE_URI, "$DIR_NAME/$FILE_NAME")
+            deletedCount shouldBe 0
+            l2.get(TREE_URI, DIR_DOCUMENT_ID, FILE_NAME) shouldBe null
+        }
+
+        test(
+            "given cached directory moved elsewhere keeping id and name when stating child then findDocumentPath invalidates and re-lists live",
+        ) {
+            val l2 = InMemorySafDocumentHandleStore()
+            val fixture = ResolverFixture(FILE_BYTES, handleStore = l2)
+            l2.upsertBatch(
+                TREE_URI,
+                ROOT_DOCUMENT_ID,
+                listOf(SafCachedChild(displayName = DIR_NAME, documentId = DIR_DOCUMENT_ID)),
+            )
+            l2.upsertBatch(
+                TREE_URI,
+                DIR_DOCUMENT_ID,
+                listOf(SafCachedChild(displayName = FILE_NAME, documentId = DOCUMENT_ID)),
+            )
+            val staleDirUri = mockk<Uri>()
+            val newDirId = "primary:Lomo/subdir-new"
+            val newDirUri = mockk<Uri>()
+            val newDirChildrenUri = mockk<Uri>()
+            val newDocId = "primary:Lomo/subdir-new/fresh.md"
+            val newDocUri = mockk<Uri>()
+            every {
+                DocumentsContract.buildDocumentUriUsingTree(
+                    fixture.publicRootUri,
+                    DIR_DOCUMENT_ID,
+                )
+            } returns staleDirUri
+            every { fixture.publicResolver.query(staleDirUri, any<Array<String>>(), null, null, null) } answers {
+                fixture.directoryCursorPublic(DIR_DOCUMENT_ID, DIR_NAME)
+            }
+            every {
+                DocumentsContract.findDocumentPath(fixture.publicResolver, staleDirUri)
+            } returns stubDocumentPath("primary:Lomo/archived", DIR_DOCUMENT_ID)
+
+            every {
+                fixture.publicResolver.query(
+                    DocumentsContract.buildChildDocumentsUriUsingTree(fixture.publicRootUri, ROOT_DOCUMENT_ID),
+                    any<Array<String>>(),
+                    null,
+                    null,
+                    null,
+                )
+            } answers {
+                listingCursor(
+                    listOf(ListingRow(newDirId, DIR_NAME, mime = DocumentsContract.Document.MIME_TYPE_DIR, size = 0L)),
+                )
+            }
+            every { DocumentsContract.buildDocumentUriUsingTree(fixture.publicRootUri, newDirId) } returns newDirUri
+            every {
+                DocumentsContract.buildChildDocumentsUriUsingTree(fixture.publicRootUri, newDirId)
+            } returns newDirChildrenUri
+            every {
+                fixture.publicResolver.query(newDirChildrenUri, any<Array<String>>(), null, null, null)
+            } answers {
+                listingCursor(listOf(ListingRow(newDocId, FILE_NAME, size = FILE_BYTES.size.toLong())))
+            }
+            every { DocumentsContract.buildDocumentUriUsingTree(fixture.publicRootUri, newDocId) } returns newDocUri
+            every { fixture.publicResolver.query(newDocUri, any<Array<String>>(), null, null, null) } answers {
+                fixture.documentSnapshotCursorPublic(ListingRow(newDocId, FILE_NAME, size = FILE_BYTES.size.toLong()))
+            }
+
+            fixture.gateway.stat(
+                TREE_URI,
+                WorkspaceTarget.Relative("$DIR_NAME/$FILE_NAME"),
+                SnapshotDigestMode.METADATA_ONLY,
+            )?.documentId shouldBe newDocId
+        }
+
+        test(
+            "given provider throws UnsupportedOperationException on findDocumentPath when reading cached handle then resolver fails closed to live listing",
+        ) {
+            val l2 = InMemorySafDocumentHandleStore()
+            val fixture = ResolverFixture(FILE_BYTES, handleStore = l2)
+            fixture.stubSiblingDocuments(listOf(ListingRow(DOCUMENT_ID, FILE_NAME, size = FILE_BYTES.size.toLong())))
+            fixture.gateway.listChildren(TREE_URI, WorkspaceTarget.Root, cursor = null, pageSize = 10u)
+
+            val cachedDocUri = DocumentsContract.buildDocumentUriUsingTree(fixture.publicRootUri, DOCUMENT_ID)
+            every {
+                DocumentsContract.findDocumentPath(fixture.publicResolver, cachedDocUri)
+            } throws UnsupportedOperationException("findDocumentPath unsupported")
+            val freshId = "primary:Lomo/fresh-live.md"
+            val freshUri = mockk<Uri>()
+            every { DocumentsContract.buildDocumentUriUsingTree(fixture.publicRootUri, freshId) } returns freshUri
+            every { fixture.publicResolver.query(freshUri, any<Array<String>>(), null, null, null) } answers {
+                fixture.documentSnapshotCursorPublic(ListingRow(freshId, FILE_NAME, size = FILE_BYTES.size.toLong()))
+            }
+            fixture.stubListingPublic(ListingRow(freshId, FILE_NAME, size = FILE_BYTES.size.toLong()))
+
+            fixture.gateway.stat(
+                TREE_URI,
+                WorkspaceTarget.Relative(FILE_NAME),
+                SnapshotDigestMode.METADATA_ONLY,
+            )?.documentId shouldBe freshId
+        }
     }
 }
 
-private class ResolverFixture(private val fileBytes: ByteArray, retryDelaysMillis: LongArray = longArrayOf(0L, 0L)) {
+private class ResolverFixture(
+    private val fileBytes: ByteArray,
+    retryDelaysMillis: LongArray = longArrayOf(0L, 0L),
+    handleStore: SafDocumentHandleStore = BindableSafDocumentHandleStore(),
+) {
     private val resolver = mockk<ContentResolver>()
     private val rootUri = mockk<Uri>()
     private val childrenUri = mockk<Uri>()
     private val documentUri = mockk<Uri>()
+    val publicResolver: ContentResolver get() = resolver
+    val publicRootUri: Uri get() = rootUri
+    val publicDocumentUri: Uri get() = documentUri
     val gateway =
         ContentResolverPlatformDocumentsGateway(
             contentResolver = resolver,
             transientRetryDelaysMillis = retryDelaysMillis,
             sleepMillis = {},
+            handleStore = handleStore,
         )
     var inputStreamOpenCount: Int = 0
         private set
@@ -1009,6 +1244,8 @@ private class ResolverFixture(private val fileBytes: ByteArray, retryDelaysMilli
             DocumentsContract.buildDocumentUriUsingTree(rootUri, DOCUMENT_ID)
         } returns documentUri
         every { DocumentsContract.getDocumentId(documentUri) } returns DOCUMENT_ID
+        every { DocumentsContract.findDocumentPath(resolver, documentUri) } returns
+            stubDocumentPath(ROOT_DOCUMENT_ID, DOCUMENT_ID)
         every { resolver.openInputStream(documentUri) } answers {
             inputStreamOpenCount += 1
             ByteArrayInputStream(fileBytes)
@@ -1128,6 +1365,8 @@ private class ResolverFixture(private val fileBytes: ByteArray, retryDelaysMilli
         every {
             DocumentsContract.buildDocumentUriUsingTree(rootUri, dirDocId)
         } returns createdDocUri
+        every { DocumentsContract.findDocumentPath(resolver, createdDocUri) } returns
+            stubDocumentPath(ROOT_DOCUMENT_ID, dirDocId)
         every {
             resolver.query(createdDocUri, any<Array<String>>(), null, null, null)
         } returns directoryCursor(dirDocId, dirName)
@@ -1174,6 +1413,8 @@ private class ResolverFixture(private val fileBytes: ByteArray, retryDelaysMilli
             DocumentsContract.renameDocument(resolver, documentUri, RENAMED_NAME)
         } returns movedUri
         every { DocumentsContract.getDocumentId(movedUri) } returns MOVED_DOCUMENT_ID
+        every { DocumentsContract.findDocumentPath(resolver, movedUri) } returns
+            stubDocumentPath(ROOT_DOCUMENT_ID, MOVED_DOCUMENT_ID)
     }
 
     /** A root listing of many siblings plus a per-document metadata answer for each row. */
@@ -1184,6 +1425,9 @@ private class ResolverFixture(private val fileBytes: ByteArray, retryDelaysMilli
             every {
                 DocumentsContract.buildDocumentUriUsingTree(rootUri, row.id)
             } returns docUri
+            every {
+                DocumentsContract.findDocumentPath(resolver, docUri)
+            } returns stubDocumentPath(ROOT_DOCUMENT_ID, row.id)
             every {
                 resolver.query(docUri, any<Array<String>>(), null, null, null)
             } returns documentSnapshotCursor(row)
@@ -1451,6 +1695,8 @@ private class ResolverFixture(private val fileBytes: ByteArray, retryDelaysMilli
             every { DocumentsContract.createDocument(resolver, documentUri, any<String>(), name) } returns created
             every { DocumentsContract.getDocumentId(created) } returns id
             every { DocumentsContract.buildDocumentUriUsingTree(rootUri, id) } returns created
+            every { DocumentsContract.findDocumentPath(resolver, created) } returns
+                stubDocumentPath(ROOT_DOCUMENT_ID, id)
             every { resolver.query(created, any<Array<String>>(), null, null, null) } returns
                 documentCursor(includeDisplayName = false, name = name)
             every { resolver.openOutputStream(created, "wt") } returns ByteArrayOutputStream()
@@ -1517,6 +1763,10 @@ private class ResolverFixture(private val fileBytes: ByteArray, retryDelaysMilli
         every {
             DocumentsContract.buildDocumentUriUsingTree(rootUri, DIR_DOCUMENT_ID)
         } returns dirUri
+        every { DocumentsContract.findDocumentPath(resolver, dirUri) } returns
+            stubDocumentPath(ROOT_DOCUMENT_ID, DIR_DOCUMENT_ID)
+        every { DocumentsContract.findDocumentPath(resolver, documentUri) } returns
+            stubDocumentPath(ROOT_DOCUMENT_ID, DIR_DOCUMENT_ID, DOCUMENT_ID)
         every {
             DocumentsContract.createDocument(
                 resolver,
@@ -1572,6 +1822,10 @@ private class ResolverFixture(private val fileBytes: ByteArray, retryDelaysMilli
         every {
             DocumentsContract.buildDocumentUriUsingTree(rootUri, DIR_DOCUMENT_ID)
         } returns dirUri
+        every { DocumentsContract.findDocumentPath(resolver, dirUri) } returns
+            stubDocumentPath(ROOT_DOCUMENT_ID, DIR_DOCUMENT_ID)
+        every { DocumentsContract.findDocumentPath(resolver, documentUri) } returns
+            stubDocumentPath(ROOT_DOCUMENT_ID, DIR_DOCUMENT_ID, DOCUMENT_ID)
         every { resolver.query(dirUri, any<Array<String>>(), null, null, null) } answers {
             directoryCursor(DIR_DOCUMENT_ID, ancestorName)
         }
@@ -1723,6 +1977,22 @@ private class ResolverFixture(private val fileBytes: ByteArray, retryDelaysMilli
         every { cursor.close() } returns Unit
     }
 
+    fun directoryCursorPublic(docId: String, name: String): Cursor = directoryCursor(docId, name)
+
+    fun documentSnapshotCursorPublic(row: ListingRow): Cursor = documentSnapshotCursor(row)
+
+    fun stubSingleDocQuery(docId: String, name: String) {
+        every {
+            resolver.query(documentUri, any<Array<String>>(), null, null, null)
+        } answers {
+            documentSnapshotCursor(ListingRow(docId, name, size = fileBytes.size.toLong()))
+        }
+    }
+
+    fun stubListingPublic(row: ListingRow) {
+        stubListing(listingCursor(listOf(row)))
+    }
+
     private fun documentSnapshotCursor(row: ListingRow): Cursor = mockk<Cursor>().also { cursor ->
         every { cursor.extras } returns completeDirectoryExtras
         every {
@@ -1791,6 +2061,10 @@ private fun listingCursor(rows: List<ListingRow>): Cursor = FakeCursor(
 
 private fun sha256Hex(bytes: ByteArray): String =
     MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+
+private fun stubDocumentPath(vararg ids: String): DocumentsContract.Path = mockk {
+    every { path } returns ids.toList()
+}
 
 private const val TREE_URI = "content://com.lomo.documents/tree/primary%3ALomo"
 private const val ROOT_DOCUMENT_ID = "primary:Lomo"

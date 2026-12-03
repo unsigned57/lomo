@@ -32,6 +32,7 @@ internal suspend fun EnginePerfProbe.views(intent: Intent, run: String): JSONObj
     val snapshot = SessionStatisticsSnapshot(
         zone = "UTC",
         asOf = SessionCivilDate(date.year, date.monthValue.toUShort(), date.dayOfMonth.toUShort()),
+        recentDays = null,
     )
     requireReadySession()
     val query = StoreMemoQuery(

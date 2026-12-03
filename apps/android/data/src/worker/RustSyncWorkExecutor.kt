@@ -48,6 +48,7 @@ data class RustSyncWorkRequest(
     /** Populated by the worker after a successful lease issue; null when no secret field. */
     val secretLeaseId: String? = null,
     val applyRemote: Boolean = true,
+    val coldAudit: Boolean = false,
 ) {
     companion object {
         const val INPUT_WORKSPACE_ROOT: String = "rust_sync_workspace_root"
@@ -64,6 +65,7 @@ data class RustSyncWorkRequest(
         const val INPUT_SECRET_FIELD_KEY: String = "rust_sync_secret_field_key"
         const val INPUT_LEASE_TTL_MILLIS: String = "rust_sync_lease_ttl_millis"
         const val INPUT_APPLY_REMOTE: String = "rust_sync_apply_remote"
+        const val INPUT_COLD_AUDIT: String = "rust_sync_cold_audit"
         const val DEFAULT_LEASE_TTL_MILLIS: Long = 60_000L
     }
 }

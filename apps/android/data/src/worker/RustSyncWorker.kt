@@ -107,7 +107,7 @@ class RustSyncWorker(
                     WORKER_NAME,
                     authorization.reason,
                 )
-                deferredLockStore.save(inputData)
+                if (!request.coldAudit) deferredLockStore.save(inputData)
                 return Result.success()
             }
 
@@ -176,6 +176,7 @@ class RustSyncWorker(
     }
 
     private fun issueLeaseIfNeeded(request: RustSyncWorkRequest): RustSyncWorkRequest? {
+        if (request.coldAudit && request.backendKind == "git") return request
         var next = request
         val identityFieldKey = request.identityFieldKey
         if (!identityFieldKey.isNullOrBlank()) {
@@ -227,8 +228,14 @@ class RustSyncWorker(
         const val WORK_NAME: String = "com.lomo.data.worker.RustSyncWorker"
         const val ONESHOT_WORK_NAME: String = "$WORK_NAME:oneshot"
         const val DEFERRED_WORK_NAME: String = "$WORK_NAME:deferred"
+        const val COLD_AUDIT_WORK_NAME: String = "$WORK_NAME:cold-audit"
 
-        fun cancelTargets(): List<String> = listOf(WORK_NAME, ONESHOT_WORK_NAME, DEFERRED_WORK_NAME)
+        fun cancelTargets(): List<String> = listOf(
+            WORK_NAME,
+            ONESHOT_WORK_NAME,
+            DEFERRED_WORK_NAME,
+            COLD_AUDIT_WORK_NAME,
+        )
 
         fun inputData(
             workspaceRoot: String,
@@ -322,6 +329,7 @@ class RustSyncWorker(
                 secretFieldKey = secretFieldKey,
                 leaseTtlMillis = leaseTtlMillis,
                 applyRemote = applyRemote,
+                coldAudit = inputData.getBoolean(RustSyncWorkRequest.INPUT_COLD_AUDIT, false),
             )
         }
     }

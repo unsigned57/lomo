@@ -15,7 +15,10 @@ internal class VfsStorageBackend private constructor(
         context: Context,
         rootVfs: WorkspaceVfs,
         dispatcherProvider: DispatcherProvider = DefaultDispatcherProvider(),
-    ) : this(createVfsStorageDelegateBundle(context, rootVfs, dispatcherProvider))
+        documentsProvider: () -> com.lomo.data.engine.PlatformDocumentsGateway = {
+            com.lomo.data.engine.ContentResolverPlatformDocumentsGateway(context.contentResolver)
+        },
+    ) : this(createVfsStorageDelegateBundle(context, rootVfs, dispatcherProvider, documentsProvider))
 
     private constructor(
         bundle: VfsStorageDelegateBundle,
@@ -36,6 +39,7 @@ private fun createVfsStorageDelegateBundle(
     context: Context,
     rootVfs: WorkspaceVfs,
     dispatcherProvider: DispatcherProvider,
+    documentsProvider: () -> com.lomo.data.engine.PlatformDocumentsGateway,
 ): VfsStorageDelegateBundle = when (rootVfs) {
     is WorkspaceVfs.Direct ->
         VfsStorageDelegateBundle(
@@ -49,7 +53,7 @@ private fun createVfsStorageDelegateBundle(
         VfsStorageDelegateBundle(
             markdownDelegate = SafMarkdownStorageBackendDelegate(context, rootVfs.rootUri, documentAccess),
             workspaceDelegate = SafWorkspaceConfigBackendDelegate(documentAccess),
-            mediaDelegate = SafMediaStorageBackendDelegate(documentAccess),
+            mediaDelegate = SafMediaStorageBackendDelegate(documentAccess, documents = documentsProvider()),
         )
     }
 }

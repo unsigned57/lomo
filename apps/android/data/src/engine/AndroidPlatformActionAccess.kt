@@ -2,6 +2,7 @@ package com.lomo.data.engine
 
 import com.lomo.nativebridge.ActionEvidence
 import com.lomo.nativebridge.ActionOutcome
+import com.lomo.nativebridge.ActionResult
 import com.lomo.nativebridge.ContentDigest
 import com.lomo.nativebridge.DocumentKind
 import com.lomo.nativebridge.DocumentMetadata
@@ -26,7 +27,50 @@ internal class AndroidPlatformActionAccess(
     private val exchange: ExchangeResolver,
     private val documents: PlatformDocumentsGateway,
     private val directDocuments: DirectRootDocumentsGateway = DirectRootDocumentsGateway(),
+    private val mountedPages: SafDirectoryPages = SafDirectoryPages(),
 ) : PlatformActionAccess {
+    override fun executeReadBatch(
+        actions: List<PlatformAction>,
+        parallel: (List<PlatformAction>) -> List<ActionResult>,
+    ): List<ActionResult> {
+        val token = actions.map(PlatformAction::readCapabilityToken).distinct().singleOrNull()
+            ?: return parallel(actions)
+        val grant = try {
+            registry.resolve(token)
+        } catch (_: CapabilityRegistryException) {
+            return parallel(actions)
+        }
+        val mediaRoots = registry.mediaRoots(token).keys
+        if (grant !is SafCapabilityGrant || actions.requiresIndependentRead(mediaRoots)) {
+            return parallel(actions)
+        }
+        val completed = ArrayList<ActionResult>(actions.size)
+        // Individual actions preserve the gateway's retry and typed failure boundary.
+        // A provider disconnect must never replay a successful prefix.
+        val leaseFailure = try {
+            documents.withReadBatch(grant.treeUri) { leased ->
+                val access = AndroidPlatformActionAccess(registry, exchange, leased, directDocuments, mountedPages)
+                for (action in actions) {
+                    val outcome = access.execute(action)
+                    if (outcome is ActionOutcome.Failed) break
+                    completed.add(ActionResult(actionId = action.actionId(), outcome = outcome))
+                }
+            }
+            null
+        } catch (error: java.io.IOException) {
+            error
+        } catch (error: SecurityException) {
+            error
+        } catch (error: android.os.RemoteException) {
+            error
+        }
+        if (leaseFailure != null) {
+            timber.log.Timber.d(leaseFailure, "Retrying remaining reads individually after a provider lease failure")
+        }
+        if (completed.size == actions.size) return completed
+        return completed + parallel(actions.drop(completed.size))
+    }
+
     override fun execute(action: PlatformAction): ActionOutcome = try {
         when (action) {
             is PlatformAction.Stat -> observe(action.capabilityToken, action.target, SnapshotDigestMode.CONTENT)
@@ -369,7 +413,7 @@ internal class AndroidPlatformActionAccess(
     private fun boundTree(token: String): BoundDocumentTree {
         val root = treeFor(registry.resolve(token))
         val media = registry.mediaRoots(token).mapValues { (_, grant) -> treeFor(grant) }
-        return if (media.isEmpty()) root else MediaRootDocumentTree(root, media)
+        return if (media.isEmpty()) root else MediaRootDocumentTree(root, media, token, mountedPages)
     }
 
     private fun treeFor(grant: RootCapabilityGrant): BoundDocumentTree = when (grant) {
@@ -510,6 +554,7 @@ internal fun PlatformDocumentSnapshot.toMetadata(): DocumentMetadata = DocumentM
     kind = kind,
     mimeType = mimeType,
     evidence = toEvidence(),
+    modifiedAtMs = lastModifiedEpochMillis.takeUnless { it == 0L },
 )
 
 internal fun PlatformDocumentSnapshot.toEvidence(): ActionEvidence = ActionEvidence(

@@ -573,9 +573,9 @@ internal class StoreMemoStatisticsRepository(
             replay = 1,
         )
 
-    override suspend fun getMemoStatistics(zone: ZoneId, today: LocalDate): MemoStatistics =
+    override suspend fun getMemoStatistics(zone: ZoneId, today: LocalDate, recentDays: Int?): MemoStatistics =
         withContext(dispatcherProvider.io) {
-            loadMemoStatistics(zone = zone, today = today, admitsReads = readiness.mount.value.admitsProjectionReads)
+            loadMemoStatistics(zone, today, readiness.mount.value.admitsProjectionReads, recentDays)
         }
 
     override fun observeMemoStatistics(zone: ZoneId, today: LocalDate): Flow<MemoStatistics> = combine(
@@ -596,7 +596,7 @@ internal class StoreMemoStatisticsRepository(
                 memoCount = projection.memoCount,
                 memoCountByDate =
                 projection.dateCounts.associate { bucket ->
-                    LocalDate.parse(bucket.date) to bucket.count
+                    parseIsoDateFast(bucket.date) to bucket.count
                 },
                 tagCounts = projection.tagCounts.map { MemoTagCount(it.name, it.count) },
             )
@@ -634,7 +634,15 @@ internal class StoreMemoStatisticsRepository(
     private fun activeSidebarProjection(): Flow<com.lomo.data.engine.store.StoreSidebarProjection> =
         sharedSidebarProjection
 
-    private fun loadMemoStatistics(zone: ZoneId, today: LocalDate, admitsReads: Boolean): MemoStatistics {
+    private fun loadMemoStatistics(
+        zone: ZoneId,
+        today: LocalDate,
+        admitsReads: Boolean,
+        recentDays: Int? = null,
+    ): MemoStatistics {
+        require(
+            recentDays == null || recentDays in 1..MAX_RECENT_STATISTICS_DAYS,
+        ) { "Recent days must be between 1 and 366" }
         if (!admitsReads) {
             return MemoStatistics.empty(today)
         }
@@ -644,6 +652,7 @@ internal class StoreMemoStatisticsRepository(
                     SessionStatisticsSnapshot(
                         zone = zone.id,
                         asOf = today.toSessionCivilDate(),
+                        recentDays = recentDays?.toUInt(),
                     ),
                 ).toDomainMemoStatistics()
         }
@@ -1241,3 +1250,32 @@ private fun ULong.toBoundedInt(field: String): Int {
     require(this <= Int.MAX_VALUE.toULong()) { "$field is outside the Kotlin count range" }
     return toInt()
 }
+
+private fun parseIsoDateFast(isoDate: String): LocalDate {
+    if (isoDate.length == ISO_DATE_LENGTH && isoDate[ISO_YEAR_END] == '-' && isoDate[ISO_MONTH_END] == '-') {
+        val year = parseDigits(isoDate, 0, ISO_YEAR_END)
+        val month = parseDigits(isoDate, ISO_YEAR_END + 1, ISO_MONTH_END)
+        val day = parseDigits(isoDate, ISO_MONTH_END + 1, ISO_DATE_LENGTH)
+        if (year >= 0 && month in 1..MONTHS_PER_YEAR && day in 1..MAX_DAYS_PER_MONTH) {
+            return LocalDate.of(year, month, day)
+        }
+    }
+    return LocalDate.parse(isoDate)
+}
+
+private fun parseDigits(text: String, start: Int, end: Int): Int {
+    var value = 0
+    for (index in start until end) {
+        val digit = text[index].digitToIntOrNull() ?: return -1
+        value = value * DECIMAL_BASE + digit
+    }
+    return value
+}
+
+private const val MAX_RECENT_STATISTICS_DAYS = 366
+private const val ISO_DATE_LENGTH = 10
+private const val ISO_YEAR_END = 4
+private const val ISO_MONTH_END = 7
+private const val MONTHS_PER_YEAR = 12
+private const val MAX_DAYS_PER_MONTH = 31
+private const val DECIMAL_BASE = 10

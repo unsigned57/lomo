@@ -17,8 +17,6 @@ import java.nio.file.NoSuchFileException
 import java.nio.file.Path
 import java.nio.file.SecureDirectoryStream
 import java.nio.file.attribute.BasicFileAttributeView
-import java.nio.file.attribute.BasicFileAttributes
-import java.time.Instant
 
 /**
  * File-root document operations bound to a registered Direct grant.
@@ -30,71 +28,8 @@ import java.time.Instant
  * Every operation is reachable only from the platform batch executor and the native job driver,
  * which block in a bounded poll loop by design; no path here runs on the main thread.
  */
-internal class DirectDirectoryListingCache(maxEntries: Int = MAX_CURSOR_LISTING_CACHE) {
-    private data class ListingCacheKey(val rootId: String, val relativePrefix: String)
-
-    data class CachedDirectoryListing(
-        val lastModified: Instant,
-        val fileKey: Any,
-        val sorted: List<Path>,
-        val names: List<String>,
-        val membershipFingerprint: String,
-    )
-
-    private val lock = Any()
-    private val entries =
-        object : LinkedHashMap<ListingCacheKey, CachedDirectoryListing>(maxEntries + 1, 0.75f, true) {
-            override fun removeEldestEntry(
-                eldest: MutableMap.MutableEntry<ListingCacheKey, CachedDirectoryListing>?,
-            ): Boolean = size > MAX_CURSOR_LISTING_CACHE
-        }
-
-    fun clear() {
-        synchronized(lock) {
-            entries.clear()
-        }
-    }
-
-    fun lookup(rootId: String, relativePrefix: String, dirAttrs: BasicFileAttributes?): CachedDirectoryListing? {
-        val fileKey = dirAttrs?.fileKey() ?: return null
-        val key = ListingCacheKey(rootId, relativePrefix)
-        return synchronized(lock) {
-            entries[key]?.takeIf { entry ->
-                entry.fileKey == fileKey && entry.lastModified == dirAttrs.lastModifiedTime().toInstant()
-            }
-        }
-    }
-
-    fun remember(
-        rootId: String,
-        relativePrefix: String,
-        dirAttrs: BasicFileAttributes?,
-        sorted: List<Path>,
-        names: List<String>,
-        membershipFingerprint: String,
-    ) {
-        val fileKey = dirAttrs?.fileKey() ?: return
-        val key = ListingCacheKey(rootId, relativePrefix)
-        synchronized(lock) {
-            entries[key] =
-                CachedDirectoryListing(
-                    lastModified = dirAttrs.lastModifiedTime().toInstant(),
-                    fileKey = fileKey,
-                    sorted = sorted,
-                    names = names,
-                    membershipFingerprint = membershipFingerprint,
-                )
-        }
-    }
-
-    private companion object {
-        const val MAX_CURSOR_LISTING_CACHE = 4
-    }
-}
-
 internal class DirectRootDocumentsGateway {
     private val access = DirectRootPathAccess()
-    val listingCache = DirectDirectoryListingCache()
 
     fun stat(
         grant: DirectCapabilityGrant,
@@ -165,7 +100,7 @@ internal class DirectRootDocumentsGateway {
      *
      * The directory stream yields `dir/name` entries, so the ordering key and the emitted target
      * path are built from each entry's bare [Path.getFileName]; stat stays descriptor-relative on
-     * that bare name. Only the emitted page is stated — skipped and upcoming names cost no I/O —
+     * that bare name. Only the emitted page needs per-entry stat calls,
      * and an emitted symlink still voids the whole listing at its own page (an entry that sorts
      * earlier simply proves its own page truthful).
      */
@@ -178,34 +113,11 @@ internal class DirectRootDocumentsGateway {
         pageSize: UInt,
     ): PlatformMetadataPage {
         require(pageSize > 0u) { "page size must be non-zero" }
-        val dirAttrs: BasicFileAttributes? =
-            try {
-                stream.getFileAttributeView(BasicFileAttributeView::class.java)?.readAttributes()
-            } catch (_: IOException) {
-                // behavior-contract: silent-result-ok: cache lookup degrades to uncached enumeration when attrs fail.
-                null
-            }
-        val cached = if (cursor != null) listingCache.lookup(rootId, relativePrefix, dirAttrs) else null
-        val sorted: List<Path>
-        val names: List<String>
-        val membership: String
-        if (cached != null) {
-            sorted = cached.sorted
-            names = cached.names
-            membership = cached.membershipFingerprint
-        } else {
-            sorted = enumerateSortedChildNames(stream) ?: return incompletePage
-            names = sorted.map { entry -> entry.toString() }
-            membership = DirectListPageCursor.membershipFingerprint(names)
-            listingCache.remember(
-                rootId = rootId,
-                relativePrefix = relativePrefix,
-                dirAttrs = dirAttrs,
-                sorted = sorted,
-                names = names,
-                membershipFingerprint = membership,
-            )
-        }
+        // Directory timestamps can stay equal across a membership change. A continuation
+        // must compare the cursor against freshly enumerated names.
+        val sorted = enumerateSortedChildNames(stream) ?: return incompletePage
+        val names = sorted.map { entry -> entry.toString() }
+        val membership = DirectListPageCursor.membershipFingerprint(names)
         val emitFrom =
             if (cursor == null) {
                 0

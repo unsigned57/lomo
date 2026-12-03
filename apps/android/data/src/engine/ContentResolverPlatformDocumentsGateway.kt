@@ -39,8 +39,10 @@ internal class ContentResolverPlatformDocumentsGateway(
     private val transientRetryDelaysMillis: LongArray = DEFAULT_TRANSIENT_RETRY_DELAYS_MILLIS,
     private val sleepMillis: (Long) -> Unit = Thread::sleep,
     private val providerConnector: SafProviderConnector? = null,
+    spoolDir: File? = null,
+    handleStore: SafDocumentHandleStore = BindableSafDocumentHandleStore(),
 ) : PlatformDocumentsGateway {
-    private val state = SafDocumentState()
+    private val state = SafDocumentState(spoolDir = spoolDir, handleStore = handleStore)
     private val resolverOperations = SafDocumentOperations(contentResolver, state, boundToProvider = false)
 
     // API 26-28 execute the same operations through ContentResolver; API 29 introduced wrap.
@@ -87,6 +89,8 @@ internal class ContentResolverPlatformDocumentsGateway(
         state.listings.clear()
         state.pages.clear()
     }
+
+    override fun <T> withReadBatch(treeUri: String, read: (PlatformDocumentsGateway) -> T): T = connected(treeUri, read)
 
     override fun stat(treeUri: String, target: WorkspaceTarget, digest: SnapshotDigestMode) =
         connectedReadOnly(treeUri) { it.stat(treeUri, target, digest) }
@@ -158,15 +162,15 @@ private fun Exception.isTransientSafReadFailure(): Boolean = when (this) {
 }
 
 private sealed interface InFlightListingResult {
-    data class Ready(val names: Map<String, String>) : InFlightListingResult
+    data class Ready(val documentId: String?) : InFlightListingResult
     data object Aborted : InFlightListingResult
 }
 
-private class SafDocumentState {
-    val listings = DocumentListingCache()
-    val pages = SafDirectoryPages()
+private class SafDocumentState(spoolDir: File?, handleStore: SafDocumentHandleStore) {
+    val listings = DocumentListingCache(handleStore = handleStore)
+    val pages = SafDirectoryPages(spoolDir = spoolDir)
     val twoPassTrees: MutableSet<String> = ConcurrentHashMap.newKeySet<String>()
-    val inFlightListings = ConcurrentHashMap<Pair<String, String>, CompletableFuture<InFlightListingResult>>()
+    val inFlightListings = ConcurrentHashMap<Triple<String, String, String>, CompletableFuture<InFlightListingResult>>()
 }
 
 private class SafDocumentOperations(
@@ -236,22 +240,34 @@ private class SafDocumentOperations(
             targetLabel,
         ) { queryCursor ->
             val indices = DocumentColumnIndices.from(queryCursor)
-            val siblings = HashMap<String, String>()
-            val items = state.pages.capture(
+            val ingestion = paths.listings.beginCompleteListing(treeUri, parentDocId, targetLabel)
+            val page = state.pages.begin(
+                treeUri,
+                target,
+                pageSize,
                 sequence {
                     while (queryCursor.moveToNext()) {
                         val snapshot = indices.extractChildSnapshot(queryCursor, target)
                             ?: throw incompleteDirectory(targetLabel)
                         val name = checkNotNull(snapshot.displayName)
-                        addDirectoryChild(siblings, name, snapshot.documentId, targetLabel)
+                        val relPath = (snapshot.target as WorkspaceTarget.Relative).path
+                        ingestion.record(
+                            SafCachedChild(
+                                displayName = name,
+                                documentId = snapshot.documentId,
+                                relativePath = relPath,
+                                sizeBytes = snapshot.length.toLong(),
+                                lastModifiedMs = snapshot.lastModifiedEpochMillis,
+                            ),
+                        )
                         yield(snapshot)
                     }
                 },
             )
             // The entire provider observation is complete even when the FFI page is small.
-            // Reuse every sibling name; large directories must not fall back to re-listing.
-            paths.listings.rememberCompleteListing(treeUri, parentDocId, siblings)
-            state.pages.first(treeUri, target, items, pageSize)
+            // Streamed chunks have already landed in L2 saf_doc_cache; commit L1 only when <= 8 MiB.
+            ingestion.finish()
+            page
         }
     }
 
@@ -342,11 +358,13 @@ private class SafDocumentOperations(
  * repopulate the memo, so the cache never reads stale names.
  */
 private class DocumentPathResolver(
-    private val contentResolver: ContentResolver,
+    contentResolver: ContentResolver,
     private val queries: DocumentSnapshotQueries,
     val listings: DocumentListingCache,
-    private val inFlightListings: ConcurrentHashMap<Pair<String, String>, CompletableFuture<InFlightListingResult>>,
+    inFlightListings: ConcurrentHashMap<Triple<String, String, String>, CompletableFuture<InFlightListingResult>>,
 ) {
+    private val lister = ParentDirectoryLister(contentResolver, listings, inFlightListings)
+    private val hopVerifier = CachedHopVerifier(queries, listings)
 
     /** Per-walk record of the directory hops the listing memo answered. */
     class ResolveTrace {
@@ -354,8 +372,8 @@ private class DocumentPathResolver(
         internal val memoHops = mutableListOf<MemoHop>()
     }
 
-    /** One hop the listing memo answered: the directory [name] resolved to [documentId]. */
-    data class MemoHop(val name: String, val documentId: String)
+    /** One hop the listing memo answered: the directory [name] under [parentDocId] resolved to [documentId]. */
+    data class MemoHop(val parentDocId: String, val name: String, val documentId: String)
 
     fun resolvePath(
         root: Uri,
@@ -376,24 +394,80 @@ private class DocumentPathResolver(
     }
 
     /**
+     * Walks directory segments using L1/L2 cached handles plus live [DocumentKind.DIRECTORY]
+     * verification per hop, falling back to live enumeration only when absent or stale.
+     */
+    fun resolveVerifiedDirectory(root: Uri, treeUri: String, path: String): String? {
+        var parentDocId = selectedSafDocumentId(treeUri, root)
+        val segments = path.split('/').filter(String::isNotEmpty)
+        if (segments.isEmpty()) return null
+        for (segment in segments) {
+            parentDocId = verifiedParent(root, treeUri, parentDocId, segment) ?: return null
+        }
+        return parentDocId
+    }
+
+    /**
+     * Walks [path] using L1/L2 cached handles verified live via [DocumentSnapshotQueries.queryPresence],
+     * falling back to a live parent listing on cache miss or stale handle.
+     */
+    fun resolveVerifiedPath(root: Uri, treeUri: String, path: String): ResolvedDocument? {
+        val segments = path.split('/').filter(String::isNotEmpty)
+        if (segments.isEmpty()) return null
+        var parentDocId = selectedSafDocumentId(treeUri, root)
+        for (segment in segments.dropLast(1)) {
+            parentDocId = verifiedParent(root, treeUri, parentDocId, segment) ?: return null
+        }
+        val leafName = segments.last()
+        val cachedLeafId = listings.lookupChild(treeUri, parentDocId, leafName)
+        if (cachedLeafId != null) {
+            val candidate = resolvedDocument(root, cachedLeafId)
+            val observed = queries.queryPresence(candidate.uri, WorkspaceTarget.Relative(leafName), cachedLeafId)
+            if (observed is DocumentPresence.Present &&
+                observed.snapshot.displayName == leafName &&
+                queries.hasDirectParent(candidate.uri, parentDocId, cachedLeafId)
+            ) {
+                return candidate
+            }
+            listings.invalidateChild(treeUri, parentDocId, leafName, cachedLeafId)
+        }
+        return lister.liveChild(root, treeUri, parentDocId, leafName)?.let { resolvedDocument(root, it) }
+    }
+
+    /**
      * Resolve [path] and pass the resolved document to [observe], holding the re-verify rule in
      * one place: when the memo walk consulted cached evidence and still missed, or when the
-     * observation of the resolved document itself comes back null, retry once against the live
-     * provider before surfacing null.
+     * observation of the resolved document itself comes back null, invalidate stale entries and
+     * retry once against the live provider before surfacing null.
      */
     fun <T> resolveObserved(root: Uri, treeUri: String, path: String, observe: (ResolvedDocument) -> T?): T? {
         val trace = ResolveTrace()
         val resolved =
             resolvePath(root, treeUri, path, trace = trace)
-                ?: return if (trace.memoHops.all { hop -> directoryStillNamed(root, hop) }) {
+                ?: return if (trace.memoHops.all { hop -> hopVerifier.directoryStillNamed(root, hop) }) {
                     // A miss always comes from a live listing of the parent where it occurred.
                     // It is authoritative once every memo-resolved ancestor still names its path.
                     null
                 } else {
+                    hopVerifier.invalidateStaleHops(treeUri, root, trace.memoHops)
                     reverifyPath(root, treeUri, path)?.let(observe)
                 }
-        return observe(resolved)
-            ?: reverifyPath(root, treeUri, path)?.let(observe)
+        val parentsVerified =
+            trace.memoHops.all { hop ->
+                queries.hasDirectParent(
+                    resolvedDocument(root, hop.documentId).uri,
+                    hop.parentDocId,
+                    hop.documentId,
+                )
+            }
+        val direct = if (parentsVerified) observe(resolved) else null
+        if (direct != null) return direct
+        val leafHop = trace.memoHops.lastOrNull()
+        if (leafHop != null) {
+            listings.invalidateChild(treeUri, leafHop.parentDocId, leafHop.name, leafHop.documentId)
+        }
+        hopVerifier.invalidateStaleHops(treeUri, root, trace.memoHops.dropLast(1))
+        return reverifyPath(root, treeUri, path)?.let(observe)
     }
 
     /**
@@ -407,15 +481,7 @@ private class DocumentPathResolver(
         for (segment in segments.dropLast(1)) {
             parentDocId = verifiedParent(root, treeUri, parentDocId, segment) ?: return null
         }
-        return liveListing(root, treeUri, parentDocId)[segments.last()]?.let { resolvedDocument(root, it) }
-    }
-
-    private fun directoryStillNamed(root: Uri, hop: MemoHop): Boolean {
-        val document = resolvedDocument(root, hop.documentId)
-        val observed = queries.queryPresence(document.uri, WorkspaceTarget.Relative(hop.name), hop.documentId)
-        return observed is DocumentPresence.Present &&
-            observed.snapshot.kind == DocumentKind.DIRECTORY &&
-            observed.snapshot.displayName == hop.name
+        return lister.liveChild(root, treeUri, parentDocId, segments.last())?.let { resolvedDocument(root, it) }
     }
 
     /**
@@ -452,38 +518,44 @@ private class DocumentPathResolver(
         name: String,
         mode: WriteMode?,
     ): ResolvedDocument? {
-        val cached = listings.snapshot(treeUri, parentDocId)
-        val cachedId = cached?.get(name)
+        val l1 = listings.snapshot(treeUri, parentDocId)
+        val cachedId = l1?.get(name) ?: listings.lookupChild(treeUri, parentDocId, name, persistedOnly = true)
         if (cachedId != null) {
             val candidate = resolvedDocument(root, cachedId)
             val observed = queries.queryPresence(candidate.uri, WorkspaceTarget.Relative(name), cachedId)
-            if (observed is DocumentPresence.Present && observed.snapshot.displayName == name) {
-                // A live name observation selects the handle; the writer still reads its
+            if (observed is DocumentPresence.Present &&
+                observed.snapshot.displayName == name &&
+                queries.hasDirectParent(candidate.uri, parentDocId, cachedId)
+            ) {
+                // A live name and parent observation selects the handle; the writer still reads its
                 // current content for CAS arbitration before opening any output stream.
                 return candidate
             }
-        } else if (mode == WriteMode.CREATE && cached != null) {
-            // Cached absence permits allocation only. Exact-name receipt and collision
-            // repair arbitrate external creates; replacement/deletion must resolve live.
+            listings.invalidateChild(treeUri, parentDocId, name, cachedId)
+        } else if (mode == WriteMode.CREATE && l1 != null) {
+            // Complete L1 absence permits allocation only. L2 handles never imply absence.
             return null
         }
-        return liveListing(root, treeUri, parentDocId)[name]?.let { resolvedDocument(root, it) }
+        return lister.liveChild(root, treeUri, parentDocId, name)?.let { resolvedDocument(root, it) }
     }
 
-    private fun verifiedParent(root: Uri, treeUri: String, parentDocId: String, name: String): String? {
-        val cachedId = listings.snapshot(treeUri, parentDocId)?.get(name)
+    fun verifiedParent(root: Uri, treeUri: String, parentDocId: String, name: String): String? {
+        val cachedId = listings.lookupChild(treeUri, parentDocId, name)
         if (cachedId != null) {
             val document = resolvedDocument(root, cachedId)
             val observed = queries.queryPresence(document.uri, WorkspaceTarget.Relative(name), cachedId)
             if (observed is DocumentPresence.Present &&
-                observed.snapshot.kind == DocumentKind.DIRECTORY && observed.snapshot.displayName == name
+                observed.snapshot.kind == DocumentKind.DIRECTORY &&
+                observed.snapshot.displayName == name &&
+                queries.hasDirectParent(document.uri, parentDocId, cachedId)
             ) {
                 return cachedId
             }
+            listings.invalidateChild(treeUri, parentDocId, name, cachedId)
         }
         // A missing, renamed or replaced handle cannot anchor a write. Resolve the name
         // from the provider again; never turn a stale cached miss into directory creation.
-        return liveListing(root, treeUri, parentDocId)[name]
+        return lister.liveChild(root, treeUri, parentDocId, name)
     }
 
     fun findChild(
@@ -495,74 +567,105 @@ private class DocumentPathResolver(
         trace: ResolveTrace? = null,
     ): ResolvedDocument? {
         if (!bypassListings) {
-            val documentId = listings.snapshot(treeUri, parentDocId)?.get(name)
+            val documentId = listings.lookupChild(treeUri, parentDocId, name)
             if (documentId != null) {
-                trace?.run { memoHops.add(MemoHop(name = name, documentId = documentId)) }
+                trace?.run {
+                    memoHops.add(MemoHop(parentDocId = parentDocId, name = name, documentId = documentId))
+                }
                 return resolvedDocument(root, documentId)
             }
         }
-        val listing = liveListing(root, treeUri, parentDocId)
-        return listing[name]?.let { resolvedDocument(root, it) }
+        return lister.liveChild(root, treeUri, parentDocId, name)?.let { resolvedDocument(root, it) }
+    }
+}
+
+private class CachedHopVerifier(
+    private val queries: DocumentSnapshotQueries,
+    private val listings: DocumentListingCache,
+) {
+    fun invalidateStaleHops(treeUri: String, root: Uri, hops: List<DocumentPathResolver.MemoHop>) {
+        for (hop in hops) {
+            if (!directoryStillNamed(root, hop)) {
+                listings.invalidateChild(treeUri, hop.parentDocId, hop.name, hop.documentId)
+            }
+        }
     }
 
-    /**
-     * Live listing of one parent with single-flight coalescing across concurrent callers. The
-     * provider's answer is always memoized — live data is the freshest evidence for this parent
-     * whether or not the current walk trusted the memo.
-     */
-    private fun liveListing(root: Uri, treeUri: String, parentDocId: String): Map<String, String> {
-        val key = treeUri to parentDocId
+    fun directoryStillNamed(root: Uri, hop: DocumentPathResolver.MemoHop): Boolean {
+        val document = resolvedDocument(root, hop.documentId)
+        val observed = queries.queryPresence(document.uri, WorkspaceTarget.Relative(hop.name), hop.documentId)
+        return observed is DocumentPresence.Present &&
+            observed.snapshot.kind == DocumentKind.DIRECTORY &&
+            observed.snapshot.displayName == hop.name &&
+            queries.hasDirectParent(document.uri, hop.parentDocId, hop.documentId)
+    }
+}
+
+private class ParentDirectoryLister(
+    private val contentResolver: ContentResolver,
+    private val listings: DocumentListingCache,
+    private val inFlightListings:
+    ConcurrentHashMap<Triple<String, String, String>, CompletableFuture<InFlightListingResult>>,
+) {
+    fun liveChild(root: Uri, treeUri: String, parentDocId: String, name: String): String? {
+        val key = Triple(treeUri, parentDocId, name)
         val created = CompletableFuture<InFlightListingResult>()
         val existing = inFlightListings.putIfAbsent(key, created)
         if (existing != null) {
             return when (val result = awaitListingResult(existing)) {
-                is InFlightListingResult.Ready -> result.names
-                InFlightListingResult.Aborted -> fetchLiveListing(root, treeUri, parentDocId)
+                is InFlightListingResult.Ready -> result.documentId
+                InFlightListingResult.Aborted -> fetchLiveChild(root, treeUri, parentDocId, name)
             }
         }
         return try {
-            val listing = fetchLiveListing(root, treeUri, parentDocId)
-            created.complete(InFlightListingResult.Ready(listing))
-            listing
+            val documentId = fetchLiveChild(root, treeUri, parentDocId, name)
+            created.complete(InFlightListingResult.Ready(documentId))
+            documentId
         } finally {
             created.complete(InFlightListingResult.Aborted)
             inFlightListings.remove(key, created)
         }
     }
 
-    private fun fetchLiveListing(root: Uri, treeUri: String, parentDocId: String): Map<String, String> {
+    private fun fetchLiveChild(root: Uri, treeUri: String, parentDocId: String, requestedName: String): String? {
         val childUri = DocumentsContract.buildChildDocumentsUriUsingTree(root, parentDocId)
-        val listing = contentResolver.withCompleteDirectory(
+        val ingestion = listings.beginCompleteListing(treeUri, parentDocId, "parent directory")
+        val documentId = contentResolver.withCompleteDirectory(
             childUri,
             arrayOf(DocumentsContract.Document.COLUMN_DOCUMENT_ID, DocumentsContract.Document.COLUMN_DISPLAY_NAME),
             "parent directory",
         ) { cursor ->
             val idIndex = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
             val nameIndex = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
-            val names = HashMap<String, String>()
+            var found: String? = null
             while (cursor.moveToNext()) {
-                val name = cursor.getString(nameIndex) ?: throw incompleteDirectory("parent directory")
-                val documentId = cursor.getString(idIndex) ?: throw incompleteDirectory("parent directory")
-                addDirectoryChild(names, name, documentId, "parent directory")
+                val name = cursor.getString(nameIndex)
+                val id = cursor.getString(idIndex)
+                if (name == null || id == null) throw incompleteDirectory("parent directory")
+                if (name == requestedName) {
+                    if (found != null) throw conflictingDirectoryName("parent directory")
+                    found = id
+                }
+                ingestion.record(SafCachedChild(displayName = name, documentId = id))
             }
-            names
-        }
-        listings.rememberCompleteListing(treeUri, parentDocId, listing)
-        return listing
+            InFlightListingResult.Ready(found)
+        }.documentId
+        ingestion.finish()
+        return documentId
     }
 
-    private fun resolvedDocument(root: Uri, documentId: String): ResolvedDocument = ResolvedDocument(
-        documentId = documentId,
-        uri = DocumentsContract.buildDocumentUriUsingTree(root, documentId),
-    )
+    private fun awaitListingResult(existing: CompletableFuture<InFlightListingResult>): InFlightListingResult = try {
+        existing.get()
+    } catch (interrupted: InterruptedException) {
+        Thread.currentThread().interrupt()
+        throw interrupted
+    }
 }
 
-private fun awaitListingResult(existing: CompletableFuture<InFlightListingResult>): InFlightListingResult = try {
-    existing.get()
-} catch (interrupted: InterruptedException) {
-    Thread.currentThread().interrupt()
-    throw interrupted
-}
+private fun resolvedDocument(root: Uri, documentId: String): ResolvedDocument = ResolvedDocument(
+    documentId = documentId,
+    uri = DocumentsContract.buildDocumentUriUsingTree(root, documentId),
+)
 
 private data class ResolvedDocument(val documentId: String, val uri: Uri)
 
@@ -583,6 +686,34 @@ private class DocumentSnapshotQueries(private val contentResolver: ContentResolv
         if (snapshot == null) DocumentPresence.Missing else DocumentPresence.Present(snapshot)
     } catch (_: FileNotFoundException) {
         DocumentPresence.Missing
+    }
+
+    /**
+     * Confirms [documentUri] is still a direct child of [expectedParentDocId]; providers
+     * lacking `findDocumentPath` fail closed so moved files invalidate instead of aliasing.
+     */
+    fun hasDirectParent(documentUri: Uri, expectedParentDocId: String, expectedDocId: String): Boolean = try {
+        val docPath = DocumentsContract.findDocumentPath(contentResolver, documentUri)?.path
+        docPath != null &&
+            docPath.size >= 2 &&
+            docPath[docPath.size - 2] == expectedParentDocId &&
+            docPath.last() == expectedDocId
+    } catch (failure: UnsupportedOperationException) {
+        // behavior-contract: silent-result-ok: no findDocumentPath; false fails closed to live listing
+        Timber.d(failure, "findDocumentPath unsupported for %s", documentUri)
+        false
+    } catch (failure: SecurityException) {
+        // behavior-contract: silent-result-ok: findDocumentPath denied; false fails closed to live listing
+        Timber.d(failure, "findDocumentPath denied for %s", documentUri)
+        false
+    } catch (failure: IllegalArgumentException) {
+        // behavior-contract: silent-result-ok: findDocumentPath rejected; false fails closed to live listing
+        Timber.d(failure, "findDocumentPath rejected %s", documentUri)
+        false
+    } catch (failure: FileNotFoundException) {
+        // behavior-contract: silent-result-ok: doc missing on findDocumentPath; false fails closed live
+        Timber.d(failure, "findDocumentPath missing %s", documentUri)
+        false
     }
 
     fun queryDisplayName(documentUri: Uri): String? {
@@ -684,9 +815,9 @@ private class DocumentWriter(
         require(segments.isNotEmpty()) { "directory path must not be empty" }
         var parentDocId = selectedSafDocumentId(treeUri, root)
         for (segment in segments) {
-            val existing = paths.findChild(root, treeUri, parentDocId, segment, bypassListings = true)
-            if (existing != null) {
-                parentDocId = existing.documentId
+            val existingDocId = paths.verifiedParent(root, treeUri, parentDocId, segment)
+            if (existingDocId != null) {
+                parentDocId = existingDocId
                 continue
             }
             val created =
@@ -788,6 +919,9 @@ private class DocumentWriter(
                     target.parentDocId,
                     requestedName,
                     receipt.documentId,
+                    relativePath = path,
+                    sizeBytes = persistedLength,
+                    lastModifiedMs = receipt.lastModifiedEpochMillis,
                 )
             }
             return WriteOutcome.Written(
@@ -847,7 +981,7 @@ private class DocumentWriter(
         val root = treeUri.toProviderTreeUri()
         val targetRoot = targetTreeUri.toProviderTreeUri()
         val sourceResolved =
-            paths.resolvePath(root, treeUri, source, bypassListings = true)
+            paths.resolveVerifiedPath(root, treeUri, source)
                 ?: errorNotFound("Missing source: $source")
         val targetParentPath = target.substringBeforeLast('/', missingDelimiterValue = "")
         val targetName = target.substringAfterLast('/')
@@ -862,11 +996,11 @@ private class DocumentWriter(
                 if (parentPath.isEmpty()) {
                     selectedSafDocumentId(treeUri, root)
                 } else {
-                    paths.resolvePath(root, treeUri, parentPath, bypassListings = true)?.documentId
+                    paths.resolveVerifiedDirectory(root, treeUri, parentPath)
                         ?: errorNotFound("Missing source parent: $parentPath")
                 }
             }
-        val targetExisting = paths.resolvePath(targetRoot, targetTreeUri, target, bypassListings = true)
+        val targetExisting = paths.resolveVerifiedPath(targetRoot, targetTreeUri, target)
         if (targetExisting != null && targetExisting.uri != sourceResolved.uri) {
             if (DocumentsContract.deleteDocument(contentResolver, targetExisting.uri)) {
                 paths.listings.noteChildRemoved(targetTreeUri, parentDocId, targetName, targetExisting.documentId)
@@ -1165,15 +1299,11 @@ private fun incompleteDirectory(target: String) = PlatformActionAccessException(
     retryDisposition = "after_user_action",
 )
 
-private fun addDirectoryChild(names: MutableMap<String, String>, name: String, id: String, target: String) {
-    if (names.putIfAbsent(name, id) != null) {
-        throw PlatformActionAccessException(
-            category = "conflict",
-            code = "metadata_directory_name_conflict",
-            diagnostic = "Directory contains multiple documents with the same name: $target",
-        )
-    }
-}
+private fun conflictingDirectoryName(target: String) = PlatformActionAccessException(
+    category = "conflict",
+    code = "metadata_directory_name_conflict",
+    diagnostic = "Directory contains multiple documents with the same name: $target",
+)
 
 private inline fun <T : Any> ContentResolver.withCompleteDirectory(
     uri: Uri,

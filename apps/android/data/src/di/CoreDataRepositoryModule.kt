@@ -44,6 +44,8 @@ import com.lomo.data.repository.SyncInboxRepositoryImpl
 import com.lomo.data.repository.SyncStateResetRepositoryImpl
 import com.lomo.data.repository.TypographyPreferencesRepositoryImpl
 import com.lomo.data.repository.WorkspaceArchiveEdgeRepository
+import com.lomo.data.repository.WorkspaceLayoutRepositoryImpl
+import com.lomo.data.repository.WorkspaceVolumeArchiveRepositoryImpl
 import com.lomo.data.s3.S3CredentialStore
 import com.lomo.data.security.AppLockPreferenceSource
 import com.lomo.data.security.DataStoreAppLockPreferenceSource
@@ -72,7 +74,9 @@ import com.lomo.domain.repository.StoragePreferencesRepository
 import com.lomo.domain.repository.SyncInboxPreferencesRepository
 import com.lomo.domain.repository.SyncInboxRepository
 import com.lomo.domain.repository.SyncStateResetRepository
+import com.lomo.domain.repository.WorkspaceLayoutRepository
 import com.lomo.domain.repository.WorkspaceSyncGenerationProvider
+import com.lomo.domain.repository.WorkspaceVolumeArchiveRepository
 import org.koin.android.ext.koin.androidContext
 import org.koin.core.module.dsl.singleOf
 import org.koin.core.qualifier.named
@@ -170,14 +174,23 @@ val coreDataRepositoryModule = module {
             context = androidContext(),
         )
     }
+    single<com.lomo.domain.repository.ImagePreviewRepository> {
+        com.lomo.data.engine.media.AndroidImagePreviewRepository(
+            resolver = androidContext().contentResolver,
+            bridge = get<ManagedEngineSession>(),
+            dispatcherProvider = get(),
+        )
+    }
     single<MediaPort> { BoltFfiMediaPort(bridge = get<ManagedEngineSession>()) }
     single {
+        val handles = get<com.lomo.data.engine.BindableSafDocumentHandleStore>()
+        val mediaStorage = get<com.lomo.data.source.MediaStorageDataSource>()
         MediaEdgeRepository(
             dependencies =
             MediaEdgeRepositoryDependencies(
                 context = androidContext(),
                 workspaceConfigSource = get(),
-                mediaStorageDataSource = get(),
+                indexImages = { selection -> handles.indexMediaLocations(mediaStorage, selection) },
                 mediaPort = get(),
                 workspaceMount =
                 get<com.lomo.domain.repository.EngineReadinessRepository>().mount,
@@ -194,7 +207,11 @@ val coreDataRepositoryModule = module {
             dispatcherProvider = get(),
         )
     } binds arrayOf(MediaRepository::class, CommittedMediaLocationSink::class)
-    single<ArchivePort> { BoltFfiArchivePort(bridge = get<ManagedEngineSession>(), capabilityRegistry = get()) }
+    single<ArchivePort> { BoltFfiArchivePort(bridge = get<ManagedEngineSession>()) }
+    single<WorkspaceLayoutRepository> { WorkspaceLayoutRepositoryImpl(androidContext(), get(), get()) }
+    single<WorkspaceVolumeArchiveRepository> {
+        WorkspaceVolumeArchiveRepositoryImpl(androidContext(), get(), get(), get(), get())
+    }
 
     // Credentials / Security
     single { GitCredentialStore(get<Context>()) }
@@ -219,7 +236,6 @@ val coreDataRepositoryModule = module {
         WorkspaceArchiveEdgeRepository(
             context = androidContext(),
             archivePort = get(),
-            workspaceConfigSource = get(),
             workspaceRoot = get(),
             settingsStore = get(),
             invalidation = get(),

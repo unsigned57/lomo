@@ -1,6 +1,7 @@
 package com.lomo.data.worker
 
 import android.content.Context
+import androidx.work.Data
 import androidx.work.ExistingWorkPolicy
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkManager
@@ -8,6 +9,7 @@ import com.lomo.data.engine.media.WorkspaceFilesystemRoot
 import com.lomo.data.engine.sync.SecretMaterialSource
 import com.lomo.data.local.datastore.LomoDataStore
 import com.lomo.data.sync.RustSyncWorkPolicyPlanner
+import com.lomo.domain.model.GitMediaSyncProvider
 import com.lomo.domain.model.SyncBackendType
 import kotlinx.coroutines.flow.first
 import timber.log.Timber
@@ -38,6 +40,16 @@ class RustSyncScheduler(
                 scheduledWork = scheduled,
                 inputData = plan.cycleInput,
             )
+        }
+        val audit = plan.backend != SyncBackendType.GIT ||
+            GitMediaSyncProvider.valueOf(dataStore.gitMediaSyncProvider.first()).usesObjectStorage
+        if (audit) {
+            val input = Data.Builder().putAll(plan.cycleInput)
+                .putBoolean(RustSyncWorkRequest.INPUT_COLD_AUDIT, true)
+                .build()
+            workManager.enqueueSyncScheduledWork<RustSyncWorker>(policyPlanner.planColdAudit(plan.backend), input)
+        } else {
+            workManager.cancelUniqueWork(RustSyncWorker.COLD_AUDIT_WORK_NAME)
         }
         Timber.d("Rust remote sync scheduled backend=%s interval=%s", plan.backend, plan.interval)
     }

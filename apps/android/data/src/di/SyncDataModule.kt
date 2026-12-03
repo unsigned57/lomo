@@ -37,6 +37,8 @@ import com.lomo.data.worker.CoreSyncScheduler
 import com.lomo.data.worker.DeferredLockAuthorizedWorkResume
 import com.lomo.data.worker.DeferredLockWorkStore
 import com.lomo.data.worker.FileDeferredLockWorkStore
+import com.lomo.data.worker.GitMediaSyncCompanion
+import com.lomo.data.worker.ProjectionMaintenanceWorker
 import com.lomo.data.worker.RemoteSyncRustWorkExecutor
 import com.lomo.data.worker.RustSyncScheduler
 import com.lomo.data.worker.RustSyncWorkExecutor
@@ -45,6 +47,7 @@ import com.lomo.data.worker.SyncWorker
 import com.lomo.domain.repository.AppVersionRepository
 import com.lomo.domain.repository.AuthorizedWorkResume
 import com.lomo.domain.repository.EngineReadinessRepository
+import com.lomo.domain.repository.GitMediaSyncConfiguration
 import com.lomo.domain.repository.GitSyncConfigurationMutationRepository
 import com.lomo.domain.repository.GitSyncConfigurationRepository
 import com.lomo.domain.repository.GitSyncRepository
@@ -107,7 +110,18 @@ val syncDataModule = module {
             remoteSync = get(),
         )
     }
-    single<RustSyncWorkExecutor> { RemoteSyncRustWorkExecutor(remoteSync = get()) }
+    single {
+        GitMediaSyncCompanion(
+            get(),
+            get(),
+            get(),
+            get(),
+            get(),
+            get(),
+            get(),
+        )
+    } bind GitMediaSyncConfiguration::class
+    single<RustSyncWorkExecutor> { RemoteSyncRustWorkExecutor(remoteSync = get(), gitMedia = get()) }
     single<SyncConflictSuggestionPort> { BoltFfiSyncConflictSuggestionPort() }
     single {
         RustSyncCycleStatusStore(
@@ -226,6 +240,7 @@ val syncDataModule = module {
     // WorkManager: memo refresh + single Rust remote runner
     workerOf(::SyncWorker)
     workerOf(::RustSyncWorker)
+    workerOf(::ProjectionMaintenanceWorker)
 
     // Unified providers (settings / refresh enqueue path) + independent Sync Inbox
     single<UnifiedSyncProvider> { GitUnifiedSyncProvider(get()) }

@@ -19,6 +19,9 @@ import java.io.InputStream
  * behavior is proven without Robolectric or a live DocumentsProvider.
  */
 internal interface PlatformDocumentsGateway {
+    /** Opens a lease over one tree for a read-only action batch. */
+    fun <T> withReadBatch(treeUri: String, read: (PlatformDocumentsGateway) -> T): T = read(this)
+
     /**
      * Observes one target. [digest] declares how much evidence the caller needs:
      * [SnapshotDigestMode.METADATA_ONLY] stays inside provider metadata and never opens the

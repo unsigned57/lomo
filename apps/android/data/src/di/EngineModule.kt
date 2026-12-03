@@ -2,6 +2,7 @@ package com.lomo.data.di
 
 import com.lomo.data.engine.AndroidPlatformActionAccess
 import com.lomo.data.engine.AndroidPlatformActionExecutor
+import com.lomo.data.engine.BindableSafDocumentHandleStore
 import com.lomo.data.engine.BoltFfiNativeEngineFactory
 import com.lomo.data.engine.CandidateOpenContext
 import com.lomo.data.engine.CapabilityRegistry
@@ -33,6 +34,7 @@ import org.koin.core.module.dsl.onClose
 import org.koin.core.module.dsl.withOptions
 import org.koin.core.qualifier.named
 import org.koin.dsl.module
+import java.io.File
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 
@@ -59,16 +61,27 @@ val engineModule =
             val request = NativeEngineOpenRequest.forAppFilesDir(androidContext().filesDir)
             ExchangeResolver(request.exchangeRoot)
         }
+        single {
+            BindableSafDocumentHandleStore()
+        } withOptions {
+            onClose { store -> store?.close() }
+        }
         single<com.lomo.data.engine.PlatformDocumentsGateway> {
-            ContentResolverPlatformDocumentsGateway(androidContext().contentResolver)
+            ContentResolverPlatformDocumentsGateway(
+                contentResolver = androidContext().contentResolver,
+                spoolDir = File(androidContext().cacheDir, "saf-pages"),
+                handleStore = get<BindableSafDocumentHandleStore>(),
+            )
         }
         single { com.lomo.data.engine.DirectRootDocumentsGateway() }
+        single { com.lomo.data.engine.SafDirectoryPages(File(androidContext().cacheDir, "mounted-pages")) }
         single {
             AndroidPlatformActionAccess(
                 registry = get(),
                 exchange = get(),
                 documents = get(),
                 directDocuments = get(),
+                mountedPages = get(),
             )
         }
         single<com.lomo.data.engine.PlatformActionAccess> {
@@ -89,7 +102,11 @@ val engineModule =
             )
         }
         single<WorkspaceCandidateValidator> {
-            WorkspaceCandidateProbe(androidContext(), get())
+            WorkspaceCandidateProbe(
+                context = androidContext(),
+                dispatcherProvider = get(),
+                documents = get<com.lomo.data.engine.PlatformDocumentsGateway>(),
+            )
         }
         single {
             WorkspaceProcessDuty.forProcess(
@@ -102,6 +119,7 @@ val engineModule =
             val registry = get<CapabilityRegistry>()
             val executor = get<AndroidPlatformActionExecutor>()
             val invalidation = get<StoreInvalidationBus>()
+            val handleStore = get<BindableSafDocumentHandleStore>()
             ManagedEngineSession(
                 candidateOpen =
                 CandidateOpenContext(
@@ -111,6 +129,7 @@ val engineModule =
                             request,
                             executor,
                             invalidation,
+                            handleStore,
                         )
                     },
                     isContentUri = ::isContentStorageUri,

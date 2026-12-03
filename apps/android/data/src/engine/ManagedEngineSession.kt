@@ -1,5 +1,7 @@
 package com.lomo.data.engine
 
+import com.lomo.data.engine.lan.LanInboxWait
+import com.lomo.data.engine.lan.LanMirrorPublication
 import com.lomo.data.engine.store.toStoreLong
 import com.lomo.data.repository.StoreInvalidationBus
 import com.lomo.domain.model.DerivedIndexRebuildSummary
@@ -88,8 +90,10 @@ internal class ManagedEngineSession(
     private val retryDelayMillis: suspend (Long) -> Unit = { millis -> kotlinx.coroutines.delay(millis) },
 ) : ManagedEngineCapabilities(),
     EngineReadinessRepository,
+    WorkspaceLayoutMigrationBridge,
     AutoCloseable {
     private val closed = AtomicBoolean(false)
+    private val mirrorPublication = AtomicReference<LanMirrorPublication>()
     private val activationMutex = Mutex()
     private val adapterLease = ReentrantReadWriteLock()
     private val _mount = MutableStateFlow(WorkspaceMount.Opening)
@@ -658,12 +662,35 @@ internal class ManagedEngineSession(
     private fun detachActiveAdapterLocked() {
         mirrorJob?.cancel()
         mirrorJob = null
+        mirrorPublication.set(null)
         activeAdapter = null
         activeCapabilityToken = null
     }
 
     protected override fun <T> withActiveWorkspaceAdapter(block: (RustEngineAdapter) -> T): T =
         withWorkspaceAdapter(WorkspaceMount::admitsProjectionWrites, block)
+
+    override fun awaitLanInbox(lastGeneration: ULong, timeoutMs: ULong): LanInboxWait =
+        super.awaitLanInbox(lastGeneration, timeoutMs).also { observed ->
+            val publication = observed.inbox?.mirrorPublication
+            if (publication != null && !closed.get() && mirrorPublication.getAndSet(publication) != publication) {
+                invalidation.reanchorProjection(publication.revision.toStoreLong("projection_revision"))
+            }
+        }
+
+    override fun importArchiveFolder(
+        folder: com.lomo.nativebridge.ArchiveFolderHost,
+    ): com.lomo.nativebridge.StoreRebuildResult = super.importArchiveFolder(folder).also { rebuilt ->
+        invalidation.reanchorProjection(rebuilt.highWaterRevision.toStoreLong("projection_revision"))
+    }
+
+    override fun migrateWorkspaceLayout(availableBytes: (StorageLocation) -> ULong?): ULong =
+        withActiveWorkspaceAdapter {
+            val location = checkNotNull(mount.value.location) { "Workspace location is unavailable" }
+            it.migrateWorkspaceLayout(availableBytes(location)).also { revision ->
+                invalidation.reanchorProjection(revision.toStoreLong("projection_revision"))
+            }
+        }
 
     protected override fun <T> withProjectionAdapter(block: (RustEngineAdapter) -> T): T =
         withWorkspaceAdapter(WorkspaceMount::admitsProjectionReads, block)

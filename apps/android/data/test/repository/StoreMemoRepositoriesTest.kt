@@ -2313,6 +2313,7 @@ class StoreMemoRepositoriesTest :
                     SessionStatisticsSnapshot(
                         zone = "UTC",
                         asOf = SessionCivilDate(year = 2024, month = 7u.toUShort(), day = 3u.toUShort()),
+                        recentDays = null,
                     )
                 port.statisticsCallCount shouldBe 0
                 val tagCounts = stats.getTagCountsFlow().first()

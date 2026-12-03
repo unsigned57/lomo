@@ -129,6 +129,7 @@ internal suspend fun EnginePerfProbe.searchProduction(intent: Intent, run: Strin
                     cursor = null,
                     anchor = null,
                     backward = false,
+                    countRanks = false,
                     pageSize = pageSize.toUInt(),
                 ),
             )

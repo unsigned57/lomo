@@ -3,8 +3,6 @@ package com.lomo.data.repository
 import android.content.Context
 import com.lomo.data.engine.archive.ArchivePort
 import com.lomo.data.engine.media.WorkspaceFilesystemRoot
-import com.lomo.data.source.StorageRootType
-import com.lomo.data.source.WorkspaceConfigSource
 import com.lomo.domain.repository.MigrationArchiveRepository
 import com.lomo.domain.repository.SyncPolicyRepository
 import com.lomo.domain.usecase.DefaultDispatcherProvider
@@ -12,7 +10,6 @@ import com.lomo.domain.usecase.DispatcherProvider
 import com.lomo.domain.usecase.MigrationArchiveSummary
 import com.lomo.domain.usecase.MigrationEnvelopeException
 import com.lomo.domain.usecase.MigrationSettingsSummary
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerializationException
 import java.io.File
@@ -30,37 +27,12 @@ class WorkspaceArchiveEdgeRepository
 constructor(
     private val context: Context,
     private val archivePort: ArchivePort,
-    private val workspaceConfigSource: WorkspaceConfigSource,
     private val workspaceRoot: WorkspaceFilesystemRoot,
     private val settingsStore: MigrationSettingsStore,
     private val invalidation: StoreInvalidationBus,
     private val syncPolicyRepository: SyncPolicyRepository,
     private val dispatcherProvider: DispatcherProvider = DefaultDispatcherProvider(),
 ) : MigrationArchiveRepository {
-    override suspend fun exportAllNotesArchive(output: OutputStream): MigrationArchiveSummary =
-        withContext(dispatcherProvider.io) {
-            // The artifact path is session-env derived inside Rust; Kotlin only streams the
-            // artifact out and reclaims it.
-            val mediaRoots = listOfNotNull(
-                workspaceConfigSource.getRootFlow(StorageRootType.IMAGE).first(),
-                workspaceConfigSource.getRootFlow(StorageRootType.VOICE).first(),
-            )
-            val exported = archivePort.sessionExportArchive(null, mediaRoots)
-            val archiveFile = File(exported.archivePath)
-            try {
-                archiveFile.inputStream().use { input -> input.copyTo(output) }
-                // Counts are not re-derived in Kotlin; surface schema/entry projection only.
-                MigrationArchiveSummary(
-                    noteCount = exported.entryCount.toInt().coerceAtLeast(0),
-                    trashCount = 0,
-                    imageCount = 0,
-                    voiceCount = 0,
-                )
-            } finally {
-                archiveFile.delete()
-            }
-        }
-
     override suspend fun importAllNotesArchive(input: InputStream): MigrationArchiveSummary =
         withContext(dispatcherProvider.io) {
             val root = requireDirectWorkspaceRoot()

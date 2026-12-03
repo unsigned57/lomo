@@ -6,6 +6,8 @@ import com.lomo.data.engine.sync.RemoteSyncCycleStatus
 import com.lomo.data.engine.sync.RemoteSyncRepository
 import com.lomo.data.engine.sync.RemoteSyncRetryDisposition
 import com.lomo.data.engine.sync.RemoteSyncRetryHint
+import com.lomo.domain.model.GitMediaSyncProvider
+import kotlinx.coroutines.flow.first
 import timber.log.Timber
 
 /**
@@ -21,16 +23,27 @@ import timber.log.Timber
  *
  * Disposition mapping has **no** fixed three-retry budget.
  */
-class RemoteSyncRustWorkExecutor(private val remoteSync: RemoteSyncRepository) : RustSyncWorkExecutor {
+internal class RemoteSyncRustWorkExecutor(
+    private val remoteSync: RemoteSyncRepository,
+    private val gitMedia: GitMediaSyncCompanion? = null,
+) : RustSyncWorkExecutor {
     override suspend fun run(request: RustSyncWorkRequest): RemoteSyncRetryHint {
         validateRequest(request)?.let { return it }
+        val gitOptions = if (request.backendKind == "git") gitMedia?.run { provider.first() } else null
+
+        if (request.coldAudit && request.backendKind == "git") {
+            return gitOptions?.let { gitMedia?.runCycle(request.workspaceRoot, it, coldAudit = true) }
+                ?: RemoteSyncRetryHint(RemoteSyncRetryDisposition.AfterUserAction)
+        }
 
         val leaseId = request.secretLeaseId
         if (leaseId != null) {
             probeLease(leaseId)?.let { return it }
         }
 
-        return executeCycle(request)
+        val primary = executeCycle(request, gitOptions == GitMediaSyncProvider.GitSmallMedia)
+        val media = gitOptions?.let { gitMedia?.runCycle(request.workspaceRoot, it, coldAudit = false) }
+        return if (media?.disposition == RemoteSyncRetryDisposition.Transient) media else primary
     }
 
     private fun validateRequest(request: RustSyncWorkRequest): RemoteSyncRetryHint? {
@@ -69,13 +82,13 @@ class RemoteSyncRustWorkExecutor(private val remoteSync: RemoteSyncRepository) :
         }
     }
 
-    private fun executeCycle(request: RustSyncWorkRequest): RemoteSyncRetryHint {
+    private fun executeCycle(request: RustSyncWorkRequest, gitSmallMedia: Boolean): RemoteSyncRetryHint {
         val summary =
             try {
                 remoteSync.runCycle(
                     RemoteSyncCycleRequest(
                         workspaceRoot = request.workspaceRoot.trim(),
-                        backendKind = request.backendKind.trim(),
+                        backendKind = if (gitSmallMedia) "git_small_media" else request.backendKind.trim(),
                         endpointUrl = request.endpointUrl,
                         identity = request.identity,
                         s3Bucket = request.s3Bucket,
@@ -88,6 +101,7 @@ class RemoteSyncRustWorkExecutor(private val remoteSync: RemoteSyncRepository) :
                         secretLeaseId =
                         request.secretLeaseId?.run { trim().takeIf { it.isNotEmpty() } },
                         applyRemote = request.applyRemote,
+                        coldAudit = request.coldAudit,
                     ),
                 )
             } catch (failure: RemoteSyncBoundaryFailure) {

@@ -920,6 +920,8 @@ class BoltFfiStorePortTest :
                                     contentRevision = 7uL,
                                     fileFingerprint = "fp-g1",
                                     imageUrls = listOf("images/z.png", "https://cdn.example.com/a.jpg"),
+                                    layoutBandId = null,
+                                    primaryImageGeometry = null,
                                 ),
                             ),
                             nextCursor = BridgePageCursor("next-g"),

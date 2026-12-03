@@ -91,6 +91,7 @@ internal suspend fun EnginePerfProbe.search(intent: Intent, run: String): JSONOb
                     cursor = null,
                     anchor = null,
                     backward = false,
+                    countRanks = false,
                     pageSize = DEFAULT_PAGE_SIZE.toUInt(),
                 ),
             )
@@ -317,6 +318,7 @@ internal fun EnginePerfProbe.resolveNextSearchEpoch(text: String, pageSize: Int)
                 cursor = null,
                 anchor = null,
                 backward = false,
+                countRanks = false,
                 pageSize = pageSize.toUInt(),
             ),
         )

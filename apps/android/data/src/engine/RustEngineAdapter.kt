@@ -15,6 +15,7 @@ import com.lomo.data.engine.lan.LanServiceState
 import com.lomo.data.engine.lan.LanSessionChallenge
 import com.lomo.data.engine.lan.LanSessionState
 import com.lomo.data.engine.lan.LanTransferShape
+import com.lomo.data.engine.lan.LanWorkspaceMirrorNativeBridge
 import com.lomo.data.repository.StoreInvalidationBus
 import com.lomo.data.repository.StoreProjectionObserver
 import com.lomo.domain.model.EngineFailureCategory
@@ -40,6 +41,8 @@ internal class RustEngineAdapter private constructor(
     invalidation: StoreInvalidationBus,
     sessionOpenResult: com.lomo.nativebridge.SessionOpenResult?,
 ) : WorkspaceNativeAdapter,
+    WorkspaceLibraryBridge,
+    WorkspaceMediaSyncBridge,
     AutoCloseable {
     private val closed = AtomicBoolean(false)
     private val _readiness = MutableStateFlow<EngineReadiness>(EngineReadiness.Opening)
@@ -68,6 +71,15 @@ internal class RustEngineAdapter private constructor(
     }
 
     override fun lanTransferShape(): LanTransferShape = withEngineFailureConversion { native.lanTransferShape() }
+
+    override fun armWorkspaceMirror(peerId: String) =
+        withEngineFailureConversion { (native as LanWorkspaceMirrorNativeBridge).armWorkspaceMirror(peerId) }
+
+    override fun sendWorkspaceMirror(sessionId: String) =
+        withEngineFailureConversion { (native as LanWorkspaceMirrorNativeBridge).sendWorkspaceMirror(sessionId) }
+
+    override fun cancelWorkspaceMirrorReceive() =
+        withEngineFailureConversion { (native as LanWorkspaceMirrorNativeBridge).cancelWorkspaceMirrorReceive() }
 
     override fun lanProtocolLimits(): LanProtocolLimits = withEngineFailureConversion { native.lanProtocolLimits() }
 
@@ -247,6 +259,8 @@ internal class RustEngineAdapter private constructor(
         native.sessionWarmupSearchIndex()
     }
 
+    override fun sessionCheckProjectionIntegrityIfDue(): Boolean = native.sessionCheckProjectionIntegrityIfDue()
+
     override fun sessionListTasks(): List<com.lomo.nativebridge.SessionTaskItem> = native.sessionListTasks()
 
     override fun sessionListTasksLimited(limit: UInt): List<com.lomo.nativebridge.SessionTaskItem> =
@@ -321,6 +335,35 @@ internal class RustEngineAdapter private constructor(
 
     override fun syncPrivateStateRoot(workspaceRoot: String): String = native.syncPrivateStateRoot(workspaceRoot)
 
+    override fun runMediaSync(
+        workspaceRoot: String,
+        config: com.lomo.nativebridge.SyncBackendConfigDto,
+        leaseId: String,
+        coldAudit: Boolean,
+    ): com.lomo.nativebridge.SyncCyclePlanSummaryDto =
+        (native as BoltFfiNativeEnginePort).runMediaSync(workspaceRoot, config, leaseId, coldAudit)
+
+    override fun runColdSyncAudit(
+        workspaceRoot: String,
+        config: com.lomo.nativebridge.SyncBackendConfigDto,
+        leaseId: String,
+    ): com.lomo.nativebridge.SyncCyclePlanSummaryDto =
+        (native as BoltFfiNativeEnginePort).runColdSyncAudit(workspaceRoot, config, leaseId)
+
+    override fun mediaSyncConflicts(
+        workspaceRoot: String,
+        config: com.lomo.nativebridge.SyncBackendConfigDto,
+        cursor: UInt,
+    ): com.lomo.nativebridge.SyncConflictPageDto =
+        (native as BoltFfiNativeEnginePort).mediaSyncConflicts(workspaceRoot, config, cursor)
+
+    override fun resolveMediaSyncConflict(
+        workspaceRoot: String,
+        config: com.lomo.nativebridge.SyncBackendConfigDto,
+        revision: ULong,
+        resolution: com.lomo.nativebridge.SyncConflictResolutionDto,
+    ) = (native as BoltFfiNativeEnginePort).resolveMediaSyncConflict(workspaceRoot, config, revision, resolution)
+
     override fun syncRunCycle(
         workspaceRoot: String,
         config: com.lomo.nativebridge.SyncBackendConfigDto,
@@ -341,6 +384,24 @@ internal class RustEngineAdapter private constructor(
     override fun startRebuild(batchSize: UInt): com.lomo.nativebridge.StoreRebuildResult = withEngineFailureConversion(
         com.lomo.domain.model.WorkspaceFailureStage.INDEX,
     ) { native.startRebuild(batchSize) }
+
+    override fun imagePreview(
+        sourceKey: String,
+        sourcePath: String,
+        grid: Boolean,
+    ): com.lomo.nativebridge.ImagePreviewDto =
+        withEngineFailureConversion(com.lomo.domain.model.WorkspaceFailureStage.INDEX) {
+            native.imagePreview(sourceKey, sourcePath, grid)
+        }
+
+    override fun imagePreviewFromDescriptor(
+        sourceKey: String,
+        descriptor: com.lomo.nativebridge.ImagePreviewDescriptor,
+        grid: Boolean,
+    ): com.lomo.nativebridge.ImagePreviewDto =
+        withEngineFailureConversion(com.lomo.domain.model.WorkspaceFailureStage.INDEX) {
+            native.imagePreviewFromDescriptor(sourceKey, descriptor, grid)
+        }
 
     override fun stageMedia(
         mediaRoot: String,
@@ -381,11 +442,6 @@ internal class RustEngineAdapter private constructor(
         humanNameHint: String,
     ): com.lomo.nativebridge.MediaStagedDto = native.finalizeRecording(mediaRoot, recordingPath, humanNameHint)
 
-    override fun queryMediaManifest(
-        workspaceRoot: String,
-        verifiedEntries: List<com.lomo.nativebridge.MediaCommittedEntryDto>,
-    ): com.lomo.nativebridge.MediaManifestDto = native.queryMediaManifest(workspaceRoot, verifiedEntries)
-
     override fun sessionMediaOrphanSweep(
         nowMs: ULong?,
         recoveryWindowMs: ULong,
@@ -394,10 +450,25 @@ internal class RustEngineAdapter private constructor(
         native.sessionMediaOrphanSweep(nowMs, recoveryWindowMs, externalDrafts)
     }
 
-    override fun sessionExportArchive(
-        fileNameHint: String?,
+    override fun exportArchiveFolder(
+        folder: com.lomo.nativebridge.ArchiveFolderHost,
         mediaCapabilities: List<String>,
-    ): com.lomo.nativebridge.ArchiveExportResultDto = native.sessionExportArchive(fileNameHint, mediaCapabilities)
+        sealedYears: List<UShort>,
+        compressText: Boolean,
+    ): ULong = withEngineFailureConversion {
+        (native as BoltFfiNativeEnginePort).exportArchiveFolder(folder, mediaCapabilities, sealedYears, compressText)
+    }
+
+    override fun importArchiveFolder(
+        folder: com.lomo.nativebridge.ArchiveFolderHost,
+    ): com.lomo.nativebridge.StoreRebuildResult =
+        withEngineFailureConversion { (native as BoltFfiNativeEnginePort).importArchiveFolder(folder) }
+
+    override fun workspacePhysicalLayout(): com.lomo.nativebridge.WorkspacePhysicalLayoutDto =
+        withEngineFailureConversion { (native as BoltFfiNativeEnginePort).workspacePhysicalLayout() }
+
+    fun migrateWorkspaceLayout(availableBytes: ULong?): ULong =
+        withEngineFailureConversion { (native as BoltFfiNativeEnginePort).migrateWorkspaceLayout(availableBytes) }
 
     override fun sessionImportArchive(
         workspaceRoot: String,

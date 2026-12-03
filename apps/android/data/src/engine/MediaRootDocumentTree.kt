@@ -8,6 +8,8 @@ import java.io.File
 internal class MediaRootDocumentTree(
     private val workspace: BoundDocumentTree,
     private val media: Map<String, BoundDocumentTree>,
+    private val capability: String,
+    private val rootPages: SafDirectoryPages,
 ) : BoundDocumentTree {
     private data class Route(val tree: BoundDocumentTree, val mount: String?, val target: WorkspaceTarget) {
         fun path(): String = (target as? WorkspaceTarget.Relative)?.path
@@ -47,29 +49,37 @@ internal class MediaRootDocumentTree(
     }
 
     private fun listRoot(cursor: String?, pageSize: UInt): PlatformMetadataPage {
-        // Keep provider cursors opaque. Synthetic mounts have their own bounded prefix page;
-        // physical entries shadowed by a mount never enter the logical inventory.
-        if (cursor == null || cursor.startsWith(MOUNT_CURSOR)) {
-            val offset = cursor?.run { removePrefix(MOUNT_CURSOR).toInt() } ?: 0
-            val names = media.keys.sorted()
-            require(offset in names.indices) { "Invalid media mount cursor" }
-            val entries = names.drop(offset).take(pageSize.toInt()).map { name ->
-                val routed = route(name)
-                val root = routed.tree.stat(WorkspaceTarget.Root, SnapshotDigestMode.METADATA_ONLY)
-                    ?: throw unavailableMediaRoot()
-                routed.logical(root)
-            }
-            val next = offset + entries.size
-            return PlatformMetadataPage(entries, if (next < names.size) "$MOUNT_CURSOR$next" else WORKSPACE_CURSOR)
-        }
-        require(cursor.startsWith(WORKSPACE_CURSOR)) { "Invalid workspace listing cursor" }
-        val providerCursor = cursor.removePrefix(WORKSPACE_CURSOR).ifEmpty { null }
-        val page = workspace.listChildren(WorkspaceTarget.Root, providerCursor, pageSize)
-        return page.copy(
-            items = page.items.filterNot { item ->
-                (item.target as? WorkspaceTarget.Relative)?.path in media
+        val root = WorkspaceTarget.Root
+        if (cursor != null) return rootPages.resume(capability, root, cursor, pageSize)
+        return rootPages.begin(
+            capability,
+            root,
+            pageSize,
+            sequence {
+                for (name in media.keys) {
+                    val routed = route(name)
+                    val entry = routed.tree.stat(root, SnapshotDigestMode.METADATA_ONLY)
+                        ?: throw unavailableMediaRoot()
+                    yield(routed.logical(entry))
+                }
+                var providerCursor: String? = null
+                do {
+                    val page = workspace.listChildren(root, providerCursor, 512u)
+                    if (page.incomplete || (page.nextCursor != null && page.nextCursor == providerCursor)) {
+                        throw PlatformActionAccessException(
+                            category = "storage",
+                            code = "metadata_enumeration_incomplete",
+                            diagnostic = "Unable to enumerate the mounted workspace root",
+                        )
+                    }
+                    for (item in page.items) {
+                        if ((item.target as? WorkspaceTarget.Relative)?.path !in media) {
+                            yield(item)
+                        }
+                    }
+                    providerCursor = page.nextCursor
+                } while (providerCursor != null)
             },
-            nextCursor = page.nextCursor?.let { "$WORKSPACE_CURSOR$it" },
         )
     }
 
@@ -155,9 +165,4 @@ internal class MediaRootDocumentTree(
         code = "media_root_unavailable",
         diagnostic = "Selected media directory is unavailable",
     )
-
-    private companion object {
-        const val MOUNT_CURSOR = "mount:"
-        const val WORKSPACE_CURSOR = "workspace:"
-    }
 }

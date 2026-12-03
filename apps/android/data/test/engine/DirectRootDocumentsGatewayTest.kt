@@ -239,7 +239,7 @@ class DirectRootDocumentsGatewayTest : DataFunSpec() {
             }
         }
 
-        test("given a child removed between pages when the next page runs then the minted cursor fails closed stale") {
+        test("given removal without a directory mtime change when paging resumes then the cursor is stale") {
             DirectRootFixture().use { fixture ->
                 (0..5).forEach { index -> fixture.root.resolve("child-%02d.md".format(index)).writeText("x") }
                 val first =
@@ -251,7 +251,10 @@ class DirectRootDocumentsGatewayTest : DataFunSpec() {
                     )
                 first.nextCursor.shouldNotBeNull()
 
+                val rootPath = fixture.root.toPath()
+                val listedAt = Files.getLastModifiedTime(rootPath)
                 fixture.root.resolve("child-00.md").delete() shouldBe true
+                Files.setLastModifiedTime(rootPath, listedAt)
 
                 val error =
                     shouldThrow<DirectRootAccessException> {

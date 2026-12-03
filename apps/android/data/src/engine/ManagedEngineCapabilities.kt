@@ -35,6 +35,8 @@ import java.time.LocalDateTime
 /** Routes capability calls through the lifecycle owner's read leases. */
 internal abstract class ManagedEngineCapabilities :
     WorkspaceNativeAdapter,
+    WorkspaceLibraryBridge,
+    WorkspaceMediaSyncBridge,
     MarkdownWorkspaceRepository,
     MarkdownReminderRepository {
     protected abstract val engineDispatcher: CoroutineDispatcher
@@ -44,6 +46,12 @@ internal abstract class ManagedEngineCapabilities :
     protected abstract fun <T> withProjectionAdapter(block: (RustEngineAdapter) -> T): T
 
     protected abstract fun <T> withActiveEngineAdapter(block: (RustEngineAdapter) -> T): T
+
+    override fun armWorkspaceMirror(peerId: String) = withActiveEngineAdapter { it.armWorkspaceMirror(peerId) }
+
+    override fun sendWorkspaceMirror(sessionId: String) = withActiveEngineAdapter { it.sendWorkspaceMirror(sessionId) }
+
+    override fun cancelWorkspaceMirrorReceive() = withActiveEngineAdapter { it.cancelWorkspaceMirrorReceive() }
 
     /**
      * Capabilities whose answer is defined without a native owner. The installed adapter is
@@ -289,6 +297,9 @@ internal abstract class ManagedEngineCapabilities :
         withProjectionAdapter { adapter -> adapter.sessionWarmupSearchIndex() }
     }
 
+    override fun sessionCheckProjectionIntegrityIfDue(): Boolean =
+        withProjectionAdapter { adapter -> adapter.sessionCheckProjectionIntegrityIfDue() }
+
     override fun sessionListTasks(): List<com.lomo.nativebridge.SessionTaskItem> =
         withProjectionAdapter { adapter -> adapter.sessionListTasks() }
 
@@ -362,6 +373,35 @@ internal abstract class ManagedEngineCapabilities :
     override fun syncPrivateStateRoot(workspaceRoot: String): String =
         withProjectionAdapter { adapter -> adapter.syncPrivateStateRoot(workspaceRoot) }
 
+    override fun runMediaSync(
+        workspaceRoot: String,
+        config: com.lomo.nativebridge.SyncBackendConfigDto,
+        leaseId: String,
+        coldAudit: Boolean,
+    ): com.lomo.nativebridge.SyncCyclePlanSummaryDto =
+        withActiveWorkspaceAdapter { adapter -> adapter.runMediaSync(workspaceRoot, config, leaseId, coldAudit) }
+
+    override fun runColdSyncAudit(
+        workspaceRoot: String,
+        config: com.lomo.nativebridge.SyncBackendConfigDto,
+        leaseId: String,
+    ): com.lomo.nativebridge.SyncCyclePlanSummaryDto =
+        withActiveWorkspaceAdapter { it.runColdSyncAudit(workspaceRoot, config, leaseId) }
+
+    override fun mediaSyncConflicts(
+        workspaceRoot: String,
+        config: com.lomo.nativebridge.SyncBackendConfigDto,
+        cursor: UInt,
+    ): com.lomo.nativebridge.SyncConflictPageDto =
+        withActiveWorkspaceAdapter { it.mediaSyncConflicts(workspaceRoot, config, cursor) }
+
+    override fun resolveMediaSyncConflict(
+        workspaceRoot: String,
+        config: com.lomo.nativebridge.SyncBackendConfigDto,
+        revision: ULong,
+        resolution: com.lomo.nativebridge.SyncConflictResolutionDto,
+    ) = withActiveWorkspaceAdapter { it.resolveMediaSyncConflict(workspaceRoot, config, revision, resolution) }
+
     override fun syncRunCycle(
         workspaceRoot: String,
         config: com.lomo.nativebridge.SyncBackendConfigDto,
@@ -383,6 +423,20 @@ internal abstract class ManagedEngineCapabilities :
         withActiveWorkspaceAdapter { adapter -> adapter.commitWorkspaceDocumentFacts(command, projection) }
 
     override fun startRebuild(batchSize: UInt): com.lomo.nativebridge.StoreRebuildResult = rebuildActiveStore(batchSize)
+
+    override fun imagePreview(
+        sourceKey: String,
+        sourcePath: String,
+        grid: Boolean,
+    ): com.lomo.nativebridge.ImagePreviewDto =
+        withProjectionAdapter { adapter -> adapter.imagePreview(sourceKey, sourcePath, grid) }
+
+    override fun imagePreviewFromDescriptor(
+        sourceKey: String,
+        descriptor: com.lomo.nativebridge.ImagePreviewDescriptor,
+        grid: Boolean,
+    ): com.lomo.nativebridge.ImagePreviewDto =
+        withProjectionAdapter { adapter -> adapter.imagePreviewFromDescriptor(sourceKey, descriptor, grid) }
 
     override fun stageMedia(
         mediaRoot: String,
@@ -433,13 +487,6 @@ internal abstract class ManagedEngineCapabilities :
         adapter.finalizeRecording(mediaRoot, recordingPath, humanNameHint)
     }
 
-    override fun queryMediaManifest(
-        workspaceRoot: String,
-        verifiedEntries: List<com.lomo.nativebridge.MediaCommittedEntryDto>,
-    ): com.lomo.nativebridge.MediaManifestDto = withActiveWorkspaceAdapter { adapter ->
-        adapter.queryMediaManifest(workspaceRoot, verifiedEntries)
-    }
-
     override fun sessionMediaOrphanSweep(
         nowMs: ULong?,
         recoveryWindowMs: ULong,
@@ -448,12 +495,26 @@ internal abstract class ManagedEngineCapabilities :
         adapter.sessionMediaOrphanSweep(nowMs, recoveryWindowMs, externalDrafts)
     }
 
-    override fun sessionExportArchive(
-        fileNameHint: String?,
+    override fun exportArchiveFolder(
+        folder: com.lomo.nativebridge.ArchiveFolderHost,
         mediaCapabilities: List<String>,
-    ): com.lomo.nativebridge.ArchiveExportResultDto = withActiveWorkspaceAdapter { adapter ->
-        adapter.sessionExportArchive(fileNameHint, mediaCapabilities)
+        sealedYears: List<UShort>,
+        compressText: Boolean,
+    ): ULong = withActiveWorkspaceAdapter {
+        it.exportArchiveFolder(
+            folder,
+            mediaCapabilities,
+            sealedYears,
+            compressText,
+        )
     }
+
+    override fun importArchiveFolder(
+        folder: com.lomo.nativebridge.ArchiveFolderHost,
+    ): com.lomo.nativebridge.StoreRebuildResult = withActiveWorkspaceAdapter { it.importArchiveFolder(folder) }
+
+    override fun workspacePhysicalLayout(): com.lomo.nativebridge.WorkspacePhysicalLayoutDto =
+        withActiveWorkspaceAdapter { it.workspacePhysicalLayout() }
 
     override fun sessionImportArchive(
         workspaceRoot: String,

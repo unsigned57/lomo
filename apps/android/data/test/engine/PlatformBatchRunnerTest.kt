@@ -92,6 +92,7 @@ class PlatformBatchRunnerTest : DataFunSpec() {
                                         documentHandle = "root",
                                         kind = DocumentKind.DIRECTORY,
                                         mimeType = null,
+                                        modifiedAtMs = null,
                                         evidence =
                                         ActionEvidence(
                                             length = 0uL,
@@ -156,6 +157,7 @@ class PlatformBatchRunnerTest : DataFunSpec() {
                                         documentHandle = "root",
                                         kind = DocumentKind.DIRECTORY,
                                         mimeType = null,
+                                        modifiedAtMs = null,
                                         evidence =
                                         ActionEvidence(
                                             length = 0uL,

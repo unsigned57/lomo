@@ -24,10 +24,12 @@
 package com.lomo.data.source
 
 import com.lomo.data.testing.DataFunSpec
+import com.lomo.data.testing.fakes.FakeAttachmentNameClassifier
 import io.kotest.matchers.shouldBe
 import io.mockk.every
 import io.mockk.mockk
 import kotlinx.coroutines.test.runTest
+import java.io.File
 import java.nio.file.Files
 
 class FileMediaStorageDataSourceDelegateTest : DataFunSpec() {
@@ -43,18 +45,51 @@ class FileMediaStorageDataSourceDelegateTest : DataFunSpec() {
                 FileMediaStorageDataSourceDelegate(
                     resolver,
                 ).listImageFiles(MediaStorageSelection(null, root.path)) shouldBe
-                    listOf("images/cover.jpg" to "file:///images/cover.jpg", "cover.jpg" to "file:///images/cover.jpg")
+                    listOf("images/cover.jpg" to "file:///images/cover.jpg")
 
                 root.deleteRecursively()
             }
         }
-        test("given null image root when files are listed then workspace directories are not scanned") {
+        test("given null image root when files are listed then unbacked workspace directories are not scanned") {
             runTest {
                 val resolver = mockk<FileStorageBackendResolver>()
+                every { resolver.mediaRootAt("/notes") } returns ResolvedMediaRoot(
+                    DirectMediaStorageBackendDelegate(File("/notes"), classifier = FakeAttachmentNameClassifier()),
+                    WorkspaceVfs.Direct(File("/notes")),
+                )
 
                 FileMediaStorageDataSourceDelegate(
                     resolver,
                 ).listImageFiles(MediaStorageSelection("/notes", null)) shouldBe emptyList()
+            }
+        }
+        test(
+            "given direct workspace without image root when media subtree contains nested images then media paths are indexed",
+        ) {
+            runTest {
+                val workspace = Files.createTempDirectory("direct-media-inventory").toFile()
+                try {
+                    val mediaDir = File(workspace, "media").apply { mkdirs() }
+                    File(workspace, "images").apply { mkdirs() }
+                    File(workspace, "images/ignored.png").writeBytes(byteArrayOf(1))
+                    File(workspace, "root.png").writeBytes(byteArrayOf(2))
+                    val nested = File(mediaDir, "photos").apply { mkdirs() }
+                    File(nested, "pic.png").writeBytes(byteArrayOf(3))
+                    val backend = DirectMediaStorageBackendDelegate(
+                        workspace,
+                        classifier = FakeAttachmentNameClassifier(),
+                    )
+                    val resolver = mockk<FileStorageBackendResolver>()
+                    every { resolver.mediaRootAt(workspace.path) } returns
+                        ResolvedMediaRoot(backend, WorkspaceVfs.Direct(workspace))
+
+                    FileMediaStorageDataSourceDelegate(
+                        resolver,
+                    ).listImageFiles(MediaStorageSelection(workspace.path, null)) shouldBe
+                        listOf("media/photos/pic.png" to File(nested, "pic.png").toPath().toUri().toASCIIString())
+                } finally {
+                    workspace.deleteRecursively()
+                }
             }
         }
     }
@@ -62,7 +97,9 @@ class FileMediaStorageDataSourceDelegateTest : DataFunSpec() {
 
 private fun fakeBackend(imageFiles: List<Pair<String, String>> = emptyList()): MediaStorageBackend =
     object : MediaStorageBackend {
-        override suspend fun listImageFiles(): List<Pair<String, String>> = imageFiles
+        override suspend fun visitImageFiles(root: MediaInventoryRoot, visit: (String, String) -> Unit) {
+            imageFiles.forEach { (path, location) -> visit(path, location) }
+        }
 
         override suspend fun getImageLocation(filename: String): String? = imageFiles.toMap()[filename]
     }

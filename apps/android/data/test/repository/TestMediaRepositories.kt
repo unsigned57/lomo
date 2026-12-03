@@ -201,11 +201,6 @@ internal class NoOpMediaPort : com.lomo.data.engine.media.MediaPort {
         humanNameHint: String,
     ): com.lomo.data.engine.media.MediaStagedFacts = error("finalizeRecording is not expected")
 
-    override fun queryMediaManifest(
-        workspaceRoot: String,
-        verifiedEntries: List<com.lomo.data.engine.media.MediaCommittedEntry>,
-    ): com.lomo.data.engine.media.MediaManifest = error("queryMediaManifest is not expected")
-
     override fun sessionMediaOrphanSweep(
         nowMs: Long?,
         recoveryWindowMs: Long,

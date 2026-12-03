@@ -43,8 +43,16 @@ interface MarkdownStorageBackend {
     suspend fun deleteFileIn(directory: MemoDirectoryType, filename: String, uri: Uri? = null)
 }
 
+enum class MediaInventoryRoot {
+    SelectedDirectory,
+    WorkspaceMedia,
+}
+
 interface MediaStorageBackend {
-    suspend fun listImageFiles(): List<Pair<String, String>>
+    suspend fun visitImageFiles(
+        root: MediaInventoryRoot = MediaInventoryRoot.SelectedDirectory,
+        visit: (String, String) -> Unit,
+    )
 
     suspend fun getImageLocation(filename: String): String?
 }

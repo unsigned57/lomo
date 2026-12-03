@@ -411,6 +411,18 @@ private class FakeNativeEnginePort(initialSnapshot: NativeEngineSnapshot) : Work
 
     override fun revokeLanPeer(deviceId: String, revokedAtMs: Long): LanPeerPage = error("LAN not expected")
 
+    override fun imagePreview(
+        sourceKey: String,
+        sourcePath: String,
+        grid: Boolean,
+    ): com.lomo.nativebridge.ImagePreviewDto = error("Image previews are outside this fixture")
+
+    override fun imagePreviewFromDescriptor(
+        sourceKey: String,
+        descriptor: com.lomo.nativebridge.ImagePreviewDescriptor,
+        grid: Boolean,
+    ): com.lomo.nativebridge.ImagePreviewDto = error("Image previews are outside this fixture")
+
     override fun stageMedia(
         mediaRoot: String,
         sourceKind: com.lomo.nativebridge.MediaSourceKind,
@@ -470,12 +482,6 @@ private class FakeNativeEnginePort(initialSnapshot: NativeEngineSnapshot) : Work
     ): com.lomo.nativebridge.MediaStagedDto =
         stageMedia(mediaRoot, com.lomo.nativebridge.MediaSourceKind.STAGED_TEMP, recordingPath, humanNameHint)
 
-    override fun queryMediaManifest(
-        workspaceRoot: String,
-        verifiedEntries: List<com.lomo.nativebridge.MediaCommittedEntryDto>,
-    ): com.lomo.nativebridge.MediaManifestDto =
-        com.lomo.nativebridge.MediaManifestDto(stageDirName = "stage", entries = emptyList())
-
     var mediaSweepFailure: com.lomo.nativebridge.EngineError.Failure? = null
 
     override fun sessionMediaOrphanSweep(
@@ -493,15 +499,6 @@ private class FakeNativeEnginePort(initialSnapshot: NativeEngineSnapshot) : Work
             failures = emptyList(),
         )
     }
-
-    override fun sessionExportArchive(
-        fileNameHint: String?,
-        mediaCapabilities: List<String>,
-    ): com.lomo.nativebridge.ArchiveExportResultDto = com.lomo.nativebridge.ArchiveExportResultDto(
-        archivePath = "exchange/exports/${fileNameHint?.removeSuffix(".zip") ?: "lomo-archive-test"}.zip",
-        schemaVersion = 2u,
-        entryCount = 0uL,
-    )
 
     override fun sessionImportArchive(
         workspaceRoot: String,

@@ -1,7 +1,6 @@
 package com.lomo.data.engine.media
 
 import com.lomo.nativebridge.SessionDraftGuardDto
-import com.lomo.nativebridge.MediaCommittedEntryDto as BridgeCommitted
 import com.lomo.nativebridge.MediaSourceKind as BridgeSourceKind
 import com.lomo.nativebridge.MediaStageLeaseDto as BridgeStageLease
 import com.lomo.nativebridge.MediaStageOwnerKindDto as BridgeStageOwnerKind
@@ -62,26 +61,6 @@ internal class BoltFfiMediaPort(private val bridge: MediaNativeBridge) : MediaPo
             .finalizeRecording(mediaRoot, recordingPath, humanNameHint)
             .toFacts()
 
-    override fun queryMediaManifest(workspaceRoot: String, verifiedEntries: List<MediaCommittedEntry>): MediaManifest {
-        val manifest =
-            bridge.queryMediaManifest(
-                workspaceRoot,
-                verifiedEntries.map { entry -> entry.toBridge() },
-            )
-        return MediaManifest(
-            stageDirName = manifest.stageDirName,
-            entries =
-            manifest.entries.map { entry ->
-                MediaCommittedEntry(
-                    digest = entry.digest,
-                    absolutePath = entry.absolutePath,
-                    size = entry.size.toLong(),
-                    modifiedMs = entry.modifiedMs.toLong(),
-                )
-            },
-        )
-    }
-
     override fun sessionMediaOrphanSweep(
         nowMs: Long?,
         recoveryWindowMs: Long,
@@ -127,13 +106,6 @@ internal class BoltFfiMediaPort(private val bridge: MediaNativeBridge) : MediaPo
             },
         )
     }
-
-    private fun MediaCommittedEntry.toBridge(): BridgeCommitted = BridgeCommitted(
-        digest = digest,
-        absolutePath = absolutePath,
-        size = size.toULong(),
-        modifiedMs = modifiedMs.toULong(),
-    )
 
     private fun MediaSourceKind.toBridge(): BridgeSourceKind = when (this) {
         MediaSourceKind.DirectPath -> BridgeSourceKind.DIRECT_PATH

@@ -18,7 +18,9 @@ import com.lomo.domain.model.LanShareStartupFailure
 import com.lomo.domain.model.LanTrustedPeer
 import com.lomo.domain.model.ShareTransferErrorPolicy
 import com.lomo.domain.model.ShareTransferState
+import com.lomo.domain.model.WorkspaceMirrorStatus
 import com.lomo.domain.repository.LanShareService
+import com.lomo.domain.repository.WorkspaceMirrorService
 import com.lomo.domain.usecase.DefaultDispatcherProvider
 import com.lomo.domain.usecase.DispatcherProvider
 import kotlinx.coroutines.CancellationException
@@ -30,11 +32,14 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.InputStream
 import java.security.MessageDigest
 import java.security.SecureRandom
@@ -55,7 +60,8 @@ internal class RustLanShareService(
     private val appScope: CoroutineScope,
     private val dispatcherProvider: DispatcherProvider = DefaultDispatcherProvider(),
     private val clockMillis: () -> Long = System::currentTimeMillis,
-) : LanShareService {
+) : LanShareService,
+    WorkspaceMirrorService {
     private val _pendingPairing = MutableStateFlow<LanPairingRequest?>(null)
     private val _incomingBatches = MutableStateFlow<List<LanIncomingBatch>>(emptyList())
     private val _trustedPeers = MutableStateFlow<List<LanTrustedPeer>>(emptyList())
@@ -63,6 +69,8 @@ internal class RustLanShareService(
     private val _runtimeState = MutableStateFlow(LanShareRuntimeState.Stopped)
     private val _diagnostics = MutableStateFlow(LanShareDiscoveryDiagnostics())
     private val _startupFailures = MutableSharedFlow<LanShareStartupFailure>(extraBufferCapacity = 1)
+    private val mirrorCommand = Mutex()
+    private val outgoingMirrorStatus = MutableStateFlow<WorkspaceMirrorStatus?>(null)
     private val outgoingPayloads = ConcurrentHashMap<String, OutgoingPayload>()
     private val completedOutgoing = ConcurrentHashMap.newKeySet<String>()
     private val rebindingOutgoing = ConcurrentHashMap.newKeySet<String>()
@@ -82,8 +90,8 @@ internal class RustLanShareService(
 
     override val discoveredDevices: StateFlow<List<DiscoveredDevice>> =
         runtime.discoveredPeers
-            .map { peers ->
-                val trustedIds = _trustedPeers.value.mapTo(HashSet(), LanTrustedPeer::deviceId)
+            .combine(_trustedPeers) { peers, trustedPeers ->
+                val trustedIds = trustedPeers.mapTo(HashSet(), LanTrustedPeer::deviceId)
                 peers.map { peer ->
                     DiscoveredDevice(
                         deviceId = peer.deviceId,
@@ -95,6 +103,11 @@ internal class RustLanShareService(
                 }
             }
             .stateIn(appScope, SharingStarted.Eagerly, emptyList())
+
+    override val workspaceMirrorStatus: StateFlow<WorkspaceMirrorStatus> =
+        runtime.inbox
+            .combine(outgoingMirrorStatus) { inbox, outgoing -> outgoing ?: inbox.workspaceMirror }
+            .stateIn(appScope, SharingStarted.Eagerly, WorkspaceMirrorStatus.Idle)
 
     init {
         appScope.launch(dispatcherProvider.io) {
@@ -162,6 +175,55 @@ internal class RustLanShareService(
             if (preferences.lanShareEnabledValue()) {
                 runtime.startServices(lanShareDeviceName.value)
                 runtime.startDiscovery(lanShareDeviceName.value)
+            }
+        }
+    }
+
+    override fun pairWorkspacePeer(device: DiscoveredDevice) = runWorkspaceMirrorCommand {
+        val limits = engine.lanProtocolLimits()
+        val challenge = engine.beginLanPairing(device.deviceId, clockMillis(), limits.pairingTtlMs)
+        _pendingPairing.value = challenge.toDomain()
+    }
+
+    override fun receiveWorkspaceFrom(device: DiscoveredDevice) = runWorkspaceMirrorCommand {
+        engine.armWorkspaceMirror(device.deviceId)
+    }
+
+    override fun cancelWorkspaceReceive() = runWorkspaceMirrorCommand {
+        engine.cancelWorkspaceMirrorReceive()
+    }
+
+    override fun sendWorkspaceTo(device: DiscoveredDevice) = runWorkspaceMirrorCommand {
+        outgoingMirrorStatus.value = WorkspaceMirrorStatus.Sending
+        val limits = engine.lanProtocolLimits()
+        val session = engine.beginLanSession(device.deviceId, clockMillis(), limits.sessionTtlMs)
+        engine.confirmLanSession(session.sessionId, deviceKey.sign(session), clockMillis())
+        val authenticated = withTimeoutOrNull(limits.sessionTtlMs) {
+            runtime.inbox.first { inbox ->
+                inbox.activeSessions.any { active -> active.sessionId == session.sessionId }
+            }
+        }
+        checkNotNull(authenticated) { "The peer did not authenticate the workspace session before it expired." }
+        engine.sendWorkspaceMirror(session.sessionId)
+        outgoingMirrorStatus.value = WorkspaceMirrorStatus.Complete
+    }
+
+    private fun runWorkspaceMirrorCommand(block: suspend () -> Unit) {
+        appScope.launch(dispatcherProvider.io) {
+            if (!mirrorCommand.tryLock()) return@launch
+            try {
+                outgoingMirrorStatus.value = null
+                check(preferences.lanShareEnabledValue()) { "LAN share is disabled in settings." }
+                block()
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                val diagnostic = (error as? EngineCommandFailureException)?.run { failure.diagnostic }
+                    ?: error.message
+                    ?: error.javaClass.simpleName
+                outgoingMirrorStatus.value = WorkspaceMirrorStatus.Failed(diagnostic)
+            } finally {
+                mirrorCommand.unlock()
             }
         }
     }

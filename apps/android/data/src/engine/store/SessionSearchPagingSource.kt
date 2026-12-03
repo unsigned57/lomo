@@ -81,6 +81,7 @@ internal class SessionSearchPagingSource(
                                 cursor = cursor,
                                 anchor = anchor,
                                 backward = backward,
+                                countRanks = params.placeholdersEnabled,
                                 pageSize = pageSize.toUInt(),
                             ),
                         )
@@ -98,8 +99,12 @@ internal class SessionSearchPagingSource(
                         if (!isEpochCurrent()) {
                             LoadResult.Invalid()
                         } else {
-                            val itemsBefore = outcome.page.itemsBefore.toSearchPlaceholderCount("items_before")
-                            val itemsAfter = outcome.page.itemsAfter.toSearchPlaceholderCount("items_after")
+                            val itemsBefore =
+                                outcome.page.itemsBefore?.toSearchPlaceholderCount("items_before")
+                                    ?: LoadResult.Page.COUNT_UNDEFINED
+                            val itemsAfter =
+                                outcome.page.itemsAfter?.toSearchPlaceholderCount("items_after")
+                                    ?: LoadResult.Page.COUNT_UNDEFINED
                             LoadResult.Page(
                                 data = memos,
                                 prevKey = outcome.page.prevCursor?.encoded,

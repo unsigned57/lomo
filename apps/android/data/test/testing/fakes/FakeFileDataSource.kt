@@ -146,11 +146,12 @@ class FakeFileDataSource : FileDataSource {
         )
     }
 
-    override suspend fun listImageFiles(
+    override suspend fun visitImageFiles(
         selection: com.lomo.data.source.MediaStorageSelection,
-    ): List<Pair<String, String>> {
+        visit: (String, String) -> Unit,
+    ) {
         val workspaceFiles = workspaceImageLocations[selection.workspaceLocation] ?: imageLocations
-        return workspaceFiles.entries.map { it.key to it.value }
+        workspaceFiles.forEach(visit)
     }
 }
 

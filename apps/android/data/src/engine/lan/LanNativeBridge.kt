@@ -1,5 +1,7 @@
 package com.lomo.data.engine.lan
 
+import com.lomo.domain.model.WorkspaceMirrorStatus
+
 /** Android network fact accepted by the Rust LAN owner. */
 internal data class LanBindCandidate(val host: String, val port: UInt)
 
@@ -202,7 +204,19 @@ internal data class LanRuntimeInbox(
     val batchRecoveries: List<LanBatchRecovery>,
     val committableItems: List<LanCommittableItem>,
     val outgoingBatches: List<LanOutgoingBatch>,
+    val workspaceMirror: WorkspaceMirrorStatus = WorkspaceMirrorStatus.Idle,
+    val mirrorPublication: LanMirrorPublication? = null,
 )
+
+internal data class LanMirrorPublication(val sessionId: String, val revision: ULong)
+
+internal interface LanWorkspaceMirrorNativeBridge {
+    fun armWorkspaceMirror(peerId: String)
+
+    fun sendWorkspaceMirror(sessionId: String)
+
+    fun cancelWorkspaceMirrorReceive()
+}
 
 /**
  * Installation-level LAN capability on the sole managed engine handle.

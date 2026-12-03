@@ -95,4 +95,5 @@ data class RemoteSyncCycleRequest(
     val remoteDatasetId: String = "",
     val secretLeaseId: String? = null,
     val applyRemote: Boolean = true,
+    val coldAudit: Boolean = false,
 )

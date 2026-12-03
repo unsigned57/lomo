@@ -29,12 +29,28 @@ private val MEDIA_LIFECYCLE_LANE_NAMES =
 
 private const val PATH_SEPARATOR = '/'
 
-class AudioPlaybackUriResolverImpl(
-    private val context: Context,
+class AudioPlaybackUriResolverImpl private constructor(
     private val workspaceMount: () -> WorkspaceMount,
-    private val dispatcherProvider: DispatcherProvider = DefaultDispatcherProvider(),
+    private val dispatcherProvider: DispatcherProvider,
+    documentsProvider: () -> com.lomo.data.engine.PlatformDocumentsGateway,
 ) : AudioPlaybackResolverRepository {
-    private val documents by lazy { ContentResolverPlatformDocumentsGateway(context.contentResolver) }
+    constructor(
+        context: Context,
+        workspaceMount: () -> WorkspaceMount,
+        dispatcherProvider: DispatcherProvider = DefaultDispatcherProvider(),
+    ) : this(
+        workspaceMount,
+        dispatcherProvider,
+        { ContentResolverPlatformDocumentsGateway(context.contentResolver) },
+    )
+
+    internal constructor(
+        workspaceMount: () -> WorkspaceMount,
+        dispatcherProvider: DispatcherProvider,
+        documents: com.lomo.data.engine.PlatformDocumentsGateway,
+    ) : this(workspaceMount, dispatcherProvider, { documents })
+
+    private val documents: com.lomo.data.engine.PlatformDocumentsGateway by lazy(documentsProvider)
 
     /**
      * A dedicated voice root owns voice/ recordings and selected bare names.

@@ -34,11 +34,18 @@ internal object BoltFfiNativeEngineFactory {
         request: NativeEngineOpenRequest,
         executor: AndroidPlatformActionExecutor,
         invalidation: StoreInvalidationBus,
+        handleStore: BindableSafDocumentHandleStore? = null,
     ): RustEngineAdapter = withEngineFailureConversion(WorkspaceFailureStage.OPEN) {
-        val port = openPort(request)
+        var bindingToken: Long? = null
+        val port = openPort(request) { bindingToken?.let { token -> handleStore?.unbind(token) } }
         val platformBatchRunner = PlatformBatchRunner(native = port, executor = executor)
         val sessionOpen =
-            runCatching { openSession(request, port, executor, platformBatchRunner) }
+            runCatching {
+                if (request.workspace != null && handleStore != null) {
+                    bindingToken = handleStore.bindProjectionRoot(port.safDocCacheRoot())
+                }
+                openSession(request, port, executor, platformBatchRunner)
+            }
                 .getOrElse { failure ->
                     runCatching(port::close).exceptionOrNull()?.let(failure::addSuppressed)
                     throw failure
@@ -125,7 +132,7 @@ internal object BoltFfiNativeEngineFactory {
         }
     }
 
-    fun openPort(request: NativeEngineOpenRequest): BoltFfiNativeEnginePort {
+    fun openPort(request: NativeEngineOpenRequest, onClose: () -> Unit = {}): BoltFfiNativeEnginePort {
         val engine =
             LomoEngine.open(
                 EngineConfig(
@@ -135,7 +142,7 @@ internal object BoltFfiNativeEngineFactory {
                     bootstrapDeadlineMillis = request.bootstrapDeadlineMillis,
                 ),
             )
-        return BoltFfiNativeEnginePort(engine)
+        return BoltFfiNativeEnginePort(engine, onClose = onClose)
     }
 }
 

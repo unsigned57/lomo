@@ -102,6 +102,16 @@ internal class BoltFfiStorePort(
                     contentRevision = item.contentRevision.toStoreLong("content_revision"),
                     fileFingerprint = item.fileFingerprint,
                     imageUrls = item.imageUrls,
+                    layoutBandId = item.layoutBandId,
+                    primaryImageGeometry = item.primaryImageGeometry?.let { geometry ->
+                        com.lomo.domain.model.GalleryImageGeometry(
+                            sourceKey = geometry.sourceKey,
+                            width = geometry.width.toInt(),
+                            height = geometry.height.toInt(),
+                            placeholderArgb = geometry.placeholderArgb?.toInt(),
+                            thumbHash = geometry.thumbhash,
+                        )
+                    },
                 )
             },
             nextCursor = page.nextCursor?.let { StorePageCursor(encoded = it.encoded) },

@@ -50,8 +50,8 @@ interface MarkdownStorageDataSource {
 }
 
 interface MediaStorageDataSource {
-    /** Lists logical image paths under the installed engine workspace and its media selections. */
-    suspend fun listImageFiles(selection: MediaStorageSelection): List<Pair<String, String>>
+    /** Visits logical image paths under the installed engine workspace and its media selections. */
+    suspend fun visitImageFiles(selection: MediaStorageSelection, visit: (String, String) -> Unit)
 }
 
 interface FileDataSource :

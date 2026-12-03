@@ -1,7 +1,5 @@
 package com.lomo.data.engine.media
 
-import com.lomo.nativebridge.MediaCommittedEntryDto as BridgeCommitted
-import com.lomo.nativebridge.MediaManifestDto as BridgeManifest
 import com.lomo.nativebridge.MediaSourceKind as BridgeSourceKind
 import com.lomo.nativebridge.MediaStageLeaseDto as BridgeStageLease
 import com.lomo.nativebridge.MediaStageOwnerKindDto as BridgeStageOwnerKind
@@ -18,6 +16,14 @@ import com.lomo.nativebridge.SessionMediaSweepReportDto as BridgeSweepReport
  * Host tests inject fakes so [BoltFfiMediaPort] mapping is exercised without JNI.
  */
 internal interface MediaNativeBridge {
+    fun imagePreview(sourceKey: String, sourcePath: String, grid: Boolean): com.lomo.nativebridge.ImagePreviewDto
+
+    fun imagePreviewFromDescriptor(
+        sourceKey: String,
+        descriptor: com.lomo.nativebridge.ImagePreviewDescriptor,
+        grid: Boolean,
+    ): com.lomo.nativebridge.ImagePreviewDto
+
     fun stageMedia(
         mediaRoot: String,
         sourceKind: BridgeSourceKind,
@@ -40,8 +46,6 @@ internal interface MediaNativeBridge {
     fun allocateRecordingTarget(mediaRoot: String, extension: String): String
 
     fun finalizeRecording(mediaRoot: String, recordingPath: String, humanNameHint: String): BridgeStaged
-
-    fun queryMediaManifest(workspaceRoot: String, verifiedEntries: List<BridgeCommitted>): BridgeManifest
 
     /**
      * Session-owned two-phase media orphan sweep; the Rust session proves the protection set

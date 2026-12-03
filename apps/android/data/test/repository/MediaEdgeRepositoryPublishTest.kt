@@ -4,8 +4,6 @@ import android.content.ContentResolver
 import android.content.Context
 import android.net.Uri
 import app.cash.turbine.test
-import com.lomo.data.engine.media.MediaCommittedEntry
-import com.lomo.data.engine.media.MediaManifest
 import com.lomo.data.engine.media.MediaPort
 import com.lomo.data.engine.media.MediaPromotePlan
 import com.lomo.data.engine.media.MediaStageLease
@@ -19,8 +17,10 @@ import com.lomo.data.testing.DataFunSpec
 import com.lomo.data.testing.fakes.FakeFileDataSource
 import com.lomo.domain.model.DraftId
 import com.lomo.domain.model.EngineReadiness
+import com.lomo.domain.model.ImageLocationIndex
 import com.lomo.domain.model.ImageLocationSnapshot
 import com.lomo.domain.model.MediaEntryId
+import com.lomo.domain.model.MediaImageDescriptor
 import com.lomo.domain.model.MemoCreateDraft
 import com.lomo.domain.model.MemoEditDraft
 import com.lomo.domain.model.ProjectionFreshness
@@ -72,9 +72,7 @@ import kotlin.io.path.createTempDirectory
  * - Given an image-directory switch, when the map is observed, then new-directory entries appear and old bare entries disappear without an application restart.
  * - Given committed Direct or SAF media, when a receipt publishes, then its exact qualified path and digest replace the staging preview.
  * - Given a missing final location, when published, then no location is fabricated.
- * - Given sequential manifest refreshes, when the second runs, then witnessed digest hints are reused.
  * - Given commit receipts published under one workspace, when the engine installs another workspace, then those qualified entries are not served there and return once the committing workspace is active again.
- * - Given manifest digest hints witnessed under one workspace, when another workspace is active, then the next manifest refresh offers no foreign hints.
  * Observable outcomes: returned locations, emitted paging/map state, retained identities and surfaced errors.
  * TDD proof: target/lomo/reports/manual/media-toolbar-search/media-red.log: configured photo.png was missing; GREEN media-green.log: 7/7; media-uri-red.log rejects unescaped manifest and recording URIs.
  * TDD proof (installed root): target/lomo/reports/manual/directory-layout/workspace-binding-red.log times out because the second workspace still reads the first root; data-green.log verifies the explicit installed-root input.
@@ -105,6 +103,102 @@ import kotlin.io.path.createTempDirectory
  */
 class MediaEdgeRepositoryPublishTest : DataFunSpec() {
     init {
+        test("an on-demand image lookup publishes a revoked SAF grant to the existing observer") {
+            runTest {
+                val stage = createTempDirectory("lomo-media-saf-lookup-").toFile()
+                try {
+                    val selection = StorageLocation("content://provider/tree/notes")
+                    val image = StorageLocation("content://provider/document/photo")
+                    val key = MediaEntryId("images/photo.png")
+                    var revoked = false
+                    val repository = mediaEdgeRepository(
+                        stage,
+                        activeMount = MutableStateFlow(imageMount(selection)),
+                        committedLocation = { path ->
+                            if (revoked) throw SecurityException("tree grant revoked")
+                            image.takeIf { path == key.raw }
+                        },
+                    )
+
+                    repository.observeImageLocations().test {
+                        val first = awaitItem()
+                        val ready = if (first is ImageLocationSnapshot.Loading) {
+                            awaitItem().shouldBeInstanceOf<ImageLocationSnapshot.Ready>()
+                        } else {
+                            first.shouldBeInstanceOf<ImageLocationSnapshot.Ready>()
+                        }
+                        val index = requireNotNull(ready.index)
+                        index.find(key.raw, basename = false).getValue(key).location shouldBe image
+
+                        revoked = true
+                        index.find(key.raw, basename = false) shouldBe emptyMap()
+                        awaitItem().shouldBeInstanceOf<ImageLocationSnapshot.Unavailable>().code shouldBe
+                            "saf_grant_revoked"
+                    }
+                } finally {
+                    stage.deleteRecursively()
+                }
+            }
+        }
+
+        test("a bare SAF image waits for nested media candidates and reports duplicates") {
+            runTest {
+                val stage = createTempDirectory("lomo-saf-media-alias-").toFile()
+                try {
+                    val tree = StorageLocation("content://provider/tree/notes")
+                    val nested = MediaEntryId("media/photos/shared.png")
+                    val unique = MediaEntryId("media/photos/unique.png")
+                    val chosen = MediaEntryId("shared.png")
+                    val nestedLocation = "content://provider/document/nested"
+                    val uniqueLocation = "content://provider/document/unique"
+                    val rootLocation = StorageLocation("content://provider/document/root")
+                    val source = FakeFileDataSource().apply {
+                        workspaceImageLocations[tree.raw] = mapOf(
+                            nested.raw to nestedLocation,
+                            unique.raw to uniqueLocation,
+                        )
+                    }
+                    val repository = mediaEdgeRepository(
+                        stage,
+                        fileDataSource = source,
+                        activeMount = MutableStateFlow(imageMount(tree)),
+                        committedLocation = { path ->
+                            when (path) {
+                                chosen.raw -> rootLocation
+                                nested.raw -> StorageLocation(nestedLocation)
+                                else -> null
+                            }
+                        },
+                    )
+
+                    repository.observeImageLocations().test {
+                        val first = awaitItem()
+                        val opening = if (first is ImageLocationSnapshot.Loading) awaitItem() else first
+                        val beforeScan = requireNotNull(opening.shouldBeInstanceOf<ImageLocationSnapshot.Ready>().index)
+                        beforeScan.find(
+                            nested.raw,
+                            basename = false,
+                        ).getValue(nested).location.raw shouldBe nestedLocation
+                        beforeScan.find(chosen.raw, basename = true) shouldBe emptyMap()
+
+                        val indexed = requireNotNull(
+                            awaitItem().shouldBeInstanceOf<ImageLocationSnapshot.Ready>().index,
+                        )
+                        indexed.find(chosen.raw, basename = true).mapValues { it.value.location.raw } shouldBe
+                            mapOf(nested to nestedLocation, chosen to rootLocation.raw)
+                        indexed.find(
+                            "unique.png",
+                            basename = true,
+                        ).getValue(unique).location.raw shouldBe uniqueLocation
+                        indexed.find("missing.png", basename = true) shouldBe emptyMap()
+                        cancelAndIgnoreRemainingEvents()
+                    }
+                } finally {
+                    stage.deleteRecursively()
+                }
+            }
+        }
+
         test("an interrupted image import releases its partial cache copy") {
             runTest {
                 val cache = createTempDirectory("lomo-image-stage-").toFile()
@@ -153,11 +247,11 @@ class MediaEdgeRepositoryPublishTest : DataFunSpec() {
                     val committed = File(workspace, "images/a.png")
                     var scans = 0
                     val storage = object : com.lomo.data.source.MediaStorageDataSource {
-                        override suspend fun listImageFiles(
+                        override suspend fun visitImageFiles(
                             selection: MediaStorageSelection,
-                        ): List<Pair<String, String>> {
+                            visit: (String, String) -> Unit,
+                        ) {
                             scans += 1
-                            return emptyList()
                         }
                     }
                     val repository = mediaEdgeRepository(
@@ -229,11 +323,12 @@ class MediaEdgeRepositoryPublishTest : DataFunSpec() {
                     val mounted = MutableStateFlow(imageMount(root, image = "/images"))
                     var unavailable = true
                     val storage = object : com.lomo.data.source.MediaStorageDataSource {
-                        override suspend fun listImageFiles(
+                        override suspend fun visitImageFiles(
                             selection: MediaStorageSelection,
-                        ): List<Pair<String, String>> {
+                            visit: (String, String) -> Unit,
+                        ) {
                             if (unavailable) throw java.io.IOException("provider unavailable")
-                            return listOf("photo.png" to "file:///images/photo.png")
+                            visit("photo.png", "file:///images/photo.png")
                         }
                     }
                     val repository = mediaEdgeRepository(
@@ -249,7 +344,7 @@ class MediaEdgeRepositoryPublishTest : DataFunSpec() {
                         repository.refreshImageLocations()
                         awaitItem() shouldBe ImageLocationSnapshot.Loading
                         awaitItem().shouldBeInstanceOf<ImageLocationSnapshot.Ready>()
-                            .entries.getValue(
+                            .observedEntries().getValue(
                                 MediaEntryId("photo.png"),
                             ).location.raw shouldBe "file:///images/photo.png"
                         cancelAndIgnoreRemainingEvents()
@@ -270,18 +365,20 @@ class MediaEdgeRepositoryPublishTest : DataFunSpec() {
                     val cancelled = CompletableDeferred<Unit>()
                     val oldListing = CompletableDeferred<List<Pair<String, String>>>()
                     val storage = object : com.lomo.data.source.MediaStorageDataSource {
-                        override suspend fun listImageFiles(
+                        override suspend fun visitImageFiles(
                             selection: MediaStorageSelection,
-                        ): List<Pair<String, String>> {
+                            visit: (String, String) -> Unit,
+                        ) {
                             if (selection.imageLocation == "/old") {
                                 entered.complete(Unit)
                                 try {
-                                    return oldListing.await()
+                                    oldListing.await().forEach { (path, location) -> visit(path, location) }
+                                    return
                                 } finally {
                                     cancelled.complete(Unit)
                                 }
                             }
-                            return listOf("new.png" to "file:///new/new.png")
+                            visit("new.png", "file:///new/new.png")
                         }
                     }
                     val repository = mediaEdgeRepository(
@@ -296,7 +393,7 @@ class MediaEdgeRepositoryPublishTest : DataFunSpec() {
                         mounted.value = imageMount(root, generation = 2, image = "/new")
                         cancelled.await()
                         awaitItem().shouldBeInstanceOf<ImageLocationSnapshot.Ready>()
-                            .entries.keys shouldBe setOf(MediaEntryId("new.png"))
+                            .observedEntries().keys shouldBe setOf(MediaEntryId("new.png"))
                         oldListing.complete(listOf("old.png" to "file:///old/old.png"))
                         expectNoEvents()
                         cancelAndIgnoreRemainingEvents()
@@ -317,11 +414,12 @@ class MediaEdgeRepositoryPublishTest : DataFunSpec() {
                     val mounted = MutableStateFlow(imageMount(root, image = "/images/first"))
                     var failure: java.io.IOException? = null
                     val storage = object : com.lomo.data.source.MediaStorageDataSource {
-                        override suspend fun listImageFiles(
+                        override suspend fun visitImageFiles(
                             selection: MediaStorageSelection,
-                        ): List<Pair<String, String>> {
+                            visit: (String, String) -> Unit,
+                        ) {
                             failure?.let { throw it }
-                            return source.listImageFiles(selection)
+                            source.visitImageFiles(selection, visit)
                         }
                     }
                     val repository = mediaEdgeRepository(
@@ -332,7 +430,8 @@ class MediaEdgeRepositoryPublishTest : DataFunSpec() {
                     )
                     repository.observeImageLocations().test {
                         awaitItem() shouldBe ImageLocationSnapshot.Loading
-                        awaitItem() shouldBe ImageLocationSnapshot.Ready(emptyMap())
+                        awaitItem().shouldBeInstanceOf<ImageLocationSnapshot.Ready>().observedEntries() shouldBe
+                            emptyMap()
                         failure = java.io.IOException("Selected image directory listing is incomplete")
                         mounted.value = imageMount(root, generation = 2, image = "/images/unavailable")
                         awaitItem() shouldBe ImageLocationSnapshot.Loading
@@ -342,7 +441,7 @@ class MediaEdgeRepositoryPublishTest : DataFunSpec() {
                         source.imageLocations["recovered.png"] = "file:///images/final/recovered.png"
                         mounted.value = imageMount(root, generation = 3, image = "/images/final")
                         awaitItem() shouldBe ImageLocationSnapshot.Loading
-                        awaitItem().shouldBeInstanceOf<ImageLocationSnapshot.Ready>().entries.getValue(
+                        awaitItem().shouldBeInstanceOf<ImageLocationSnapshot.Ready>().observedEntries().getValue(
                             MediaEntryId("recovered.png"),
                         ).location.raw shouldBe
                             "file:///images/final/recovered.png"
@@ -444,15 +543,17 @@ class MediaEdgeRepositoryPublishTest : DataFunSpec() {
             }
         }
 
-        test("given a manifest path containing URI syntax when published then its URI decodes to the exact file") {
+        test("given a commit path containing URI syntax when published then its URI decodes to the exact file") {
             val workspace = createTempDirectory(prefix = "lomo media ").toFile()
             try {
                 val file = File(workspace, "media/photo #1.png").apply {
                     requireNotNull(parentFile).mkdirs()
                     writeBytes(byteArrayOf(1, 2, 3))
                 }
-                val repository = mediaEdgeRepository(workspace, mediaPort = RecordingManifestMediaPort(file))
-                repository.refreshImageLocations()
+                val repository = mediaEdgeRepository(workspace)
+                repository.publishCommittedMedia(
+                    listOf(MediaPromotePlan("commit", stagedFacts("c".repeat(64)), "media/photo #1.png")),
+                )
                 val raw = repository.readyImageLocations().first().getValue(
                     MediaEntryId("media/photo #1.png"),
                 ).location.raw
@@ -546,19 +647,6 @@ class MediaEdgeRepositoryPublishTest : DataFunSpec() {
             repository.readyImageLocations().first()[MediaEntryId("media/missing.png")] shouldBe null
         }
 
-        test("manifest refresh feeds the previous witnessed entries back as verified hints") {
-            val workspace = createTempDirectory(prefix = "lomo-media-publish-").toFile()
-            val mediaDir = File(workspace, "media").apply { mkdirs() }
-            val file = File(mediaDir, "img_1.png").apply { writeBytes(byteArrayOf(4, 5, 6)) }
-            val port = RecordingManifestMediaPort(file)
-            val repository = mediaEdgeRepository(workspace, mediaPort = port)
-
-            repository.refreshImageLocations()
-            port.seenVerifiedEntries.last() shouldBe emptyList()
-            repository.refreshImageLocations()
-            port.seenVerifiedEntries.last().map { it.digest } shouldBe listOf("c".repeat(64))
-        }
-
         test(
             "given committed media under one workspace when the active workspace changes then those entries are served only while that workspace is active",
         ) {
@@ -593,34 +681,6 @@ class MediaEdgeRepositoryPublishTest : DataFunSpec() {
         }
 
         test(
-            "given manifest hints witnessed under one workspace when the active workspace changes then the next refresh offers no foreign hints",
-        ) {
-            val workspaceA = createTempDirectory(prefix = "lomo-media-hint-a-").toFile()
-            val workspaceB = createTempDirectory(prefix = "lomo-media-hint-b-").toFile()
-            try {
-                val file =
-                    File(workspaceA, "media/img_1.png").apply {
-                        requireNotNull(parentFile).mkdirs()
-                        writeBytes(byteArrayOf(4, 5, 6))
-                    }
-                val port = RecordingManifestMediaPort(file)
-                val active = MutableStateFlow(imageMount(StorageLocation(workspaceA.absolutePath)))
-                val repository = mediaEdgeRepository(workspaceA, mediaPort = port, activeMount = active)
-                repository.refreshImageLocations()
-                repository.refreshImageLocations()
-                port.seenVerifiedEntries.last().map { it.digest } shouldBe listOf("c".repeat(64))
-
-                active.value = imageMount(StorageLocation(workspaceB.absolutePath))
-                repository.refreshImageLocations()
-
-                port.seenVerifiedEntries.last() shouldBe emptyList()
-            } finally {
-                workspaceA.deleteRecursively()
-                workspaceB.deleteRecursively()
-            }
-        }
-
-        test(
             "given Revalidating or Retained mount with no staged records when releaseDraftLeases runs then it returns without failing on write lease",
         ) {
             runTest {
@@ -635,7 +695,7 @@ class MediaEdgeRepositoryPublishTest : DataFunSpec() {
                         MediaEdgeRepositoryDependencies(
                             context = mockk(),
                             workspaceConfigSource = FakeFileDataSource(),
-                            mediaStorageDataSource = FakeFileDataSource(),
+                            indexImages = { error("location reads are not exercised") },
                             mediaPort = NoOpMediaPort(),
                             workspaceMount = mountFlow,
                             committedLocation = { null },
@@ -669,6 +729,86 @@ class MediaEdgeRepositoryPublishTest : DataFunSpec() {
                 }
             }
         }
+
+        test(
+            "given direct workspace without configured image directory when observing locations then nested media subtree populates inventory",
+        ) {
+            runTest {
+                val workspace = createTempDirectory(prefix = "lomo-direct-inventory-").toFile()
+                try {
+                    val nested = File(workspace, "media/photos").apply { mkdirs() }
+                    val nestedFile = File(nested, "pic.png").apply { writeBytes(byteArrayOf(1, 2, 3)) }
+                    val source = FakeFileDataSource().apply {
+                        workspaceImageLocations[workspace.path] = mapOf(
+                            "media/photos/pic.png" to nestedFile.toPath().toUri().toASCIIString(),
+                        )
+                    }
+                    val storage = object : com.lomo.data.source.MediaStorageDataSource {
+                        override suspend fun visitImageFiles(
+                            selection: MediaStorageSelection,
+                            visit: (String, String) -> Unit,
+                        ) = source.visitImageFiles(selection, visit)
+                    }
+                    val repository = mediaEdgeRepository(
+                        workspace,
+                        fileDataSource = source,
+                        mediaStorage = storage,
+                        activeMount = MutableStateFlow(imageMount(StorageLocation(workspace.path), image = null)),
+                    )
+
+                    val entries = repository.readyImageLocations().first()
+                    entries.keys shouldBe setOf(MediaEntryId("media/photos/pic.png"))
+                    entries.getValue(MediaEntryId("media/photos/pic.png")).location.raw shouldBe
+                        nestedFile.toPath().toUri().toASCIIString()
+                } finally {
+                    workspace.deleteRecursively()
+                }
+            }
+        }
+
+        test(
+            "given direct workspace without configured image directory when nested media is deleted externally " +
+                "then refreshImageLocations clears it",
+        ) {
+            runTest {
+                val workspace = createTempDirectory(prefix = "lomo-direct-refresh-").toFile()
+                try {
+                    val nested = File(workspace, "media/photos").apply { mkdirs() }
+                    val nestedFile = File(nested, "pic.png").apply { writeBytes(byteArrayOf(1, 2, 3)) }
+                    var inventory: Map<String, String> = mapOf(
+                        "media/photos/pic.png" to nestedFile.toPath().toUri().toASCIIString(),
+                    )
+                    val storage = object : com.lomo.data.source.MediaStorageDataSource {
+                        override suspend fun visitImageFiles(
+                            selection: MediaStorageSelection,
+                            visit: (String, String) -> Unit,
+                        ) = inventory.forEach(visit)
+                    }
+                    val repository = mediaEdgeRepository(
+                        workspace,
+                        mediaStorage = storage,
+                        activeMount = MutableStateFlow(imageMount(StorageLocation(workspace.path), image = null)),
+                    )
+
+                    repository.observeImageLocations().test {
+                        awaitItem() shouldBe ImageLocationSnapshot.Loading
+                        val initialReady = awaitItem().shouldBeInstanceOf<ImageLocationSnapshot.Ready>()
+                        initialReady.observedEntries().keys shouldBe setOf(MediaEntryId("media/photos/pic.png"))
+
+                        nestedFile.delete() shouldBe true
+                        inventory = emptyMap()
+                        repository.refreshImageLocations()
+
+                        awaitItem() shouldBe ImageLocationSnapshot.Loading
+                        val refreshedReady = awaitItem().shouldBeInstanceOf<ImageLocationSnapshot.Ready>()
+                        refreshedReady.observedEntries() shouldBe emptyMap()
+                        cancelAndIgnoreRemainingEvents()
+                    }
+                } finally {
+                    workspace.deleteRecursively()
+                }
+            }
+        }
     }
 
     private fun mediaEdgeRepository(
@@ -687,7 +827,14 @@ class MediaEdgeRepositoryPublishTest : DataFunSpec() {
         MediaEdgeRepositoryDependencies(
             context = context,
             workspaceConfigSource = fileDataSource,
-            mediaStorageDataSource = mediaStorage,
+            indexImages = { selection ->
+                val entries = buildMap {
+                    mediaStorage.visitImageFiles(selection) { path, location ->
+                        put(MediaEntryId(path), MediaImageDescriptor(StorageLocation(location), null))
+                    }
+                }
+                TestMediaLocationIndex(entries)
+            },
             mediaPort = mediaPort,
             workspaceMount = activeMount,
             committedLocation = committedLocation,
@@ -725,28 +872,8 @@ class MediaEdgeRepositoryPublishTest : DataFunSpec() {
     )
 }
 
-private class RecordingManifestMediaPort(private val file: File) : MediaPort by NoOpMediaPort() {
-    val seenVerifiedEntries = mutableListOf<List<MediaCommittedEntry>>()
-
-    override fun queryMediaManifest(workspaceRoot: String, verifiedEntries: List<MediaCommittedEntry>): MediaManifest {
-        seenVerifiedEntries += verifiedEntries
-        return MediaManifest(
-            stageDirName = ".lomo-media-stage",
-            entries =
-            listOf(
-                MediaCommittedEntry(
-                    digest = "c".repeat(64),
-                    absolutePath = file.absolutePath,
-                    size = file.length(),
-                    modifiedMs = file.lastModified(),
-                ),
-            ),
-        )
-    }
-}
-
 private fun com.lomo.domain.repository.MediaRepository.readyImageLocations() =
-    observeImageLocations().filterIsInstance<ImageLocationSnapshot.Ready>().map { it.entries }
+    observeImageLocations().filterIsInstance<ImageLocationSnapshot.Ready>().map { it.observedEntries() }
 
 private fun imageMount(location: StorageLocation?, generation: Long = 1, image: String? = null): WorkspaceMount =
     WorkspaceMount(
@@ -756,3 +883,12 @@ private fun imageMount(location: StorageLocation?, generation: Long = 1, image: 
         freshness = if (location == null) ProjectionFreshness.Unavailable else ProjectionFreshness.Verified(0uL),
         attachments = WorkspaceAttachmentDirectories(images = image?.let(::StorageLocation)),
     )
+
+private class TestMediaLocationIndex(val entries: Map<MediaEntryId, MediaImageDescriptor>) : ImageLocationIndex {
+    override fun find(path: String, basename: Boolean): Map<MediaEntryId, MediaImageDescriptor> = entries.filterKeys {
+        if (basename) it.raw.substringAfterLast('/') == path else it.raw == path
+    }
+}
+
+private fun ImageLocationSnapshot.Ready.observedEntries(): Map<MediaEntryId, MediaImageDescriptor> =
+    (index as? TestMediaLocationIndex)?.entries.orEmpty() + entries

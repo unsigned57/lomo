@@ -11,8 +11,7 @@ import kotlinx.coroutines.CancellationException
 /**
  * Rust-cursor-backed PagingSource for the image gallery (`idx_memo_gallery`).
  *
- * Placeholders are intentionally disabled (`COUNT_UNDEFINED`) so neither `COUNT(*)` nor
- * full-body/Markdown hydration runs during gallery scrolling.
+ * The source returns whole monthly mosaic bands and leaves Paging placeholder counts undefined.
  */
 class GalleryPagingSource(
     private val port: StorePort,
@@ -29,7 +28,7 @@ class GalleryPagingSource(
             try {
                 val page = loadGalleryPage(params)
                 LoadResult.Page(
-                    data = page.items.map(StoreGalleryItem::toDomainGalleryMemo),
+                    data = page.items.map { it.toDomainGalleryMemo() },
                     prevKey = page.prevCursor?.encoded,
                     nextKey = page.nextCursor?.encoded,
                     itemsBefore = LoadResult.Page.COUNT_UNDEFINED,
@@ -91,7 +90,7 @@ class GalleryPagingSource(
     }
 }
 
-internal fun StoreGalleryItem.toDomainGalleryMemo(): GalleryMemo = GalleryMemo(
+private fun StoreGalleryItem.toDomainGalleryMemo(): GalleryMemo = GalleryMemo(
     id = memoId,
     timestamp = createdAtMs,
     updatedAt = updatedAtMs,
@@ -101,4 +100,6 @@ internal fun StoreGalleryItem.toDomainGalleryMemo(): GalleryMemo = GalleryMemo(
     isPinned = isPinned,
     contentRevision = contentRevision,
     fileFingerprint = fileFingerprint,
+    layoutBandId = layoutBandId ?: memoId,
+    primaryImageGeometry = primaryImageGeometry,
 )

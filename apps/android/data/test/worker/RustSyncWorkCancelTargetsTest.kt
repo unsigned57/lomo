@@ -35,11 +35,12 @@ import io.kotest.matchers.collections.shouldContainExactlyInAnyOrder
 
 class RustSyncWorkCancelTargetsTest :
     FunSpec({
-        test("cancel targets include the persisted names of periodic oneshot and deferred work") {
+        test("cancel targets include the persisted names of periodic, cold audit, oneshot and deferred work") {
             RustSyncWorker.cancelTargets().shouldContainExactlyInAnyOrder(
                 "com.lomo.data.worker.RustSyncWorker",
                 "com.lomo.data.worker.RustSyncWorker:oneshot",
                 "com.lomo.data.worker.RustSyncWorker:deferred",
+                "com.lomo.data.worker.RustSyncWorker:cold-audit",
             )
         }
     })

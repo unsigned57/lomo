@@ -57,10 +57,6 @@ data class MediaStageRecord(
 
 data class MediaStageRelease(val artifactId: String, val remainingLeases: Long, val bytesDeleted: Boolean)
 
-data class MediaCommittedEntry(val digest: String, val absolutePath: String, val size: Long, val modifiedMs: Long)
-
-data class MediaManifest(val stageDirName: String, val entries: List<MediaCommittedEntry>)
-
 data class MediaTrashEntry(val digest: String, val trashPath: String, val trashedAtMs: Long, val expiresAtMs: Long)
 
 /** Why one media candidate survived the session-owned sweep. */
@@ -134,13 +130,6 @@ interface MediaPort {
     fun allocateRecordingTarget(mediaRoot: String, extension: String): String
 
     fun finalizeRecording(mediaRoot: String, recordingPath: String, humanNameHint: String): MediaStagedFacts
-
-    /**
-     * Walks the committed media tree. `verifiedEntries` are facts from the previous manifest this
-     * host already holds: Rust reuses their digest only while path, size and mtime still match, so
-     * passing stale entries is safe — a stat mismatch always rehashes.
-     */
-    fun queryMediaManifest(workspaceRoot: String, verifiedEntries: List<MediaCommittedEntry>): MediaManifest
 
     /**
      * Session-owned two-phase orphan sweep. The Rust session enumerates `media/` candidates,

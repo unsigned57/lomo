@@ -3,19 +3,20 @@ package com.lomo.data.repository
 import android.content.Context
 import androidx.core.net.toUri
 import com.lomo.data.engine.PlatformActionAccessException
-import com.lomo.data.engine.media.MediaCommittedEntry
+import com.lomo.data.engine.isValidWorkspacePath
 import com.lomo.data.engine.media.MediaPort
 import com.lomo.data.engine.media.MediaPromotePlan
 import com.lomo.data.engine.media.MediaSourceKind
 import com.lomo.data.engine.media.MediaStageRootProvider
 import com.lomo.data.engine.media.MediaSweepDraftGuard
 import com.lomo.data.engine.media.PendingMediaStageRegistry
-import com.lomo.data.source.MediaStorageDataSource
 import com.lomo.data.source.MediaStorageSelection
 import com.lomo.data.source.WorkspaceConfigSource
 import com.lomo.domain.model.DraftId
 import com.lomo.domain.model.DraftMediaReconciliation
 import com.lomo.domain.model.DraftStagedMediaRef
+import com.lomo.domain.model.ImageLocationIndex
+import com.lomo.domain.model.ImageLocationQuery
 import com.lomo.domain.model.ImageLocationSnapshot
 import com.lomo.domain.model.MediaEntryId
 import com.lomo.domain.model.MediaImageDescriptor
@@ -29,6 +30,7 @@ import com.lomo.domain.repository.WorkspaceMutationLease
 import com.lomo.domain.usecase.DefaultDispatcherProvider
 import com.lomo.domain.usecase.DispatcherProvider
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -67,7 +69,7 @@ import java.nio.file.Files
 data class MediaEdgeRepositoryDependencies(
     val context: Context,
     val workspaceConfigSource: WorkspaceConfigSource,
-    val mediaStorageDataSource: MediaStorageDataSource,
+    val indexImages: suspend (MediaStorageSelection) -> ImageLocationIndex,
     val mediaPort: MediaPort,
     /** Engine-installed workspace; committed media facts are scoped to it. */
     val workspaceMount: StateFlow<WorkspaceMount>,
@@ -93,7 +95,7 @@ constructor(
 ) : MediaRepository,
     CommittedMediaLocationSink {
     private val context: Context = dependencies.context
-    private val mediaStorageDataSource: MediaStorageDataSource = dependencies.mediaStorageDataSource
+    private val indexImages = dependencies.indexImages
     private val mediaPort: MediaPort = dependencies.mediaPort
     private val committedLocation = dependencies.committedLocation
     private val stageRoot: MediaStageRootProvider = dependencies.stageRoot
@@ -112,11 +114,11 @@ constructor(
                 workspace = null,
                 generation = null,
                 entries = emptyMap(),
-                manifestHints = emptyList(),
             ),
         )
 
     private val inventoryRefresh = MutableStateFlow(0L)
+    private val lookupFailure = MutableStateFlow<Pair<MediaInventoryRequest, ImageLocationSnapshot.Unavailable>?>(null)
 
     private val mediaSelections: Flow<MediaInventoryRequest> = workspaceMount
         .map(WorkspaceMount::mediaInventoryRequest)
@@ -135,12 +137,18 @@ constructor(
             val mount = workspaceMount.value
             val workspace = mount.location
             val generation = mount.mediaGeneration()
+            val previews = (current.previewsFor(workspace) + listOfNotNull(preview)) - promoted
+            val updated = transform(current.entriesFor(workspace, generation))
             CommittedMediaLocations(
                 workspace = workspace,
                 generation = generation,
-                entries = transform(current.entriesFor(workspace, generation)),
-                manifestHints = current.manifestHintsFor(workspace),
-                previews = (current.previewsFor(workspace) + listOfNotNull(preview)) - promoted,
+                entries = if (updated.size <= MAX_RECENT_IMAGE_RECEIPTS) {
+                    updated
+                } else {
+                    updated.entries.toList().takeLast(MAX_RECENT_IMAGE_RECEIPTS)
+                        .associate { it.toPair() } + updated.filterKeys { it in previews }
+                },
+                previews = previews.intersect(updated.keys),
             )
         }
     }
@@ -215,7 +223,7 @@ constructor(
                 val selection = request.directories
                 // One cancellable load owns one immutable selection. Receipt updates below are
                 // pure merges; importing an image cannot trigger another whole-tree scan.
-                loadImageInventory(selection).combine(committedMedia) { inventory, committed ->
+                combine(loadImageInventory(request), committedMedia, lookupFailure) { inventory, committed, failure ->
                     when (inventory) {
                         ImageLocationSnapshot.Loading -> inventory
 
@@ -228,36 +236,73 @@ constructor(
                             )
                             // A current-generation native receipt is newer evidence than this
                             // directory observation; a newly committed file need not exist in it.
-                            val entries = inventory.entries + scoped
-                            ImageLocationSnapshot.Ready(entries)
+                            if (failure != null && failure.first == request) {
+                                failure.second
+                            } else {
+                                inventory.copy(entries = scoped)
+                            }
                         }
                     }
                 }
             }.distinctUntilChanged()
 
-    private fun loadImageInventory(selection: MediaStorageSelection): Flow<ImageLocationSnapshot> = flow {
-        if (!selection.needsProviderInventory()) {
+    private fun loadImageInventory(request: MediaInventoryRequest): Flow<ImageLocationSnapshot> = flow {
+        val selection = request.directories
+        if (selection.workspaceLocation == null && selection.imageLocation == null) {
             emit(ImageLocationSnapshot.Ready(emptyMap()))
             return@flow
         }
         emit(ImageLocationSnapshot.Loading)
-        val result = try {
-            val entries = withContext(dispatcherProvider.io) {
-                buildProviderImageLocationMap(mediaStorageDataSource.listImageFiles(selection))
+        val exactLookup = if (selection.needsInventoryLoad()) {
+            null
+        } else {
+            val aliasesRequested = CompletableDeferred<Unit>()
+            val exact = safImageLocations(request, workspaceMount, committedLocation) { failure ->
+                lookupFailure.value = request to imageInventoryUnavailable(selection, failure)
             }
-            ImageLocationSnapshot.Ready(entries)
+            emit(
+                ImageLocationSnapshot.Ready(
+                    emptyMap(),
+                    ImageLocationIndex { path, basename ->
+                        if (basename) {
+                            if (isValidWorkspacePath(path) && workspaceMount.value.mediaInventoryRequest() == request) {
+                                aliasesRequested.complete(Unit)
+                            }
+                            emptyMap()
+                        } else {
+                            exact(path)
+                        }
+                    },
+                ),
+            )
+            aliasesRequested.await()
+            exact
+        }
+        val result = try {
+            val aliases = withContext(dispatcherProvider.io) { indexImages(selection) }
+            val locations = if (exactLookup == null) {
+                aliases
+            } else {
+                object : ImageLocationIndex {
+                    override fun find(path: String, basename: Boolean): Map<MediaEntryId, MediaImageDescriptor> {
+                        val query = ImageLocationQuery(path, basename)
+                        return findBatch(listOf(query))[query].orEmpty()
+                    }
+
+                    override fun findBatch(
+                        queries: List<ImageLocationQuery>,
+                    ): Map<ImageLocationQuery, Map<MediaEntryId, MediaImageDescriptor>> {
+                        if (workspaceMount.value.mediaInventoryRequest() != request) return emptyMap()
+                        val indexed = aliases.findBatch(queries.filter(ImageLocationQuery::basename))
+                        return queries.associateWith { query -> indexed[query].orEmpty() + exactLookup(query.path) }
+                    }
+                }
+            }
+            ImageLocationSnapshot.Ready(emptyMap(), locations)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Exception) {
-            Timber.w(failure, "Image inventory unavailable for %s", selection)
-            ImageLocationSnapshot.Unavailable(
-                code = when (failure) {
-                    is PlatformActionAccessException -> failure.code
-                    is SecurityException -> "saf_grant_revoked"
-                    else -> "image_inventory_unavailable"
-                },
-                diagnostic = failure.message ?: failure.javaClass.simpleName,
-            )
+            imageInventoryUnavailable(selection, failure)
         }
         emit(result)
     }
@@ -288,48 +333,15 @@ constructor(
         }
     }
 
-    /**
-     * Path-cache refresh from Rust media manifest (digest + absolute path).
-     * Not identity authority — digests stay Rust-owned; map is display/path lookup only.
-     */
+    /** Invalidates location observations; the subscriber replaces the disk inventory in pages. */
     override suspend fun refreshImageLocations() {
-        val mount = workspaceMount.value
-        val workspace = mount.location
-        val generation = mount.mediaGeneration()
-        if (mount.mediaInventoryRequest().directories.needsProviderInventory()) {
-            // The inventory loader is the sole provider-scan path, including explicit retry.
-            inventoryRefresh.update { it + 1 }
-            return
+        lookupFailure.value = null
+        committedMedia.update { current ->
+            current.copy(
+                entries = current.entries.filterKeys { it in current.previews },
+            )
         }
-        val root = workspace
-            ?.raw
-            ?.takeUnless { it.startsWith("content:", ignoreCase = true) }
-            ?.let { File(it).canonicalPath }
-        if (root == null) {
-            // No configured image directory and no Direct workspace means there is no media source.
-            committedMedia.value = CommittedMediaLocations(workspace, generation, emptyMap(), emptyList())
-            return
-        }
-        // Hints witnessed under another workspace describe a different tree and are never offered.
-        val manifest = mediaPort.queryMediaManifest(root, committedMedia.value.manifestHintsFor(workspace))
-        // The Rust manifest walker already excludes media-trash/stage/delete-intents trees.
-        // Entries key on their workspace-relative path — directory identity,
-        // not basename, so a nested hit and a root hit never collide in the map.
-        val rootDir = File(root)
-        val fromManifest =
-            manifest.entries.mapNotNull { entry ->
-                val file = File(entry.absolutePath)
-                if (!file.isFile) return@mapNotNull null
-                val relative =
-                    file.relativeToOrNull(rootDir)?.invariantSeparatorsPath
-                        ?: return@mapNotNull null
-                MediaEntryId(relative) to
-                    MediaImageDescriptor(
-                        location = StorageLocation(fileLocationRaw(file)),
-                        contentId = entry.digest,
-                    )
-            }
-        committedMedia.value = CommittedMediaLocations(workspace, generation, fromManifest.toMap(), manifest.entries)
+        inventoryRefresh.update { it + 1 }
     }
 
     override suspend fun allocateVoiceCaptureTarget(entryId: MediaEntryId): StorageLocation = mediaWrite {
@@ -646,6 +658,7 @@ constructor(
 
     companion object {
         private const val COPY_BUFFER_BYTES = 64 * 1024
+        private const val MAX_RECENT_IMAGE_RECEIPTS = 2_048
 
         /** Matches Rust media DEFAULT_RECOVERY_WINDOW_MS (30 days). */
         const val DEFAULT_RECOVERY_WINDOW_MS: Long = 30L * 24L * 60L * 60L * 1000L
@@ -656,16 +669,12 @@ constructor(
 }
 
 /**
- * Committed media facts scoped to the workspace that produced them. Entry keys are
- * workspace-relative paths and manifest hints describe one tree, so neither is meaningful
- * under another installed workspace; Rust still re-verifies path/size/mtime before trusting
- * any hint it is offered.
+ * Short-lived commit receipts and active draft previews scoped to their producing workspace.
  */
 private data class CommittedMediaLocations(
     val workspace: StorageLocation?,
     val generation: MediaInventoryGeneration?,
     val entries: Map<MediaEntryId, MediaImageDescriptor>,
-    val manifestHints: List<MediaCommittedEntry>,
     val previews: Set<MediaEntryId> = emptySet(),
 ) {
     fun entriesFor(
@@ -679,25 +688,13 @@ private data class CommittedMediaLocations(
 
     fun previewsFor(installed: StorageLocation?): Set<MediaEntryId> =
         if (workspace == installed) previews else emptySet()
-
-    fun manifestHintsFor(installed: StorageLocation?): List<MediaCommittedEntry> =
-        if (workspace == installed) manifestHints else emptyList()
 }
 
-/**
- * The platform inventory already uses the session's logical workspace paths, with
- * provider-observed locations. Never add images/ to legacy or shared-root paths.
- */
-private fun buildProviderImageLocationMap(
-    providerFiles: List<Pair<String, String>>,
-): Map<MediaEntryId, MediaImageDescriptor> = buildMap {
-    for ((name, location) in providerFiles) {
-        val descriptor = MediaImageDescriptor(location = StorageLocation(location), contentId = null)
-        put(MediaEntryId(name), descriptor)
-    }
+private fun MediaStorageSelection.needsInventoryLoad(): Boolean {
+    if (imageLocation != null) return true
+    val workspace = workspaceLocation?.trim().orEmpty()
+    return workspace.isNotEmpty() && !workspace.startsWith("content:", ignoreCase = true)
 }
-
-private fun MediaStorageSelection.needsProviderInventory(): Boolean = imageLocation != null
 
 /** Cache provenance is the installed native generation; ordinary projection revisions do not change bindings. */
 private data class MediaInventoryGeneration(val workspaceId: String, val generation: Long)
@@ -714,3 +711,47 @@ private fun WorkspaceMount.mediaInventoryRequest(): MediaInventoryRequest = Medi
     directories = MediaStorageSelection(location?.raw, attachments.images?.raw),
     generation = mediaGeneration(),
 )
+
+private fun safImageLocations(
+    request: MediaInventoryRequest,
+    mount: StateFlow<WorkspaceMount>,
+    resolve: (String) -> StorageLocation?,
+    onFailure: (Throwable) -> Unit,
+): (String) -> Map<MediaEntryId, MediaImageDescriptor> = lookup@{ path ->
+    if (!isValidWorkspacePath(path) || mount.value.mediaInventoryRequest() != request) return@lookup emptyMap()
+    val observed = try {
+        Result.success(resolve(path))
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (failure: Exception) {
+        Result.failure(failure)
+    }
+    observed.fold(
+        onSuccess = { location ->
+            if (location == null || mount.value.mediaInventoryRequest() != request) {
+                emptyMap()
+            } else {
+                mapOf(MediaEntryId(path) to MediaImageDescriptor(location, contentId = null))
+            }
+        },
+        onFailure = {
+            onFailure(it)
+            emptyMap()
+        },
+    )
+}
+
+private fun imageInventoryUnavailable(
+    selection: MediaStorageSelection,
+    failure: Throwable,
+): ImageLocationSnapshot.Unavailable {
+    Timber.w(failure, "Image inventory unavailable for %s", selection)
+    return ImageLocationSnapshot.Unavailable(
+        code = when (failure) {
+            is PlatformActionAccessException -> failure.code
+            is SecurityException -> "saf_grant_revoked"
+            else -> "image_inventory_unavailable"
+        },
+        diagnostic = failure.message ?: failure.javaClass.simpleName,
+    )
+}

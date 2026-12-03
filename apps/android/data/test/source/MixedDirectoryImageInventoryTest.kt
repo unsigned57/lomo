@@ -42,7 +42,6 @@ class MixedDirectoryImageInventoryTest :
                     resolver,
                 ).listImageFiles(MediaStorageSelection("/notes", "/pictures")).toMap() shouldBe mapOf(
                     "images/photo.png" to selected.second,
-                    "photo.png" to selected.second,
                 )
             }
         }
@@ -56,25 +55,31 @@ class MixedDirectoryImageInventoryTest :
                     resolver,
                 ).listImageFiles(MediaStorageSelection("/notes", "/notes")).toMap() shouldBe mapOf(
                     "images/a.png" to "content://provider/document/opaque-a",
-                    "a.png" to "content://provider/document/opaque-a",
                 )
             }
         }
-        test("given no image selection when scanned then neither images nor workspace directories are scanned") {
+        test("given no image selection when scanned then only the managed media tree is visited") {
             runTest {
-                val files = listOf("media/a.png" to "content://provider/document/opaque-a")
+                val files = listOf(
+                    "media/a.png" to "content://provider/document/opaque-a",
+                    "images/b.png" to "content://provider/document/opaque-b",
+                )
                 val resolver = mockk<FileStorageBackendResolver>()
                 io.mockk.every { resolver.mediaRootAt("/notes") } returns inventoryRoot("/notes", files)
                 FileMediaStorageDataSourceDelegate(
                     resolver,
-                ).listImageFiles(MediaStorageSelection("/notes", null)) shouldBe emptyList()
+                ).listImageFiles(MediaStorageSelection("/notes", null)) shouldBe listOf(files.first())
             }
         }
     })
 
 private fun inventoryRoot(path: String, files: List<Pair<String, String>>): ResolvedMediaRoot = ResolvedMediaRoot(
     object : MediaStorageBackend {
-        override suspend fun listImageFiles(): List<Pair<String, String>> = files
+        override suspend fun visitImageFiles(root: MediaInventoryRoot, visit: (String, String) -> Unit) {
+            files.forEach { (path, location) ->
+                if (root == MediaInventoryRoot.SelectedDirectory || path.startsWith("media/")) visit(path, location)
+            }
+        }
         override suspend fun getImageLocation(filename: String): String? = files.toMap()[filename]
     },
     WorkspaceVfs.Direct(File(path)),

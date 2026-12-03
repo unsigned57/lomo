@@ -50,12 +50,12 @@ internal object NativeAttachmentNameClassifier : AttachmentNameClassifier {
 internal class ImageEntrySelector<T>(
     private val classifier: AttachmentNameClassifier,
     private val nameOf: (T) -> String,
+    private val imageFound: (T) -> Unit,
 ) {
     private val limits = classifier.limits()
     private val pending = ArrayList<T>(limits.maxNames)
     private val pendingNames = ArrayList<String>(limits.maxNames)
     private var pendingBytes = 0
-    private val images = ArrayList<T>()
 
     fun offer(entry: T) {
         val name = nameOf(entry)
@@ -76,10 +76,9 @@ internal class ImageEntrySelector<T>(
         pendingBytes += bytes
     }
 
-    /** Classifies whatever is still undecided and returns every image, in the order offered. */
-    fun finish(): List<T> {
+    /** Classifies the final partial batch. */
+    fun finish() {
         classifyPending()
-        return images
     }
 
     private fun classifyPending() {
@@ -94,7 +93,7 @@ internal class ImageEntrySelector<T>(
             )
         }
         for (index in pending.indices) {
-            if (classes[index] == MediaClass.IMAGE) images += pending[index]
+            if (classes[index] == MediaClass.IMAGE) imageFound(pending[index])
         }
         pending.clear()
         pendingNames.clear()

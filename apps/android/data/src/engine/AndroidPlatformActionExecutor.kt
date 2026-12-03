@@ -13,6 +13,11 @@ import java.util.concurrent.ExecutorService
 internal fun interface PlatformActionAccess {
     /** Executes and independently verifies one Rust-authored Android capability action. */
     fun execute(action: PlatformAction): ActionOutcome
+
+    fun executeReadBatch(
+        actions: List<PlatformAction>,
+        parallel: (List<PlatformAction>) -> List<ActionResult>,
+    ): List<ActionResult> = parallel(actions)
 }
 
 internal class AndroidPlatformActionExecutor(
@@ -55,7 +60,7 @@ internal class AndroidPlatformActionExecutor(
 
     private fun executeVerifiedPrefix(actions: List<PlatformAction>): List<ActionResult> =
         if (actions.size > 1 && actions.all { action -> action.isIndependentRead() }) {
-            executeIndependentReads(actions)
+            access.executeReadBatch(actions, ::executeIndependentReads)
         } else {
             executeSequentialPrefix(actions)
         }
@@ -129,7 +134,7 @@ private fun PlatformAction.isIndependentRead(): Boolean = when (this) {
     -> false
 }
 
-private fun PlatformAction.actionId(): String = when (this) {
+internal fun PlatformAction.actionId(): String = when (this) {
     is PlatformAction.Stat -> actionId
     is PlatformAction.Inspect -> actionId
     is PlatformAction.ListChildren -> actionId

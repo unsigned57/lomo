@@ -17,7 +17,7 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.withContext
 import java.util.concurrent.atomic.AtomicLong
 
-private const val PREVIEW_CACHE_MAX_SIZE = 256
+private const val PREVIEW_CACHE_MAX_SIZE = 512
 private const val PREVIEW_BATCH_LIMIT = 8
 internal const val DEFAULT_LEADING_PREVIEW_WINDOW = 20
 

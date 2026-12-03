@@ -31,8 +31,7 @@ internal class CommittedMediaLocationResolver(
             }
         }
         val snapshot = documents.stat(root, WorkspaceTarget.Relative(path), SnapshotDigestMode.METADATA_ONLY)
-            ?: return null
-        check(snapshot.kind == DocumentKind.FILE) { "Committed media must resolve to a file: $relativePath" }
+            ?.takeIf { it.kind == DocumentKind.FILE } ?: return null
         return StorageLocation(
             buildTreeDocumentUri(root, root.toAndroidUri(), snapshot.documentId).toString(),
         )

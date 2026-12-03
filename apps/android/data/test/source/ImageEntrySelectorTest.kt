@@ -16,9 +16,11 @@ import io.kotest.property.checkAll
 class ImageEntrySelectorTest :
     FunSpec({
         fun select(classifier: AttachmentNameClassifier, names: List<String>): List<String> {
-            val selector = ImageEntrySelector<String>(classifier) { it }
+            val selected = mutableListOf<String>()
+            val selector = ImageEntrySelector<String>(classifier, { it }) { selected += it }
             names.forEach(selector::offer)
-            return selector.finish()
+            selector.finish()
+            return selected
         }
 
         test("given no entries when finished then nothing is classified") {
@@ -64,7 +66,8 @@ class ImageEntrySelectorTest :
 
         test("given one name over the byte budget when offered then the walk is refused as a resource limit") {
             val classifier = FakeAttachmentNameClassifier(AttachmentNameBatchLimits(maxNames = 256, maxUtf8Bytes = 8))
-            val selector = ImageEntrySelector<String>(classifier) { it }
+            val selected = mutableListOf<String>()
+            val selector = ImageEntrySelector<String>(classifier, { it }) { selected += it }
             selector.offer("ok.png")
             val failure = shouldThrow<EngineCommandFailureException> { selector.offer("图片图片图片.png") }
             failure.failure.category shouldBe EngineFailureCategory.RESOURCE_LIMIT

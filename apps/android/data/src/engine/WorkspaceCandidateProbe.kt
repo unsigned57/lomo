@@ -24,11 +24,31 @@ import java.io.File
  * grant, resolve the selected document and provide a complete directory observation. Blank-only validation is
  * intentionally insufficient here.
  */
-class WorkspaceCandidateProbe(
+class WorkspaceCandidateProbe private constructor(
     private val context: Context,
     private val dispatcherProvider: DispatcherProvider,
-    private val isContentUri: (String) -> Boolean = ::isContentStorageUri,
+    private val isContentUri: (String) -> Boolean,
+    documentsProvider: () -> PlatformDocumentsGateway,
 ) : WorkspaceCandidateValidator {
+    constructor(
+        context: Context,
+        dispatcherProvider: DispatcherProvider,
+        isContentUri: (String) -> Boolean = ::isContentStorageUri,
+    ) : this(
+        context,
+        dispatcherProvider,
+        isContentUri,
+        documentsProvider = { ContentResolverPlatformDocumentsGateway(context.contentResolver) },
+    )
+
+    internal constructor(
+        context: Context,
+        dispatcherProvider: DispatcherProvider,
+        documents: PlatformDocumentsGateway,
+        isContentUri: (String) -> Boolean = ::isContentStorageUri,
+    ) : this(context, dispatcherProvider, isContentUri, documentsProvider = { documents })
+
+    private val documents: PlatformDocumentsGateway by lazy(documentsProvider)
     override suspend fun validate(location: StorageLocation) = withContext(dispatcherProvider.io) {
         val raw = location.raw.trim()
         require(raw.isNotEmpty()) { "Candidate workspace location must be non-blank" }
@@ -83,7 +103,6 @@ class WorkspaceCandidateProbe(
     }
 
     private fun validateSafEnumeration(uriString: String) {
-        val documents = ContentResolverPlatformDocumentsGateway(context.contentResolver)
         var cursor: String? = null
         do {
             val page = documents.listChildren(uriString, WorkspaceTarget.Root, cursor, 256u)

@@ -563,6 +563,7 @@ private fun PlatformAction.output(): PlatformActionOutput {
         documentHandle = "fixture-document",
         kind = kind,
         mimeType = null,
+        modifiedAtMs = null,
         evidence = evidence,
     )
 

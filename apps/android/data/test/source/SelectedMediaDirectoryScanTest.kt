@@ -6,8 +6,14 @@ import android.net.Uri
 import android.provider.DocumentsContract
 import androidx.documentfile.provider.DocumentFile
 import com.lomo.data.engine.ContentResolverPlatformDocumentsGateway
+import com.lomo.data.engine.PlatformDocumentSnapshot
+import com.lomo.data.engine.PlatformDocumentsGateway
+import com.lomo.data.engine.PlatformMetadataPage
+import com.lomo.data.engine.SnapshotDigestMode
 import com.lomo.data.testing.fakes.FakeAttachmentNameClassifier
 import com.lomo.data.testing.fakes.FakeCursor
+import com.lomo.nativebridge.DocumentKind
+import com.lomo.nativebridge.WorkspaceTarget
 import io.kotest.core.spec.style.FunSpec
 import io.kotest.matchers.shouldBe
 import io.mockk.every
@@ -56,6 +62,7 @@ class SelectedMediaDirectoryScanTest :
                         SafMediaStorageBackendDelegate(
                             SafDocumentAccess(context, selected),
                             FakeAttachmentNameClassifier(),
+                            ContentResolverPlatformDocumentsGateway(context.contentResolver),
                         )
                     backend.listImageFiles() shouldBe listOf("inside.png" to inside.toString())
                     backend.getImageLocation("inside.png") shouldBe inside.toString()
@@ -86,9 +93,10 @@ class SelectedMediaDirectoryScanTest :
                         SafMediaStorageBackendDelegate(
                             SafDocumentAccess(context, selected),
                             classifier,
+                            ContentResolverPlatformDocumentsGateway(context.contentResolver),
                         ).listImageFiles()
-                    classifier.batches shouldBe listOf(names)
-                    images.map { it.first } shouldBe names.filter { it.endsWith(".png") }
+                    classifier.batches shouldBe listOf(names.sorted())
+                    images.map { it.first } shouldBe names.filter { it.endsWith(".png") }.sorted()
                 }
             }
         }
@@ -96,13 +104,77 @@ class SelectedMediaDirectoryScanTest :
             runTest {
                 with(SelectedMediaDirectoryFixture(emptyList())) {
                     val classifier = FakeAttachmentNameClassifier()
-                    SafMediaStorageBackendDelegate(SafDocumentAccess(context, selected), classifier)
-                        .listImageFiles() shouldBe emptyList()
+                    SafMediaStorageBackendDelegate(
+                        SafDocumentAccess(context, selected),
+                        classifier,
+                        ContentResolverPlatformDocumentsGateway(context.contentResolver),
+                    ).listImageFiles() shouldBe emptyList()
                     classifier.batches shouldBe emptyList()
                 }
             }
         }
+
+        test("a managed image scan starts at media and follows its nested provider directories") {
+            runTest {
+                with(SelectedMediaDirectoryFixture()) {
+                    val gateway = mockk<PlatformDocumentsGateway>()
+                    val media = imageScanDocument("media", DocumentKind.DIRECTORY)
+                    val nested = imageScanDocument("media/photos", DocumentKind.DIRECTORY)
+                    val image = imageScanDocument("media/photos/inside.png", DocumentKind.FILE)
+                    every { gateway.withReadBatch<Unit>(raw, any()) } answers {
+                        secondArg<(PlatformDocumentsGateway) -> Unit>()(gateway)
+                    }
+                    every { gateway.stat(raw, media.target, SnapshotDigestMode.METADATA_ONLY) } returns media
+                    every { gateway.listChildren(raw, media.target, null, 256u) } returns
+                        PlatformMetadataPage(listOf(nested), null)
+                    every { gateway.listChildren(raw, nested.target, null, 256u) } returns
+                        PlatformMetadataPage(listOf(image), null)
+                    val backend = SafMediaStorageBackendDelegate(
+                        SafDocumentAccess(context, selected),
+                        FakeAttachmentNameClassifier(),
+                        gateway,
+                    )
+                    val locations = mutableMapOf<String, String>()
+                    backend.visitImageFiles(MediaInventoryRoot.WorkspaceMedia, locations::put)
+                    locations shouldBe mapOf("media/photos/inside.png" to inside.toString())
+                }
+            }
+        }
+
+        test(
+            "given injected shared PlatformDocumentsGateway then SafMediaStorageBackendDelegate and AudioPlaybackUriResolverImpl delegate to it",
+        ) {
+            runTest {
+                with(SelectedMediaDirectoryFixture()) {
+                    val sharedGateway = com.lomo.data.engine.ContentResolverPlatformDocumentsGateway(
+                        contentResolver = context.contentResolver,
+                    )
+                    val backend = SafMediaStorageBackendDelegate(
+                        documentAccess = SafDocumentAccess(context, selected),
+                        classifier = FakeAttachmentNameClassifier(),
+                        documents = sharedGateway,
+                    )
+                    backend.listImageFiles() shouldBe listOf("inside.png" to inside.toString())
+                    val player = com.lomo.data.media.AudioPlaybackUriResolverImpl(
+                        workspaceMount = { com.lomo.data.media.audioMount(null, raw) },
+                        dispatcherProvider = com.lomo.domain.usecase.DefaultDispatcherProvider(),
+                        documents = sharedGateway,
+                    )
+                    player.resolve("voice/inside.png") shouldBe inside.toString()
+                }
+            }
+        }
     })
+
+private fun imageScanDocument(path: String, kind: DocumentKind) = PlatformDocumentSnapshot(
+    target = WorkspaceTarget.Relative(path),
+    kind = kind,
+    mimeType = null,
+    length = 3uL,
+    lastModifiedEpochMillis = 1L,
+    documentId = "opaque-${path.substringAfterLast('/')}",
+    digest = null,
+)
 
 private class SelectedMediaDirectoryFixture(childNames: List<String> = listOf("inside.png")) {
     val raw = "content://provider/tree/parent/document/parent%2Fimages"
@@ -126,6 +198,10 @@ private class SelectedMediaDirectoryFixture(childNames: List<String> = listOf("i
         every { DocumentsContract.getTreeDocumentId(selected) } returns "parent"
         every { DocumentsContract.buildChildDocumentsUriUsingTree(selected, "parent/images") } returns children
         every { DocumentsContract.buildDocumentUriUsingTree(selected, any()) } returns inside
+        val insidePath = mockk<DocumentsContract.Path> {
+            every { path } returns listOf("parent/images", "opaque-image")
+        }
+        every { DocumentsContract.findDocumentPath(resolver, inside) } returns insidePath
         every { resolver.query(children, any<Array<String>>(), null, null, null) } answers {
             FakeCursor(
                 ContentResolverPlatformDocumentsGateway.DOCUMENT_PROJECTION,

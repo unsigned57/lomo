@@ -1,17 +1,38 @@
 package com.lomo.data.source
 
 import android.content.Context
+import com.lomo.data.engine.PlatformDocumentsGateway
 import com.lomo.data.local.datastore.LomoDataStore
 import com.lomo.domain.usecase.DefaultDispatcherProvider
 import com.lomo.domain.usecase.DispatcherProvider
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
-class FileStorageBackendResolver(
+class FileStorageBackendResolver private constructor(
     private val context: Context,
     private val dataStore: LomoDataStore,
-    private val dispatcherProvider: DispatcherProvider = DefaultDispatcherProvider(),
+    private val dispatcherProvider: DispatcherProvider,
+    documentsProvider: () -> PlatformDocumentsGateway,
 ) {
+    constructor(
+        context: Context,
+        dataStore: LomoDataStore,
+        dispatcherProvider: DispatcherProvider = DefaultDispatcherProvider(),
+    ) : this(
+        context,
+        dataStore,
+        dispatcherProvider,
+        { com.lomo.data.engine.ContentResolverPlatformDocumentsGateway(context.contentResolver) },
+    )
+
+    internal constructor(
+        context: Context,
+        dataStore: LomoDataStore,
+        dispatcherProvider: DispatcherProvider,
+        documents: PlatformDocumentsGateway,
+    ) : this(context, dataStore, dispatcherProvider, { documents })
+
+    private val documents: PlatformDocumentsGateway by lazy(documentsProvider)
     private val backendCacheMutex = Mutex()
     private var currentMarkdownBackend: MarkdownStorageBackend? = null
     private var currentWorkspaceBackend: WorkspaceConfigBackend? = null
@@ -37,6 +58,7 @@ class FileStorageBackendResolver(
         vfs = storageVfs(location),
         context = context,
         dispatcherProvider = dispatcherProvider,
+        documentsProvider = { documents },
     )
 
     private suspend fun resolveRootBackendsLocked() {
@@ -52,6 +74,7 @@ class FileStorageBackendResolver(
                     context = context,
                     rootVfs = it,
                     dispatcherProvider = dispatcherProvider,
+                    documentsProvider = { documents },
                 )
             }
         currentMarkdownBackend = backend
@@ -65,12 +88,14 @@ private fun buildResolvedMediaRoot(
     vfs: WorkspaceVfs,
     context: Context,
     dispatcherProvider: DispatcherProvider,
+    documentsProvider: () -> PlatformDocumentsGateway,
 ): ResolvedMediaRoot = ResolvedMediaRoot(
     backend =
     VfsStorageBackend(
         context = context,
         rootVfs = vfs,
         dispatcherProvider = dispatcherProvider,
+        documentsProvider = documentsProvider,
     ),
     vfs = vfs,
 )

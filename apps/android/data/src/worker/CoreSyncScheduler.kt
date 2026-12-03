@@ -8,7 +8,7 @@ import androidx.work.WorkManager
 import java.time.Duration
 
 /**
- * Single WorkManager enqueue exit for the periodic local memo refresh ([SyncWorker]).
+ * Schedules local projection refresh and idle integrity maintenance.
  *
  * The refresh fact is local (projection rebuild); remote-sync scheduling is owned by
  * [RustSyncScheduler]. Repositories and settings never enqueue work directly — every
@@ -25,12 +25,19 @@ class CoreSyncScheduler(private val context: Context) {
                         .build(),
                 ).build()
 
-        WorkManager
-            .getInstance(context)
-            .enqueueUniquePeriodicWork(
-                SyncWorker.WORK_NAME,
-                ExistingPeriodicWorkPolicy.UPDATE,
-                syncRequest,
-            )
+        val integrityRequest = PeriodicWorkRequestBuilder<ProjectionMaintenanceWorker>(Duration.ofDays(1))
+            .setConstraints(
+                Constraints.Builder()
+                    .setRequiresCharging(true)
+                    .setRequiresDeviceIdle(true)
+                    .build(),
+            ).build()
+        val workManager = WorkManager.getInstance(context)
+        workManager.enqueueUniquePeriodicWork(SyncWorker.WORK_NAME, ExistingPeriodicWorkPolicy.UPDATE, syncRequest)
+        workManager.enqueueUniquePeriodicWork(
+            ProjectionMaintenanceWorker.WORK_NAME,
+            ExistingPeriodicWorkPolicy.UPDATE,
+            integrityRequest,
+        )
     }
 }

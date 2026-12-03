@@ -120,6 +120,17 @@ class RustSyncWorkPolicyPlanner {
             requestedInterval = parseRemoteAutoSyncInterval(interval),
         ),
     )
+
+    fun planColdAudit(backend: SyncBackendType): SyncScheduledWork = SyncScheduledWork(
+        backend = backend,
+        trigger = SyncWorkTrigger.PERIODIC_AUTO_SYNC,
+        uniqueWorkName = RustSyncWorker.COLD_AUDIT_WORK_NAME,
+        cadence = SyncWorkCadence.Periodic(Duration.ofHours(COLD_AUDIT_INTERVAL_HOURS)),
+        networkRequirement = SyncWorkNetworkRequirement.UnmeteredCharging,
+        existingWorkPolicy = SyncExistingWorkPolicy.Replace,
+        retryPolicy = REMOTE_AUTO_SYNC_RETRY_POLICY,
+        payload = SyncWorkPayload.StandardRemoteSync,
+    )
 }
 
 internal val DEFAULT_REMOTE_AUTO_SYNC_INTERVAL: Duration = Duration.ofHours(REMOTE_AUTO_SYNC_HOURS_1)
@@ -131,6 +142,7 @@ internal val REMOTE_AUTO_SYNC_RETRY_POLICY =
         backoffDelay = Duration.ofMinutes(15),
     )
 
+private const val COLD_AUDIT_INTERVAL_HOURS = 12L
 private const val REMOTE_AUTO_SYNC_MINUTES_30 = 30L
 private const val REMOTE_AUTO_SYNC_HOURS_1 = 1L
 private const val REMOTE_AUTO_SYNC_HOURS_6 = 6L

@@ -213,9 +213,6 @@ private class FakeLedgerMediaPort : MediaPort {
     override fun finalizeRecording(mediaRoot: String, recordingPath: String, humanNameHint: String): MediaStagedFacts =
         stagedFacts()
 
-    override fun queryMediaManifest(workspaceRoot: String, verifiedEntries: List<MediaCommittedEntry>): MediaManifest =
-        MediaManifest(stageDirName = ".lomo-media-stage", entries = emptyList())
-
     override fun sessionMediaOrphanSweep(
         nowMs: Long?,
         recoveryWindowMs: Long,

@@ -99,6 +99,8 @@ data class StoreGalleryItem(
     val contentRevision: Long,
     val fileFingerprint: String,
     val imageUrls: List<String>,
+    val layoutBandId: String? = null,
+    val primaryImageGeometry: com.lomo.domain.model.GalleryImageGeometry? = null,
 )
 
 data class StoreGalleryPage(
