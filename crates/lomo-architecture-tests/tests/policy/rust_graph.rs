@@ -46,12 +46,24 @@ const OWNERS: &[Owner] = &[
     Owner {
         name: "lomo-application",
         directory: "crates/lomo-application",
-        internal_dependencies: &["lomo-core", "lomo-workspace", "lomo-store", "lomo-media"],
+        internal_dependencies: &[
+            "lomo-core",
+            "lomo-workspace",
+            "lomo-store",
+            "lomo-media",
+            "lomo-archive",
+        ],
         capabilities: &[
             Capability::Portable,
             Capability::Filesystem,
             Capability::Platform,
         ],
+    },
+    Owner {
+        name: "lomo-archive",
+        directory: "crates/lomo-archive",
+        internal_dependencies: &["lomo-core", "lomo-workspace"],
+        capabilities: &[Capability::Portable, Capability::Filesystem],
     },
     Owner {
         name: "lomo-platform-fs",

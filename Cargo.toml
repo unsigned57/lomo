@@ -13,6 +13,7 @@ members = [
     "crates/lomo-git",
     "crates/lomo-workspace",
     "crates/lomo-application",
+    "crates/lomo-archive",
     "crates/lomo-platform-fs",
     "crates/lomo-xtask",
     "apps/tui",
@@ -29,6 +30,14 @@ camino = "=1.2.6"
 serde = { version = "=1.0.229", default-features = false, features = ["derive", "std"] }
 serde_json = { version = "=1.0.154", default-features = false, features = ["std"] }
 sha2 = "=0.11.1"
+blake3 = "=1.8.8"
+image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+fast_image_resize = { version = "=6.2.0", default-features = false, features = ["image"] }
+jpeg-decoder = { version = "=0.3.2", default-features = false }
+extsort = "=0.5.0"
+fs4 = "=0.13.1"
+exif = { package = "kamadak-exif", version = "=0.6.2" }
+thumbhash = "=0.1.0"
 # B-14 W-09: event-streaming XML reader for S3/WebDAV response parsers (replaces handwritten scanners).
 quick-xml = { version = "=0.42.0", default-features = false }
 # B-14 W-11: strict rclone filename codecs (base32hex/base64url NOPAD) + hex (replaces handwritten).
@@ -69,6 +78,7 @@ git2 = { version = "=0.21.0", default-features = false, features = ["vendored-li
 boltffi = { path = "crates/boltffi-facade" }
 boltffi_core = { package = "boltffi_core", git = "https://github.com/boltffi/boltffi", rev = "35781dcea9d40ff2d6e3e6de92ac40dbbe5b9c10", default-features = false }
 tempfile = "=3.27.0"
+tar = { version = "=0.4.46", default-features = false }
 rustix = { version = "=1.1.6", default-features = false, features = ["std", "fs", "event"] }
 # Cross-platform OS CSPRNG (Linux, macOS, Windows, *BSD). rustix::rand is Linux-only.
 getrandom = "=0.4.3"
@@ -83,6 +93,9 @@ hanconv = { version = "=0.6.0", default-features = false }
 # Bounded LRU memoization for summary walk snapshots. Ratatui retains its own upstream
 # minor-version constraint; the dependency gate records that forced split.
 lru = { version = "=0.19.0", default-features = false }
+# Zstd compression for bounded keyframe/line-delta memo history chains in private control.db
+# (crate already present in Cargo.lock via charabia -> include-flate-compress).
+zstd = { version = "=0.14.5", default-features = false }
 
 [workspace.lints.rust]
 warnings = "deny"
@@ -151,13 +164,22 @@ wildcard_enum_match_arm = "deny"
 wildcard_imports = "deny"
 [profile.dev]
 opt-level = 0
-debug = 1
-split-debuginfo = "packed"
+debug = "line-tables-only"
+split-debuginfo = "off"
 incremental = false
 
+# Keep line-table backtraces for workspace crates while stripping third-party DWARF
+# so 260+ test binaries do not duplicate hundreds of megabytes of dependency debuginfo.
+[profile.dev.package."*"]
+debug = 0
+
 [profile.test]
-debug = 1
+debug = "line-tables-only"
+split-debuginfo = "off"
 incremental = false
+
+[profile.test.package."*"]
+debug = 0
 
 [profile.release]
 opt-level = 3

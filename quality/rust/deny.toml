@@ -6,6 +6,8 @@ multiple-versions = "deny"
 # Only unavoidable upstream constraints from the resolved graph are exempted. Each
 # entry pins the older branch exactly; direct workspace dependencies use current releases.
 skip = [
+    # extsort's build-time doctest generator (skeptic) still uses pulldown-cmark 0.9.
+    { name = "pulldown-cmark", version = "=0.9.6" },
     # git2 0.21 requires openssl-probe 0.1; rustls-native-certs uses 0.2.
     { name = "openssl-probe", version = "=0.1.6" },
     # ratatui-image 11.1 retains rustix 0.38 (and its Linux/Windows backends).
