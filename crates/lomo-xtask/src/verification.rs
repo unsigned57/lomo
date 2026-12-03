@@ -780,6 +780,9 @@ pub(crate) fn run(
     let runner = runner::RepositoryRunner::new(workspace)?;
     let results = execute(&plan, &runner)?;
     let evidence = runner.write_report(&plan, &results)?;
+    if mode != PlanMode::Preflight {
+        crate::cache::prune_after_verification(workspace);
+    }
     if let Some(failed) = results
         .iter()
         .find(|result| matches!(result.status, TaskStatus::Failed | TaskStatus::Cancelled))

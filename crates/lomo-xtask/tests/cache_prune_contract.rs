@@ -305,6 +305,112 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn prune_enforces_size_cap_sweeps_boltffi_and_rotates_kotlin_logs() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let target = fixture.path().join("target");
+        let kotlin_build = fixture.path().join("kotlin-build");
+
+        let oldest = write_sized(
+            &target.join("debug/deps/oldest-1111111111111111.rlib"),
+            Duration::from_hours(3),
+            2 * 1024 * 1024,
+        )?;
+        let middle = write_sized(
+            &target.join("debug/deps/middle-2222222222222222.rlib"),
+            Duration::from_hours(2),
+            2 * 1024 * 1024,
+        )?;
+        let newest = write_sized(
+            &target.join("debug/deps/newest-3333333333333333.rlib"),
+            Duration::ZERO,
+            2 * 1024 * 1024,
+        )?;
+        fingerprint(
+            &target.join("debug"),
+            "oldest-1111111111111111",
+            Duration::from_hours(3),
+        )?;
+        fingerprint(
+            &target.join("debug"),
+            "middle-2222222222222222",
+            Duration::from_hours(2),
+        )?;
+        fingerprint(
+            &target.join("debug"),
+            "newest-3333333333333333",
+            Duration::ZERO,
+        )?;
+
+        let boltffi = target.join("boltffi-source-records/x86_64-unknown-linux-gnu");
+        let boltffi_stale = write(
+            &boltffi.join("debug/deps/liblomo_native-aaaaaaaaaaaaaaaa.a"),
+            STALE_AGE,
+        )?;
+        let boltffi_fresh = write(
+            &boltffi.join("debug/deps/liblomo_native-bbbbbbbbbbbbbbbb.a"),
+            Duration::ZERO,
+        )?;
+        fingerprint(
+            &boltffi.join("debug"),
+            "lomo-native-aaaaaaaaaaaaaaaa",
+            STALE_AGE,
+        )?;
+        fingerprint(
+            &boltffi.join("debug"),
+            "lomo-native-bbbbbbbbbbbbbbbb",
+            Duration::ZERO,
+        )?;
+
+        let mut kotlin_logs = Vec::new();
+        for index in 1_u32..=22 {
+            let dir = kotlin_build
+                .join("logs")
+                .join(format!("amper_2026-11-{index:02}_00-00-00_test"));
+            write(&dir.join("amper.log"), Duration::ZERO)?;
+            kotlin_logs.push(dir);
+        }
+
+        let output = Command::new(env!("CARGO_BIN_EXE_lomo-xtask"))
+            .args(["cache", "prune"])
+            .env("CARGO_TARGET_DIR", &target)
+            .env("LOMO_GENERATED_ROOT", fixture.path().join("lomo"))
+            .env("LOMO_KOTLIN_BUILD_DIR", &kotlin_build)
+            .env("LOMO_REPORTS_DIR", fixture.path().join("reports"))
+            .env("LOMO_CARGO_SWEEP_MAX_SIZE", "5MB")
+            .output()
+            .context("run lomo-xtask cache prune")?;
+        ensure!(
+            output.status.success(),
+            "cache prune failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        ensure!(
+            !oldest.exists(),
+            "artifact exceeding maxsize must be pruned"
+        );
+        ensure!(
+            middle.exists() && newest.exists(),
+            "recent artifacts within maxsize must survive"
+        );
+        ensure!(
+            !boltffi_stale.exists(),
+            "stale boltffi-source-records artifact must be pruned"
+        );
+        ensure!(
+            boltffi_fresh.exists(),
+            "fresh boltffi-source-records artifact must survive"
+        );
+        for removed in kotlin_logs.iter().take(2) {
+            ensure!(!removed.exists(), "{} should be pruned", removed.display());
+        }
+        for kept in kotlin_logs.iter().skip(2) {
+            ensure!(kept.exists(), "{} should be kept", kept.display());
+        }
+        Ok(())
+    }
+
     fn fingerprint(profile: &Path, name: &str, age: Duration) -> Result<()> {
         fs::create_dir_all(profile.join("build"))?;
         let path = write(
@@ -323,11 +429,15 @@ mod tests {
     }
 
     fn write(path: &Path, age: Duration) -> Result<PathBuf> {
+        write_sized(path, age, 4096)
+    }
+
+    fn write_sized(path: &Path, age: Duration, len: u64) -> Result<PathBuf> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
         }
         let file = fs::File::create(path).with_context(|| format!("create {}", path.display()))?;
-        file.set_len(4096)?;
+        file.set_len(len)?;
         let modified = SystemTime::now()
             .checked_sub(age)
             .context("derive fixture mtime")?;
