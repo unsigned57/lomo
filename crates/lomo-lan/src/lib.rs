@@ -21,6 +21,7 @@ mod frame;
 mod identity;
 mod journal;
 mod limits;
+mod mirror;
 mod pairing;
 mod pool;
 mod runtime;
@@ -60,6 +61,11 @@ pub use limits::{
     MAX_TRUSTED_PEERS, PAIR_HELLO_WINDOW_MS, PAIRING_CODE_DIGITS, PAIRING_TTL_MS,
     RUNTIME_CHUNK_PLAINTEXT_BYTES, RUNTIME_CHUNK_PLAINTEXT_BYTES_U32, SESSION_TTL_MS,
     remaining_ttl_ms,
+};
+
+pub use mirror::{
+    MirrorAdmission, MirrorFile, MirrorFileStage, MirrorPartition, MirrorPartitionDigest,
+    MirrorSource, MirrorTarget, WorkspaceMirrorSession,
 };
 
 pub use pairing::{

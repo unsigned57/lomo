@@ -57,11 +57,13 @@ pub enum FrameKind {
     Error,
     /// Session confirmation: device signature over the canonical session transcript.
     SessionConfirm,
+    /// Authenticated stream for a separately approved whole-workspace mirror.
+    WorkspaceMirror,
 }
 
 impl FrameKind {
     /// Every frame kind, in wire-code order.
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 14] = [
         Self::PairHello,
         Self::PairAccept,
         Self::PairConfirm,
@@ -75,6 +77,7 @@ impl FrameKind {
         Self::BatchComplete,
         Self::Error,
         Self::SessionConfirm,
+        Self::WorkspaceMirror,
     ];
 
     /// Stable wire code for this kind.
@@ -94,6 +97,7 @@ impl FrameKind {
             Self::BatchComplete => 11,
             Self::Error => 12,
             Self::SessionConfirm => 13,
+            Self::WorkspaceMirror => 14,
         }
     }
 
@@ -117,6 +121,7 @@ impl FrameKind {
             11 => Self::BatchComplete,
             12 => Self::Error,
             13 => Self::SessionConfirm,
+            14 => Self::WorkspaceMirror,
             _ => {
                 return Err(validation(
                     "lan_frame_unknown_kind",
@@ -138,6 +143,7 @@ impl FrameKind {
             | Self::SessionHello
             | Self::SessionAccept
             | Self::SessionConfirm
+            | Self::WorkspaceMirror
             | Self::BatchPrepare
             | Self::BatchApprove
             | Self::BatchReject

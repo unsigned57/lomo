@@ -68,6 +68,17 @@ pub struct FrameStream<S> {
     stream: S,
 }
 
+impl FrameStream<TcpStream> {
+    /// Updates the idle deadlines after the listener has authenticated a transfer.
+    ///
+    /// # Errors
+    /// The socket rejected a deadline change.
+    pub fn with_deadlines(self, deadlines: LanDeadlines) -> Result<Self, LomoError> {
+        apply_deadlines(&self.stream, deadlines)?;
+        Ok(self)
+    }
+}
+
 impl<S: Read + Write> FrameStream<S> {
     /// Wraps a byte stream.
     pub const fn new(stream: S) -> Self {

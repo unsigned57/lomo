@@ -273,6 +273,266 @@ mod tests {
         (phone_challenge, tablet_challenge)
     }
 
+    struct MirrorFixtureSource {
+        partition: Option<lomo_lan::MirrorPartition>,
+        file: Option<(lomo_lan::MirrorFile, CountedMirrorInput)>,
+    }
+
+    struct CountedMirrorInput {
+        file: std::fs::File,
+        bytes_read: Arc<std::sync::atomic::AtomicU64>,
+    }
+
+    impl std::io::Read for CountedMirrorInput {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            let read = self.file.read(buffer)?;
+            self.bytes_read.fetch_add(read as u64, Ordering::Relaxed);
+            Ok(read)
+        }
+    }
+
+    impl std::io::Seek for CountedMirrorInput {
+        fn seek(&mut self, position: std::io::SeekFrom) -> std::io::Result<u64> {
+            self.file.seek(position)
+        }
+    }
+
+    impl lomo_lan::MirrorSource for MirrorFixtureSource {
+        type Reader = CountedMirrorInput;
+
+        fn next_partition(
+            &mut self,
+        ) -> Result<Option<lomo_lan::MirrorPartition>, lomo_core::LomoError> {
+            Ok(self.partition.take())
+        }
+
+        fn next_file(
+            &mut self,
+        ) -> Result<Option<(lomo_lan::MirrorFile, Self::Reader)>, lomo_core::LomoError> {
+            Ok(self.file.take())
+        }
+
+        fn control_snapshot(
+            &mut self,
+        ) -> Result<Option<(lomo_lan::MirrorFile, Self::Reader)>, lomo_core::LomoError> {
+            Ok(None)
+        }
+    }
+
+    struct MirrorFixtureTarget {
+        root: std::path::PathBuf,
+        checkpoint: Arc<std::sync::atomic::AtomicU64>,
+    }
+
+    struct MirrorFixtureStage {
+        file: std::fs::File,
+        target: MirrorFixtureTarget,
+    }
+
+    impl std::io::Read for MirrorFixtureStage {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            self.file.read(buffer)
+        }
+    }
+
+    impl std::io::Write for MirrorFixtureStage {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.file.write(bytes)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.file.flush()
+        }
+    }
+
+    impl std::io::Seek for MirrorFixtureStage {
+        fn seek(&mut self, position: std::io::SeekFrom) -> std::io::Result<u64> {
+            self.file.seek(position)
+        }
+    }
+
+    impl lomo_lan::MirrorFileStage for MirrorFixtureStage {
+        fn checkpoint(&mut self) -> Result<(), lomo_core::LomoError> {
+            self.file.sync_data().expect("durable prefix");
+            self.target.checkpoint.store(
+                self.file.metadata().expect("staged length").len(),
+                Ordering::Release,
+            );
+            Ok(())
+        }
+
+        fn publish(self) -> Result<(), lomo_core::LomoError> {
+            drop(self.file);
+            std::fs::rename(
+                self.target.root.join("staged"),
+                self.target.root.join("published"),
+            )
+            .expect("publish");
+            Ok(())
+        }
+
+        fn discard(self) -> Result<(), lomo_core::LomoError> {
+            drop(self.file);
+            std::fs::remove_file(self.target.root.join("staged")).expect("discard");
+            self.target.checkpoint.store(0, Ordering::Release);
+            Ok(())
+        }
+    }
+
+    impl lomo_lan::MirrorTarget for MirrorFixtureTarget {
+        type Stage = MirrorFixtureStage;
+
+        fn partition_matches(
+            &mut self,
+            partition: &lomo_lan::MirrorPartition,
+        ) -> Result<bool, lomo_core::LomoError> {
+            if partition.prefix != "images/2026-11" {
+                return Err(lomo_lan::lan_validation(
+                    "unexpected_test_partition",
+                    &partition.prefix,
+                ));
+            }
+            Ok(false)
+        }
+
+        fn admit_file(
+            &mut self,
+            file: &lomo_lan::MirrorFile,
+        ) -> Result<lomo_lan::MirrorAdmission<Self::Stage>, lomo_core::LomoError> {
+            if file.path != "images/2026-11/archive.png" {
+                return Err(lomo_lan::lan_validation("unexpected_test_file", &file.path));
+            }
+            let stage = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(self.root.join("staged"))
+                .expect("open stage");
+            stage
+                .set_len(self.checkpoint.load(Ordering::Acquire))
+                .expect("restore checkpoint");
+            Ok(lomo_lan::MirrorAdmission::Stage(MirrorFixtureStage {
+                file: stage,
+                target: Self {
+                    root: self.root.clone(),
+                    checkpoint: Arc::clone(&self.checkpoint),
+                },
+            }))
+        }
+
+        fn finish(&mut self) -> Result<(), lomo_core::LomoError> {
+            Ok(())
+        }
+
+        fn admit_control_snapshot(
+            &mut self,
+            _file: &lomo_lan::MirrorFile,
+        ) -> Result<lomo_lan::MirrorAdmission<Self::Stage>, lomo_core::LomoError> {
+            Err(lomo_lan::lan_validation(
+                "unexpected_control_snapshot",
+                "fixture sends workspace files only",
+            ))
+        }
+    }
+
+    #[test]
+    fn workspace_mirror_resumes_a_file_larger_than_a_normal_share() {
+        let phone = TestIdentity::generate();
+        let tablet = TestIdentity::generate();
+        let (_phone_root, mut sender) = manager(&phone, "Phone");
+        let (_tablet_root, mut receiver) = manager(&tablet, "Tablet");
+        pair(&mut sender, &mut receiver, &phone, &tablet);
+        let root = tempfile::tempdir().expect("mirror fixture");
+        let source_path = root.path().join("source");
+        let full = std::fs::File::create(&source_path).expect("source file");
+        let length = lomo_lan::MAX_BATCH_TOTAL_BYTES + 1024;
+        full.set_len(length).expect("full source");
+        let digest = blake3::Hasher::new()
+            .update_reader(std::fs::File::open(&source_path).expect("source"))
+            .expect("source digest")
+            .finalize();
+        let checkpoint = Arc::new(std::sync::atomic::AtomicU64::new(0));
+
+        for (size, now) in [(9 * 1024 * 1024, 10_000), (length, 11_000)] {
+            full.set_len(size).expect("source size");
+            let (initiator, responder) =
+                authenticate_session(&mut sender, &mut receiver, &phone, &tablet, now);
+            let send = sender
+                .claim_workspace_mirror(initiator.session_id())
+                .expect("explicit sender approval");
+            let receive = receiver
+                .claim_workspace_mirror(responder.session_id())
+                .expect("explicit receiver approval");
+            assert!(
+                sender
+                    .claim_workspace_mirror(initiator.session_id())
+                    .is_err(),
+                "one-shot credentials"
+            );
+
+            let deadlines =
+                lomo_lan::LanDeadlines::new(Duration::from_secs(10), Duration::from_secs(10))
+                    .expect("socket deadlines");
+            let listener =
+                lomo_lan::bind_listener(("127.0.0.1", 0)).expect("bind transfer listener");
+            let outbound = lomo_lan::connect_peer(
+                listener.local_addr().expect("listener address"),
+                Duration::from_secs(10),
+                deadlines,
+            )
+            .expect("connect transfer socket");
+            let (inbound, _) =
+                lomo_lan::accept_peer(&listener, deadlines).expect("accept transfer socket");
+            let bytes_read = Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let resume_at = checkpoint.load(Ordering::Acquire);
+            let offer = lomo_lan::MirrorFile {
+                path: "images/2026-11/archive.png".to_owned(),
+                bytes: length,
+                blake3: *digest.as_bytes(),
+            };
+            let mut partition_digest = lomo_lan::MirrorPartitionDigest::default();
+            partition_digest.record(&offer);
+            let mut source = MirrorFixtureSource {
+                partition: Some(lomo_lan::MirrorPartition {
+                    prefix: "images/2026-11".to_owned(),
+                    blake3: partition_digest.finish(),
+                }),
+                file: Some((
+                    offer,
+                    CountedMirrorInput {
+                        file: std::fs::File::open(&source_path).expect("source"),
+                        bytes_read: Arc::clone(&bytes_read),
+                    },
+                )),
+            };
+            let mut target = MirrorFixtureTarget {
+                root: root.path().to_owned(),
+                checkpoint: Arc::clone(&checkpoint),
+            };
+            let (source_result, target_result) = thread::scope(|scope| {
+                let incoming = scope.spawn(|| receive.receive(inbound, &mut target));
+                let result = send.send(outbound, &mut source);
+                (result, incoming.join().expect("receiver worker"))
+            });
+            if size < length {
+                assert!(source_result.is_err() && target_result.is_err());
+                assert!(checkpoint.load(Ordering::Acquire) > 0);
+                assert!(!root.path().join("published").exists());
+            } else {
+                source_result.expect("resume sender");
+                target_result.expect("resume receiver");
+                assert_eq!(bytes_read.load(Ordering::Acquire), length - resume_at);
+            }
+        }
+
+        let published = std::fs::File::open(root.path().join("published")).expect("published file");
+        let published_digest = blake3::Hasher::new()
+            .update_reader(published)
+            .expect("read published bytes")
+            .finalize();
+        assert_eq!(published_digest, digest);
+    }
+
     fn exercise_batch_control(
         phone_runtime: &mut LanServiceManager,
         tablet_runtime: &mut LanServiceManager,

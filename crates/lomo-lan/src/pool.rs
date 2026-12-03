@@ -306,7 +306,8 @@ fn match_pending(state: &ChannelState, response: &LanFrame) -> Result<usize, Lom
         | FrameKind::BatchReject
         | FrameKind::Chunk
         | FrameKind::BatchComplete
-        | FrameKind::SessionConfirm => Err(authentication(
+        | FrameKind::SessionConfirm
+        | FrameKind::WorkspaceMirror => Err(authentication(
             "lan_channel_frame_foreign",
             "data channel received a frame outside the chunk acknowledgement contract",
         )),

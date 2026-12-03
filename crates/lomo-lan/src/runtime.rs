@@ -1535,6 +1535,7 @@ impl LanServiceManager {
             FrameKind::PairAccept
             | FrameKind::SessionAccept
             | FrameKind::ChunkAck
+            | FrameKind::WorkspaceMirror
             | FrameKind::Error => Err(validation(
                 "lan_control_frame_order_invalid",
                 "listener received a frame outside the active control state",
@@ -2712,7 +2713,8 @@ impl LanServiceManager {
             | FrameKind::BatchApprove
             | FrameKind::BatchReject
             | FrameKind::Chunk
-            | FrameKind::ChunkAck => Err(validation(
+            | FrameKind::ChunkAck
+            | FrameKind::WorkspaceMirror => Err(validation(
                 "lan_batch_status_frame_invalid",
                 "batch prepare expected an authenticated batch status response",
             )),
@@ -3464,6 +3466,96 @@ impl LanServiceManager {
             ));
         }
         Ok(())
+    }
+
+    /// Consumes a fresh paired session for an explicitly approved whole-workspace transfer.
+    ///
+    /// # Errors
+    /// Authentication when the session is unknown or the peer has been revoked. A session
+    /// already used for sharing cannot be repurposed for a workspace mirror.
+    pub fn claim_workspace_mirror(
+        &mut self,
+        session_id: &LanSessionId,
+    ) -> Result<crate::WorkspaceMirrorSession, LomoError> {
+        let active = self.active_session(session_id)?;
+        self.trusted_peer(&active.snapshot.peer_device_id)?;
+        if active.next_control_send != 0
+            || active.last_control_recv.is_some()
+            || !active.planned_digests.is_empty()
+        {
+            return Err(validation(
+                "lan_mirror_session_used",
+                "a mirror requires a fresh authenticated session",
+            ));
+        }
+        let active = self.active_sessions.remove(session_id).ok_or_else(|| {
+            authentication(
+                "lan_session_not_authenticated",
+                "mirror requires an authenticated session",
+            )
+        })?;
+        Ok(crate::WorkspaceMirrorSession::new(
+            session_id.clone(),
+            active.key,
+            active.role.send_direction(),
+            active.role.receive_direction(),
+        ))
+    }
+
+    /// Consumes an authorized mirror only after verifying the first frame with its paired key.
+    ///
+    /// # Errors
+    /// Unauthenticated, revoked or reused session.
+    pub fn claim_inbound_workspace_mirror(
+        &mut self,
+        peer: &DeviceId,
+        frame: &LanFrame,
+    ) -> Result<(LanSessionId, crate::WorkspaceMirrorSession), LomoError> {
+        self.trusted_peer(peer)?;
+        for (id, active) in &self.active_sessions {
+            if active.snapshot.peer_device_id() != peer {
+                continue;
+            }
+            match crate::mirror::authenticate_first_frame(
+                id,
+                &active.key,
+                active.role.receive_direction(),
+                frame,
+            ) {
+                Ok(()) => {
+                    let id = id.clone();
+                    let claims = self.claim_workspace_mirror(&id)?;
+                    return Ok((id, claims));
+                }
+                Err(error) if error.category() == ErrorCategory::Authentication => (),
+                Err(error) => return Err(error),
+            }
+        }
+        Err(authentication(
+            "lan_mirror_sender_unknown",
+            "no authenticated session from the approved sender opened this mirror",
+        ))
+    }
+
+    /// Checks whether a peer may be selected as the source of a workspace transfer.
+    ///
+    /// # Errors
+    /// The peer has not been trusted or has been revoked.
+    pub fn authorize_workspace_mirror_source(&self, peer: &DeviceId) -> Result<(), LomoError> {
+        self.trusted_peer(peer).map(|_| ())
+    }
+
+    /// Gets the paired peer's address and consumes the session for one outbound mirror.
+    ///
+    /// # Errors
+    /// Unauthenticated, revoked or reused session.
+    pub fn claim_outbound_workspace_mirror(
+        &mut self,
+        session_id: &LanSessionId,
+    ) -> Result<(crate::WorkspaceMirrorSession, SocketAddr), LomoError> {
+        let address = self.active_session(session_id)?.peer_address;
+        let session = self.claim_workspace_mirror(session_id)?;
+        Ok((session, address))
     }
 
     fn active_session(&self, session_id: &LanSessionId) -> Result<&ActiveSession, LomoError> {

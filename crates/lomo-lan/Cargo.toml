@@ -66,6 +66,9 @@ lomo-core = { path = "../lomo-core" }
 # A second (RustCrypto) generation would duplicate rand_core/cpufeatures and grow every ABI.
 aws-lc-rs.workspace = true
 sha2.workspace = true
+blake3.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 
 [dev-dependencies]
 sha2.workspace = true

@@ -374,6 +374,7 @@ mod tests {
             SessionControlKind::Reject => FrameKind::BatchReject,
             SessionControlKind::Complete => FrameKind::BatchComplete,
             SessionControlKind::Refusal => FrameKind::Error,
+            SessionControlKind::WorkspaceMirror => FrameKind::WorkspaceMirror,
         };
         ControlBinding::new(&session.id, batch_id, frame, kind, sequence)
             .expect("fixture control binding is valid")

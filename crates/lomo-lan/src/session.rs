@@ -71,6 +71,7 @@ pub enum SessionControlKind {
     /// but the code is AEAD-bound to the same session/batch/control sequence as every other
     /// control — a cleartext refusal can never touch durable state.
     Refusal,
+    WorkspaceMirror,
 }
 
 impl SessionControlKind {
@@ -83,6 +84,7 @@ impl SessionControlKind {
             Self::Reject => 3,
             Self::Complete => 4,
             Self::Refusal => 5,
+            Self::WorkspaceMirror => 6,
         }
     }
 }
