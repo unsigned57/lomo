@@ -298,6 +298,8 @@ pub struct DocumentMetadata {
     kind: DocumentKind,
     mime_type: Option<String>,
     evidence: ActionEvidence,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    modified_at_ms: Option<i64>,
 }
 
 impl DocumentMetadata {
@@ -351,7 +353,21 @@ impl DocumentMetadata {
             kind,
             mime_type: mime_type.map(str::to_owned),
             evidence,
+            modified_at_ms: None,
         })
+    }
+
+    /// Attaches a platform-observed modification timestamp, when the provider supplies one.
+    #[must_use]
+    pub const fn with_modified_at_ms(mut self, modified_at_ms: Option<i64>) -> Self {
+        self.modified_at_ms = modified_at_ms;
+        self
+    }
+
+    /// Time of the last modification in Unix milliseconds, when available.
+    #[must_use]
+    pub const fn modified_at_ms(&self) -> Option<i64> {
+        self.modified_at_ms
     }
 
     #[must_use]

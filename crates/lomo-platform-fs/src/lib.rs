@@ -1,5 +1,6 @@
 #![deny(unsafe_code)]
 
+mod descriptor;
 mod directory;
 mod error;
 mod exchange;
@@ -9,6 +10,7 @@ mod registry;
 mod sys;
 mod watcher;
 
+pub use descriptor::DescriptorReceiver;
 pub use exchange::ExchangeDirectory;
 pub use executor::FsPlatformActionExecutor;
 pub use lock::ProcessFileLock;

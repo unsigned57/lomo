@@ -22,6 +22,7 @@ use crate::error::{storage, watch_root_lost};
 /// Polling directory change observer.
 pub struct DirectoryWatcher {
     root: PathBuf,
+    includes: fn(&Path) -> bool,
     snapshot: BTreeMap<PathBuf, EntryStamp>,
 }
 
@@ -60,11 +61,16 @@ fn stamp_of(metadata: &std::fs::Metadata) -> EntryStamp {
     }
 }
 
-fn scan_into(root: &Path, out: &mut BTreeMap<PathBuf, EntryStamp>) -> Result<(), LomoError> {
-    let entries = std::fs::read_dir(root).map_err(|err| {
+fn scan_into(
+    root: &Path,
+    directory: &Path,
+    includes: fn(&Path) -> bool,
+    out: &mut BTreeMap<PathBuf, EntryStamp>,
+) -> Result<(), LomoError> {
+    let entries = std::fs::read_dir(directory).map_err(|err| {
         storage(
             "watcher_read_dir_failed",
-            &format!("failed to read directory '{}': {err}", root.display()),
+            &format!("failed to read directory '{}': {err}", directory.display()),
         )
     })?;
     for entry in entries {
@@ -75,6 +81,9 @@ fn scan_into(root: &Path, out: &mut BTreeMap<PathBuf, EntryStamp>) -> Result<(),
             )
         })?;
         let path = entry.path();
+        if !super::includes_path(root, &path, includes) {
+            continue;
+        }
         let metadata = std::fs::symlink_metadata(&path).map_err(|err| {
             storage(
                 "watcher_stat_failed",
@@ -84,13 +93,16 @@ fn scan_into(root: &Path, out: &mut BTreeMap<PathBuf, EntryStamp>) -> Result<(),
         let is_dir = metadata.is_dir();
         out.insert(path.clone(), stamp_of(&metadata));
         if is_dir {
-            scan_into(&path, out)?;
+            scan_into(root, &path, includes, out)?;
         }
     }
     Ok(())
 }
 
-fn snapshot(root: &Path) -> Result<BTreeMap<PathBuf, EntryStamp>, LomoError> {
+fn snapshot(
+    root: &Path,
+    includes: fn(&Path) -> bool,
+) -> Result<BTreeMap<PathBuf, EntryStamp>, LomoError> {
     let mut out = BTreeMap::new();
     let metadata = std::fs::symlink_metadata(root).map_err(|err| {
         storage(
@@ -105,7 +117,7 @@ fn snapshot(root: &Path) -> Result<BTreeMap<PathBuf, EntryStamp>, LomoError> {
         ));
     }
     out.insert(root.to_path_buf(), stamp_of(&metadata));
-    scan_into(root, &mut out)?;
+    scan_into(root, root, includes, &mut out)?;
     Ok(out)
 }
 
@@ -115,9 +127,24 @@ impl DirectoryWatcher {
     /// # Errors
     /// Storage error when the tree cannot be walked.
     pub fn new(root: impl AsRef<Path>) -> Result<Self, LomoError> {
+        Self::new_filtered(root, |_| true)
+    }
+
+    /// Watches paths admitted by a workspace-relative filter, pruning excluded subtrees.
+    ///
+    /// # Errors
+    /// The watch root or included directories cannot be observed.
+    pub fn new_filtered(
+        root: impl AsRef<Path>,
+        includes: fn(&Path) -> bool,
+    ) -> Result<Self, LomoError> {
         let root = root.as_ref().to_path_buf();
-        let snapshot = snapshot(&root)?;
-        Ok(Self { root, snapshot })
+        let snapshot = snapshot(&root, includes)?;
+        Ok(Self {
+            root,
+            includes,
+            snapshot,
+        })
     }
 
     /// Diffs the current tree against the stored snapshot without blocking.
@@ -137,7 +164,7 @@ impl DirectoryWatcher {
                 Vec::new()
             });
         }
-        let next = match snapshot(&self.root) {
+        let next = match snapshot(&self.root, self.includes) {
             Ok(next) => next,
             // The root raced away mid-scan (vanished, or replaced by a
             // non-directory between the `is_dir` probe and the walk) — the
@@ -224,8 +251,7 @@ impl DirectoryWatcher {
         Ok(events)
     }
 
-    /// Re-diffs the tree in short sleeps until a change appears or `timeout`
-    /// elapses; snapshot polling has no kernel wake to wait on.
+    /// Sleeps up to the polling interval, then diffs the tree once.
     ///
     /// # Errors
     /// Same surface as `poll_events`.
@@ -233,17 +259,9 @@ impl DirectoryWatcher {
         &mut self,
         timeout: std::time::Duration,
     ) -> Result<Vec<DirectoryChangeEvent>, LomoError> {
-        let deadline = std::time::Instant::now() + timeout;
-        loop {
-            let events = self.poll_events()?;
-            if !events.is_empty() {
-                return Ok(events);
-            }
-            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-            if remaining.is_zero() {
-                return Ok(Vec::new());
-            }
-            std::thread::sleep(remaining.min(std::time::Duration::from_millis(10)));
+        if !timeout.is_zero() {
+            std::thread::sleep(timeout);
         }
+        self.poll_events()
     }
 }

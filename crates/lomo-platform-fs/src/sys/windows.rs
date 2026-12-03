@@ -191,12 +191,14 @@ impl Dir {
         Ok(Node { file })
     }
 
-    /// Sorted entry names; non-UTF-8 names are surfaced as validation errors.
+    /// Visits entries with bounded memory; non-UTF-8 names are surfaced as validation errors.
     ///
     /// # Errors
     /// Storage on read failure, validation on non-UTF-8 entry names.
-    pub fn entries(&self) -> Result<Vec<String>, LomoError> {
-        let mut names = Vec::new();
+    pub fn visit_names(
+        &self,
+        mut visit: impl FnMut(&str) -> Result<(), LomoError>,
+    ) -> Result<(), LomoError> {
         for entry in fs::read_dir(&self.path).map_err(|err| {
             storage(
                 "read_dir_entry_failed",
@@ -213,10 +215,9 @@ impl Dir {
             let name = name
                 .to_str()
                 .ok_or_else(|| validation("invalid_utf8_filename", "non-UTF-8 directory entry"))?;
-            names.push(name.to_owned());
+            visit(name)?;
         }
-        names.sort();
-        Ok(names)
+        Ok(())
     }
 
     /// Creates `name` as a directory beneath this anchor.
@@ -398,30 +399,25 @@ impl Node {
         self.file
     }
 
-    /// Metadata-only change token for listing evidence: volume, file index,
-    /// size, write and change timestamps. No byte is read; the token changes
-    /// on every write or rename-in-place a reconcile diff must observe.
+    /// Metadata-only change token from the opened file's creation time, size, and write time.
     ///
     /// # Errors
     /// Storage error on `metadata` failure.
-    pub fn change_token(&self) -> Result<(u64, String), LomoError> {
+    pub fn change_token(&self) -> Result<(u64, String, i64), LomoError> {
         use std::os::windows::fs::MetadataExt;
         let metadata = self
             .file
             .metadata()
             .map_err(|err| storage("stat_failed", &format!("fstat failed: {err}")))?;
+        const UNIX_EPOCH_100NS: i128 = 116_444_736_000_000_000;
+        let written = metadata.last_write_time();
+        let modified = i64::try_from((i128::from(written) - UNIX_EPOCH_100NS) / 10_000)
+            .map_err(|error| storage("stat_failed", &error.to_string()))?;
+        let size = metadata.file_size();
         Ok((
-            metadata.file_size(),
-            format!(
-                "st.{}.{}.{}.{}.{}",
-                lomo_core::hex_encode(
-                    &metadata.volume_serial_number().unwrap_or_default(),
-                    metadata.file_index().unwrap_or_default(),
-                    metadata.file_size(),
-                    metadata.last_write_time(),
-                    metadata.change_time()
-                )
-            ),
+            size,
+            format!("st.{}.{size}.{written}", metadata.creation_time()),
+            modified,
         ))
     }
 }

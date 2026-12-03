@@ -13,6 +13,7 @@ use crate::error::{storage, validation, watch_root_lost};
 /// Inotify-based directory change observer for Linux.
 pub struct DirectoryWatcher {
     root: PathBuf,
+    includes: fn(&Path) -> bool,
     fd: OwnedFd,
     watch_descriptors: BTreeMap<i32, PathBuf>,
     /// The root watch died with its inode. Every poll retries the rebind so a
@@ -35,7 +36,9 @@ fn watch_flags() -> WatchFlags {
 
 fn add_watch_recursive(
     fd: &OwnedFd,
+    root: &Path,
     dir: &Path,
+    includes: fn(&Path) -> bool,
     flags: WatchFlags,
     wds: &mut BTreeMap<i32, PathBuf>,
 ) -> Result<(), LomoError> {
@@ -61,6 +64,10 @@ fn add_watch_recursive(
                 &format!("failed to read entry in '{}': {err}", dir.display()),
             )
         })?;
+        let path = entry.path();
+        if !super::includes_path(root, &path, includes) {
+            continue;
+        }
         let ft = entry.file_type().map_err(|err| {
             storage(
                 "inotify_file_type_failed",
@@ -68,7 +75,7 @@ fn add_watch_recursive(
             )
         })?;
         if ft.is_dir() && !ft.is_symlink() {
-            add_watch_recursive(fd, &entry.path(), flags, wds)?;
+            add_watch_recursive(fd, root, &path, includes, flags, wds)?;
         }
     }
     Ok(())
@@ -81,6 +88,17 @@ impl DirectoryWatcher {
     ///
     /// Returns `LomoError` if inotify cannot be initialized or the watch cannot be registered.
     pub fn new(root: impl AsRef<Path>) -> Result<Self, LomoError> {
+        Self::new_filtered(root, |_| true)
+    }
+
+    /// Watches paths admitted by a workspace-relative filter, pruning excluded subtrees.
+    ///
+    /// # Errors
+    /// The watch root or included directories cannot be observed.
+    pub fn new_filtered(
+        root: impl AsRef<Path>,
+        includes: fn(&Path) -> bool,
+    ) -> Result<Self, LomoError> {
         let root = root.as_ref().to_path_buf();
         let fd = inotify::init(CreateFlags::CLOEXEC | CreateFlags::NONBLOCK).map_err(|err| {
             storage(
@@ -90,10 +108,18 @@ impl DirectoryWatcher {
         })?;
 
         let mut watch_descriptors = BTreeMap::new();
-        add_watch_recursive(&fd, &root, watch_flags(), &mut watch_descriptors)?;
+        add_watch_recursive(
+            &fd,
+            &root,
+            &root,
+            includes,
+            watch_flags(),
+            &mut watch_descriptors,
+        )?;
 
         Ok(Self {
             root,
+            includes,
             fd,
             watch_descriptors,
             root_lost: false,
@@ -149,6 +175,9 @@ impl DirectoryWatcher {
                     })?),
                     None => base.clone(),
                 };
+                if !super::includes_path(&self.root, &path, self.includes) {
+                    continue;
+                }
                 if mask.contains(ReadFlags::ISDIR)
                     && mask.intersects(
                         ReadFlags::CREATE
@@ -168,7 +197,7 @@ impl DirectoryWatcher {
             // Register the new graph before publishing Rescan — including after a root
             // invalidation, where the old watches died with the moved inode. Any changes
             // in the transition window are covered by the following application scan.
-            match Self::new(&self.root) {
+            match Self::new_filtered(&self.root, self.includes) {
                 Ok(next) => {
                     self.fd = next.fd;
                     self.watch_descriptors = next.watch_descriptors;

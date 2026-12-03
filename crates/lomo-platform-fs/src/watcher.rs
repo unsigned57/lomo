@@ -13,7 +13,11 @@ mod poll;
 #[cfg(not(target_os = "linux"))]
 pub use poll::DirectoryWatcher;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+fn includes_path(root: &Path, path: &Path, includes: fn(&Path) -> bool) -> bool {
+    path.strip_prefix(root).map_or(true, includes)
+}
 
 /// `LomoError::code()` minted while the watched root cannot be observed —
 /// deleted, moved away, or replaced by something unreadable.

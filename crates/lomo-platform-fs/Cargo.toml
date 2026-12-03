@@ -8,15 +8,14 @@ publish = false
 
 [dependencies]
 lomo-core = { path = "../lomo-core" }
+extsort.workspace = true
 getrandom.workspace = true
 lru.workspace = true
 sha2.workspace = true
+tempfile.workspace = true
 
 [target.'cfg(unix)'.dependencies]
-rustix.workspace = true
-
-[dev-dependencies]
-tempfile.workspace = true
+rustix = { workspace = true, features = ["net"] }
 
 [lints]
 workspace = true

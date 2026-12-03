@@ -147,7 +147,7 @@ impl Dir {
         Ok(Node { fd })
     }
 
-    /// Sorted entry names; non-UTF-8 names are surfaced as validation errors.
+    /// Visits entries with bounded memory; non-UTF-8 names are surfaced as validation errors.
     ///
     /// Linux reads through the pinned descriptor (`RawDir`); other Unix targets
     /// reopen the recorded path — observation only, never a write anchor.
@@ -155,10 +155,12 @@ impl Dir {
     /// # Errors
     /// Storage on read failure, validation on non-UTF-8 entry names.
     #[cfg(target_os = "linux")]
-    pub fn entries(&self) -> Result<Vec<String>, LomoError> {
+    pub fn visit_names(
+        &self,
+        mut visit: impl FnMut(&str) -> Result<(), LomoError>,
+    ) -> Result<(), LomoError> {
         let mut buf = [MaybeUninit::uninit(); 4096];
         let mut raw_dir = rustix::fs::RawDir::new(&self.fd, &mut buf);
-        let mut entry_names = Vec::new();
         while let Some(entry_res) = raw_dir.next() {
             let entry = entry_res.map_err(|err| {
                 storage(
@@ -175,19 +177,20 @@ impl Dir {
             if entry_name == "." || entry_name == ".." {
                 continue;
             }
-            entry_names.push(entry_name.to_owned());
+            visit(entry_name)?;
         }
-        entry_names.sort();
-        Ok(entry_names)
+        Ok(())
     }
 
-    /// Sorted entry names via `read_dir` on the recorded path.
+    /// Visits names via `read_dir` on the recorded path.
     ///
     /// # Errors
     /// Storage on read failure, validation on non-UTF-8 entry names.
     #[cfg(not(target_os = "linux"))]
-    pub fn entries(&self) -> Result<Vec<String>, LomoError> {
-        let mut entry_names = Vec::new();
+    pub fn visit_names(
+        &self,
+        mut visit: impl FnMut(&str) -> Result<(), LomoError>,
+    ) -> Result<(), LomoError> {
         for entry_res in std::fs::read_dir(&self.path).map_err(|err| {
             storage(
                 "read_dir_entry_failed",
@@ -204,10 +207,9 @@ impl Dir {
             let entry_name = name
                 .to_str()
                 .ok_or_else(|| validation("invalid_utf8_filename", "non-UTF-8 directory entry"))?;
-            entry_names.push(entry_name.to_owned());
+            visit(entry_name)?;
         }
-        entry_names.sort();
-        Ok(entry_names)
+        Ok(())
     }
 
     /// Creates `name` as a directory beneath this anchor.
@@ -410,17 +412,28 @@ impl Node {
     ///
     /// # Errors
     /// Storage error on `fstat` failure.
-    pub fn change_token(&self) -> Result<(u64, String), LomoError> {
+    pub fn change_token(&self) -> Result<(u64, String, i64), LomoError> {
         let stat = rustix::fs::fstat(&self.fd)
             .map_err(|err| storage("stat_failed", &format!("fstat failed: {err}")))?;
         let length = u64::try_from(stat.st_size)
             .map_err(|_err| storage("stat_failed", "negative file length"))?;
+        let modified =
+            i128::from(stat.st_mtime) * 1_000 + i128::from(stat.st_mtime_nsec) / 1_000_000;
+        let modified =
+            i64::try_from(modified).map_err(|error| storage("stat_failed", &error.to_string()))?;
         Ok((
             length,
             format!(
-                "st.{:x}.{:x}.{}.{}.{}",
-                stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_nsec, stat.st_ctime_nsec
+                "st.{:x}.{:x}.{}.{}.{}.{}.{}",
+                stat.st_dev,
+                stat.st_ino,
+                stat.st_size,
+                stat.st_mtime,
+                stat.st_mtime_nsec,
+                stat.st_ctime,
+                stat.st_ctime_nsec
             ),
+            modified,
         ))
     }
 }

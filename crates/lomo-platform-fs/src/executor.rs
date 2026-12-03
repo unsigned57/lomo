@@ -69,6 +69,19 @@ impl FsPlatformActionExecutor {
         self.registry.bind(capability, path)
     }
 
+    /// Opens a regular file for read-only access beneath the pinned capability.
+    ///
+    /// # Errors
+    /// Returns a permission or storage failure for invalid, unbound, or unavailable paths.
+    pub fn open_document(
+        &self,
+        capability: &CapabilityToken,
+        path: &RelativeWorkspacePath,
+    ) -> Result<std::fs::File, LomoError> {
+        let bound = self.registry.resolve(capability)?;
+        sys::open_document_file(bound.root(), path)
+    }
+
     /// Returns the path to the private exchange directory.
     #[must_use]
     pub fn exchange_directory(&self) -> &std::path::Path {
@@ -320,8 +333,8 @@ impl FsPlatformActionExecutor {
                         sys::open_dir_at(bound.root(), path.as_str())
                     }
                 };
-                directory.and_then(|dir| dir.entries()).and_then(|names| {
-                    DirectoryListing::new(names, capability.as_str(), rel_prefix).map(Arc::new)
+                directory.and_then(|dir| {
+                    DirectoryListing::new(&dir, capability.as_str(), rel_prefix).map(Arc::new)
                 })
             },
             |cursor| {
@@ -346,9 +359,13 @@ impl FsPlatformActionExecutor {
         };
         let limit = page_size.get() as usize;
         let mut items = Vec::new();
-        for name in listing.names(start, limit) {
+        let names = match listing.names(start, limit) {
+            Ok(names) => names,
+            Err(error) => return ActionOutcome::Failed(error),
+        };
+        for name in names {
             let relative = if rel_prefix.is_empty() {
-                name.to_owned()
+                name
             } else {
                 format!("{rel_prefix}/{name}")
             };
@@ -452,12 +469,7 @@ impl FsPlatformActionExecutor {
                 "handle and requested relative path must identify the same document",
             ));
         }
-        let bound = match self.registry.resolve(capability) {
-            Ok(b) => b,
-            Err(e) => return ActionOutcome::Failed(e),
-        };
-
-        let mut source = match sys::open_document_file(bound.root(), path) {
+        let mut source = match self.open_document(capability, path) {
             Ok(source) => source,
             Err(error) => return ActionOutcome::Failed(error),
         };

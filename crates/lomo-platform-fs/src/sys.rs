@@ -223,8 +223,8 @@ fn metadata_for(
     let doc_handle = DocumentHandle::parse(handle_str)?;
     match node.kind()? {
         NodeKind::Directory => {
-            let fp = compute_sha256_bytes(handle_str.as_bytes())?;
-            let evidence = ActionEvidence::unknown(0, fp.as_str())?;
+            let (_, token, modified) = node.change_token()?;
+            let evidence = ActionEvidence::unknown(0, &token)?;
             DocumentMetadata::new_with_handle(
                 target,
                 doc_handle,
@@ -232,11 +232,14 @@ fn metadata_for(
                 None,
                 evidence,
             )
+            .map(|metadata| metadata.with_modified_at_ms(Some(modified)))
         }
         NodeKind::File => {
+            let (_, _, modified) = node.change_token()?;
             let mut file = node.into_file();
             let (length, digest) = stream_sha256(&mut file)?;
             metadata_for_file(target, handle_str, length, digest)
+                .map(|metadata| metadata.with_modified_at_ms(Some(modified)))
         }
         NodeKind::Other => Err(storage(
             "unsupported_document_kind",
@@ -256,8 +259,8 @@ fn metadata_for_token(
     let doc_handle = DocumentHandle::parse(handle_str)?;
     match node.kind()? {
         NodeKind::Directory => {
-            let fp = compute_sha256_bytes(handle_str.as_bytes())?;
-            let evidence = ActionEvidence::unknown(0, fp.as_str())?;
+            let (_, token, modified) = node.change_token()?;
+            let evidence = ActionEvidence::unknown(0, &token)?;
             DocumentMetadata::new_with_handle(
                 target,
                 doc_handle,
@@ -265,9 +268,10 @@ fn metadata_for_token(
                 None,
                 evidence,
             )
+            .map(|metadata| metadata.with_modified_at_ms(Some(modified)))
         }
         NodeKind::File => {
-            let (length, token) = node.change_token()?;
+            let (length, token, modified) = node.change_token()?;
             let evidence = ActionEvidence::unknown(length, &token)?;
             DocumentMetadata::new_with_handle(
                 target,
@@ -276,6 +280,7 @@ fn metadata_for_token(
                 Some(mime_for(handle_str)),
                 evidence,
             )
+            .map(|metadata| metadata.with_modified_at_ms(Some(modified)))
         }
         NodeKind::Other => Err(storage(
             "unsupported_document_kind",
@@ -441,18 +446,17 @@ pub fn cleanup_temp(dir: &Dir, temp_name: &str, original_err: &str) -> String {
 /// Storage when a stale temp cannot be removed.
 pub fn reclaim_temps(dir: &Dir, file_name: &str) -> Result<(), LomoError> {
     let prefix = format!(".tmp.{file_name}.");
-    for entry in dir.entries()? {
+    dir.visit_names(|entry| {
         if !entry.starts_with(&prefix) {
-            continue;
+            return Ok(());
         }
-        dir.unlink_temp(&entry).map_err(|err| {
+        dir.unlink_temp(entry).map_err(|err| {
             storage(
                 "temp_reclaim_failed",
                 &format!("failed to reclaim stale temp '{entry}': {err}"),
             )
-        })?;
-    }
-    Ok(())
+        })
+    })
 }
 
 /// Computes SHA-256 of `data` as a typed digest.

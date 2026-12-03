@@ -1,41 +1,111 @@
 //! One immutable name observation per paginated directory scan. Metadata stays live per page.
 
-use std::{collections::VecDeque, sync::Arc};
+use std::{
+    collections::VecDeque,
+    fs::File,
+    io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write},
+    sync::{Arc, Mutex},
+};
 
-use lomo_core::LomoError;
+use extsort::{ExternalSorter, Sortable};
+use lomo_core::{LomoError, RelativeWorkspacePath};
 
 use crate::{
-    error::{conflict, resource_limit, validation},
+    error::{conflict, storage, validation},
     exchange::generate_random_nonce,
+    sys::Dir,
 };
+
+const NAME_SLOT_BYTES: usize = 256;
+const MEMORY_NAMES: usize = 2_048;
+const SORT_RUN_NAMES: usize = 32_768;
+const MAX_PENDING_LISTINGS: usize = 16;
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct DirectoryName(String);
+
+impl Sortable for DirectoryName {
+    fn encode<W: Write>(&self, writer: &mut W) -> io::Result<()> {
+        let name = self.0.as_bytes();
+        let length = u8::try_from(name.len()).map_err(io::Error::other)?;
+        let mut slot = [0; NAME_SLOT_BYTES];
+        slot[0] = length;
+        slot.get_mut(1..1 + usize::from(length))
+            .ok_or_else(|| io::Error::other("directory name exceeds its spool slot"))?
+            .copy_from_slice(name);
+        writer.write_all(&slot)
+    }
+
+    fn decode<R: Read>(reader: &mut R) -> io::Result<Self> {
+        let mut slot = [0; NAME_SLOT_BYTES];
+        reader.read_exact(&mut slot)?;
+        let length = usize::from(slot[0]);
+        if length == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "empty directory name",
+            ));
+        }
+        let bytes = slot
+            .get(1..1 + length)
+            .ok_or_else(|| io::Error::other("invalid directory name slot"))?;
+        let name = std::str::from_utf8(bytes).map_err(io::Error::other)?;
+        Ok(Self(name.to_owned()))
+    }
+}
+
+#[derive(Debug)]
+enum DirectoryNames {
+    Memory(Vec<String>),
+    Disk(Mutex<File>),
+}
 
 #[derive(Debug)]
 pub struct DirectoryListing {
-    names: Vec<String>,
+    names: DirectoryNames,
+    count: usize,
     fingerprint: String,
     capability: String,
     path: String,
-    retained_bytes: usize,
 }
 
 impl DirectoryListing {
-    pub fn new(names: Vec<String>, capability: &str, path: &str) -> Result<Self, LomoError> {
-        let retained_bytes = names
-            .iter()
-            .map(|name| name.len() + size_of::<String>())
-            .sum();
-        if retained_bytes > MAX_RETAINED_BYTES {
-            return Err(resource_limit(
-                "directory_snapshot_too_large",
-                "directory names exceed the 64 MiB pending enumeration budget",
-            ));
-        }
+    pub fn new(dir: &Dir, capability: &str, path: &str) -> Result<Self, LomoError> {
+        let mut sorter = ExternalSorter::new()
+            .with_segment_size(SORT_RUN_NAMES)
+            .pushed();
+        let mut count = 0;
+        dir.visit_names(|name| {
+            RelativeWorkspacePath::parse(name)?;
+            sorter
+                .push(DirectoryName(name.to_owned()))
+                .map_err(listing_io)?;
+            count += 1;
+            Ok(())
+        })?;
+        let merged = sorter.done().map_err(listing_io)?;
+        let names = if count <= MEMORY_NAMES {
+            DirectoryNames::Memory(
+                merged
+                    .map(|name| name.map(|name| name.0))
+                    .collect::<io::Result<_>>()
+                    .map_err(listing_io)?,
+            )
+        } else {
+            let mut spool = BufWriter::new(tempfile::tempfile().map_err(listing_io)?);
+            for name in merged {
+                name.map_err(listing_io)?
+                    .encode(&mut spool)
+                    .map_err(listing_io)?;
+            }
+            DirectoryNames::Disk(Mutex::new(spool.into_inner().map_err(listing_io)?))
+        };
         Ok(Self {
             names,
+            count,
             fingerprint: generate_random_nonce()?,
             capability: capability.to_owned(),
             path: path.to_owned(),
-            retained_bytes,
         })
     }
 
@@ -44,34 +114,54 @@ impl DirectoryListing {
             return Ok(0);
         };
         let (fingerprint, offset) = decode_cursor(cursor)?;
-        if fingerprint != self.fingerprint || offset >= self.names.len() {
+        if fingerprint != self.fingerprint || offset >= self.count {
             return Err(invalid_cursor());
         }
         Ok(offset)
     }
 
-    pub fn names(&self, start: usize, limit: usize) -> impl Iterator<Item = &str> {
-        self.names
-            .iter()
-            .skip(start)
-            .take(limit)
-            .map(String::as_str)
+    pub fn names(&self, start: usize, limit: usize) -> Result<Vec<String>, LomoError> {
+        let count = self.count.saturating_sub(start).min(limit);
+        match &self.names {
+            DirectoryNames::Memory(names) => names
+                .get(start..start + count)
+                .map(<[String]>::to_vec)
+                .ok_or_else(invalid_cursor),
+            DirectoryNames::Disk(file) => {
+                let mut file = file.lock().map_err(listing_io)?;
+                let offset = (start as u64)
+                    .checked_mul(NAME_SLOT_BYTES as u64)
+                    .ok_or_else(invalid_cursor)?;
+                file.seek(SeekFrom::Start(offset)).map_err(listing_io)?;
+                let names = {
+                    let mut reader = BufReader::new(&mut *file);
+                    (0..count)
+                        .map(|_| {
+                            DirectoryName::decode(&mut reader)
+                                .map(|name| name.0)
+                                .map_err(listing_io)
+                        })
+                        .collect()
+                };
+                drop(file);
+                names
+            }
+        }
     }
 
     pub fn cursor_after(&self, offset: usize) -> Option<String> {
-        (offset < self.names.len()).then(|| format!("d2.{}.{offset}", self.fingerprint))
+        (offset < self.count).then(|| format!("d2.{}.{offset}", self.fingerprint))
     }
 }
 
-const MAX_RETAINED_BYTES: usize = 64 * 1024 * 1024;
-const MAX_PENDING_LISTINGS: usize = 16;
+fn listing_io(error: impl std::fmt::Display) -> LomoError {
+    storage("directory_listing_spool", &error.to_string())
+}
 
-/// Only unfinished scans retain names; no descriptor is retained. A completed or evicted
-/// observation fails explicitly on resume rather than manufacturing a new enumeration.
+/// A completed or evicted observation fails explicitly on resume.
 #[derive(Debug, Default)]
 pub struct DirectoryPages {
     pending: VecDeque<Arc<DirectoryListing>>,
-    retained_bytes: usize,
 }
 
 impl DirectoryPages {
@@ -106,14 +196,9 @@ impl DirectoryPages {
         {
             return;
         }
-        while self.pending.len() >= MAX_PENDING_LISTINGS
-            || self.retained_bytes + listing.retained_bytes > MAX_RETAINED_BYTES
-        {
-            if let Some(oldest) = self.pending.pop_front() {
-                self.retained_bytes -= oldest.retained_bytes;
-            }
+        if self.pending.len() >= MAX_PENDING_LISTINGS {
+            self.pending.pop_front();
         }
-        self.retained_bytes += listing.retained_bytes;
         self.pending.push_back(listing);
     }
 
@@ -122,9 +207,8 @@ impl DirectoryPages {
             .pending
             .iter()
             .position(|entry| entry.fingerprint == listing.fingerprint)
-            && let Some(removed) = self.pending.remove(index)
         {
-            self.retained_bytes -= removed.retained_bytes;
+            self.pending.remove(index);
         }
     }
 }
