@@ -1,11 +1,9 @@
 package com.lomo.ui.component.stats
 
 import android.graphics.Paint
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -45,7 +43,6 @@ fun CalendarHeatmap(
             memoCountByDate = memoCountByDate,
         )
     }
-    val layout = rememberHeatmapLayout(density, window)
     val colors = rememberHeatmapColors()
     val textPaint =
         rememberHeatmapTextPaint(
@@ -56,37 +53,32 @@ fun CalendarHeatmap(
     var popupOffset by remember { mutableStateOf(Offset.Zero) }
     val latestOnDateLongPress by rememberUpdatedState(onDateLongPress)
     val haptic = com.lomo.ui.util.LocalAppHapticFeedback.current
-    val horizontalScrollState = rememberScrollState()
-    LaunchedEffect(horizontalScrollState.maxValue, layout.totalWeeks) {
-        if (horizontalScrollState.maxValue > 0 && horizontalScrollState.value < horizontalScrollState.maxValue) {
-            horizontalScrollState.scrollTo(horizontalScrollState.maxValue)
-        }
-    }
+    val weekWidth = StatsChartTokens.CalendarCellSize + StatsChartTokens.CalendarCellSpacing
+    val lastYearWidthPx = with(density) { (weekWidth * window.years.last().weeks).roundToPx() }
+    val listState = rememberLazyListState(
+        initialFirstVisibleItemIndex = window.years.lastIndex,
+        initialFirstVisibleItemScrollOffset = lastYearWidthPx,
+    )
 
     HeatmapInteractiveContent(
         modifier = modifier,
-        layout = layout,
+        window = window,
         colors = colors,
         textPaint = textPaint,
         density = density,
-        horizontalScrollState = horizontalScrollState,
+        listState = listState,
         selectedDate = selectedDate,
         popupOffset = popupOffset,
         thresholds = thresholds,
         memoCountByDate = memoCountByDate,
         dateFormatter = dateFormatter,
         yearBackgroundColor = yearBackgroundColor,
-        onSelect = { hit ->
+        onSelect = { hit, offset ->
             if (selectedDate == hit.date) {
                 selectedDate = null
             } else {
                 selectedDate = hit.date
-                popupOffset =
-                    heatmapPopupOffset(
-                        layout = layout,
-                        hit = hit,
-                        horizontalScrollOffsetPx = horizontalScrollState.value.toFloat(),
-                    )
+                popupOffset = offset
             }
         },
         onClearSelection = { selectedDate = null },
@@ -124,13 +116,11 @@ internal data class HeatmapColors(
 
 internal data class HeatmapPopupData(val date: LocalDate, val count: Int, val offset: Offset)
 
-internal data class CalendarHeatmapWindow(
-    val today: LocalDate,
-    val startDay: LocalDate,
-    val totalWeeks: Int,
-    val monthLabels: List<MonthLabel>,
-    val heatmapCells: List<HeatmapCell>,
-)
+internal data class CalendarHeatmapWindow(val today: LocalDate, val years: List<HeatmapYear>)
+
+internal data class HeatmapYear(val startDay: LocalDate, val weeks: Int) {
+    val year: Int get() = startDay.year
+}
 
 internal enum class HeatmapIntensity {
     Empty,
@@ -144,23 +134,25 @@ internal fun resolveCalendarHeatmapWindow(
     today: LocalDate,
     memoCountByDate: Map<LocalDate, Int>,
 ): CalendarHeatmapWindow {
-    val memoCountUntilToday = memoCountByDate.filterKeys { !it.isAfter(today) }
-    val earliestMemoDate = memoCountUntilToday.keys.minOrNull() ?: today
+    val earliestMemoDate = memoCountByDate.keys.asSequence().filter { !it.isAfter(today) }.minOrNull() ?: today
     val totalWeeks =
-        calculateWeeksToCoverEarliestDate(
-            today = today,
-            earliestDate = earliestMemoDate,
-        ).coerceAtLeast(MIN_WEEKS)
+        calculateWeeksToCoverEarliestDate(today, earliestMemoDate).coerceAtLeast(MIN_WEEKS)
     val daysToSubtract = (totalWeeks - 1) * DAYS_PER_WEEK + today.dayOfWeek.value % DAYS_PER_WEEK
     val startDay = today.minusDays(daysToSubtract.toLong())
-
-    return CalendarHeatmapWindow(
-        today = today,
-        startDay = startDay,
-        totalWeeks = totalWeeks,
-        monthLabels = buildMonthLabels(startDay, totalWeeks),
-        heatmapCells = buildHeatmapCells(startDay, today, totalWeeks, memoCountUntilToday),
-    )
+    val years = ArrayList<HeatmapYear>()
+    var week = 0
+    while (week < totalWeeks) {
+        val firstWeek = startDay.plusWeeks(week.toLong())
+        val nextJanuary = LocalDate.of(firstWeek.year + 1, 1, 1)
+        val firstNewYearWeek = nextJanuary.plusDays(
+            ((DAYS_PER_WEEK - nextJanuary.dayOfWeek.value) % DAYS_PER_WEEK).toLong(),
+        )
+        val remainingWeeks = java.time.temporal.ChronoUnit.WEEKS.between(firstWeek, firstNewYearWeek).toInt()
+        val yearWeeks = minOf(totalWeeks - week, remainingWeeks)
+        years += HeatmapYear(firstWeek, yearWeeks)
+        week += yearWeeks
+    }
+    return CalendarHeatmapWindow(today, years)
 }
 
 internal fun resolveHeatmapIntensity(count: Int, thresholds: CalendarHeatmapThresholds): HeatmapIntensity =
@@ -173,16 +165,18 @@ internal fun resolveHeatmapIntensity(count: Int, thresholds: CalendarHeatmapThre
     }
 
 @Composable
-private fun rememberHeatmapLayout(
+internal fun rememberHeatmapLayout(
     density: androidx.compose.ui.unit.Density,
-    window: CalendarHeatmapWindow,
+    year: HeatmapYear,
+    today: LocalDate,
+    memoCountByDate: Map<LocalDate, Int>,
 ): HeatmapLayout {
     val cellSizePx = with(density) { StatsChartTokens.CalendarCellSize.toPx() }
     val spacingPx = with(density) { StatsChartTokens.CalendarCellSpacing.toPx() }
     val monthLabelHeightPx = with(density) { StatsChartTokens.CalendarMonthLabelHeight.toPx() }
     val cornerRadiusPx = with(density) { StatsChartTokens.CellCornerRadius.toPx() }
     val weekWidth = cellSizePx + spacingPx
-    val totalWidth = window.totalWeeks * weekWidth
+    val totalWidth = year.weeks * weekWidth
     val totalHeight = monthLabelHeightPx + DAYS_PER_WEEK * weekWidth
 
     return remember(
@@ -191,10 +185,12 @@ private fun rememberHeatmapLayout(
         monthLabelHeightPx,
         cornerRadiusPx,
         weekWidth,
-        window.totalWeeks,
+        year.weeks,
         totalWidth,
         totalHeight,
-        window,
+        year,
+        today,
+        memoCountByDate,
     ) {
         HeatmapLayout(
             cellSizePx = cellSizePx,
@@ -202,13 +198,13 @@ private fun rememberHeatmapLayout(
             monthLabelHeightPx = monthLabelHeightPx,
             cornerRadiusPx = cornerRadiusPx,
             weekWidth = weekWidth,
-            totalWeeks = window.totalWeeks,
+            totalWeeks = year.weeks,
             totalWidth = totalWidth,
             totalHeight = totalHeight,
-            startDay = window.startDay,
-            today = window.today,
-            monthLabels = window.monthLabels,
-            heatmapCells = window.heatmapCells,
+            startDay = year.startDay,
+            today = today,
+            monthLabels = buildMonthLabels(year.startDay, year.weeks, trimTrailing = year.year == today.year),
+            heatmapCells = buildHeatmapCells(year.startDay, today, year.weeks, memoCountByDate),
         )
     }
 }

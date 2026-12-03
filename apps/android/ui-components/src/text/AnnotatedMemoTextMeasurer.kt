@@ -211,7 +211,7 @@ internal fun forEachMetricSpanSegment(
 
     val byStart = metricSpans.sortedWith(compareBy<IndexedMetricSpan> { it.start }.thenBy { it.order })
     val byEnd = metricSpans.sortedWith(compareBy<IndexedMetricSpan> { it.end }.thenBy { it.order })
-    val active = TreeMap<Int, SpanStyle>()
+    val active = ActiveMetricStacks()
     var startIndex = 0
     var endIndex = 0
     var previousOffset = 0
@@ -221,18 +221,50 @@ internal fun forEachMetricSpanSegment(
         val nextEnd = byEnd.getOrNull(endIndex)?.end ?: Int.MAX_VALUE
         val offset = minOf(nextStart, nextEnd)
         if (active.isNotEmpty() && previousOffset < offset) {
-            emitActiveMetricSegment(previousOffset, offset, active, onSegment)
+            onSegment(
+                previousOffset,
+                offset,
+                active.fontFamily.lastEntry()?.value,
+                active.fontWeight.lastEntry()?.value,
+                active.fontStyle.lastEntry()?.value,
+                active.fontSize.lastEntry()?.value ?: TextUnit.Unspecified,
+            )
         }
         while (endIndex < byEnd.size && byEnd[endIndex].end == offset) {
-            active.remove(byEnd[endIndex].order)
+            active.remove(byEnd[endIndex])
             endIndex++
         }
         while (startIndex < byStart.size && byStart[startIndex].start == offset) {
-            val span = byStart[startIndex]
-            active[span.order] = span.style
+            active.add(byStart[startIndex])
             startIndex++
         }
         previousOffset = offset
+    }
+}
+
+private class ActiveMetricStacks {
+    val fontFamily = TreeMap<Int, FontFamily>()
+    val fontWeight = TreeMap<Int, FontWeight>()
+    val fontStyle = TreeMap<Int, FontStyle>()
+    val fontSize = TreeMap<Int, TextUnit>()
+
+    fun isNotEmpty(): Boolean =
+        fontFamily.isNotEmpty() || fontWeight.isNotEmpty() || fontStyle.isNotEmpty() || fontSize.isNotEmpty()
+
+    fun add(span: IndexedMetricSpan) {
+        span.style.fontFamily?.let { fontFamily[span.order] = it }
+        span.style.fontWeight?.let { fontWeight[span.order] = it }
+        span.style.fontStyle?.let { fontStyle[span.order] = it }
+        if (span.style.fontSize != TextUnit.Unspecified) {
+            fontSize[span.order] = span.style.fontSize
+        }
+    }
+
+    fun remove(span: IndexedMetricSpan) {
+        if (span.style.fontFamily != null) fontFamily.remove(span.order)
+        if (span.style.fontWeight != null) fontWeight.remove(span.order)
+        if (span.style.fontStyle != null) fontStyle.remove(span.order)
+        if (span.style.fontSize != TextUnit.Unspecified) fontSize.remove(span.order)
     }
 }
 
@@ -255,32 +287,4 @@ private fun collectMetricSpans(annotatedText: AnnotatedString): List<IndexedMetr
         }
     }
     return metricSpans
-}
-
-private inline fun emitActiveMetricSegment(
-    start: Int,
-    end: Int,
-    active: TreeMap<Int, SpanStyle>,
-    onSegment: (
-        start: Int,
-        end: Int,
-        fontFamily: FontFamily?,
-        fontWeight: FontWeight?,
-        fontStyle: FontStyle?,
-        fontSize: TextUnit,
-    ) -> Unit,
-) {
-    var fontFamily: FontFamily? = null
-    var fontWeight: FontWeight? = null
-    var fontStyle: FontStyle? = null
-    var fontSize = TextUnit.Unspecified
-    for (style in active.values) {
-        style.fontFamily?.let { fontFamily = it }
-        style.fontWeight?.let { fontWeight = it }
-        style.fontStyle?.let { fontStyle = it }
-        if (style.fontSize != TextUnit.Unspecified) {
-            fontSize = style.fontSize
-        }
-    }
-    onSegment(start, end, fontFamily, fontWeight, fontStyle, fontSize)
 }

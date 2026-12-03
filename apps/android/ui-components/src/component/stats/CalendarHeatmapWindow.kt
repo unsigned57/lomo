@@ -20,14 +20,14 @@ internal fun calculateWeeksToCoverEarliestDate(today: LocalDate, earliestDate: L
     return (daysOutsideCurrentWeek + DAYS_PER_WEEK - 1) / DAYS_PER_WEEK + 1
 }
 
-internal fun buildMonthLabels(startDay: LocalDate, totalWeeks: Int): List<MonthLabel> {
+internal fun buildMonthLabels(startDay: LocalDate, totalWeeks: Int, trimTrailing: Boolean = true): List<MonthLabel> {
     var currentMonth = -1
     val labels = mutableListOf<MonthLabel>()
     for (week in 0 until totalWeeks) {
         val dateOfWeekStart = startDay.plusWeeks(week.toLong())
         val month = dateOfWeekStart.monthValue
         if (month != currentMonth) {
-            if (shouldShowHeatmapMonthLabel(week, totalWeeks)) {
+            if (!trimTrailing || shouldShowHeatmapMonthLabel(week, totalWeeks)) {
                 labels +=
                     MonthLabel(
                         week = week,

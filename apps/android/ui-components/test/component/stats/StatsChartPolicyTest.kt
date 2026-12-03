@@ -41,10 +41,25 @@ class StatsChartPolicyTest : UiComponentsFunSpec() {
                 )
 
             window.today shouldBe today
-            window.heatmapCells.any { it.date.isAfter(today) } shouldBe false
-            window.heatmapCells.first().date.isAfter(today) shouldBe false
-            window.heatmapCells.last().date shouldBe today
-            window.heatmapCells.associate { it.date to it.count }[today] shouldBe 4
+            val cells = window.years.flatMap { buildHeatmapCells(it.startDay, today, it.weeks, memoCountByDate) }
+            cells.any { it.date.isAfter(today) } shouldBe false
+            cells.first().date.isAfter(today) shouldBe false
+            cells.last().date shouldBe today
+            cells.associate { it.date to it.count }[today] shouldBe 4
+        }
+
+        test("given fifty years of activity when laid out then each date belongs to a single bounded year canvas") {
+            val today = LocalDate.of(2026, 1, 1)
+            val firstActivity = today.minusYears(50)
+            val counts = mapOf(firstActivity to 1, today to 2)
+            val window = resolveCalendarHeatmapWindow(today, counts)
+            val days = window.years.flatMap { year ->
+                buildHeatmapCells(year.startDay, today, year.weeks, counts)
+            }
+            window.years.all { it.weeks in 1..53 } shouldBe true
+            days.zipWithNext().all { (first, next) -> first.date.plusDays(1) == next.date } shouldBe true
+            days.first { it.date == firstActivity }.count shouldBe 1
+            days.last().date shouldBe today
         }
     }
 }

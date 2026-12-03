@@ -256,9 +256,29 @@ class MemoTextPaintTypefaceTest : UiComponentsFunSpec() {
             verify(atLeast = 1) { basePaint.measureText("different", 0, 9) }
         }
 
-        test("sweep-line handles 500 nested and disjoint spans without quadratic blowup") {
+        test("sweep-line handles 500 nested and disjoint spans with exact style resolution") {
+            val nestCount = 250
+            val disjointCount = 250
             val builder = AnnotatedString.Builder()
-            repeat(500) { idx ->
+            repeat(nestCount) { idx ->
+                val weight = if (idx % 2 == 0) FontWeight.Bold else FontWeight.Medium
+                val style = if (idx == 0) FontStyle.Italic else null
+                val family = if (idx == nestCount - 1) FontFamily.Monospace else null
+                builder.pushStyle(
+                    SpanStyle(
+                        fontFamily = family,
+                        fontWeight = weight,
+                        fontStyle = style,
+                    ),
+                )
+                builder.append("a")
+            }
+            builder.append("c")
+            repeat(nestCount) {
+                builder.append("b")
+                builder.pop()
+            }
+            repeat(disjointCount) { idx ->
                 builder.withStyle(
                     SpanStyle(
                         fontWeight = if (idx % 2 == 0) FontWeight.Bold else FontWeight.Medium,
@@ -277,8 +297,50 @@ class MemoTextPaintTypefaceTest : UiComponentsFunSpec() {
                     density = Density(2f, 1f),
                     baseTextSizePx = 32f,
                 )
-            keys.size shouldBe 5
-            runs.size shouldBe 500
+
+            keys shouldContainExactlyInAnyOrder
+                listOf(
+                    MemoSpanTypefaceKey(FontFamily.SansSerif, FontWeight.Normal, FontStyle.Normal),
+                    MemoSpanTypefaceKey(FontFamily.SansSerif, FontWeight.Bold, FontStyle.Italic),
+                    MemoSpanTypefaceKey(FontFamily.SansSerif, FontWeight.Medium, FontStyle.Italic),
+                    MemoSpanTypefaceKey(FontFamily.Monospace, FontWeight.Medium, FontStyle.Italic),
+                    MemoSpanTypefaceKey(FontFamily.SansSerif, FontWeight.Bold, FontStyle.Normal),
+                    MemoSpanTypefaceKey(FontFamily.SansSerif, FontWeight.Medium, FontStyle.Normal),
+                )
+            // Nested region: 249 opening chars + 1 innermost [249,252) + 248 closing [252..500),
+            // then outermost closing [500,501) coalesces with disjoint idx=0 [501,504) (both Bold+Italic) -> 748 runs.
+            runs.size shouldBe 748
+            runs.first() shouldBe
+                SpanPaintRun(0, 1, MemoSpanPaintKey(FontFamily.SansSerif, FontWeight.Bold, FontStyle.Italic, 32f))
+            // Innermost span (index 249..252 covers "a" + "c" + "b"): Monospace + Medium + inherited Italic from idx=0.
+            runs[nestCount - 1] shouldBe
+                SpanPaintRun(
+                    nestCount - 1,
+                    nestCount + 2,
+                    MemoSpanPaintKey(FontFamily.Monospace, FontWeight.Medium, FontStyle.Italic, 32f),
+                )
+            // Immediately after innermost pops, reverts to idx=248 (248 % 2 == 0 -> SansSerif + Bold + inherited Italic).
+            runs[nestCount] shouldBe
+                SpanPaintRun(
+                    nestCount + 2,
+                    nestCount + 3,
+                    MemoSpanPaintKey(FontFamily.SansSerif, FontWeight.Bold, FontStyle.Italic, 32f),
+                )
+            // Unwinds back to outermost idx=0 [500,501) and coalesces with disjoint idx=0 [501,504) ("w0 ").
+            val nestedEnd = nestCount * 2 + 1
+            runs[nestCount * 2 - 2] shouldBe
+                SpanPaintRun(
+                    nestedEnd - 1,
+                    nestedEnd + 3,
+                    MemoSpanPaintKey(FontFamily.SansSerif, FontWeight.Bold, FontStyle.Italic, 32f),
+                )
+            // Second disjoint span ("w1 ") starts at nestedEnd + 3 with Medium + Normal.
+            runs[nestCount * 2 - 1] shouldBe
+                SpanPaintRun(
+                    nestedEnd + 3,
+                    nestedEnd + 6,
+                    MemoSpanPaintKey(FontFamily.SansSerif, FontWeight.Medium, FontStyle.Normal, 32f),
+                )
         }
     }
 }

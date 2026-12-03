@@ -9,25 +9,31 @@ import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -38,7 +44,6 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.unit.dp
 import com.lomo.domain.model.CalendarHeatmapThresholds
 import com.lomo.ui.generated.resources.Res
@@ -46,6 +51,7 @@ import com.lomo.ui.generated.resources.calendar_heatmap_memo_count
 import com.lomo.ui.generated.resources.calendar_heatmap_year_format
 import com.lomo.ui.theme.LocalLomoMotion
 import kotlinx.collections.immutable.ImmutableMap
+import kotlinx.coroutines.launch
 import org.jetbrains.compose.resources.pluralStringResource
 import org.jetbrains.compose.resources.stringResource
 import java.time.LocalDate
@@ -55,78 +61,80 @@ private const val YEAR_GRADIENT_SOLID_STOP = 0.7f
 
 @Composable
 internal fun HeatmapInteractiveContent(
-    layout: HeatmapLayout,
+    window: CalendarHeatmapWindow,
     colors: HeatmapColors,
     textPaint: Paint,
     density: androidx.compose.ui.unit.Density,
-    horizontalScrollState: androidx.compose.foundation.ScrollState,
+    listState: LazyListState,
     selectedDate: LocalDate?,
     popupOffset: Offset,
     thresholds: CalendarHeatmapThresholds,
     memoCountByDate: ImmutableMap<LocalDate, Int>,
     dateFormatter: DateTimeFormatter,
-    onSelect: (HeatmapCellHit) -> Unit,
+    onSelect: (HeatmapCellHit, Offset) -> Unit,
     onClearSelection: () -> Unit,
     onLongPress: (LocalDate) -> Unit,
     onDismissPopup: () -> Unit,
     modifier: Modifier = Modifier,
     yearBackgroundColor: Color = MaterialTheme.colorScheme.surfaceContainerLow,
 ) {
-    val visibleYear by remember(layout, density, horizontalScrollState) {
-        androidx.compose.runtime.derivedStateOf {
-            val weekWidthPx = layout.weekWidth
-            val scrollValue = horizontalScrollState.value
-            val visibleCol = if (weekWidthPx > 0f) (scrollValue / weekWidthPx).toInt().coerceAtLeast(0) else 0
-            val visibleDate = layout.startDay.plusWeeks(visibleCol.toLong())
-            visibleDate.year
-        }
+    val visibleYear by remember(window.years, listState) {
+        derivedStateOf { window.years[listState.firstVisibleItemIndex.coerceAtMost(window.years.lastIndex)].year }
     }
-
-    Box(
-        modifier = modifier.fillMaxWidth(),
-    ) {
-        HeatmapScrollableCanvas(
-            layout = layout,
-            colors = colors,
-            textPaint = textPaint,
-            density = density,
-            horizontalScrollState = horizontalScrollState,
-            selectedDate = selectedDate,
-            thresholds = thresholds,
-            onSelect = onSelect,
-            onClearSelection = onClearSelection,
-            onLongPress = onLongPress,
-        )
-        // Misty Fade Gradient covering the Year label and fading out the month labels
-        Box(
-            modifier = Modifier
-                .align(Alignment.TopStart)
-                .width(56.dp)
-                .height(StatsChartTokens.CalendarMonthLabelHeight)
-                .background(
-                    brush = Brush.horizontalGradient(
-                        0.0f to yearBackgroundColor,
-                        YEAR_GRADIENT_SOLID_STOP to yearBackgroundColor,
-                        1.0f to Color.Transparent,
-                    ),
-                ),
-        )
+    val scope = rememberCoroutineScope()
+    var showYears by remember { mutableStateOf(false) }
+    Box(modifier = modifier.fillMaxWidth()) {
+        LazyRow(state = listState, modifier = Modifier.fillMaxWidth()) {
+            itemsIndexed(window.years, key = { _, year -> year.year }) { index, year ->
+                val layout = rememberHeatmapLayout(density, year, window.today, memoCountByDate)
+                HeatmapYearCanvas(
+                    layout = layout,
+                    colors = colors,
+                    textPaint = textPaint,
+                    density = density,
+                    selectedDate = selectedDate,
+                    thresholds = thresholds,
+                    onSelect = { hit ->
+                        val item = listState.layoutInfo.visibleItemsInfo.firstOrNull { it.index == index }
+                        if (item != null) {
+                            onSelect(hit, heatmapPopupOffset(layout, hit, -item.offset.toFloat()))
+                        }
+                    },
+                    onClearSelection = onClearSelection,
+                    onLongPress = onLongPress,
+                )
+            }
+        }
         val yearText = stringResource(Res.string.calendar_heatmap_year_format, visibleYear)
-        Canvas(
-            modifier = Modifier
-                .align(Alignment.TopStart)
-                .width(56.dp)
-                .height(StatsChartTokens.CalendarMonthLabelHeight),
-        ) {
-            val wasFakeBold = textPaint.isFakeBoldText
-            textPaint.isFakeBoldText = true
-            drawContext.canvas.nativeCanvas.drawText(
-                yearText,
-                0f,
-                layout.monthLabelHeightPx - StatsChartTokens.MonthLabelBaselineInset.toPx(),
-                textPaint,
+        Box(modifier = Modifier.align(Alignment.TopStart)) {
+            Text(
+                text = yearText,
+                style = MaterialTheme.typography.labelSmall,
+                modifier = Modifier
+                    .width(56.dp)
+                    .height(StatsChartTokens.CalendarMonthLabelHeight)
+                    .background(
+                        brush = Brush.horizontalGradient(
+                            0.0f to yearBackgroundColor,
+                            YEAR_GRADIENT_SOLID_STOP to yearBackgroundColor,
+                            1.0f to Color.Transparent,
+                        ),
+                    )
+                    .clickable { showYears = true },
             )
-            textPaint.isFakeBoldText = wasFakeBold
+            DropdownMenu(expanded = showYears, onDismissRequest = { showYears = false }) {
+                for (index in window.years.indices.reversed()) {
+                    val year = window.years[index].year
+                    DropdownMenuItem(
+                        text = { Text(stringResource(Res.string.calendar_heatmap_year_format, year)) },
+                        onClick = {
+                            showYears = false
+                            onClearSelection()
+                            scope.launch { listState.scrollToItem(index) }
+                        },
+                    )
+                }
+            }
         }
         HeatmapSelectionPopup(
             selectedDate = selectedDate,
@@ -140,32 +148,33 @@ internal fun HeatmapInteractiveContent(
 }
 
 @Composable
-private fun HeatmapScrollableCanvas(
+private fun HeatmapYearCanvas(
     layout: HeatmapLayout,
     colors: HeatmapColors,
     textPaint: Paint,
     density: androidx.compose.ui.unit.Density,
-    horizontalScrollState: androidx.compose.foundation.ScrollState,
     selectedDate: LocalDate?,
     thresholds: CalendarHeatmapThresholds,
     onSelect: (HeatmapCellHit) -> Unit,
     onClearSelection: () -> Unit,
     onLongPress: (LocalDate) -> Unit,
 ) {
+    val latestOnSelect by rememberUpdatedState(onSelect)
+    val latestOnClearSelection by rememberUpdatedState(onClearSelection)
+    val latestOnLongPress by rememberUpdatedState(onLongPress)
     val gestureModifier =
         Modifier.pointerInput(layout) {
             detectTapGestures(
                 onTap = { offset ->
                     val hit = resolveTappedCell(offset, layout)
-                    if (hit == null) onClearSelection() else onSelect(hit)
+                    if (hit == null) latestOnClearSelection() else latestOnSelect(hit)
                 },
                 onLongPress = { offset ->
-                    resolveTappedCell(offset, layout)?.let { hit -> onLongPress(hit.date) }
+                    resolveTappedCell(offset, layout)?.let { hit -> latestOnLongPress(hit.date) }
                 },
             )
         }
 
-    var viewportWidthPx by remember { mutableIntStateOf(0) }
     val minSpacingPx = with(density) { StatsChartTokens.MonthLabelMinimumSpacing.toPx() }
     val monthLabelPlacements =
         remember(layout.monthLabels, layout.weekWidth, layout.totalWidth, minSpacingPx, textPaint.textSize) {
@@ -178,55 +187,14 @@ private fun HeatmapScrollableCanvas(
             )
         }
 
-    Box(
-        modifier =
-        Modifier
-            .fillMaxWidth()
-            .onSizeChanged { size -> viewportWidthPx = size.width }
-            .horizontalScroll(horizontalScrollState),
+    Canvas(
+        modifier = Modifier
+            .width(with(density) { layout.totalWidth.toDp() })
+            .height(with(density) { layout.totalHeight.toDp() })
+            .then(gestureModifier),
     ) {
-        Box(
-            modifier =
-            Modifier
-                .width(with(density) { layout.totalWidth.toDp() })
-                .height(with(density) { layout.totalHeight.toDp() }),
-        ) {
-            Canvas(modifier = Modifier.fillMaxSize().then(gestureModifier)) {
-                val weekWidth = layout.weekWidth
-                val totalWeeks =
-                    if (weekWidth > 0f) (layout.totalWidth / weekWidth).toInt().coerceAtLeast(1) else 0
-                val scrollStartPx = horizontalScrollState.value.toFloat()
-                val visibleEndPx =
-                    if (viewportWidthPx > 0) scrollStartPx + viewportWidthPx.toFloat() else size.width
-                val firstVisibleWeek =
-                    if (viewportWidthPx > 0 && weekWidth > 0f) {
-                        ((scrollStartPx / weekWidth).toInt() - 2).coerceAtLeast(0)
-                    } else {
-                        0
-                    }
-                val lastVisibleWeek =
-                    if (viewportWidthPx > 0 && weekWidth > 0f) {
-                        ((visibleEndPx / weekWidth).toInt() + 2).coerceAtMost((totalWeeks - 1).coerceAtLeast(0))
-                    } else {
-                        (totalWeeks - 1).coerceAtLeast(0)
-                    }
-                drawHeatmapMonthLabels(
-                    layout = layout,
-                    placements = monthLabelPlacements,
-                    textPaint = textPaint,
-                    visibleStartPx = scrollStartPx - weekWidth,
-                    visibleEndPx = visibleEndPx + weekWidth,
-                )
-                drawHeatmapCells(
-                    layout = layout,
-                    colors = colors,
-                    selectedDate = selectedDate,
-                    thresholds = thresholds,
-                    firstVisibleWeek = firstVisibleWeek,
-                    lastVisibleWeek = lastVisibleWeek,
-                )
-            }
-        }
+        drawHeatmapMonthLabels(layout, monthLabelPlacements, textPaint)
+        drawHeatmapCells(layout, colors, selectedDate, thresholds)
     }
 }
 
@@ -299,15 +267,9 @@ private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawHeatmapMonthLab
     layout: HeatmapLayout,
     placements: List<ResolvedMonthLabelPlacement>,
     textPaint: Paint,
-    visibleStartPx: Float,
-    visibleEndPx: Float,
 ) {
     val baselineY = layout.monthLabelHeightPx - StatsChartTokens.MonthLabelBaselineInset.toPx()
-    val firstIndex = placements.indexOfFirst { it.drawX + it.widthPx >= visibleStartPx }
-    if (firstIndex < 0) return
-    for (index in firstIndex until placements.size) {
-        val label = placements[index]
-        if (label.drawX > visibleEndPx) break
+    for (label in placements) {
         drawContext.canvas.nativeCanvas.drawText(
             label.text,
             label.drawX,
@@ -351,11 +313,7 @@ private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawHeatmapCells(
     colors: HeatmapColors,
     selectedDate: LocalDate?,
     thresholds: CalendarHeatmapThresholds,
-    firstVisibleWeek: Int,
-    lastVisibleWeek: Int,
 ) {
-    val cells = layout.heatmapCells
-    if (cells.isEmpty() || lastVisibleWeek < firstVisibleWeek) return
     val cellSize = Size(layout.cellSizePx, layout.cellSizePx)
     val cornerRadius = CornerRadius(layout.cornerRadiusPx)
     val selectionStroke =
@@ -366,10 +324,7 @@ private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawHeatmapCells(
         } else {
             null
         }
-    var index = firstHeatmapCellIndexForWeek(cells, firstVisibleWeek)
-    while (index < cells.size) {
-        val cell = cells[index]
-        if (cell.week > lastVisibleWeek) break
+    for (cell in layout.heatmapCells) {
         val left = cell.week * layout.weekWidth
         val top = layout.monthLabelHeightPx + cell.day * layout.weekWidth
 
@@ -389,22 +344,7 @@ private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawHeatmapCells(
                 style = selectionStroke,
             )
         }
-        index++
     }
-}
-
-private fun firstHeatmapCellIndexForWeek(cells: List<HeatmapCell>, targetWeek: Int): Int {
-    var low = 0
-    var high = cells.size
-    while (low < high) {
-        val mid = (low + high) ushr 1
-        if (cells[mid].week < targetWeek) {
-            low = mid + 1
-        } else {
-            high = mid
-        }
-    }
-    return low
 }
 
 private fun resolveHeatmapColor(count: Int, colors: HeatmapColors, thresholds: CalendarHeatmapThresholds): Color =
