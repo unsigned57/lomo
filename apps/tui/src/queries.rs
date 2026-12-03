@@ -1,9 +1,9 @@
 //! Application query adapters produce presentation-ready, typed memo records.
-use crate::effects::{FeedRequest, LoadedBody, PageIntent, RuntimeMessage};
+use crate::effects::{FeedRequest, LoadedBody, PageIntent, PagePlacement, RuntimeMessage};
 use crate::error::TuiError;
 use crate::model::{
-    AttachmentRow, BodyState, FeedKind, FeedState, HeatPoint, LoadStatus, MemoCard, Screen,
-    SelectionList, StatsView, TaskRow, View,
+    AttachmentRow, BodyState, FeedKind, FeedState, HeatPoint, ListCursor, LoadStatus, MemoCard,
+    Screen, SelectionList, StatsView, TaskRow, View,
 };
 use crate::ops::{TuiRuntime, now_ms};
 use lomo_application::calendar::{
@@ -11,11 +11,12 @@ use lomo_application::calendar::{
     parse_date_key_with_format,
 };
 use lomo_application::{
-    MemoQuery, MemoSort, MemoSummary, SearchOutcome, SearchRequest, StatisticsSnapshot,
+    MemoQuery, MemoQueryStart, MemoSort, MemoSummary, SearchOutcome, SearchRequest,
+    StatisticsSnapshot,
 };
 use lomo_core::{PageSize, RelativeWorkspacePath};
 use lomo_workspace::MemoId;
-use std::{collections::BTreeMap, sync::Arc};
+use std::sync::Arc;
 
 /// # Errors
 /// Invalid dates, projection identities or attachment paths.
@@ -110,7 +111,10 @@ fn intent_window(request: &FeedRequest) -> usize {
             .len()
             .saturating_add(usize::try_from(PAGE_CARDS).unwrap_or(usize::MAX))
             .min(REFRESH_MAX_CARDS),
-        PageIntent::Initial | PageIntent::Append(_) => usize::MAX,
+        PageIntent::Initial
+        | PageIntent::Append(_)
+        | PageIntent::AfterMemo(_)
+        | PageIntent::BeforeMemo(_) => usize::MAX,
     }
 }
 
@@ -156,7 +160,7 @@ pub fn query_feed(runtime: &TuiRuntime, request: &FeedRequest) -> Result<Runtime
         let order = cards.iter().map(|card| card.id.clone()).collect();
         return Ok(RuntimeMessage::Page {
             req: request.req,
-            append: false,
+            placement: PagePlacement::Replace { offset: 0 },
             cards,
             next: None,
             order,
@@ -219,6 +223,11 @@ pub fn query_feed(runtime: &TuiRuntime, request: &FeedRequest) -> Result<Runtime
                 }
                 None => next,
             };
+            let offset = if let Some(head) = above.first() {
+                query_page_once(runtime, request, Start::AtMemo(head), 1)?.items_before
+            } else {
+                items_before
+            };
             let mut order = Vec::with_capacity(above.len() + cards.len() + below.len());
             order.extend(above);
             order.extend(cards.iter().map(|card| card.id.clone()));
@@ -228,32 +237,73 @@ pub fn query_feed(runtime: &TuiRuntime, request: &FeedRequest) -> Result<Runtime
                 .saturating_add(items_after);
             Ok(RuntimeMessage::Page {
                 req: request.req,
-                append: false,
+                placement: PagePlacement::Replace { offset },
                 cards,
                 next,
                 order,
                 total: Some(total),
             })
         }
-        PageIntent::Initial | PageIntent::Append(_) => {
-            let start = request.intent.cursor().map_or(Start::Head, Start::After);
-            let page = query_page(runtime, request, start)?;
-            let order = if matches!(request.intent, PageIntent::Initial) {
-                // A first page is the whole ordering claim it can carry.
-                page.cards.iter().map(|card| card.id.clone()).collect()
-            } else {
-                Vec::new()
-            };
-            Ok(RuntimeMessage::Page {
-                req: request.req,
-                append: matches!(request.intent, PageIntent::Append(_)),
-                cards: page.cards,
-                next: page.next,
-                order,
-                total: page.total,
-            })
-        }
+        intent @ (PageIntent::Initial
+        | PageIntent::Append(_)
+        | PageIntent::AfterMemo(_)
+        | PageIntent::BeforeMemo(_)) => query_adjacent(runtime, request, intent),
     }
+}
+
+fn query_adjacent(
+    runtime: &TuiRuntime,
+    request: &FeedRequest,
+    intent: &PageIntent,
+) -> Result<RuntimeMessage, TuiError> {
+    let (page, placement) = match intent {
+        PageIntent::Initial => (
+            query_page(runtime, request, Start::Head)?,
+            PagePlacement::Replace { offset: 0 },
+        ),
+        PageIntent::Append(cursor) => (
+            query_page(runtime, request, Start::After(cursor))?,
+            PagePlacement::After,
+        ),
+        PageIntent::AfterMemo(id) | PageIntent::BeforeMemo(id) => {
+            let anchor = query_page_once(runtime, request, Start::AtMemo(id), 1)?;
+            if anchor.cards.first().is_none_or(|card| card.id != *id) {
+                return Err(TuiError::config("the paging boundary left this view"));
+            }
+            if matches!(intent, PageIntent::BeforeMemo(_)) {
+                let cursor = anchor
+                    .prev
+                    .ok_or_else(|| TuiError::config("the window is already at the beginning"))?;
+                let page = query_page(runtime, request, Start::Before(&cursor))?;
+                let placement = PagePlacement::Before {
+                    offset: page.items_before,
+                };
+                (page, placement)
+            } else {
+                let cursor = anchor
+                    .next
+                    .ok_or_else(|| TuiError::config("the window is already at the end"))?;
+                (
+                    query_page(runtime, request, Start::After(&cursor))?,
+                    PagePlacement::After,
+                )
+            }
+        }
+        PageIntent::Refresh { .. } => unreachable!("refresh has its own window query"),
+    };
+    let order = if matches!(placement, PagePlacement::Replace { .. }) {
+        page.cards.iter().map(|card| card.id.clone()).collect()
+    } else {
+        Vec::new()
+    };
+    Ok(RuntimeMessage::Page {
+        req: request.req,
+        placement,
+        cards: page.cards,
+        next: page.next,
+        order,
+        total: page.total,
+    })
 }
 
 /// Placement evidence for a refresh reply: of the loaded ids the intent
@@ -358,10 +408,10 @@ fn query_page_once(
             &query,
             None,
             match start {
-                Start::Head => lomo_application::MemoQueryStart::Head,
-                Start::After(cursor) => lomo_application::MemoQueryStart::After(cursor),
-                Start::Before(cursor) => lomo_application::MemoQueryStart::Before(cursor),
-                Start::AtMemo(id) => lomo_application::MemoQueryStart::AtMemo(id.as_str()),
+                Start::Head => MemoQueryStart::Head,
+                Start::After(cursor) => MemoQueryStart::After(cursor),
+                Start::Before(cursor) => MemoQueryStart::Before(cursor),
+                Start::AtMemo(id) => MemoQueryStart::AtMemo(id.as_str()),
             },
             PageSize::new(page_size)?,
         )?;
@@ -391,18 +441,12 @@ fn query_page_once(
         })
     } else {
         let (cursor, anchor) = match start {
-            Start::After(cursor) => (Some(cursor.clone()), None),
+            Start::After(cursor) | Start::Before(cursor) => (Some(cursor.clone()), None),
             // Scored order still carries identity starts: the refresh anchor
             // resolves to the memo's own rank so the re-read window covers
             // the reading position, not the ranked head.
             Start::AtMemo(id) => (None, Some(id.as_str().to_owned())),
             Start::Head => (None, None),
-            // Search slices never mint a backward cursor (`prev` stays
-            // `None`), so a `Before` start is unreachable — reject it rather
-            // than silently reading the head.
-            Start::Before(_) => {
-                return Err(TuiError::config("search pages carry no backward cursor"));
-            }
         };
         let result = runtime.session.search(&SearchRequest {
             query_epoch: request.req.0,
@@ -412,7 +456,7 @@ fn query_page_once(
             sort: MemoSort::default(),
             cursor,
             anchor,
-            backward: false,
+            backward: matches!(start, Start::Before(_)),
             page_size: PageSize::new(page_size)?,
         })?;
         let SearchOutcome::Ready(page) = result else {
@@ -431,7 +475,7 @@ fn query_page_once(
         Ok(PageSlice {
             cards,
             next: page.next_cursor,
-            prev: None,
+            prev: page.prev_cursor.clone(),
             head: page.prev_cursor,
             items_before: page.items_before,
             items_after: page.items_after,
@@ -444,7 +488,7 @@ fn query_page_once(
 pub fn load_feed(runtime: &TuiRuntime, kind: FeedKind) -> Result<FeedState, TuiError> {
     let mut feed = FeedState::new(kind);
     if kind == FeedKind::Review {
-        feed.memos = review_cards(runtime)?;
+        feed.replace_cards(review_cards(runtime)?);
         feed.total = Some(
             u64::try_from(feed.memos.len()).map_err(|error| TuiError::config(error.to_string()))?,
         );
@@ -464,7 +508,7 @@ pub fn load_feed(runtime: &TuiRuntime, kind: FeedKind) -> Result<FeedState, TuiE
             cards, next, total, ..
         } = reply
         {
-            feed.memos = cards;
+            feed.replace_cards(cards);
             feed.next_cursor = next;
             feed.total = total;
         }
@@ -488,6 +532,77 @@ fn review_cards(runtime: &TuiRuntime) -> Result<Vec<MemoCard>, TuiError> {
         .collect()
 }
 
+pub(crate) fn load_list_page(
+    runtime: &TuiRuntime,
+    cursor: &ListCursor,
+    backward: bool,
+) -> Result<View, TuiError> {
+    match cursor {
+        ListCursor::Tasks(cursor) => {
+            let start = if backward {
+                MemoQueryStart::Before(cursor)
+            } else {
+                MemoQueryStart::After(cursor)
+            };
+            load_task_page(runtime, start, backward)
+        }
+        ListCursor::Attachments(path) => load_attachment_page(runtime, Some((path, backward))),
+    }
+}
+
+fn load_task_page(
+    runtime: &TuiRuntime,
+    start: MemoQueryStart<'_>,
+    backward: bool,
+) -> Result<View, TuiError> {
+    let date_format = runtime.config().date_format;
+    let page = runtime.session.task_page(start)?;
+    let rows = page
+        .items
+        .into_iter()
+        .map(|task| {
+            Ok(TaskRow {
+                memo_id: MemoId::parse(&task.memo_id)?,
+                line: task.line_index,
+                text: task.text,
+                date: day_label_with_format(date_format, &task.source_path),
+                done: task.done,
+            })
+        })
+        .collect::<Result<Vec<_>, TuiError>>()?;
+    let mut selection = SelectionList::new(rows);
+    selection.previous = page
+        .previous
+        .map(|cursor| ListCursor::Tasks(Box::new(cursor)));
+    selection.next = page.next.map(|cursor| ListCursor::Tasks(Box::new(cursor)));
+    if backward {
+        selection.selected = selection.items.len().saturating_sub(1);
+    }
+    Ok(View::Tasks(selection))
+}
+
+fn load_attachment_page(
+    runtime: &TuiRuntime,
+    edge: Option<(&RelativeWorkspacePath, bool)>,
+) -> Result<View, TuiError> {
+    let page = runtime.session.attachment_page(edge, PageSize::new(32)?)?;
+    let rows = page
+        .items
+        .into_iter()
+        .map(|item| AttachmentRow {
+            path: item.relative_path,
+            owners: item.owners,
+        })
+        .collect();
+    let mut selection = SelectionList::new(rows);
+    selection.previous = page.previous.map(ListCursor::Attachments);
+    selection.next = page.next.map(ListCursor::Attachments);
+    if edge.is_some_and(|(_, backward)| backward) {
+        selection.selected = selection.items.len().saturating_sub(1);
+    }
+    Ok(View::Attachments(selection))
+}
+
 /// # Errors
 /// Session data or configuration failures.
 pub fn load_screen(runtime: &TuiRuntime, screen: Screen) -> Result<View, TuiError> {
@@ -498,44 +613,9 @@ pub fn load_screen(runtime: &TuiRuntime, screen: Screen) -> Result<View, TuiErro
         )?))),
         Screen::Review => Ok(View::Feed(Box::new(load_feed(runtime, FeedKind::Review)?))),
         Screen::Trash => Ok(View::Feed(Box::new(load_feed(runtime, FeedKind::Trash)?))),
-        Screen::Tasks => {
-            let date_format = runtime.config().date_format;
-            let rows = runtime
-                .session
-                .list_tasks()?
-                .into_iter()
-                .map(|task| {
-                    Ok(TaskRow {
-                        memo_id: MemoId::parse(&task.memo_id)?,
-                        line: task.line_index,
-                        text: task.text,
-                        date: day_label_with_format(date_format, &task.source_path),
-                        done: task.done,
-                    })
-                })
-                .collect::<Result<Vec<_>, TuiError>>()?;
-            Ok(View::Tasks(SelectionList::new(rows)))
-        }
+        Screen::Tasks => load_task_page(runtime, MemoQueryStart::Head, false),
         Screen::Statistics => load_statistics(runtime),
-        Screen::Attachments => {
-            let mut paths = BTreeMap::<String, Vec<String>>::new();
-            for attachment in runtime.session.observe_attachments()? {
-                paths
-                    .entry(attachment.relative_path)
-                    .or_default()
-                    .push(attachment.owner_key);
-            }
-            let rows = paths
-                .into_iter()
-                .map(|(path, owners)| {
-                    Ok(AttachmentRow {
-                        path: RelativeWorkspacePath::parse(&path)?,
-                        owners,
-                    })
-                })
-                .collect::<Result<Vec<_>, TuiError>>()?;
-            Ok(View::Attachments(SelectionList::new(rows)))
-        }
+        Screen::Attachments => load_attachment_page(runtime, None),
         Screen::Settings => {
             let strings = crate::i18n::UiStrings::detect();
             let info = vec![

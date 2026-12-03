@@ -109,6 +109,36 @@ pub fn resolve_paths(host: &HostDirs) -> Result<RuntimePaths, TuiError> {
     })
 }
 
+/// Binds an existing restored workspace to its own private state.
+///
+/// # Errors
+/// The bundle or either of its required children is missing or has the wrong kind.
+pub fn restored_workspace_paths(bundle: &Path) -> Result<(RuntimePaths, PathBuf), TuiError> {
+    let bundle = std::fs::canonicalize(bundle)?;
+    let workspace = bundle.join("workspace");
+    let state_dir = bundle.join("private");
+    if !std::fs::symlink_metadata(&workspace)?.is_dir()
+        || !std::fs::symlink_metadata(&state_dir)?.is_dir()
+        || !std::fs::symlink_metadata(state_dir.join("control.db"))?.is_file()
+    {
+        return Err(TuiError::config("invalid complete restore directory"));
+    }
+    let session_state = lomo_workspace::SessionStateLayout::for_state_dir(&state_dir);
+    Ok((
+        RuntimePaths {
+            config_dir: state_dir.join("config"),
+            cache_dir: state_dir.join("cache"),
+            runtime_dir: state_dir.join("run"),
+            capture_dir: session_state.capture,
+            exchange_dir: session_state.exchange,
+            state_dir,
+            default_workspace: Some(workspace.clone()),
+            home_dir: dirs::home_dir(),
+        },
+        workspace,
+    ))
+}
+
 /// Required bases have no second chance: an absent or rejected base is a
 /// configuration error, not a cwd-relative directory.
 fn require(base: Option<PathBuf>, what: &str) -> Result<PathBuf, TuiError> {

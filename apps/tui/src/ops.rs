@@ -36,9 +36,22 @@ pub struct TuiRuntime {
     pub workspace: PathBuf,
     pub session_config: WorkspaceSessionConfig,
     pub executor: Arc<dyn lomo_core::PlatformActionExecutor>,
+    attachment_files: Arc<FsPlatformActionExecutor>,
 }
 
 impl TuiRuntime {
+    /// Opens a regular file through this runtime's active workspace capability.
+    ///
+    /// # Errors
+    /// The file is unavailable, outside the capability, or of a different kind.
+    pub fn open_workspace_file(
+        &self,
+        path: &lomo_core::RelativeWorkspacePath,
+    ) -> Result<std::fs::File, lomo_core::LomoError> {
+        self.attachment_files
+            .open_document(&self.session_config.capability, path)
+    }
+
     /// A consistent snapshot of the live (session-effective) config. Small and
     /// cloneable by design — readers never hold the lock across session calls.
     ///
@@ -236,6 +249,20 @@ impl RuntimeSlot {
 /// # Errors
 /// Configuration, capability, projection or filesystem failures.
 pub fn open_runtime(paths: RuntimePaths, config: AppConfig) -> Result<TuiRuntime, TuiError> {
+    open_runtime_in_mode(paths, config, MountMode::Verified)
+}
+
+#[derive(Clone, Copy)]
+enum MountMode {
+    Verified,
+    Presentation,
+}
+
+fn open_runtime_in_mode(
+    paths: RuntimePaths,
+    config: AppConfig,
+    mode: MountMode,
+) -> Result<TuiRuntime, TuiError> {
     // The typed config is re-checked at the open boundary: a value built
     // outside `parse_config_toml` must fail as a *config* error before any
     // durable write — a session-level failure after `.lomo` was minted would
@@ -294,9 +321,25 @@ pub fn open_runtime(paths: RuntimePaths, config: AppConfig) -> Result<TuiRuntime
     };
     let records = Arc::new(FsPlatformActionExecutor::new(&paths.exchange_dir)?);
     records.bind_root(session_config.capability.clone(), &paths.state_dir)?;
+    let attachment_files = Arc::clone(&executor);
     let storage = lomo_application::WorkspaceStorageExecutor::new(executor, records);
     let executor: Arc<dyn lomo_core::PlatformActionExecutor> = Arc::new(storage);
-    let session = WorkspaceSession::open(session_config.clone(), Arc::clone(&executor))?;
+    let session = match mode {
+        MountMode::Verified => {
+            WorkspaceSession::open(session_config.clone(), Arc::clone(&executor))?
+        }
+        MountMode::Presentation => {
+            let root = std::fs::canonicalize(&config.workspace)?;
+            let binding = root
+                .to_str()
+                .ok_or_else(|| TuiError::config("workspace path is not UTF-8"))?;
+            WorkspaceSession::open_bound_for_presentation(
+                session_config.clone(),
+                Arc::clone(&executor),
+                binding.to_owned(),
+            )?
+        }
+    };
     Ok(TuiRuntime {
         session,
         workspace: config.workspace.clone(),
@@ -307,6 +350,7 @@ pub fn open_runtime(paths: RuntimePaths, config: AppConfig) -> Result<TuiRuntime
         }),
         session_config,
         executor,
+        attachment_files,
     })
 }
 
@@ -351,7 +395,7 @@ pub fn bootstrap(
             ));
         }
     };
-    let runtime = match open_runtime(spec.paths.clone(), config) {
+    let runtime = match open_runtime_in_mode(spec.paths.clone(), config, MountMode::Presentation) {
         Ok(runtime) => Arc::new(runtime),
         Err(error) => {
             slot.fail(error.to_string());
@@ -372,6 +416,7 @@ pub fn bootstrap(
             }
             Ok(RuntimeMessage::RuntimeReady {
                 req,
+                needs_revalidation: !runtime.session.projection_is_verified(),
                 model: Box::new(model),
             })
         }
@@ -390,15 +435,7 @@ pub fn bootstrap_model(runtime: &TuiRuntime, mut model: AppModel) -> Result<AppM
         runtime,
         FeedKind::Timeline,
     )?));
-    model.set_tags(
-        runtime
-            .session
-            .sidebar_projection()?
-            .tag_counts
-            .into_iter()
-            .map(|tag| tag.name)
-            .collect(),
-    );
+    model.set_tags(runtime.session.active_tag_names()?);
     let loaded = crate::drafts::load_capture(runtime)?;
     model.draft = loaded.composer;
     if let Some(backup) = loaded.recovered_corrupt {
@@ -471,6 +508,15 @@ fn read_memo(
         },
     )
 }
+fn check_layout(runtime: &TuiRuntime, req: crate::model::Req) -> Result<RuntimeMessage, TuiError> {
+    let legacy = runtime.session.workspace_layout_mode()?
+        == Some(lomo_workspace::WorkspaceLayoutMode::FlatLegacy);
+    Ok(RuntimeMessage::LayoutChecked {
+        req,
+        should_migrate: legacy && runtime.session.workspace_layout_health()?.should_migrate(),
+    })
+}
+
 /// Executes one effect; the caller applies its reply in the UI thread.
 ///
 /// `outbox` carries asynchronous completions (player exit) back to the loop;
@@ -496,6 +542,14 @@ pub fn execute(
         Effect::Navigate { req, screen } => Ok(RuntimeMessage::View {
             req: *req,
             view: Box::new(crate::queries::load_screen(runtime, *screen)?),
+        }),
+        Effect::NavigateListPage {
+            req,
+            cursor,
+            backward,
+        } => Ok(RuntimeMessage::View {
+            req: *req,
+            view: Box::new(crate::queries::load_list_page(runtime, cursor, *backward)?),
         }),
         Effect::Bodies { req, versions } => load_bodies(runtime, *req, versions, token),
         Effect::ReadMemo { req, id } => read_memo(runtime, *req, id),
@@ -538,6 +592,7 @@ pub fn execute(
         | Effect::RestoreRevision { .. }
         | Effect::History { .. }
         | Effect::ImportClipboard { .. } => crate::mutations::execute(runtime, effect, token),
+        Effect::CheckLayout { req } => check_layout(runtime, *req),
         Effect::Reconcile { req, observed } => {
             // Watcher-attested paths scope the reconcile to O(changed); an
             // unattested batch (rescan, dead-watcher fallback, focus) keeps
@@ -553,13 +608,7 @@ pub fn execute(
         }
         Effect::Tags { req } => Ok(RuntimeMessage::Tags {
             req: *req,
-            tags: runtime
-                .session
-                .sidebar_projection()?
-                .tag_counts
-                .into_iter()
-                .map(|tag| tag.name)
-                .collect(),
+            tags: runtime.session.active_tag_names()?,
         }),
         Effect::Date { req, text } => crate::queries::date_filter(runtime, *req, text),
         Effect::Refresh { req } => refresh(runtime, *req),
@@ -784,6 +833,7 @@ fn media_sweep(
     req: crate::model::Req,
     drafts: &[lomo_application::GuardedDraftBody],
 ) -> Result<RuntimeMessage, TuiError> {
+    let _checked = runtime.session.check_projection_integrity_if_due()?;
     let mut guarded = editor_draft_guards(&runtime.paths.capture_dir)?;
     guarded.extend(drafts.iter().cloned());
     let now = u64::try_from(now_ms()?)

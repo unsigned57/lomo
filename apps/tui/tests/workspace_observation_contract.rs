@@ -26,6 +26,38 @@ mod tests {
     use lomo_tui::update::apply_command;
 
     #[test]
+    fn layout_check_surfaces_migration_at_the_legacy_media_threshold() {
+        let fixture = RuntimeFixture::new().expect("workspace");
+        fixture.seed(1).expect("seed legacy journal");
+        let images = fixture.runtime.workspace.join("images");
+        std::fs::create_dir(&images).expect("legacy image directory");
+        let mut model = model_with_memos(1, 80, 24).expect("feed");
+        let req = model.request(PendingKind::Maintenance);
+        super::support::run_effect(
+            &fixture.runtime,
+            &mut model,
+            Some(Effect::CheckLayout { req }),
+        )
+        .expect("check layout");
+        assert_eq!(model.status, None);
+        for index in 0..5_000 {
+            std::fs::write(images.join(format!("{index}.png")), []).expect("seed image");
+        }
+        let req = model.request(PendingKind::Maintenance);
+        super::support::run_effect(
+            &fixture.runtime,
+            &mut model,
+            Some(Effect::CheckLayout { req }),
+        )
+        .expect("check layout");
+        assert!(
+            model
+                .status
+                .is_some_and(|status| status.contains("--workspace-layout migrate"))
+        );
+    }
+
+    #[test]
     fn drained_filesystem_events_request_one_reconcile() {
         let mut model = model_with_memos(2, 80, 24).expect("fixture and operation must succeed");
         assert!(
@@ -286,6 +318,7 @@ mod tests {
                 &mut model,
                 RuntimeMessage::RuntimeReady {
                     req,
+                    needs_revalidation: false,
                     model: Box::new(prepared),
                 },
             )
@@ -360,7 +393,7 @@ mod tests {
                 &mut model,
                 RuntimeMessage::Page {
                     req,
-                    append: true,
+                    placement: lomo_tui::effects::PagePlacement::After,
                     cards: Vec::new(),
                     next: None,
                     order: Vec::new(),

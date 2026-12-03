@@ -191,7 +191,7 @@ pub fn browse_navigate(model: &mut AppModel, command: &Command) -> Option<Effect
     }
     if matches!(command, Command::First) {
         crate::navigation::first(model);
-        return None;
+        return crate::navigation::maybe_previous_page(model);
     }
     // `Move`/`First` were returned above; every remaining movement command is
     // a scroll of some stride — `Last` is one giant stride to the bottom.
@@ -204,8 +204,15 @@ pub fn browse_navigate(model: &mut AppModel, command: &Command) -> Option<Effect
     } else {
         unreachable!("browse_navigate only handles movement commands")
     };
+    if matches!(model.view, View::Tasks(_) | View::Attachments(_)) {
+        return crate::navigation::move_selection(model, step);
+    }
     crate::navigation::scroll(model, step);
-    request_more(model)
+    if step < 0 {
+        crate::navigation::maybe_previous_page(model)
+    } else {
+        request_more(model)
+    }
 }
 
 /// Task toggling only exists in the task view — the gate already verified

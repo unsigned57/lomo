@@ -4,7 +4,7 @@
 //! `PendingKind` decides where it may land; on a miss the receipt takes the
 //! degradation path — a superseded reply can never land on whatever state
 //! happens to be current, and a failure always leaves a status trace.
-use crate::effects::{BodyReply, Effect, RuntimeMessage};
+use crate::effects::{BodyReply, Effect, PagePlacement, RuntimeMessage};
 use crate::model::{
     AppModel, BadgeClass, BodyState, CardPosition, Composer, FeedState, InputMode, LoadStatus,
     MemoAnchor, MemoCard, Notice, ParkedReply, PendingKind, Req, SaveState, Severity, TextAnchor,
@@ -110,6 +110,7 @@ fn dispatch_message(model: &mut AppModel, message: RuntimeMessage) -> Option<Eff
         | RuntimeMessage::Date { .. }
         | RuntimeMessage::RuntimeReady { .. }
         | RuntimeMessage::Reconciled { .. }
+        | RuntimeMessage::LayoutChecked { .. }
         | RuntimeMessage::MediaSweepDone { .. }
         | RuntimeMessage::ConfigApplied { .. }
         | RuntimeMessage::Mutated { .. }
@@ -159,6 +160,17 @@ fn land(
     if let Some(class) = clears_badge(intent, &message) {
         model.clear_badges(class);
     }
+    if let (PendingKind::Maintenance, RuntimeMessage::LayoutChecked { should_migrate, .. }) =
+        (intent, &message)
+    {
+        if *should_migrate {
+            model.set_status(crate::i18n::UiStrings::detect().text(
+                "Large legacy workspace. Run lomo --workspace-layout migrate to shard it.",
+                "旧布局工作区已达到分片阈值。运行 lomo --workspace-layout migrate 升级布局。",
+            ));
+        }
+        return None;
+    }
     match intent {
         // View-shaped receipts install or refresh what is on screen.
         PendingKind::FeedPage
@@ -196,7 +208,7 @@ fn land_view(
         (
             PendingKind::FeedPage,
             RuntimeMessage::Page {
-                append,
+                placement,
                 cards,
                 next,
                 order,
@@ -204,7 +216,7 @@ fn land_view(
                 ..
             },
         ) => {
-            apply_page(model, req, append, cards, next, &order, total);
+            apply_page(model, req, placement, cards, next, &order, total);
             None
         }
         (PendingKind::Navigate, RuntimeMessage::View { view, .. }) => {
@@ -863,7 +875,7 @@ fn awaiting_feed<'a>(
 fn apply_page(
     model: &mut AppModel,
     req: Req,
-    append: bool,
+    placement: PagePlacement,
     mut cards: Vec<MemoCard>,
     next: Option<lomo_application::PageCursor>,
     order: &[lomo_workspace::MemoId],
@@ -874,16 +886,8 @@ fn apply_page(
         return;
     };
     feed.pending_page = None;
-    if append {
-        // Membership is indexed: a page merge never scans the loaded feed per card.
-        let mut known: std::collections::BTreeSet<lomo_workspace::MemoId> =
-            feed.memos.iter().map(|memo| memo.id.clone()).collect();
-        for card in cards {
-            if known.insert(card.id.clone()) {
-                feed.memos.push(card);
-            }
-        }
-    } else {
+    if let PagePlacement::Replace { offset } = placement {
+        feed.window_offset = offset;
         let following_head = feed.memos.first().is_some_and(|first| {
             feed.selected.as_ref() == Some(&first.id)
                 && feed.anchor.as_ref().is_some_and(|anchor| {
@@ -936,17 +940,29 @@ fn apply_page(
                     .to_owned(),
             );
         }
+        feed.next_cursor = next;
+    } else {
+        if feed.membership.len() != feed.memos.len() {
+            feed.membership = feed.memos.iter().map(|card| card.id.clone()).collect();
+        }
+        cards.retain(|card| feed.membership.insert(card.id.clone()));
+        match placement {
+            PagePlacement::After => {
+                feed.memos.extend(cards);
+                feed.next_cursor = next;
+            }
+            PagePlacement::Before { offset } => {
+                cards.append(&mut feed.memos);
+                feed.memos = cards;
+                feed.window_offset = offset;
+            }
+            PagePlacement::Replace { .. } => unreachable!("replacement handled above"),
+        }
     }
-    // The reply's `next` is already the live frontier for either arm: a
-    // refresh mints it at the retained tail's own live position (or at the
-    // window's edge when nothing survived below), so it supersedes the feed's
-    // pre-refresh cursor wholesale — dead revision or not.
-    feed.next_cursor = next;
-    // The query total is bound to the first page; append replies carry none
-    // and must not erase the established count.
     if total.is_some() {
         feed.total = total;
     }
+    feed.trim_cards(matches!(placement, PagePlacement::Before { .. }));
     feed.load = LoadStatus::Ready;
     feed.reconcile();
 }
@@ -983,7 +999,7 @@ fn merge_window(
         // protocol violation by the producer, and pushing a phantom card
         // would be worse than landing nothing for it.
     }
-    feed.memos = merged;
+    feed.replace_cards(merged);
     previous
 }
 

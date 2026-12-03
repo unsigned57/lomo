@@ -134,7 +134,7 @@ mod tests {
                 &mut model,
                 RuntimeMessage::Page {
                     req,
-                    append: false,
+                    placement: lomo_tui::effects::PagePlacement::Replace { offset: 0 },
                     // The reply's own card plus the other loaded survivor —
                     // the live-order sequence the refresh evidence carries.
                     order: vec![

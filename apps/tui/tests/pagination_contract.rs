@@ -15,7 +15,11 @@ pub mod support;
 )]
 mod tests {
     use super::support::{RuntimeFixture, TestResult, command, feed, run_effect};
-    use lomo_tui::{event::Command, model::AppModel, ops::bootstrap_model};
+    use lomo_tui::{
+        event::Command,
+        model::{AppModel, Screen, View},
+        ops::bootstrap_model,
+    };
 
     fn load_every_page(fixture: &RuntimeFixture, model: &mut AppModel) -> TestResult {
         while feed(model)?.next_cursor.is_some() {
@@ -23,6 +27,59 @@ mod tests {
         }
         command(&fixture.runtime, model, Command::Last)?;
         Ok(())
+    }
+
+    #[test]
+    fn tasks_and_attachments_open_bounded_pages_and_walk_back_to_the_head() {
+        use std::fmt::Write;
+        let fixture = RuntimeFixture::new().expect("workspace");
+        let mut journal = String::new();
+        for i in 0..40 {
+            writeln!(
+                journal,
+                "- 10:00:{i:02}\n- [ ] item {i:02}\n![image](images/p{i:02}.png)\n"
+            )
+            .expect("journal row");
+        }
+        std::fs::write(fixture.runtime.workspace.join("2026_09_11.md"), journal)
+            .expect("save journal");
+        fixture
+            .runtime
+            .session
+            .rebuild_projection()
+            .expect("rebuild");
+        let mut model = bootstrap_model(&fixture.runtime, AppModel::new(80, 24)).expect("feed");
+        for screen in [Screen::Tasks, Screen::Attachments] {
+            command(&fixture.runtime, &mut model, Command::Goto(screen)).expect("open list");
+            let head = list_page_labels(&model).expect("paged list");
+            assert!(!head.is_empty() && head.len() < 40);
+            command(&fixture.runtime, &mut model, Command::Last).expect("move to page tail");
+            command(&fixture.runtime, &mut model, Command::Move(1)).expect("next page");
+            let following = list_page_labels(&model).expect("paged list");
+            assert_ne!(following, Vec::<String>::new());
+            assert!(following.iter().all(|item| !head.contains(item)));
+            command(&fixture.runtime, &mut model, Command::Move(-1)).expect("previous page");
+            assert_eq!(list_page_labels(&model).expect("paged list"), head);
+            command(&fixture.runtime, &mut model, Command::Back).expect("return to feed");
+            assert!(matches!(model.view, View::Feed(_)));
+        }
+    }
+
+    fn list_page_labels(model: &AppModel) -> Result<Vec<String>, &'static str> {
+        match &model.view {
+            View::Tasks(items) => Ok(items.items.iter().map(|row| row.text.clone()).collect()),
+            View::Attachments(items) => Ok(items
+                .items
+                .iter()
+                .map(|row| row.path.as_str().to_owned())
+                .collect()),
+            View::Feed(_)
+            | View::Reader { .. }
+            | View::Statistics(_)
+            | View::Settings(_)
+            | View::Loading { .. }
+            | View::Failed { .. } => Err("expected tasks or attachments"),
+        }
     }
 
     #[test]
@@ -61,6 +118,63 @@ mod tests {
                 .len(),
             320
         );
+    }
+
+    #[test]
+    fn evicted_memos_are_reachable_from_both_frontiers() {
+        let fixture = RuntimeFixture::new().expect("fixture");
+        fixture.seed(510).expect("memos");
+        let mut model =
+            bootstrap_model(&fixture.runtime, AppModel::new(80, 24)).expect("bootstrapped feed");
+        let first = feed(&model)
+            .expect("feed")
+            .memos
+            .first()
+            .expect("head")
+            .id
+            .clone();
+        load_every_page(&fixture, &mut model).expect("load tail");
+        let last = feed(&model)
+            .expect("feed")
+            .memos
+            .last()
+            .expect("tail")
+            .id
+            .clone();
+        assert_eq!(feed(&model).expect("feed").memos.len(), 400);
+
+        for _ in 0..4 {
+            command(&fixture.runtime, &mut model, Command::First).expect("load previous page");
+        }
+        assert_eq!(
+            feed(&model)
+                .expect("feed")
+                .memos
+                .first()
+                .map(|memo| &memo.id),
+            Some(&first)
+        );
+        assert_eq!(feed(&model).expect("feed").memos.len(), 400);
+        assert!(
+            feed(&model)
+                .expect("feed")
+                .memos
+                .iter()
+                .all(|memo| memo.id != last)
+        );
+
+        for _ in 0..4 {
+            command(&fixture.runtime, &mut model, Command::Last).expect("load next page");
+        }
+        assert_eq!(
+            feed(&model)
+                .expect("feed")
+                .memos
+                .last()
+                .map(|memo| &memo.id),
+            Some(&last)
+        );
+        assert_eq!(feed(&model).expect("feed").memos.len(), 400);
     }
 
     #[test]

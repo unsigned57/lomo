@@ -470,14 +470,9 @@ fn confirm_setup(setup: &crate::model::SetupState) -> Result<crate::config::AppC
         Ok(_) => unreachable!("parse_edit pins the field/value pairing"),
         Err(error) => return Err(error),
     };
-    Ok(crate::config::AppConfig {
-        media_dir: workspace.join(lomo_workspace::MEDIA_ROOT_NAME),
-        workspace,
-        time_zone,
-        date_format: lomo_application::calendar::DateFormat::default(),
-        editor: None,
-        player: crate::config::default_player(),
-    })
+    Ok(crate::config::AppConfig::for_workspace(
+        workspace, time_zone,
+    ))
 }
 
 fn accept_picker(model: &mut AppModel, mut picker: crate::model::Picker) -> Option<Effect> {

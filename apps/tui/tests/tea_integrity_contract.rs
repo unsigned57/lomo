@@ -200,7 +200,7 @@ mod tests {
                 &mut model,
                 RuntimeMessage::Page {
                     req: stale,
-                    append: true,
+                    placement: lomo_tui::effects::PagePlacement::After,
                     cards: vec![],
                     next: None,
                     order: Vec::new(),

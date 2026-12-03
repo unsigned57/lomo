@@ -7,7 +7,9 @@ use lomo_application::PageCursor;
 use lomo_core::RelativeWorkspacePath;
 use lomo_workspace::MemoId;
 
-use crate::model::{FeedKind, FeedQuery, MemoCard, MemoVersion, Req, Screen, TaskRow, View};
+use crate::model::{
+    FeedKind, FeedQuery, ListCursor, MemoCard, MemoVersion, Req, Screen, TaskRow, View,
+};
 
 /// The execution lane an effect runs on (I3).
 ///
@@ -88,6 +90,8 @@ pub struct FeedRequest {
 pub enum PageIntent {
     Initial,
     Append(PageCursor),
+    AfterMemo(MemoId),
+    BeforeMemo(MemoId),
     /// Re-read the loaded neighborhood around `anchors`. `known` is every
     /// loaded card id at issue time: the reply orders it against the live
     /// query to name — not infer — which loaded cards left the result set
@@ -100,14 +104,6 @@ pub enum PageIntent {
 }
 
 impl PageIntent {
-    #[must_use]
-    pub const fn cursor(&self) -> Option<&PageCursor> {
-        match self {
-            Self::Append(cursor) => Some(cursor),
-            Self::Initial | Self::Refresh { .. } => None,
-        }
-    }
-
     /// An anchored refresh is covered when every anchor resolved — the window
     /// bound (not `known.len()`) decides how much of the old neighborhood joins.
     #[must_use]
@@ -116,7 +112,7 @@ impl PageIntent {
             Self::Refresh { anchors, .. } => anchors
                 .iter()
                 .all(|id| cards.iter().any(|card| &card.id == id)),
-            Self::Initial | Self::Append(_) => true,
+            Self::Initial | Self::Append(_) | Self::AfterMemo(_) | Self::BeforeMemo(_) => true,
         }
     }
 }
@@ -147,6 +143,11 @@ pub enum Effect {
     Navigate {
         req: Req,
         screen: Screen,
+    },
+    NavigateListPage {
+        req: Req,
+        cursor: ListCursor,
+        backward: bool,
     },
     Bodies {
         req: Req,
@@ -243,6 +244,10 @@ pub enum Effect {
         req: Req,
         text: String,
     },
+    /// Checks whether an existing flat workspace has reached the migration threshold.
+    CheckLayout {
+        req: Req,
+    },
     /// Reconcile the projection with observed filesystem changes. Issued once
     /// per drained watcher batch — never a substitute for watching.
     ///
@@ -303,6 +308,14 @@ pub enum BootPhase {
     /// `bootstrap_model`: first feed page, tags, drafts and reminder plan.
     Model,
 }
+/// How a bounded reply extends or replaces the resident card window.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PagePlacement {
+    Replace { offset: u64 },
+    After,
+    Before { offset: u64 },
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum RuntimeMessage {
     QuitReady {
@@ -321,7 +334,7 @@ pub enum RuntimeMessage {
     },
     Page {
         req: Req,
-        append: bool,
+        placement: PagePlacement,
         cards: Vec<MemoCard>,
         next: Option<PageCursor>,
         /// For a non-append reply, the live-order id sequence over the union
@@ -384,6 +397,7 @@ pub enum RuntimeMessage {
     /// `Loading` shell shown during startup.
     RuntimeReady {
         req: Req,
+        needs_revalidation: bool,
         model: Box<crate::model::AppModel>,
     },
     /// The config watcher observed a `config.toml` change — the Maint lane
@@ -415,6 +429,10 @@ pub enum RuntimeMessage {
     /// Producer-initiated observation — not a pending receipt.
     BootPhase {
         phase: BootPhase,
+    },
+    LayoutChecked {
+        req: Req,
+        should_migrate: bool,
     },
     Reconciled {
         req: Req,
@@ -536,6 +554,7 @@ impl Effect {
         match self {
             Self::Query(request) => request.req,
             Self::Navigate { req, .. }
+            | Self::NavigateListPage { req, .. }
             | Self::Bodies { req, .. }
             | Self::ReadMemo { req, .. }
             | Self::PersistDraft { req, .. }
@@ -558,6 +577,7 @@ impl Effect {
             | Self::Tags { req }
             | Self::Date { req, .. }
             | Self::Reconcile { req, .. }
+            | Self::CheckLayout { req }
             | Self::Bootstrap { req, .. }
             | Self::SetupConfirmed { req, .. }
             | Self::ReloadConfig { req }
@@ -578,6 +598,7 @@ impl Effect {
         match self {
             Self::Query(_)
             | Self::Navigate { .. }
+            | Self::NavigateListPage { .. }
             | Self::Bodies { .. }
             | Self::ReadMemo { .. }
             | Self::History { .. }
@@ -599,6 +620,7 @@ impl Effect {
             | Self::EmptyTrash { .. }
             | Self::MediaSweep { .. }
             | Self::Reconcile { .. }
+            | Self::CheckLayout { .. }
             | Self::Bootstrap { .. }
             | Self::SetupConfirmed { .. }
             | Self::ReloadConfig { .. }
@@ -617,6 +639,10 @@ impl Effect {
         match self {
             Self::Query(request) => Some(MergeKey::Feed(request.kind)),
             Self::Navigate { screen, .. } => Some(MergeKey::Screen(*screen)),
+            Self::NavigateListPage { cursor, .. } => Some(MergeKey::Screen(match cursor {
+                ListCursor::Tasks(_) => Screen::Tasks,
+                ListCursor::Attachments(_) => Screen::Attachments,
+            })),
             Self::Bodies { .. } => Some(MergeKey::Bodies),
             Self::ReadMemo { id, .. } => Some(MergeKey::MemoRead(id.clone())),
             Self::History { id, .. } => Some(MergeKey::MemoHistory(id.clone())),
@@ -641,6 +667,7 @@ impl Effect {
             | Self::ImportClipboard { .. }
             | Self::OpenAttachment { .. }
             | Self::Date { .. }
+            | Self::CheckLayout { .. }
             | Self::Bootstrap { .. }
             | Self::SetupConfirmed { .. }
             | Self::SaveSetting { .. }
@@ -671,6 +698,7 @@ impl RuntimeMessage {
             | Self::Date { req, .. }
             | Self::RuntimeReady { req, .. }
             | Self::Reconciled { req, .. }
+            | Self::LayoutChecked { req, .. }
             | Self::MediaSweepDone { req, .. }
             | Self::ConfigApplied { req, .. }
             | Self::Mutated { req, .. }

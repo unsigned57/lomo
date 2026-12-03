@@ -363,6 +363,7 @@ mod tests {
                     &mut model,
                     RuntimeMessage::RuntimeReady {
                         req: boot_req,
+                        needs_revalidation: false,
                         model: Box::new(prepared),
                     }
                 ),
@@ -688,6 +689,7 @@ mod tests {
                 &mut model,
                 RuntimeMessage::RuntimeReady {
                     req: boot,
+                    needs_revalidation: false,
                     model: Box::new(prepared),
                 },
             ));
@@ -2803,6 +2805,7 @@ mod tests {
                 &mut model,
                 RuntimeMessage::RuntimeReady {
                     req: boot_req,
+                    needs_revalidation: false,
                     model: Box::new(prepared),
                 },
             ));

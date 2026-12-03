@@ -1,5 +1,5 @@
 //! Presentation state: one active view and one input owner.
-use std::sync::Arc;
+use std::{collections::HashSet, sync::Arc};
 
 use lomo_application::{MemoFilters, PageCursor, SearchMode};
 use lomo_core::RelativeWorkspacePath;
@@ -633,6 +633,8 @@ pub struct FeedState {
     /// shared epoch and a superseded reply degrades instead.
     pub pending_page: Option<Req>,
     pub memos: Vec<MemoCard>,
+    pub(crate) membership: HashSet<MemoId>,
+    pub window_offset: u64,
     pub selected: Option<MemoId>,
     pub anchor: Option<MemoAnchor>,
     pub next_cursor: Option<PageCursor>,
@@ -652,6 +654,8 @@ impl FeedState {
             query: FeedQuery::default(),
             pending_page: None,
             memos: Vec::new(),
+            membership: HashSet::new(),
+            window_offset: 0,
             selected: None,
             anchor: None,
             next_cursor: None,
@@ -661,6 +665,47 @@ impl FeedState {
             unfiltered: None,
         }
     }
+    pub(crate) fn replace_cards(&mut self, cards: Vec<MemoCard>) {
+        self.membership = cards.iter().map(|card| card.id.clone()).collect();
+        self.memos = cards;
+    }
+
+    pub(crate) fn trim_cards(&mut self, keep_earlier: bool) {
+        const MAX_CARDS: usize = 400;
+        let excess = self.memos.len().saturating_sub(MAX_CARDS);
+        if excess == 0 || self.kind == FeedKind::Review {
+            return;
+        }
+
+        let preferred = if keep_earlier { 0 } else { excess };
+        let focus = self
+            .selected
+            .as_ref()
+            .and_then(|selected| self.memos.iter().position(|card| &card.id == selected));
+        let anchor = self
+            .anchor
+            .as_ref()
+            .and_then(|anchor| self.memos.iter().position(|card| card.id == anchor.id));
+        let keep_row = |start: usize, row: usize| {
+            start
+                .clamp(row.saturating_add(1).saturating_sub(MAX_CARDS), row)
+                .min(excess)
+        };
+        let start = anchor.map_or(preferred, |row| keep_row(preferred, row));
+        let start = focus.map_or(start, |row| keep_row(start, row));
+        let end = start + MAX_CARDS;
+        if end < self.memos.len() {
+            self.next_cursor = None;
+            for memo in self.memos.drain(end..) {
+                self.membership.remove(&memo.id);
+            }
+        }
+        for memo in self.memos.drain(..start) {
+            self.membership.remove(&memo.id);
+        }
+        self.window_offset += start as u64;
+    }
+
     #[must_use]
     pub fn selected_memo(&self) -> Option<&MemoCard> {
         let id = self.selected.as_ref()?;
@@ -708,6 +753,7 @@ impl FeedState {
         self.selected = None;
         self.anchor = None;
         self.next_cursor = None;
+        self.window_offset = 0;
         self.total = None;
         self.load = LoadStatus::Loading;
     }
@@ -717,8 +763,7 @@ impl FeedState {
         // per old-list candidate: index the new ids once instead of scanning
         // the merged list for every neighbor probe — O(memos), never
         // O(previous × memos) when a deep feed loses its selection.
-        let survivors: std::collections::HashSet<&MemoId> =
-            self.memos.iter().map(|memo| &memo.id).collect();
+        let survivors: HashSet<&MemoId> = self.memos.iter().map(|memo| &memo.id).collect();
         let selected_missing = self
             .selected
             .as_ref()
@@ -750,7 +795,7 @@ impl FeedState {
     fn surviving_neighbor(
         previous: &[MemoCard],
         id: &MemoId,
-        survivors: &std::collections::HashSet<&MemoId>,
+        survivors: &HashSet<&MemoId>,
     ) -> Option<MemoId> {
         let index = previous.iter().position(|memo| &memo.id == id)?;
         previous
@@ -776,10 +821,18 @@ pub struct AttachmentRow {
     pub owners: Vec<String>,
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ListCursor {
+    Tasks(Box<PageCursor>),
+    Attachments(RelativeWorkspacePath),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SelectionList<T> {
     pub items: Vec<T>,
     pub selected: usize,
     pub scroll: usize,
+    pub previous: Option<ListCursor>,
+    pub next: Option<ListCursor>,
 }
 impl<T> SelectionList<T> {
     #[must_use]
@@ -788,6 +841,8 @@ impl<T> SelectionList<T> {
             items,
             selected: 0,
             scroll: 0,
+            previous: None,
+            next: None,
         }
     }
 }

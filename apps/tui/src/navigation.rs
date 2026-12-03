@@ -2,8 +2,8 @@
 use crate::effects::{Effect, PageIntent};
 use crate::feed_layout::{FeedWindow, ensure_selected_visible, feed_window, scroll_feed};
 use crate::model::{
-    AppModel, BodyState, CardPosition, FeedState, InputMode, LoadStatus, MemoAnchor, PendingKind,
-    TextAnchor, View,
+    AppModel, BodyState, CardPosition, FeedState, InputMode, ListCursor, LoadStatus, MemoAnchor,
+    PendingKind, Screen, SelectionList, TextAnchor, View,
 };
 
 pub fn move_selection(model: &mut AppModel, delta: i32) -> Option<Effect> {
@@ -20,19 +20,28 @@ pub fn move_selection(model: &mut AppModel, delta: i32) -> Option<Effect> {
                 .min(feed.memos.len().saturating_sub(1));
             feed.selected = feed.memos.get(next).map(|memo| memo.id.clone());
             ensure_selected_visible(feed, layout.content.width, layout.content.height);
-            maybe_next_page(model)
+            if delta < 0 {
+                maybe_previous_page(model)
+            } else {
+                maybe_next_page(model)
+            }
         }
         View::Reader { .. } => {
             scroll(model, delta);
             None
         }
         View::Tasks(list) => {
-            list.selected = shifted(list.selected, list.items.len(), delta);
-            None
+            let cursor = select_list_row(list, delta)?;
+            Some(load_list_edge(model, Screen::Tasks, cursor, delta < 0))
         }
         View::Attachments(list) => {
-            list.selected = shifted(list.selected, list.items.len(), delta);
-            None
+            let cursor = select_list_row(list, delta)?;
+            Some(load_list_edge(
+                model,
+                Screen::Attachments,
+                cursor,
+                delta < 0,
+            ))
         }
         View::Settings(settings) => {
             settings.selected = shifted(settings.selected, settings.rows.len(), delta);
@@ -41,6 +50,34 @@ pub fn move_selection(model: &mut AppModel, delta: i32) -> Option<Effect> {
         View::Statistics(_) | View::Loading { .. } | View::Failed { .. } => None,
     }
 }
+fn select_list_row<T>(list: &mut SelectionList<T>, delta: i32) -> Option<ListCursor> {
+    let last_index = list.items.len().checked_sub(1)?;
+    let cursor = if delta < 0 && list.selected == 0 {
+        list.previous.clone()
+    } else if delta > 0 && list.selected == last_index {
+        list.next.clone()
+    } else {
+        None
+    };
+    list.selected = shifted(list.selected, list.items.len(), delta);
+    cursor
+}
+
+fn load_list_edge(
+    model: &mut AppModel,
+    screen: Screen,
+    cursor: ListCursor,
+    backward: bool,
+) -> Effect {
+    let req = model.request(PendingKind::Navigate);
+    model.view = View::Loading { screen, req };
+    Effect::NavigateListPage {
+        req,
+        cursor,
+        backward,
+    }
+}
+
 pub fn scroll(model: &mut AppModel, delta: i32) {
     if matches!(model.view, View::Reader { .. }) {
         // The reader resolves the scroll against the same memoized page the
@@ -71,7 +108,7 @@ pub fn scroll(model: &mut AppModel, delta: i32) {
 /// fresh request identity — the reply can only land on this feed's slot.
 #[must_use]
 pub fn maybe_next_page(model: &mut AppModel) -> Option<Effect> {
-    let cursor = {
+    let intent = {
         let View::Feed(feed) = &model.view else {
             return None;
         };
@@ -85,10 +122,39 @@ pub fn maybe_next_page(model: &mut AppModel) -> Option<Effect> {
         if selected + 8 < feed.memos.len() {
             return None;
         }
-        feed.next_cursor.clone()?
+        if let Some(cursor) = &feed.next_cursor {
+            PageIntent::Append(cursor.clone())
+        } else if feed
+            .total
+            .is_some_and(|total| feed.window_offset + (feed.memos.len() as u64) < total)
+        {
+            PageIntent::AfterMemo(feed.memos.last()?.id.clone())
+        } else {
+            return None;
+        }
     };
-    crate::update::issue_query(model, PageIntent::Append(cursor))
+    crate::update::issue_query(model, intent)
 }
+
+#[must_use]
+pub fn maybe_previous_page(model: &mut AppModel) -> Option<Effect> {
+    let View::Feed(feed) = &model.view else {
+        return None;
+    };
+    if feed.load == LoadStatus::Loading || feed.window_offset == 0 {
+        return None;
+    }
+    let selected = feed
+        .selected
+        .as_ref()
+        .and_then(|id| feed.geometry.borrow_mut().index_of(&feed.memos, id))?;
+    if selected >= 8 {
+        return None;
+    }
+    let before = feed.memos.first()?.id.clone();
+    crate::update::issue_query(model, PageIntent::BeforeMemo(before))
+}
+
 pub fn open_selected(model: &mut AppModel) -> Option<Effect> {
     if let Some(memo) = model.selected_memo().cloned() {
         if !matches!(model.view, View::Reader { .. }) {

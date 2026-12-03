@@ -99,7 +99,7 @@ mod tests {
         let order = cards.iter().map(|card| card.id.clone()).collect();
         RuntimeMessage::Page {
             req,
-            append: false,
+            placement: lomo_tui::effects::PagePlacement::Replace { offset: 0 },
             cards,
             next: None,
             order,
@@ -1336,6 +1336,7 @@ mod tests {
                 &mut model,
                 RuntimeMessage::RuntimeReady {
                     req: boot,
+                    needs_revalidation: false,
                     model: Box::new(prepared),
                 }
             ),
@@ -1359,6 +1360,7 @@ mod tests {
             &mut model,
             RuntimeMessage::RuntimeReady {
                 req: boot,
+                needs_revalidation: false,
                 model: Box::new(prepared),
             },
         ));
@@ -1387,6 +1389,7 @@ mod tests {
             &mut model,
             RuntimeMessage::RuntimeReady {
                 req: boot,
+                needs_revalidation: false,
                 model: Box::new(prepared),
             },
         ));
@@ -1442,6 +1445,7 @@ mod tests {
             &mut model,
             RuntimeMessage::RuntimeReady {
                 req: boot,
+                needs_revalidation: false,
                 model: Box::new(prepared),
             },
         ));

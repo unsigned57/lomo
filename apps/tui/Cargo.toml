@@ -33,7 +33,7 @@ ratatui-image = { version = "=11.1.0", default-features = false, features = ["cr
 toml = { version = "=1.2.1", default-features = false, features = ["parse", "serde"] }
 shlex = "=2.0.1"
 arboard = { version = "=3.7.0", default-features = false, features = ["image-data", "wayland-data-control"] }
-image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+image.workspace = true
 clap = { version = "=4.6.7", default-features = false, features = ["derive", "std", "help", "usage", "error-context"] }
 clap_complete = "=4.6.11"
 tracing = "=0.1.44"

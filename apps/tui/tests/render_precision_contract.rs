@@ -463,6 +463,8 @@ mod tests {
             }],
             selected: 9,
             scroll: 0,
+            previous: None,
+            next: None,
         });
         let text = render(&model);
         assert!(

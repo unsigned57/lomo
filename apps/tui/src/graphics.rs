@@ -354,13 +354,23 @@ pub fn load_image(
         &runtime.executor,
         &request.path,
     )?;
-    let bytes = lomo_application::rebuild::read_workspace_file(
-        &runtime.session_config,
-        &runtime.executor,
-        &path,
-    )?;
+    if token.is_cancelled() {
+        return Err(TuiError::config("image decode cancelled"));
+    }
+    let pixels = request.picker.font_size();
+    let width = u32::from(request.columns) * u32::from(pixels.width);
+    let height = u32::from(request.rows) * u32::from(pixels.height);
+    let tier = if width.max(height) <= 320 {
+        lomo_application::ImagePreviewTier::Grid
+    } else {
+        lomo_application::ImagePreviewTier::Preview
+    };
+    let file = runtime.open_workspace_file(&path)?;
+    let preview = runtime
+        .session
+        .image_preview_from_file(path.as_str(), file, tier)?;
     prepare_image(
-        &bytes,
+        &preview.webp,
         request.columns,
         request.rows,
         &request.picker,

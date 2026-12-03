@@ -149,16 +149,8 @@ impl ObservedPaths {
         Some(paths)
     }
 
-    /// Re-claims a payload whose `FsChanged` could not be delivered — the
-    /// thread exits after that, but restoring keeps the failure honest if
-    /// the loop is ever allowed to continue.
-    fn restore(&mut self, payload: Option<Vec<lomo_core::RelativeWorkspacePath>>) {
-        match payload {
-            Some(paths) => self
-                .paths
-                .extend(paths.iter().map(|path| path.as_str().to_owned())),
-            None => self.full = true,
-        }
+    fn has_changes(&self) -> bool {
+        self.full || !self.paths.is_empty()
     }
 
     fn absorb(
@@ -350,6 +342,23 @@ impl Watcher {
     }
 }
 
+fn observes_projection_path(path: &std::path::Path) -> bool {
+    !path.components().next().is_some_and(|component| {
+        let name = component.as_os_str();
+        [
+            "images",
+            "voice",
+            "media",
+            ".git",
+            ".lomo-media-stage",
+            ".lomo-media-trash",
+            ".lomo-media-delete-intents",
+        ]
+        .iter()
+        .any(|excluded| name == *excluded)
+    })
+}
+
 fn watch_loop(
     root: &std::path::Path,
     config_root: &std::path::Path,
@@ -358,16 +367,17 @@ fn watch_loop(
     config_pending: &Arc<AtomicBool>,
     flag: &Arc<AtomicBool>,
 ) {
-    let mut watcher = match lomo_platform_fs::DirectoryWatcher::new(root) {
-        Ok(watcher) => watcher,
-        Err(error) => {
-            // `false` is traced inside `report`; the thread is exiting.
-            let _delivered = outbox.report(RuntimeMessage::WatcherUnavailable {
-                diagnostic: error.to_string(),
-            });
-            return;
-        }
-    };
+    let mut watcher =
+        match lomo_platform_fs::DirectoryWatcher::new_filtered(root, observes_projection_path) {
+            Ok(watcher) => watcher,
+            Err(error) => {
+                // `false` is traced inside `report`; the thread is exiting.
+                let _delivered = outbox.report(RuntimeMessage::WatcherUnavailable {
+                    diagnostic: error.to_string(),
+                });
+                return;
+            }
+        };
     // Config watching degrades independently: its absence disables live
     // reload but must never look like a workspace watch outage.
     let mut config_watcher = match lomo_platform_fs::DirectoryWatcher::new(config_root) {
@@ -386,25 +396,17 @@ fn watch_loop(
     let mut root_lost = RootLossRetry::default();
     while !flag.load(Ordering::Relaxed) {
         match watcher.wait_events(Duration::from_millis(250)) {
-            Ok(events) if events.is_empty() => {
-                root_lost.settled();
-            }
             Ok(events) => {
                 root_lost.settled();
                 observed.absorb(root, &events);
-                if pending.swap(true, Ordering::AcqRel) {
-                    // A delivered-but-unconsumed batch keeps accumulating —
-                    // the next `FsChanged` carries the union.
-                    continue;
-                }
-                let payload = observed.take();
-                if !outbox.report(RuntimeMessage::FsChanged {
-                    observed: payload.clone(),
-                }) {
-                    // The batch re-arms the accumulator for the next drain
-                    // attempt; the thread exits — supervision engages the
-                    // fallback either way (F-07/F-08).
-                    observed.restore(payload);
+                // Retries also run on empty polls so the last coalesced event
+                // cannot wait indefinitely for another filesystem change.
+                if observed.has_changes()
+                    && !pending.swap(true, Ordering::AcqRel)
+                    && !outbox.report(RuntimeMessage::FsChanged {
+                        observed: observed.take(),
+                    })
+                {
                     pending.store(false, Ordering::Release);
                     return;
                 }
@@ -481,6 +483,7 @@ struct SessionCtx<'a> {
 
 struct LoopState {
     query: Option<(Instant, Effect)>,
+    last_input: Instant,
     draft_changed: Instant,
     observed_revision: u64,
     /// The bounded quit handshake — closing is never a swallowed force-exit.
@@ -612,6 +615,7 @@ pub fn run(
     };
     let mut state = LoopState {
         query: None,
+        last_input: Instant::now(),
         draft_changed: Instant::now(),
         observed_revision: model.draft.revision,
         close: CloseGate::new(),
@@ -702,6 +706,9 @@ fn drive_loop(
             continue;
         }
         let event = event::read()?;
+        if matches!(event, Event::Key(_) | Event::Mouse(_) | Event::Paste(_)) {
+            state.last_input = Instant::now();
+        }
         if state.close.is_closing() {
             // The handshake swallows ordinary input but never the force exit:
             // a second quit — Ctrl+C included — leaves now (F-06).
@@ -765,7 +772,12 @@ fn deliver(
             state.watcher_dead = true;
         }
         RuntimeMessage::QuitReady { .. } => return state.close.is_closing(),
-        RuntimeMessage::RuntimeReady { .. } => {
+        RuntimeMessage::RuntimeReady {
+            req,
+            needs_revalidation,
+            ..
+        } => {
+            schedule_mounted_workspace(model, scheduler, *req, *needs_revalidation);
             // Housekeeping starts once the runtime is live: the first sweep
             // is delayed so startup work settles, then it re-arms per run.
             state.sweep_at = Some(Instant::now() + MEDIA_SWEEP_INITIAL_DELAY);
@@ -830,6 +842,7 @@ fn deliver(
         | RuntimeMessage::History { .. }
         | RuntimeMessage::Date { .. }
         | RuntimeMessage::Reconciled { .. }
+        | RuntimeMessage::LayoutChecked { .. }
         | RuntimeMessage::ConfigApplied { .. }
         | RuntimeMessage::ConfigWatchUnavailable { .. }
         | RuntimeMessage::BootPhase { .. }
@@ -844,6 +857,33 @@ fn deliver(
     }
     false
 }
+fn schedule_mounted_workspace(
+    model: &mut AppModel,
+    scheduler: &Scheduler,
+    bootstrap: crate::model::Req,
+    needs_revalidation: bool,
+) {
+    if !matches!(
+        model.pending.get(bootstrap),
+        Some(crate::model::PendingKind::Bootstrap)
+    ) {
+        return;
+    }
+    if needs_revalidation {
+        let req = model.request(crate::model::PendingKind::Maintenance);
+        dispatch(
+            model,
+            scheduler,
+            Effect::Reconcile {
+                req,
+                observed: None,
+            },
+        );
+    }
+    let req = model.request(crate::model::PendingKind::Maintenance);
+    dispatch(model, scheduler, Effect::CheckLayout { req });
+}
+
 /// Admit an effect to its lane; a refusal answers the request immediately so
 /// its pending intent resolves as a visible failure instead of wedging.
 fn dispatch(model: &mut AppModel, scheduler: &Scheduler, effect: Effect) {
@@ -935,7 +975,10 @@ fn tick(model: &mut AppModel, scheduler: &Scheduler, state: &mut LoopState) -> b
         // never overlapping itself. The compose buffer rides along as a
         // guard so an unsaved draft's media is never swept under it; editor
         // draft files are guarded inside `ops::media_sweep` on the lane.
-        if state.sweep_req.is_none() && state.sweep_at.is_some_and(|due| Instant::now() >= due) {
+        if state.sweep_req.is_none()
+            && state.last_input.elapsed() >= Duration::from_secs(30)
+            && state.sweep_at.is_some_and(|due| Instant::now() >= due)
+        {
             let req = model.request(crate::model::PendingKind::Sweep);
             state.sweep_req = Some(req);
             state.sweep_at = Some(Instant::now() + MEDIA_SWEEP_INTERVAL);

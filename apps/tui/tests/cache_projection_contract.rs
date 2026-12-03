@@ -139,7 +139,11 @@ mod tests {
             model,
             RuntimeMessage::Page {
                 req,
-                append,
+                placement: if append {
+                    lomo_tui::effects::PagePlacement::After
+                } else {
+                    lomo_tui::effects::PagePlacement::Replace { offset: 0 }
+                },
                 cards,
                 next,
                 order,

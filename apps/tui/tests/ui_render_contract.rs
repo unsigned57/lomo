@@ -274,7 +274,7 @@ mod tests {
                 &mut model,
                 lomo_tui::effects::RuntimeMessage::Page {
                     req,
-                    append: false,
+                    placement: lomo_tui::effects::PagePlacement::Replace { offset: 0 },
                     order: vec![MemoId::parse("hit").expect("fixture and operation must succeed")],
                     cards: vec![
                         memo("hit", "term found").expect("fixture and operation must succeed")

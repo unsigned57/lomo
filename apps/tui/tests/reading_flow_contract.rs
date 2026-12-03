@@ -181,7 +181,7 @@ mod tests {
                 &mut model,
                 RuntimeMessage::Page {
                     req: request.req,
-                    append: false,
+                    placement: lomo_tui::effects::PagePlacement::Replace { offset: 0 },
                     order: vec![
                         MemoId::parse("other").expect("fixture and operation must succeed")
                     ],
@@ -226,7 +226,7 @@ mod tests {
                 &mut model,
                 RuntimeMessage::Page {
                     req,
-                    append: false,
+                    placement: lomo_tui::effects::PagePlacement::Replace { offset: 0 },
                     order: cards.iter().map(|card| card.id.clone()).collect(),
                     cards,
                     next: None,
@@ -347,7 +347,7 @@ mod tests {
                 &mut model,
                 RuntimeMessage::Page {
                     req,
-                    append: false,
+                    placement: lomo_tui::effects::PagePlacement::Replace { offset: 0 },
                     order: cards.iter().map(|card| card.id.clone()).collect(),
                     cards,
                     next: None,

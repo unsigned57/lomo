@@ -162,6 +162,7 @@ pub fn execute(
         Effect::MediaSweep { .. }
         | Effect::Query(_)
         | Effect::Navigate { .. }
+        | Effect::NavigateListPage { .. }
         | Effect::Bodies { .. }
         | Effect::ReadMemo { .. }
         | Effect::PersistDraft { .. }
@@ -174,6 +175,7 @@ pub fn execute(
         | Effect::Date { .. }
         | Effect::OpenAttachment { .. }
         | Effect::Reconcile { .. }
+        | Effect::CheckLayout { .. }
         | Effect::Bootstrap { .. }
         | Effect::SetupConfirmed { .. }
         | Effect::ReloadConfig { .. }
@@ -281,7 +283,7 @@ pub fn import_clipboard_png(runtime: &TuiRuntime, png: &[u8]) -> Result<String, 
         staged: record.to_staged(),
         final_relative_path: MediaRelativePath::parse(&relative)?,
     };
-    runtime.session.create_memo(CreateMemoRequest {
+    let created = runtime.session.create_memo(CreateMemoRequest {
         operation_id,
         relative_path: None,
         time_token: None,
@@ -293,7 +295,18 @@ pub fn import_clipboard_png(runtime: &TuiRuntime, png: &[u8]) -> Result<String, 
         date_format: None,
         timestamp_format: None,
     })?;
-    Ok(relative)
+    let memo = runtime
+        .session
+        .get_memo(&created.memo_id)?
+        .ok_or_else(|| TuiError::io("clipboard memo is missing after publication"))?;
+    let body = lomo_workspace::SourceBytes::try_from_str(&memo.body)?;
+    let facts = lomo_workspace::project_markdown_facts(&body)?;
+    let [relative] = facts.attachment_destinations() else {
+        return Err(TuiError::io(
+            "clipboard memo must have exactly one published attachment",
+        ));
+    };
+    Ok(relative.projected())
 }
 /// Reads under the bound workspace capability and stages a private snapshot for
 /// the external player. Returns the staged path for a managed spawn.

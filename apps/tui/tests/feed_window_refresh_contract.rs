@@ -703,7 +703,7 @@ mod tests {
             let total = u64::try_from(order.len()).expect("total");
             RuntimeMessage::Page {
                 req,
-                append: false,
+                placement: lomo_tui::effects::PagePlacement::Replace { offset: 0 },
                 cards,
                 next: None,
                 order,
@@ -821,7 +821,7 @@ mod tests {
                 &mut model,
                 RuntimeMessage::Page {
                     req,
-                    append: false,
+                    placement: lomo_tui::effects::PagePlacement::Replace { offset: 0 },
                     cards: vec![fresh, unused],
                     next: None,
                     order: vec![

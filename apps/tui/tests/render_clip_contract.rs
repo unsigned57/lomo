@@ -1765,6 +1765,8 @@ mod tests {
             ],
             selected: 30,
             scroll: 0,
+            previous: None,
+            next: None,
         });
         let terminal = draw(&model);
         let content = layout(&model).content;

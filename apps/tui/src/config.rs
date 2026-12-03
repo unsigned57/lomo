@@ -27,6 +27,21 @@ pub struct AppConfig {
     pub player: Vec<String>,
 }
 
+impl AppConfig {
+    /// Creates the default desktop configuration for a resolved workspace and zone.
+    #[must_use]
+    pub fn for_workspace(workspace: PathBuf, time_zone: String) -> Self {
+        Self {
+            media_dir: workspace.join(lomo_workspace::MEDIA_ROOT_NAME),
+            workspace,
+            time_zone,
+            date_format: DateFormat::default(),
+            editor: None,
+            player: default_player(),
+        }
+    }
+}
+
 /// One row of the canonical configuration field table.
 ///
 /// `config.toml` parsing/serialization, the Settings screen, settings editing,

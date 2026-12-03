@@ -48,6 +48,38 @@ mod tests {
     }
 
     #[test]
+    fn incremental_archive_cli_requires_a_previous_backup_and_named_years() {
+        let args = [
+            "lomo",
+            "--backup-volumes",
+            "next",
+            "--previous-backup",
+            "old",
+            "--sealed-year",
+            "2023",
+            "--sealed-year",
+            "2024",
+            "--compress-text",
+        ];
+        assert_eq!(
+            parse_cli(args.map(str::to_owned)).expect("incremental backup"),
+            CliAction::BackupVolumes {
+                workspace_override: None,
+                destination: "next".into(),
+                previous: Some("old".into()),
+                sealed_years: vec![2023, 2024],
+                compress_text: true,
+            },
+        );
+        assert!(matches!(
+            parse_cli(
+                ["lomo", "--backup-volumes", "next", "--sealed-year", "2023"].map(str::to_owned)
+            ),
+            Err(TuiError::Config { .. })
+        ));
+    }
+
+    #[test]
     fn workspace_is_required_and_editor_may_be_absent() {
         let config = parse_config_toml(
             "workspace = \"/notes\"\ntime_zone = \"Asia/Shanghai\"\n",
@@ -83,10 +115,19 @@ mod tests {
             CliAction::Help
         );
         match parse_cli(["lomo".to_owned(), "/tmp/ws".to_owned()]).expect("run") {
-            CliAction::Run { workspace_override } => {
+            CliAction::Run {
+                workspace_override,
+                open_restored,
+            } => {
                 assert_eq!(workspace_override, Some(PathBuf::from("/tmp/ws")));
+                assert!(!open_restored);
             }
-            CliAction::Help | CliAction::Version | CliAction::Completions(_) => {
+            CliAction::Help
+            | CliAction::Version
+            | CliAction::Completions(_)
+            | CliAction::WorkspaceLayout { .. }
+            | CliAction::BackupVolumes { .. }
+            | CliAction::RestoreVolumes { .. } => {
                 panic!("expected run action")
             }
         }
@@ -97,14 +138,60 @@ mod tests {
             CliAction::Version
         );
         match parse_cli(["lomo".to_owned()]).expect("default run") {
-            CliAction::Run { workspace_override } => assert!(workspace_override.is_none()),
-            CliAction::Help | CliAction::Version | CliAction::Completions(_) => {
+            CliAction::Run {
+                workspace_override,
+                open_restored,
+            } => {
+                assert!(workspace_override.is_none());
+                assert!(!open_restored);
+            }
+            CliAction::Help
+            | CliAction::Version
+            | CliAction::Completions(_)
+            | CliAction::WorkspaceLayout { .. }
+            | CliAction::BackupVolumes { .. }
+            | CliAction::RestoreVolumes { .. } => {
                 panic!("expected default run")
             }
         }
         let extra = parse_cli(["lomo".to_owned(), "/tmp/ws".to_owned(), "more".to_owned()])
             .expect_err("extra");
         assert!(matches!(extra, TuiError::Config { .. }));
+    }
+
+    #[test]
+    fn cli_restores_and_opens_the_bundle_with_its_history() {
+        assert_eq!(
+            parse_cli(
+                [
+                    "lomo",
+                    "--restore-volumes",
+                    "/archives/backup",
+                    "/restored",
+                    "--with-history"
+                ]
+                .map(str::to_owned)
+            )
+            .expect("restore command"),
+            CliAction::RestoreVolumes {
+                archive: PathBuf::from("/archives/backup"),
+                destination: PathBuf::from("/restored"),
+                with_history: true,
+            }
+        );
+        assert_eq!(
+            parse_cli(["lomo", "--open-restored", "/restored"].map(str::to_owned)).expect("open"),
+            CliAction::Run {
+                workspace_override: Some(PathBuf::from("/restored")),
+                open_restored: true,
+            }
+        );
+        let missing_archive = parse_cli(["lomo", "--with-history", "/restored"].map(str::to_owned))
+            .expect_err("archive path required");
+        assert!(matches!(missing_archive, TuiError::Config { .. }));
+        let missing_bundle = parse_cli(["lomo", "--open-restored"].map(str::to_owned))
+            .expect_err("bundle path required");
+        assert!(matches!(missing_bundle, TuiError::Config { .. }));
     }
 
     #[test]
@@ -119,7 +206,12 @@ mod tests {
             CliAction::Completions(shell) => {
                 assert_eq!(shell, clap_complete::Shell::Bash);
             }
-            CliAction::Help | CliAction::Version | CliAction::Run { .. } => {
+            CliAction::Help
+            | CliAction::Version
+            | CliAction::Run { .. }
+            | CliAction::WorkspaceLayout { .. }
+            | CliAction::BackupVolumes { .. }
+            | CliAction::RestoreVolumes { .. } => {
                 panic!("expected completions action")
             }
         }
@@ -136,7 +228,12 @@ mod tests {
             CliAction::Completions(shell) => {
                 assert_eq!(shell, clap_complete::Shell::PowerShell);
             }
-            CliAction::Help | CliAction::Version | CliAction::Run { .. } => {
+            CliAction::Help
+            | CliAction::Version
+            | CliAction::Run { .. }
+            | CliAction::WorkspaceLayout { .. }
+            | CliAction::BackupVolumes { .. }
+            | CliAction::RestoreVolumes { .. } => {
                 panic!("expected completions action")
             }
         }
@@ -154,6 +251,19 @@ mod tests {
 
     /// Host-provided bases resolve as `<base>/lomo` on every supported
     /// platform; only the platform *defaults* the bases carry differ.
+    #[test]
+    fn layout_migration_requires_the_explicit_maintenance_action() {
+        let action = parse_cli(["lomo", "--workspace-layout", "migrate"].map(str::to_owned))
+            .expect("layout action");
+        assert!(matches!(
+            action,
+            CliAction::WorkspaceLayout {
+                action: lomo_tui::cli::WorkspaceLayoutAction::Migrate,
+                ..
+            }
+        ));
+    }
+
     #[test]
     fn provided_host_dirs_resolve_everywhere() {
         let paths = resolve_paths(&HostDirs {
