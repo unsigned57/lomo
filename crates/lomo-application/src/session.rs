@@ -7,13 +7,13 @@ use std::sync::{
 
 use lomo_core::{LomoError, OperationId, PageSize, PlatformActionExecutor, RelativeWorkspacePath};
 use lomo_store::{
-    DocumentPublication, MemoPage, MemoQuery, MemoQueryBoundary, MemoQueryStart, MemoSnapshot,
-    MemoWindowSides, PageCursor, ProjectionClock, ReaderPoolOptions, RebuildResult,
+    ControlStore, DocumentPublication, MemoPage, MemoQuery, MemoQueryBoundary, MemoQueryStart,
+    MemoSnapshot, MemoWindowSides, PageCursor, ProjectionClock, ReaderPoolOptions, RebuildResult,
     SafProjectionMutation, SafProjectionMutationKind, SearchCoordinator, SearchIndexStats,
     SidebarProjection, Store, StoreReader, StoreReaderPool, StoreSearchMode,
 };
 use lomo_workspace::{
-    DocumentPatchCommand, HistorySnapshotV1, MemoId, MemoIdentityChange, encode_trash_record,
+    DocumentPatchCommand, MemoId, MemoIdentityChange, encode_trash_record,
     trash_record_relative_path,
 };
 
@@ -23,13 +23,12 @@ use crate::{
     document_plan::{DocumentRead, LoadedDocument, project_memo},
     draft::{ConflictEvidence, DraftStore},
     error::{storage, validation},
-    intent::IntentJournal,
+    intent::{
+        IntentJournal, PendingControlCommit, PendingControlStateChange, PendingStateChangeKind,
+    },
     lock::TransactionLock,
     private_io::{read_optional, write_atomic},
-    record_plan::{
-        StateChange, history_files, history_files_after_tip, history_projection, state_files,
-        trash_snapshot,
-    },
+    record_plan::{history_projection, trash_snapshot},
     transaction::{PlannedFile, TransactionInput, payload_digest},
     types::{
         CreateMemoRequest, CreateMemoResult, DeleteMemoRequest, DeleteMemoResult, PinMemoRequest,
@@ -43,10 +42,14 @@ pub struct WorkspaceSession {
     pub(crate) executor: Arc<dyn PlatformActionExecutor>,
     pub(crate) intent_journal: Arc<IntentJournal>,
     pub(crate) write_behind: crate::write_behind::WriteBehind,
+    pub(crate) control: Mutex<ControlStore>,
+    pub(crate) image_preview_lock: Mutex<()>,
+    pub(crate) legacy_migration: crate::legacy_migration::LegacyMigrationWorker,
     device_id: String,
-    projection_verified: AtomicBool,
+    pub(crate) projection_verified: AtomicBool,
     store: Mutex<Option<Store>>,
     readers: StoreReaderPool,
+    presentation_binding: Option<String>,
     read_gate: RwLock<()>,
     mount: Mutex<Option<RebuildResult>>,
     pub(crate) draft_store: DraftStore,
@@ -79,7 +82,25 @@ impl WorkspaceSession {
         config: WorkspaceSessionConfig,
         executor: Arc<dyn PlatformActionExecutor>,
     ) -> Result<Self, LomoError> {
-        Self::open_internal(config, executor, true)
+        Self::open_internal(config, executor, true, None)
+    }
+
+    /// Opens a cached projection only when the host identifies the same verified workspace.
+    ///
+    /// # Errors
+    /// Reports missing binding evidence, storage, recovery, and projection failures.
+    pub fn open_bound_for_presentation(
+        config: WorkspaceSessionConfig,
+        executor: Arc<dyn PlatformActionExecutor>,
+        binding: String,
+    ) -> Result<Self, LomoError> {
+        if binding.is_empty() {
+            return Err(validation(
+                "invalid_workspace_binding",
+                "workspace identity is missing",
+            ));
+        }
+        Self::open_internal(config, executor, true, Some(binding))
     }
 
     /// Opens private state and recovers pending transactions before admitting new commands.
@@ -90,13 +111,14 @@ impl WorkspaceSession {
         config: WorkspaceSessionConfig,
         executor: Arc<dyn PlatformActionExecutor>,
     ) -> Result<Self, LomoError> {
-        Self::open_internal(config, executor, false)
+        Self::open_internal(config, executor, false, None)
     }
 
     fn open_internal(
         config: WorkspaceSessionConfig,
         executor: Arc<dyn PlatformActionExecutor>,
         retain_projection: bool,
+        presentation_binding: Option<String>,
     ) -> Result<Self, LomoError> {
         crate::calendar::local_date(epoch_millis()?, &config.time_zone)?;
         for directory in [
@@ -122,22 +144,28 @@ impl WorkspaceSession {
             value
         };
         let store = Store::open_projection(&config.cache_dir)?;
-        let readers = StoreReaderPool::new(config.cache_dir.clone(), ReaderPoolOptions::default());
-        // One database generation pays exactly one `quick_check`: the writer's
-        // open above. Pooled readers inherit the verdict through the file token
-        // and only re-scan when a different file or generation shows up.
-        if let Some(witness) = store.integrity_witness() {
-            readers.mark_verified(witness)?;
+        let stored_binding = store.presentation_workspace()?;
+        let bound = stored_binding == presentation_binding;
+        if stored_binding.is_some() && !bound {
+            store.clear_presentation_workspace()?;
         }
+        let readers = StoreReaderPool::new(config.cache_dir.clone(), ReaderPoolOptions::default());
         let intent_journal = Arc::new(IntentJournal::new(&state_layout)?);
-        let session = Self {
+        let mut control = ControlStore::open(&config.state_dir)?;
+        let archive_restore =
+            crate::archive_handoff::ArchiveRestore::resume(&config.state_dir, &mut control)?;
+        let mut session = Self {
             write_behind: crate::write_behind::WriteBehind::new(
                 config.clone(),
                 Arc::clone(&executor),
                 Arc::clone(&intent_journal),
             ),
             intent_journal,
+            control: Mutex::new(control),
+            image_preview_lock: Mutex::new(()),
+            legacy_migration: crate::legacy_migration::LegacyMigrationWorker::idle(),
             readers,
+            presentation_binding,
             read_gate: RwLock::new(()),
             draft_store: DraftStore::new(&state_layout)?,
             draft_ref_cache: Mutex::new(crate::media_index::DraftRefCache::new()),
@@ -151,7 +179,10 @@ impl WorkspaceSession {
             search_epoch: AtomicU64::new(0),
             query_projection: Mutex::new(crate::paging::QueryProjection::new()),
         };
-        let pending = session.recover_files_for_mount()?;
+        let pending = session.recover_pending_files_for_mount()?;
+        session.resume_workspace_layout_migration()?;
+        let layout_migrated =
+            session.with_control(ControlStore::workspace_layout_rebuild_pending)?;
         let floor = session.intent_journal.clock_floor()?;
         // Decide before restoring the clock: a migration can intentionally invalidate a
         // projection by resetting its revision or leaving incomplete rows, and a journal floor
@@ -160,6 +191,9 @@ impl WorkspaceSession {
             Ok(store.high_water_revision() == 0 || store.has_empty_time_part()?)
         })?;
         let retained = retain_projection
+            && bound
+            && archive_restore.is_none()
+            && !layout_migrated
             && pending.is_empty()
             && !projection_incomplete
             && session.with_store(|store| {
@@ -167,14 +201,118 @@ impl WorkspaceSession {
                     && store.workspace_listing_digest()?.is_some())
             })?;
         session.with_store_mut(|store| store.restore_clock_floor(floor))?;
-        if retained {
-            session.projection_verified.store(false, Ordering::Release);
-        } else {
-            session.rebuild_locked(!pending.is_empty() || projection_incomplete)?;
-            session.acknowledge_mounted_operations(&pending)?;
-            session.evict_stale_baselines()?;
+        session.finish_open_migration(
+            &pending,
+            retained,
+            projection_incomplete || archive_restore.is_some(),
+        )?;
+        if layout_migrated {
+            session.with_control_mut(ControlStore::complete_workspace_layout_rebuild)?;
+        }
+        if let Some(restore) = archive_restore {
+            restore.complete(&session.config.state_dir)?;
         }
         Ok(session)
+    }
+
+    fn finish_open_migration(
+        &mut self,
+        pending: &[OperationId],
+        retained: bool,
+        projection_incomplete: bool,
+    ) -> Result<(), LomoError> {
+        let legacy_lomo_dir = self.config.state_dir.join(lomo_workspace::LOMO_DIR_NAME);
+        let has_legacy = ControlStore::has_legacy_lomo_subtrees(&legacy_lomo_dir);
+        if retained {
+            let pending_workspace =
+                !self.with_control(ControlStore::workspace_legacy_import_completed)?;
+            if has_legacy || pending_workspace {
+                let workspace = pending_workspace.then(|| {
+                    Box::new(crate::legacy_migration::WorkspaceLegacyImport {
+                        config: self.config.clone(),
+                        executor: Arc::clone(&self.executor),
+                    })
+                });
+                self.legacy_migration = crate::legacy_migration::LegacyMigrationWorker::start(
+                    self.config.state_dir.clone(),
+                    legacy_lomo_dir,
+                    crate::legacy_migration::LegacyMigrationMode::FullAndCleanup(workspace),
+                )?;
+            }
+            self.projection_verified.store(false, Ordering::Release);
+            return Ok(());
+        }
+        if has_legacy {
+            let completed = self.with_control(ControlStore::legacy_import_completed)?;
+            if !completed {
+                self.with_control_mut(|ctrl| {
+                    let stop = AtomicBool::new(false);
+                    let _summary =
+                        ctrl.import_legacy_lomo_dir_with_stop(&legacy_lomo_dir, 64, &stop, false)?;
+                    Ok(())
+                })?;
+            }
+            self.legacy_migration = crate::legacy_migration::LegacyMigrationWorker::start(
+                self.config.state_dir.clone(),
+                legacy_lomo_dir,
+                crate::legacy_migration::LegacyMigrationMode::CleanupOnly,
+            )?;
+        }
+        self.apply_recovered_control_commits(pending)?;
+        self.rebuild_locked(!pending.is_empty() || projection_incomplete)?;
+        self.acknowledge_mounted_operations(pending)?;
+        self.evict_stale_baselines()?;
+        Ok(())
+    }
+
+    /// Blocks until any background legacy `.lomo/` migration or subtree cleanup finishes.
+    ///
+    /// # Errors
+    /// Surfaces corrupt legacy record or cleanup failures fail-closed.
+    pub fn settle_legacy_migration(&self) -> Result<(), LomoError> {
+        self.legacy_migration.settle()
+    }
+
+    pub(crate) fn ensure_legacy_import_ready(&self) -> Result<(), LomoError> {
+        self.legacy_migration.settle()?;
+        let io = WorkspaceIo::physical(&self.config, &self.executor);
+        self.with_control_mut(|control| {
+            control.import_workspace_legacy_records(
+                &crate::legacy_migration::WorkspaceLegacyRecords(&io),
+                &AtomicBool::new(false),
+            )
+        })
+    }
+
+    pub(crate) fn ensure_legacy_state_for_memo(&self, memo_id: &MemoId) -> Result<(), LomoError> {
+        if self.legacy_migration.is_finished() || self.legacy_migration.imports_workspace() {
+            return self.legacy_migration.settle();
+        }
+        let legacy_lomo_dir = self.config.state_dir.join(lomo_workspace::LOMO_DIR_NAME);
+        self.with_control_mut(|ctrl| {
+            let _imported =
+                ctrl.import_legacy_state_for_memo(&legacy_lomo_dir, memo_id.as_str())?;
+            Ok(())
+        })
+    }
+
+    pub(crate) fn ensure_legacy_history_for_memo(
+        &self,
+        memo_id: &MemoId,
+        source_path: &str,
+    ) -> Result<(), LomoError> {
+        if self.legacy_migration.is_finished() || self.legacy_migration.imports_workspace() {
+            return self.legacy_migration.settle();
+        }
+        let legacy_lomo_dir = self.config.state_dir.join(lomo_workspace::LOMO_DIR_NAME);
+        self.with_control_mut(|ctrl| {
+            let _imported = ctrl.import_legacy_history_for_memo(
+                &legacy_lomo_dir,
+                memo_id.as_str(),
+                source_path,
+            )?;
+            Ok(())
+        })
     }
 
     /// Blocks until every committed command's bytes reached the workspace.
@@ -201,6 +339,43 @@ impl WorkspaceSession {
     #[must_use]
     pub fn projection_is_verified(&self) -> bool {
         self.projection_verified.load(Ordering::Acquire)
+    }
+
+    /// Returns today's date in the calendar used to write workspace files.
+    ///
+    /// # Errors
+    /// Reports a clock or calendar conversion failure.
+    pub fn current_workspace_date(&self) -> Result<crate::calendar::CivilDate, LomoError> {
+        Ok(crate::calendar::local_date(
+            epoch_millis()?,
+            &self.config.time_zone,
+        )?)
+    }
+
+    /// Runs the weekly integrity check from an idle host task.
+    /// # Errors
+    /// Returns projection or clock failures. A corruption verdict withdraws write authority.
+    pub fn check_projection_integrity_if_due(&self) -> Result<bool, LomoError> {
+        const INTERVAL_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+        if !self.projection_is_verified() {
+            return Ok(false);
+        }
+        let now = u64::try_from(epoch_millis()?)
+            .map_err(|error| validation("integrity_check_clock", error.to_string()))?;
+        let last = self.with_store(Store::last_integrity_check_ms)?;
+        if now.checked_sub(last).is_some_and(|age| age < INTERVAL_MS) {
+            return Ok(false);
+        }
+        let revision = match self.with_reader(StoreReader::verify_projection_integrity) {
+            Ok(revision) => revision,
+            Err(error) => {
+                if error.category() == lomo_core::ErrorCategory::Corruption {
+                    self.projection_verified.store(false, Ordering::Release);
+                }
+                return Err(error);
+            }
+        };
+        self.with_store(|store| store.record_integrity_check(revision, now))
     }
 
     pub(crate) fn require_verified_projection(&self) -> Result<(), LomoError> {
@@ -235,17 +410,7 @@ impl WorkspaceSession {
             .map_err(|error| storage("draft_ref_cache_poisoned", error.to_string()))
     }
 
-    /// Reader-side `PRAGMA quick_check` executions since session open — the
-    /// startup-duplication probe: one projection generation verifies once inside
-    /// `Store::open_projection`, and every pooled reader inherits that verdict
-    /// through the database-file token, so a healthy session reports `0` here
-    /// regardless of how many readers it has opened.
-    #[must_use]
-    pub fn reader_integrity_checks(&self) -> u64 {
-        self.readers.integrity_checks()
-    }
-
-    /// Cumulative build/hit evidence for the stamp-memoized attachment index.
+    /// Cumulative attachment index cache evidence.
     ///
     /// `attachment_index`/`observe_attachments` rebuild only when the unified stamp —
     /// committed revision plus pending-record, draft-evidence, and stage-ledger file
@@ -346,7 +511,7 @@ impl WorkspaceSession {
             .map_err(|withdrawn| withdrawn.into_error())
     }
 
-    /// Admits a create and publishes its pending projection row before any workspace I/O.
+    /// Admits a create and publishes its pending projection row before workspace mutation.
     ///
     /// The acceptance holds the transaction lock and the minted identity; the row is queryable
     /// with `is_pending` until [`AcceptedCreate::commit`] upgrades it in place. A commit failure
@@ -357,7 +522,7 @@ impl WorkspaceSession {
     /// Invalid requests, an unverified projection, operation reuse and projection failures.
     pub fn accept_create(
         &self,
-        request: CreateMemoRequest,
+        mut request: CreateMemoRequest,
     ) -> Result<AcceptedCreate<'_>, LomoError> {
         request.validate()?;
         self.require_verified_projection()?;
@@ -388,13 +553,19 @@ impl WorkspaceSession {
             date_format,
             timestamp_format,
         )?;
-        let path = if let Some(path) = request.relative_path.clone() {
-            path
-        } else {
-            RelativeWorkspacePath::parse(&stamp.filename)?
-        };
+        let path =
+            self.resolve_create_document_path(request.relative_path.clone(), &stamp.filename)?;
         let time_part = request.time_token.clone().unwrap_or(stamp.time_token);
         let date_key = crate::document_plan::filename_stem(&path)?.to_owned();
+        if !request.pending_promotes.is_empty()
+            && self.workspace_layout_mode()? == Some(lomo_workspace::WorkspaceLayoutMode::Sharded)
+        {
+            crate::media_plan::shard_pending_attachments(
+                &mut request.content,
+                &mut request.pending_promotes,
+                crate::calendar::parse_date_key(&date_key)?,
+            )?;
+        }
         // Pending and durable rows must share the chronology a cold rebuild derives from the
         // document, including its second precision. The event timestamp belongs to history only.
         let projected_chronology =
@@ -467,7 +638,7 @@ impl WorkspaceSession {
         } else {
             DocumentRead::UncataloguedDestination
         };
-        let loaded = LoadedDocument::load(&io, path.clone(), read)?;
+        let loaded = LoadedDocument::load(&io, &self.control, path.clone(), read)?;
         if loaded.original.is_none() {
             let memo_removes = self.active_memo_ids_for_source_path(path.as_str())?;
             if !memo_removes.is_empty() {
@@ -504,7 +675,7 @@ impl WorkspaceSession {
             loaded.changed_memo(&changed, &memo_id)?,
             &self.config.time_zone,
         )?;
-        let mut files = loaded.files(&changed)?;
+        let mut files = loaded.files(&changed);
         files.extend(crate::media_plan::plan_attachment_files(
             &io,
             &request.operation_id,
@@ -512,19 +683,21 @@ impl WorkspaceSession {
             crate::media_plan::AttachmentBaseline::NewMemo,
             &request.pending_promotes,
         )?);
-        let history = history_files_after_tip(
-            &HistorySnapshotV1 {
-                memo_id: memo_id.as_str().to_owned(),
-                revision: 1,
-                content: projection.body.clone(),
-                file_fingerprint: fingerprint.to_owned(),
-                created_at_ms: chronology,
-            },
-            None,
+        let body_digest = lomo_workspace::SourceFingerprint::of_bytes(projection.body.as_bytes());
+        let history_revision = lomo_workspace::HistoryRevisionV2::create(
+            memo_id.as_str(),
+            &[],
+            projection.body.clone(),
+            body_digest.as_str(),
+            "",
+            chronology,
         )?;
-        files.extend(history.files);
+        let mut control_commit = PendingControlCommit {
+            identity: Some(changed.identities),
+            ..PendingControlCommit::default()
+        };
         let mut mutations = vec![DocumentPublication {
-            history: Some(history_projection(history.revision)),
+            history: Some(history_projection(history_revision)),
             mutation: SafProjectionMutation {
                 operation_id: request.operation_id.as_str().to_owned(),
                 kind: SafProjectionMutationKind::Create,
@@ -537,13 +710,16 @@ impl WorkspaceSession {
             },
         }];
         if request.pinned {
-            files.extend(state_files(
-                &io,
-                &memo_id,
-                &request.operation_id,
-                StateChange::Pin(Some(now)),
-                now,
-            )?);
+            control_commit
+                .state_changes
+                .push(PendingControlStateChange {
+                    memo_id: memo_id.clone(),
+                    change: PendingStateChangeKind::Pin {
+                        pinned_at_ms: Some(now),
+                    },
+                    operation_id: request.operation_id.clone(),
+                    updated_at_ms: now,
+                });
             mutations.push(DocumentPublication {
                 history: None,
                 mutation: pin_mutation(
@@ -565,6 +741,7 @@ impl WorkspaceSession {
                 files,
                 mutations,
                 staging: request.pending_promotes,
+                control: Some(control_commit),
             },
         )?;
         Ok(CreateMemoResult {
@@ -577,7 +754,10 @@ impl WorkspaceSession {
     ///
     /// # Errors
     /// Rejects stale source versions and preserves the frozen transaction on I/O failure.
-    pub fn update_memo(&self, request: UpdateMemoRequest) -> Result<UpdateMemoResult, LomoError> {
+    pub fn update_memo(
+        &self,
+        mut request: UpdateMemoRequest,
+    ) -> Result<UpdateMemoResult, LomoError> {
         request.validate()?;
         self.require_verified_projection()?;
         let target =
@@ -592,16 +772,24 @@ impl WorkspaceSession {
         if let Some(receipt) = self.replay(&held, &request.operation_id, &digest)? {
             return Ok(update_result(receipt));
         }
-        self.recover_pending(&held)?;
-        let current = self.current_memo(&request.memo_id)?;
-        let path = RelativeWorkspacePath::parse(&current.summary.source_path)?;
-        let loaded = LoadedDocument::load(&self.io(), path.clone(), DocumentRead::ActiveMemo)?;
+        let (current, path, loaded) =
+            self.load_active_memo_for_mutation(&held, &request.memo_id)?;
         self.check_baseline(
             &loaded,
             &request.operation_id,
             &request.expected_document_fingerprint,
             &request.content,
         )?;
+        if !request.pending_promotes.is_empty()
+            && self.workspace_layout_mode()? == Some(lomo_workspace::WorkspaceLayoutMode::Sharded)
+        {
+            let date_key = crate::document_plan::filename_stem(&path)?;
+            crate::media_plan::shard_pending_attachments(
+                &mut request.content,
+                &mut request.pending_promotes,
+                crate::calendar::parse_date_key(date_key)?,
+            )?;
+        }
         let command = DocumentPatchCommand::Replace {
             path: loaded.logical_path.clone(),
             expected_fingerprint: loaded.document.source().fingerprint().clone(),
@@ -626,7 +814,7 @@ impl WorkspaceSession {
             .content_revision
             .checked_add(1)
             .ok_or_else(|| validation("revision_overflow", "memo revision overflow"))?;
-        let mut files = loaded.files(&changed)?;
+        let mut files = loaded.files(&changed);
         files.extend(crate::media_plan::plan_attachment_files(
             &self.io(),
             &request.operation_id,
@@ -636,17 +824,11 @@ impl WorkspaceSession {
             ),
             &request.pending_promotes,
         )?);
-        let history = history_files(
-            &self.io(),
-            &HistorySnapshotV1 {
-                memo_id: request.memo_id.as_str().to_owned(),
-                revision,
-                content: projection.body.clone(),
-                file_fingerprint: fingerprint.to_owned(),
-                created_at_ms: epoch_millis()?,
-            },
-        )?;
-        files.extend(history.files);
+        let history = self.next_history_revision(&request.memo_id, revision, &projection.body)?;
+        let control_commit = PendingControlCommit {
+            identity: Some(changed.identities),
+            ..PendingControlCommit::default()
+        };
         let mutation = SafProjectionMutation {
             operation_id: request.operation_id.as_str().to_owned(),
             kind: SafProjectionMutationKind::Update,
@@ -667,13 +849,53 @@ impl WorkspaceSession {
                 files,
                 mutations: vec![DocumentPublication {
                     mutation,
-                    history: Some(history_projection(history.revision)),
+                    history: Some(history),
                 }],
                 staging: request.pending_promotes,
+                control: Some(control_commit),
             },
         )?;
         drop(held);
         Ok(update_result(receipt))
+    }
+
+    fn next_history_revision(
+        &self,
+        memo_id: &MemoId,
+        expected_revision: u64,
+        body: &str,
+    ) -> Result<lomo_store::ScannedHistoryProjection, LomoError> {
+        self.ensure_legacy_history_for_memo(memo_id, "")?;
+        let previous_tip =
+            self.with_control(|control| control.get_latest_history(memo_id.as_str()))?;
+        let parent_ids = match &previous_tip {
+            Some(tip) => vec![lomo_workspace::RevisionId::parse(&tip.revision_id)?],
+            None => Vec::new(),
+        };
+        let next_generation = previous_tip
+            .as_ref()
+            .map_or(1_u64, |tip| tip.revision_seq.saturating_add(1));
+        if next_generation != expected_revision {
+            return Err(crate::error::corruption(
+                "history_projection_revision_mismatch",
+                "projection revision disagrees with the durable history head",
+            ));
+        }
+        let body_digest = lomo_workspace::SourceFingerprint::of_bytes(body.as_bytes());
+        let revision_id = lomo_workspace::RevisionId::compute(
+            memo_id.as_str(),
+            &parent_ids,
+            body_digest.as_str(),
+            "",
+        );
+        Ok(lomo_store::ScannedHistoryProjection {
+            memo_id: memo_id.as_str().to_owned(),
+            record_id: revision_id.as_str().to_owned(),
+            revision: next_generation,
+            created_at_ms: epoch_millis()?,
+            content: body.to_owned(),
+            file_fingerprint: body_digest.as_str().to_owned(),
+        })
     }
 
     /// Removes a memo block and retains a durable trash snapshot through the same transaction.
@@ -689,10 +911,8 @@ impl WorkspaceSession {
         if let Some(receipt) = self.replay(&held, &request.operation_id, &digest)? {
             return Ok(delete_result(receipt));
         }
-        self.recover_pending(&held)?;
-        let current = self.current_memo(&request.memo_id)?;
-        let path = RelativeWorkspacePath::parse(&current.summary.source_path)?;
-        let loaded = LoadedDocument::load(&self.io(), path.clone(), DocumentRead::ActiveMemo)?;
+        let (current, path, loaded) =
+            self.load_active_memo_for_mutation(&held, &request.memo_id)?;
         let baseline =
             lomo_workspace::SourceFingerprint::parse(&request.expected_document_fingerprint)?;
         if !loaded.identities.unchanged_since(
@@ -728,14 +948,19 @@ impl WorkspaceSession {
         )?;
         let trashed_at = request.trashed_at_ms.map_or_else(epoch_millis, Ok)?;
         let trash = trash_snapshot(&projection, target.time_part(), trashed_at)?;
-        let mut files = loaded.files(&changed)?;
-        files.extend(state_files(
-            &self.io(),
-            &request.memo_id,
-            &request.operation_id,
-            StateChange::Trash(trashed_at),
-            trashed_at,
-        )?);
+        let mut files = loaded.files(&changed);
+        let control_commit = PendingControlCommit {
+            identity: Some(changed.identities),
+            state_changes: vec![PendingControlStateChange {
+                memo_id: request.memo_id.clone(),
+                change: PendingStateChangeKind::Trash {
+                    trashed_at_ms: trashed_at,
+                },
+                operation_id: request.operation_id.clone(),
+                updated_at_ms: trashed_at,
+            }],
+            ..PendingControlCommit::default()
+        };
         let trash_path = RelativeWorkspacePath::parse(
             trash_record_relative_path(request.memo_id.as_str(), &trash.source_path)?.as_str(),
         )?;
@@ -768,6 +993,7 @@ impl WorkspaceSession {
                     history: None,
                 }],
                 staging: Vec::new(),
+                control: Some(control_commit),
             },
         )?;
         drop(held);
@@ -789,23 +1015,24 @@ impl WorkspaceSession {
                 commit_result: receipt,
             });
         }
-        self.recover_pending(&held)?;
-        let current = self.current_memo(&memo_id)?;
-        let path = RelativeWorkspacePath::parse(&current.summary.source_path)?;
-        let loaded = LoadedDocument::load(&self.io(), path.clone(), DocumentRead::ActiveMemo)?;
+        let (current, path, loaded) = self.load_active_memo_for_mutation(&held, &memo_id)?;
         loaded.memo(&memo_id)?;
         let now = epoch_millis()?;
         let pinned_at = match pin {
             PinPolicy::Unpinned => None,
             PinPolicy::Pinned { at_ms } => Some(at_ms.unwrap_or(now)),
         };
-        let files = state_files(
-            &self.io(),
-            &memo_id,
-            &operation_id,
-            StateChange::Pin(pinned_at),
-            now,
-        )?;
+        let control_commit = PendingControlCommit {
+            state_changes: vec![PendingControlStateChange {
+                memo_id: memo_id.clone(),
+                change: PendingStateChangeKind::Pin {
+                    pinned_at_ms: pinned_at,
+                },
+                operation_id: operation_id.clone(),
+                updated_at_ms: now,
+            }],
+            ..PendingControlCommit::default()
+        };
         let mutation = pin_mutation(
             operation_id.as_str().to_owned(),
             &memo_id,
@@ -820,12 +1047,13 @@ impl WorkspaceSession {
                 memo_id,
                 path,
                 payload_digest: digest,
-                files,
+                files: Vec::new(),
                 mutations: vec![DocumentPublication {
                     mutation,
                     history: None,
                 }],
                 staging: Vec::new(),
+                control: Some(control_commit),
             },
         )?;
         drop(held);
@@ -867,6 +1095,144 @@ impl WorkspaceSession {
             generation: self.config.workspace_generation.clone(),
             documents,
         })
+    }
+
+    /// Takes a generation-fenced inventory of admitted physical workspace files for sync.
+    ///
+    /// # Errors
+    /// An incomplete listing, missing file or failed digest observation prevents publication.
+    pub fn snapshot_sync_workspace_files(
+        &self,
+        includes: impl Fn(&str) -> bool,
+        descend: impl Fn(&str) -> bool,
+    ) -> Result<crate::SessionSyncSnapshot, LomoError> {
+        let mut documents = Vec::new();
+        let generation = self.visit_sync_workspace_files(includes, descend, |document| {
+            documents.push(document);
+            Ok(())
+        })?;
+        Ok(crate::SessionSyncSnapshot {
+            generation,
+            documents,
+        })
+    }
+
+    /// Visits one page at a time while observations share the same workspace generation.
+    ///
+    /// # Errors
+    /// Incomplete listing, invalid evidence, stale source, or visitor failure.
+    pub fn visit_sync_workspace_files(
+        &self,
+        includes: impl Fn(&str) -> bool,
+        descend: impl Fn(&str) -> bool,
+        mut visit: impl FnMut(crate::SyncDocumentFact) -> Result<(), LomoError>,
+    ) -> Result<lomo_workspace::WorkspaceGenerationId, LomoError> {
+        let held = self.write_behind.exclusive()?;
+        self.require_verified_projection()?;
+        self.recover_pending(&held)?;
+        let io = self.io();
+        io.visit_workspace_files((), descend, |(), page| {
+            self.observe_sync_file_page(&io, page, &includes, &mut visit)
+        })?;
+        Ok(self.config.workspace_generation.clone())
+    }
+
+    /// Visits directory metadata while descending only the selected namespaces.
+    ///
+    /// # Errors
+    /// Inconsistent workspace state or incomplete directories.
+    pub fn observe_sync_directories(
+        &self,
+        observe: impl FnMut(&str, &lomo_core::DocumentMetadata) -> Result<bool, LomoError>,
+    ) -> Result<lomo_workspace::WorkspaceGenerationId, LomoError> {
+        let held = self.write_behind.exclusive()?;
+        self.require_verified_projection()?;
+        self.recover_pending(&held)?;
+        self.io().observe_workspace_directories(observe)?;
+        Ok(self.config.workspace_generation.clone())
+    }
+
+    /// Visits the files in the requested disjoint workspace partitions.
+    ///
+    /// # Errors
+    /// Inconsistent workspace state, incomplete listing or stale file evidence.
+    pub fn visit_sync_subtrees(
+        &self,
+        roots: &[RelativeWorkspacePath],
+        includes: impl Fn(&str) -> bool,
+        mut visit: impl FnMut(crate::SyncDocumentFact) -> Result<(), LomoError>,
+    ) -> Result<(), LomoError> {
+        let held = self.write_behind.exclusive()?;
+        self.require_verified_projection()?;
+        self.recover_pending(&held)?;
+        let io = self.io();
+        for root in roots {
+            if let Some(entry) = io.inspect(root)? {
+                if entry.kind() != lomo_core::DocumentKind::Directory {
+                    return Err(crate::error::conflict(
+                        "sync_partition_not_directory",
+                        "sync partition is occupied by a file",
+                    ));
+                }
+                io.visit_workspace_subtree(
+                    root,
+                    (),
+                    |path| path.split('/').all(|component| !component.starts_with('.')),
+                    |(), page| self.observe_sync_file_page(&io, page, &includes, &mut visit),
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn observe_sync_file_page(
+        &self,
+        io: &WorkspaceIo<'_>,
+        page: &[lomo_core::DocumentMetadata],
+        includes: &impl Fn(&str) -> bool,
+        visit: &mut impl FnMut(crate::SyncDocumentFact) -> Result<(), LomoError>,
+    ) -> Result<(), LomoError> {
+        let admitted: Vec<_> = page
+            .iter()
+            .filter_map(|item| match item.target() {
+                lomo_core::WorkspaceTarget::Relative(path) if includes(path.as_str()) => {
+                    let handle = item.document_handle().as_str();
+                    let evidence = item.evidence();
+                    let observation = format!(
+                        "{}:{}:{handle}:{}",
+                        evidence.length(),
+                        handle.len(),
+                        evidence.fingerprint()
+                    );
+                    Some((path, item, observation))
+                }
+                lomo_core::WorkspaceTarget::Root | lomo_core::WorkspaceTarget::Relative(_) => None,
+            })
+            .collect();
+        let observations: Vec<_> = admitted
+            .iter()
+            .map(|(path, _, observation)| (path.as_str(), observation.as_str()))
+            .collect();
+        let cached = self.with_store(|store| store.cached_sync_file_digests(&observations))?;
+        let mut changed = Vec::new();
+        for ((path, item, token), cached) in admitted.iter().zip(cached) {
+            let digest = if let Some(digest) = item.evidence().verified_digest().cloned().or(cached)
+            {
+                digest
+            } else {
+                let digest = stat_sync_file(io, path, item)?;
+                changed.push((path.as_str(), token.as_str(), digest.clone()));
+                digest
+            };
+            visit(crate::SyncDocumentFact {
+                path: (*path).clone(),
+                fingerprint: lomo_workspace::SourceFingerprint::parse(digest.as_str())?,
+            })?;
+        }
+        if !changed.is_empty() {
+            self.with_store_mut(|store| store.record_sync_file_digests(&changed))?;
+        }
+        Ok(())
     }
 
     /// Reads an active memo from the disposable query projection.
@@ -951,7 +1317,13 @@ impl WorkspaceSession {
         &self,
         start: MemoQueryStart<'_>,
         page_size: PageSize,
+        whole_bands: bool,
     ) -> Result<lomo_store::GalleryPage, LomoError> {
+        if whole_bands {
+            let zone = crate::calendar::resolve_zone(&self.config.time_zone)?;
+            return self
+                .with_reader(|store| store.query_gallery_grid_page(start, page_size, &zone));
+        }
         self.with_reader(|store| store.query_gallery_page(start, page_size))
     }
 
@@ -1017,6 +1389,15 @@ impl WorkspaceSession {
     /// Propagates projection storage failures.
     pub fn sidebar_projection(&self) -> Result<SidebarProjection, LomoError> {
         self.with_reader(StoreReader::sidebar_projection)
+    }
+
+    /// Reads active tag names in descending popularity.
+    ///
+    /// # Errors
+    /// Propagates projection storage failures.
+    pub fn active_tag_names(&self) -> Result<Vec<String>, LomoError> {
+        let tags = self.with_reader(StoreReader::active_tag_counts)?;
+        Ok(tags.into_iter().map(|tag| tag.name).collect())
     }
 
     /// Reads one projected snapshot, including trashed rows.
@@ -1174,16 +1555,27 @@ impl WorkspaceSession {
         // Projection facts are only derivable under a supported layout. Presentation of a
         // retained projection consumes no workspace facts and therefore skips this check.
         crate::record_plan::validate_workspace_layout(&self.io())?;
+        self.ensure_legacy_import_ready()?;
+        if !force_scan && let Some(result) = self.try_reconcile_observed_journals(observed)? {
+            return self.record_mount(result);
+        }
         let evidence = crate::rebuild::list_workspace_listing(&self.config, &self.executor)?;
         let skipped_sync = evidence.skipped_sync_subtrees();
         let listing = evidence.admitted_listing()?;
+        self.observe_workspace_layout(listing)?;
         let incomplete_projection = self.with_store(|store| {
             Ok(store.high_water_revision() == 0 || store.has_empty_time_part()?)
         })?;
         if !force_scan && !incomplete_projection {
             if let Some(digest) = evidence.listing_digest() {
                 let matched = self.with_store(|store| {
-                    Ok(store.workspace_listing_digest()?.as_deref() == Some(digest.as_str()))
+                    Ok(
+                        store.workspace_listing_digest()?.as_deref() == Some(digest.as_str())
+                            && !crate::rebuild_incremental::control_state_diverged(
+                                &self.control,
+                                store,
+                            )?,
+                    )
                 })?;
                 if matched {
                     // Digest-matched reconciles stay write-free: telemetry counters
@@ -1201,6 +1593,7 @@ impl WorkspaceSession {
                     Some(store) => crate::rebuild_incremental::reconcile_scoped(
                         &self.config,
                         &self.executor,
+                        &self.control,
                         store,
                         listing,
                         observed,
@@ -1213,12 +1606,13 @@ impl WorkspaceSession {
                 return self.record_mount(result);
             }
         }
-        let staged =
-            crate::rebuild::stage_projection_from_listing(&self.config, &self.executor, listing)?;
-        let reconciled = match self.with_store(|store| staged.try_reconcile(store)) {
-            Ok(reconciled) => reconciled,
-            Err(error) => return Err(staged.abort_after(error)),
-        };
+        let staged = crate::rebuild::stage_projection_from_listing(
+            &self.config,
+            &self.executor,
+            &self.control,
+            listing,
+        )?;
+        let (staged, reconciled) = self.compare_staged_projection(staged)?;
         if let Some(result) = reconciled {
             let listing_rows = staged.discard()?;
             self.with_store_mut(|store| {
@@ -1246,18 +1640,12 @@ impl WorkspaceSession {
                 format!("{error}; rebuild result: {result:?}"),
             )
         })?;
-        let witness = reopened.integrity_witness();
         let mut guard = self
             .store
             .lock()
             .map_err(|error| storage("store_lock_poisoned", error.to_string()))?;
         *guard = Some(reopened);
         drop(guard);
-        // `clear_idle` above retired the previous generation's verdict; re-seed
-        // the token this fresh `open_projection` just verified.
-        if let Some(witness) = witness {
-            self.readers.mark_verified(witness)?;
-        }
         let result = result?;
         self.with_store_mut(|store| store.record_reconcile_telemetry(true, skipped_sync))?;
         // The build commit already carried `workspace_listing_digest` derived from the exact
@@ -1265,13 +1653,75 @@ impl WorkspaceSession {
         self.record_mount(result)
     }
 
+    fn try_reconcile_observed_journals(
+        &self,
+        observed: Option<&[RelativeWorkspacePath]>,
+    ) -> Result<Option<RebuildResult>, LomoError> {
+        let Some(paths) = observed.filter(|_| self.projection_is_verified()) else {
+            return Ok(None);
+        };
+        let Some(mode) = self.workspace_layout_mode()? else {
+            return Ok(None);
+        };
+        if self.with_control(ControlStore::workspace_layout_rebuild_pending)? {
+            return Ok(None);
+        }
+        self.with_store_mut(|store| {
+            crate::rebuild_incremental::reconcile_observed_journals(
+                &self.config,
+                &self.executor,
+                &self.control,
+                store,
+                mode,
+                paths,
+            )
+        })
+    }
+
+    fn compare_staged_projection(
+        &self,
+        staged: crate::rebuild::StagedProjection,
+    ) -> Result<(crate::rebuild::StagedProjection, Option<RebuildResult>), LomoError> {
+        let rebuilt_layout = self.with_control(ControlStore::workspace_layout_rebuild_pending)?;
+        let reconciled = if rebuilt_layout {
+            None
+        } else {
+            match self.with_store(|store| staged.try_reconcile(store)) {
+                Ok(reconciled) => reconciled,
+                Err(error) => return Err(staged.abort_after(error)),
+            }
+        };
+        Ok((staged, reconciled))
+    }
+
     fn record_mount(&self, result: RebuildResult) -> Result<RebuildResult, LomoError> {
+        if let Some(binding) = &self.presentation_binding {
+            self.with_store(|store| store.bind_presentation_workspace(binding))?;
+        }
         *self
             .mount
             .lock()
             .map_err(|error| storage("store_lock_poisoned", error.to_string()))? =
             Some(result.clone());
         Ok(result)
+    }
+
+    fn load_active_memo_for_mutation(
+        &self,
+        held: &crate::write_behind::Exclusive<'_>,
+        memo_id: &MemoId,
+    ) -> Result<(MemoSnapshot, RelativeWorkspacePath, LoadedDocument), LomoError> {
+        self.recover_pending(held)?;
+        let current = self.current_memo(memo_id)?;
+        let path = RelativeWorkspacePath::parse(&current.summary.source_path)?;
+        self.ensure_legacy_state_for_memo(memo_id)?;
+        let loaded = LoadedDocument::load(
+            &self.io(),
+            &self.control,
+            path.clone(),
+            DocumentRead::ActiveMemo,
+        )?;
+        Ok((current, path, loaded))
     }
 
     pub(crate) fn current_memo(&self, id: &MemoId) -> Result<MemoSnapshot, LomoError> {
@@ -1365,6 +1815,32 @@ impl WorkspaceSession {
             .as_mut()
             .ok_or_else(|| storage("store_rebuilding", "projection is being rebuilt"))?;
         let result = write(store);
+        drop(guard);
+        result
+    }
+
+    pub(crate) fn with_control<R>(
+        &self,
+        read: impl FnOnce(&ControlStore) -> Result<R, LomoError>,
+    ) -> Result<R, LomoError> {
+        let guard = self
+            .control
+            .lock()
+            .map_err(|error| storage("control_lock_poisoned", error.to_string()))?;
+        let result = read(&guard);
+        drop(guard);
+        result
+    }
+
+    pub(crate) fn with_control_mut<R>(
+        &self,
+        write: impl FnOnce(&mut ControlStore) -> Result<R, LomoError>,
+    ) -> Result<R, LomoError> {
+        let mut guard = self
+            .control
+            .lock()
+            .map_err(|error| storage("control_lock_poisoned", error.to_string()))?;
+        let result = write(&mut guard);
         drop(guard);
         result
     }
@@ -1549,6 +2025,33 @@ fn delete_result(receipt: lomo_store::SafProjectionCommitResult) -> DeleteMemoRe
         event_sequence: receipt.event_sequence,
         commit_result: receipt,
     }
+}
+
+fn stat_sync_file(
+    io: &WorkspaceIo<'_>,
+    path: &RelativeWorkspacePath,
+    listed: &lomo_core::DocumentMetadata,
+) -> Result<lomo_core::Sha256Digest, LomoError> {
+    let changed = || {
+        crate::error::conflict(
+            "sync_source_listing_changed",
+            "a workspace file changed during sync observation",
+        )
+    };
+    let hashed = io.stat(path)?.ok_or_else(changed)?;
+    let verified = io.inspect(path)?.ok_or_else(changed)?;
+    if listed.evidence() != verified.evidence()
+        || listed.document_handle() != verified.document_handle()
+        || hashed.evidence().length() != listed.evidence().length()
+    {
+        return Err(changed());
+    }
+    hashed.evidence().verified_digest().cloned().ok_or_else(|| {
+        storage(
+            "sync_source_digest_unverified",
+            "workspace stat returned no verified digest",
+        )
+    })
 }
 
 fn require_new_memo_content(content: &str) -> Result<(), LomoError> {

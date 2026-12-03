@@ -8,6 +8,7 @@ publish = false
 autotests = false
 
 [dependencies]
+lomo-archive = { path = "../lomo-archive" }
 lomo-core = { path = "../lomo-core" }
 lomo-workspace = { path = "../lomo-workspace" }
 lomo-store = { path = "../lomo-store" }
@@ -19,13 +20,16 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 pinyin = { workspace = true, features = ["heteronym"] }
+tempfile.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 rustix.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+fs4.workspace = true
+
 [dev-dependencies]
 lomo-platform-fs = { path = "../lomo-platform-fs" }
-tempfile.workspace = true
 rusqlite.workspace = true
 
 [lints]

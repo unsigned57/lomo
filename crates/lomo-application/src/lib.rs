@@ -1,6 +1,9 @@
 #![deny(unsafe_code)]
 
 pub mod archive_cmd;
+mod archive_handoff;
+pub use archive_cmd::restore_archive_volumes_with_control;
+pub use lomo_archive::restore_volumes as restore_archive_volumes;
 pub mod attachment_lookup;
 pub mod calendar;
 pub mod config;
@@ -9,8 +12,11 @@ mod document_plan;
 pub mod draft;
 pub mod error;
 pub mod exchange_io;
+mod image_preview;
 mod intent;
 mod intent_payload;
+mod legacy_migration;
+pub mod library_transfer;
 pub mod lifecycle;
 pub mod lock;
 pub mod media_index;
@@ -20,7 +26,6 @@ mod paging;
 mod private_io;
 pub mod rebuild;
 mod rebuild_incremental;
-mod rebuild_records;
 mod record_plan;
 pub mod reminder_cmd;
 pub mod resource;
@@ -31,11 +36,14 @@ pub mod session;
 pub mod statistics;
 mod stats_query;
 mod storage_executor;
+mod sync_media;
 mod sysfs;
 pub mod tasks;
 mod transaction;
 pub mod types;
 mod workspace_io;
+mod workspace_layout;
+pub use workspace_layout::{WorkspaceLayoutDestination, WorkspaceLayoutHealth};
 mod write_batch;
 mod write_behind;
 pub use write_behind::WriteConvergence;
@@ -48,9 +56,9 @@ pub use lifecycle::{
     RestoreMemoRequest, RestoreMemoResult, RestoreRevisionRequest,
 };
 pub use lomo_store::{
-    GalleryPage, GalleryRow, MemoFilters, MemoPage, MemoQuery, MemoQueryStart, MemoSnapshot,
-    MemoSort, MemoSummary, MemoWindowSides, PageCursor, PlannedAlarm, ReminderPlan,
-    SearchIndexStats, TagSelectionMode,
+    CachedImagePreview, GalleryPage, GalleryRow, ImagePreviewTier, MemoFilters, MemoPage,
+    MemoQuery, MemoQueryStart, MemoSnapshot, MemoSort, MemoSummary, MemoWindowSides, PageCursor,
+    PlannedAlarm, ReminderPlan, SearchIndexStats, TagSelectionMode,
 };
 pub use media_index::{AttachmentIndexStats, AttachmentObservation, DraftEvidenceStats};
 pub use paging::ProjectionQueryStats;
@@ -64,7 +72,7 @@ pub use statistics::{
     StatisticsSnapshot, calculate_statistics,
 };
 pub use storage_executor::WorkspaceStorageExecutor;
-pub use tasks::{TaskItem, ToggleTaskRequest};
+pub use tasks::{TaskItem, TaskPage, ToggleTaskRequest};
 pub use types::{
     CreateMemoRequest, CreateMemoResult, DeleteMemoRequest, DeleteMemoResult, PinMemoRequest,
     PinMemoResult, PinPolicy, SessionMemoView, SessionSyncSnapshot, SyncDocumentFact,

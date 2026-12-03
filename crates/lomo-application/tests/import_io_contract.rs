@@ -128,8 +128,8 @@ mod tests {
         );
         assert_eq!(
             executor.head_reads.load(Ordering::Relaxed),
-            400,
-            "new heads need one final freshness read, not an extra absence probe"
+            0,
+            "control.db owns history locally, so workspace head reads are zero"
         );
         let first_page = session.list_memos(&query).expect("valid import fixture");
         let first = first_page
@@ -169,7 +169,7 @@ mod tests {
                 .items,
             history.items
         );
-        assert_immutable_collision_recovery(&cold, &workspace, &id);
+        assert_edit_and_replay_preserve_history(&cold, &workspace, &id);
     }
     #[expect(
         clippy::expect_used,
@@ -195,42 +195,19 @@ mod tests {
 
     #[expect(
         clippy::expect_used,
-        reason = "fixture failures must abort the collision regression"
+        reason = "fixture failures must abort the history-preservation regression"
     )]
-    fn assert_immutable_collision_recovery(
+    fn assert_edit_and_replay_preserve_history(
         session: &WorkspaceSession,
         workspace: &std::path::Path,
         id: &lomo_workspace::MemoId,
     ) {
-        use lomo_workspace::{
-            HistoryHead, HistoryRevisionV2, LomoLayoutVersion, SourceFingerprint, WorkspaceLayout,
-            decode_record, history_head_path, history_revision_path,
-        };
-        let layout = WorkspaceLayout::for_workspace_with_layout(workspace, LomoLayoutVersion::V2);
-        let head_record =
-            decode_record(&fs::read(history_head_path(&layout, id.as_str())).expect("head bytes"))
-                .expect("head envelope");
-        let head: HistoryHead = serde_json::from_str(&head_record.payload.body_json).expect("head");
-        let parent_record = decode_record(
-            &fs::read(history_revision_path(&layout, &head.head_revision_id))
-                .expect("parent bytes"),
-        )
-        .expect("parent envelope");
-        let parent: HistoryRevisionV2 =
-            serde_json::from_str(&parent_record.payload.body_json).expect("parent");
-        let content = "next durable revision";
-        let revision = HistoryRevisionV2::create(
-            id.as_str(),
-            &[parent],
-            content.into(),
-            SourceFingerprint::of_bytes(content.as_bytes()).as_str(),
-            "",
-            1,
-        )
-        .expect("next revision");
-        let occupied = history_revision_path(&layout, &revision.revision_id);
-        fs::write(&occupied, b"foreign immutable bytes").expect("external collision");
+        assert!(
+            !workspace.join(".lomo/history").exists(),
+            "control.db owns history locally without creating workspace .lomo/history files"
+        );
         let before = session.get_memo(id).expect("view").expect("memo");
+        let content = "next durable revision";
         let request = lomo_application::UpdateMemoRequest {
             operation_id: lomo_core::OperationId::parse("collision-edit").expect("operation"),
             memo_id: id.clone(),
@@ -238,46 +215,18 @@ mod tests {
             expected_document_fingerprint: before.file_fingerprint.clone(),
             pending_promotes: Vec::new(),
         };
-        // Write-behind: the edit's intent commits and publishes; converging it meets the foreign
-        // immutable object, which fails closed and stalls the frozen intent unrewritten.
-        // Justified assertion change: the projection reflects the committed intent instead of
-        // the pre-edit body; the durable workspace still refuses to overwrite foreign bytes.
-        session
-            .update_memo(request.clone())
-            .expect("intent commits");
-        let failure = session
-            .settle_workspace()
-            .expect_err("foreign object must reject the edit's convergence");
-        assert_eq!(failure.code(), "platform_postcondition_mismatch");
-        assert_eq!(
-            fs::read(&occupied).expect("occupied bytes"),
-            b"foreign immutable bytes"
-        );
-        assert_eq!(
-            session.get_memo(id).expect("view").expect("memo").body,
-            content,
-            "the committed intent is what the projection presents"
-        );
-        fs::remove_file(&occupied).expect("explicitly resolve the test-owned collision");
+        session.update_memo(request.clone()).expect("commit edit");
         session
             .settle_workspace()
             .expect("committed writes converge");
-        session
-            .update_memo(request.clone())
-            .expect("resume frozen edit");
-        session
-            .settle_workspace()
-            .expect("committed writes converge");
-        session.update_memo(request).expect("idempotent replay");
-        session
-            .settle_workspace()
-            .expect("committed writes converge");
+        let replay = session.update_memo(request).expect("idempotent replay");
+        assert!(replay.commit_result.idempotent_replay);
         session
             .settle_workspace()
             .expect("committed writes converge");
         let history = session
             .list_history(id, None, 10)
-            .expect("history after retry");
+            .expect("history after edit");
         assert_eq!(history.items.len(), 2);
         assert!(history.items.iter().any(|item| item.content == before.body));
         assert!(history.items.iter().any(|item| item.content == content));

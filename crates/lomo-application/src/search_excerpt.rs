@@ -6,7 +6,7 @@ use std::ops::Range;
 use lomo_core::LomoError;
 use lomo_store::{
     SearchQueryPlan, SearchSpanPlan, analyze_charabia_tokens, analyze_cjk_bigrams,
-    is_bounded_subsequence_token, is_cjk, is_emoji_char, is_pinyin_query_token, normalize_cjk_char,
+    fuzzy_edit_distance, is_cjk, is_emoji_char, is_pinyin_query_token, normalize_cjk_char,
     source_path_raw_spans,
 };
 use pinyin::ToPinyinMulti;
@@ -256,29 +256,20 @@ fn fuzzy_term_matches(candidate: &str, needle: &str) -> bool {
     if needle_chars.is_empty() || cand_chars.is_empty() {
         return false;
     }
-    if is_bounded_subsequence_token(needle) && is_bounded_subsequence(&cand_chars, &needle_chars) {
-        return true;
+    let Some(distance) = fuzzy_edit_distance(needle_chars.len()).map(usize::from) else {
+        return false;
+    };
+    if needle_chars.len() < 6 {
+        return cand_chars.len().abs_diff(needle_chars.len()) <= distance
+            && bounded_damerau_levenshtein(&cand_chars, &needle_chars, distance).is_some();
     }
-    if needle_chars.len() >= 3 {
-        let max_dist = if needle_chars.len() >= 6 { 2 } else { 1 };
-        if cand_chars.len().abs_diff(needle_chars.len()) <= max_dist
-            && bounded_damerau_levenshtein(&cand_chars, &needle_chars, max_dist).is_some()
-        {
-            return true;
-        }
-        if needle_chars.len() >= 4 {
-            let min_prefix = needle_chars.len().saturating_sub(1);
-            let max_prefix = (needle_chars.len() + 1).min(cand_chars.len());
-            for prefix_len in min_prefix..=max_prefix {
-                if let Some(prefix) = cand_chars.get(..prefix_len)
-                    && bounded_damerau_levenshtein(prefix, &needle_chars, 1).is_some()
-                {
-                    return true;
-                }
-            }
-        }
-    }
-    false
+    let first = needle_chars.len() - distance;
+    let last = (needle_chars.len() + distance).min(cand_chars.len());
+    (first..=last).any(|len| {
+        cand_chars.get(..len).is_some_and(|prefix| {
+            bounded_damerau_levenshtein(prefix, &needle_chars, distance).is_some()
+        })
+    })
 }
 
 fn best_pinyin_ranges(text: &str, query: &ExcerptTerms) -> Option<Vec<Range<usize>>> {
@@ -441,19 +432,6 @@ fn bounded_damerau_levenshtein(left: &[char], right: &[char], max_dist: usize) -
 
     let final_dist = prev1.get(m).copied().unwrap_or(sentinel);
     (final_dist <= max_dist).then_some(final_dist)
-}
-
-fn is_bounded_subsequence(haystack: &[char], needle: &[char]) -> bool {
-    let mut needle_idx = 0usize;
-    for ch in haystack {
-        if needle.get(needle_idx) == Some(ch) {
-            needle_idx += 1;
-            if needle_idx == needle.len() {
-                return true;
-            }
-        }
-    }
-    false
 }
 
 fn whitespace_spans(text: &str) -> Vec<(usize, &str)> {

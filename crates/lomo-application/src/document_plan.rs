@@ -1,17 +1,19 @@
 //! Source-version addresses are resolved once, then transformed by the workspace patch owner.
 
+use std::sync::Mutex;
+
 use lomo_core::{LomoError, OperationId, RelativeWorkspacePath};
-use lomo_store::ScannedMemoProjection;
+use lomo_store::{ControlStore, ScannedMemoProjection};
 use lomo_workspace::{
     DocumentPatchCommand, MemoId, MemoIdentityChange, MemoIdentityMap, ReminderReference,
     SourceBytes, WorkspaceDocument, WorkspaceMemo, WorkspaceRelativePath, WorkspaceRootId,
-    memo_identity_record_path, parse_workspace_document, plan_document_patch,
+    parse_workspace_document, plan_document_patch,
 };
 
 use crate::{
     calendar::memo_chronology,
     csprng::{generate_hex_token, mint_memo_id},
-    error::{conflict, validation},
+    error::{conflict, storage, validation},
     transaction::PlannedFile,
     workspace_io::{FileSnapshot, WorkspaceIo},
 };
@@ -32,8 +34,6 @@ pub struct LoadedDocument {
     pub identities: MemoIdentityMap,
     pub original: Option<FileSnapshot>,
     root: WorkspaceRootId,
-    mapping_path: RelativeWorkspacePath,
-    mapping_original: Option<FileSnapshot>,
 }
 
 pub struct DocumentChange {
@@ -42,84 +42,74 @@ pub struct DocumentChange {
 }
 
 impl LoadedDocument {
-    /// Loads the actual source pair under the command's presence requirement.
+    /// Loads the workspace source and its durable `control.db` identity authority under the
+    /// command's presence requirement.
     pub fn load(
         io: &WorkspaceIo<'_>,
+        control: &Mutex<ControlStore>,
         path: RelativeWorkspacePath,
         read: DocumentRead,
     ) -> Result<Self, LomoError> {
         crate::types::validate_document_path(&path)?;
-        let mapping = Self::mapping_path(io, &path)?;
-        let paths = [path.clone(), mapping];
-        let sources = match read {
-            // A fail-fast provider may stop at the first missing source. New destinations
-            // probe separately so an unreported sibling never needs to be resubmitted.
-            DocumentRead::UncataloguedDestination => vec![io.read(&paths[0])?, io.read(&paths[1])?],
-            DocumentRead::CataloguedDestination => io.read_batch(&paths)?,
-            DocumentRead::ActiveMemo => io
-                .require_batch(&paths)
-                .map_err(|error| {
-                    if error.code() == "document_not_found" {
-                        validation(
-                            "memo_source_missing",
-                            format!(
-                                "active memo document or identity source is missing: {}",
-                                path.as_str()
-                            ),
-                        )
-                    } else {
-                        error
-                    }
-                })?
-                .into_iter()
-                .map(Some)
-                .collect(),
-        };
-        let [original, mapping_original]: [Option<FileSnapshot>; 2] =
-            sources
-                .try_into()
-                .map_err(|sources: Vec<Option<FileSnapshot>>| {
-                    crate::error::corruption(
-                        "missing_document_sources",
-                        format!(
-                            "document source batch returned {} observations instead of two",
-                            sources.len()
-                        ),
+        let original = match read {
+            DocumentRead::UncataloguedDestination | DocumentRead::CataloguedDestination => {
+                io.read(&path)?
+            }
+            DocumentRead::ActiveMemo => Some(io.require(&path).map_err(|error| {
+                if error.code() == "document_not_found" {
+                    validation(
+                        "memo_source_missing",
+                        format!("active memo document source is missing: {}", path.as_str()),
                     )
-                })?;
-        Self::from_sources(io, path, original, mapping_original)
-    }
-
-    fn mapping_path(
-        io: &WorkspaceIo<'_>,
-        path: &RelativeWorkspacePath,
-    ) -> Result<RelativeWorkspacePath, LomoError> {
-        RelativeWorkspacePath::parse(
-            memo_identity_record_path(
-                io.config.root_id,
-                &WorkspaceRelativePath::parse(path.as_str())?,
-            )?
-            .as_str(),
-        )
+                } else {
+                    error
+                }
+            })?),
+        };
+        let logical_path = WorkspaceRelativePath::parse(path.as_str())?;
+        let existing_map = {
+            let mut guard = control
+                .lock()
+                .map_err(|error| storage("control_lock_poisoned", error.to_string()))?;
+            let found =
+                guard.get_identity_map_for_path(io.config.root_id, logical_path.as_str())?;
+            if found.is_none() {
+                let lomo_root = io.config.state_dir.join(lomo_workspace::LOMO_DIR_NAME);
+                if guard.import_legacy_identity_for_path(
+                    &lomo_root,
+                    io.config.root_id,
+                    logical_path.as_str(),
+                )? {
+                    guard.get_identity_map_for_path(io.config.root_id, logical_path.as_str())?
+                } else {
+                    None
+                }
+            } else {
+                found
+            }
+        };
+        if matches!(read, DocumentRead::ActiveMemo) && existing_map.is_none() {
+            return Err(validation(
+                "memo_source_missing",
+                format!("active memo identity source is missing: {}", path.as_str()),
+            ));
+        }
+        Self::from_sources(io, path, logical_path, original, existing_map)
     }
 
     fn from_sources(
         io: &WorkspaceIo<'_>,
         path: RelativeWorkspacePath,
+        logical_path: WorkspaceRelativePath,
         original: Option<FileSnapshot>,
-        mapping_original: Option<FileSnapshot>,
+        existing_map: Option<MemoIdentityMap>,
     ) -> Result<Self, LomoError> {
-        let logical_path = WorkspaceRelativePath::parse(path.as_str())?;
         let bytes = original
             .as_ref()
             .map_or_else(Vec::new, |snapshot| snapshot.bytes.clone());
         let document =
             parse_workspace_document(&SourceBytes::try_from_bytes(bytes)?, filename_stem(&path)?)?;
-        let mapping_path = RelativeWorkspacePath::parse(
-            memo_identity_record_path(io.config.root_id, &logical_path)?.as_str(),
-        )?;
-        let identities = if let Some(snapshot) = &mapping_original {
-            let map = MemoIdentityMap::decode(&snapshot.bytes)?;
+        let identities = if let Some(map) = existing_map {
             if original.is_none() {
                 map.retire_missing_document(OperationId::parse(&format!(
                     "absent-{}",
@@ -149,8 +139,6 @@ impl LoadedDocument {
             identities,
             original,
             root: io.config.root_id,
-            mapping_path,
-            mapping_original,
         })
     }
 
@@ -196,19 +184,12 @@ impl LoadedDocument {
         })
     }
 
-    pub fn files(&self, change: &DocumentChange) -> Result<Vec<PlannedFile>, LomoError> {
-        Ok(vec![
-            PlannedFile::new(
-                self.path.clone(),
-                self.original.as_ref(),
-                change.document.source().as_bytes().to_vec(),
-            ),
-            PlannedFile::new(
-                self.mapping_path.clone(),
-                self.mapping_original.as_ref(),
-                change.identities.encode()?,
-            ),
-        ])
+    pub fn files(&self, change: &DocumentChange) -> Vec<PlannedFile> {
+        vec![PlannedFile::new(
+            self.path.clone(),
+            self.original.as_ref(),
+            change.document.source().as_bytes().to_vec(),
+        )]
     }
 
     pub fn changed_memo<'a>(

@@ -327,6 +327,18 @@ impl WorkspaceSession {
         Ok(index)
     }
 
+    /// Browses committed attachment references from current, trashed and retained memo versions.
+    ///
+    /// # Errors
+    /// Returns projection access or path decoding failures.
+    pub fn attachment_page(
+        &self,
+        edge: Option<(&lomo_core::RelativeWorkspacePath, bool)>,
+        page_size: lomo_core::PageSize,
+    ) -> Result<lomo_store::AttachmentBrowserPage, LomoError> {
+        self.with_reader(|reader| reader.attachment_page(edge, page_size))
+    }
+
     /// Attachment paths from active memos, trash, in-window history, drafts, pending
     /// transactions, and stage leases.
     ///

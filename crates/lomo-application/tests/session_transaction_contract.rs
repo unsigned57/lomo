@@ -383,7 +383,10 @@ mod tests {
                     }
                     PlatformAction::Stat { .. } => "stat".to_owned(),
                     PlatformAction::Inspect { .. } => "inspect".to_owned(),
-                    PlatformAction::ListChildren { .. } => "list".to_owned(),
+                    PlatformAction::ListChildren { target, .. } => match target {
+                        WorkspaceTarget::Root => "list".to_owned(),
+                        WorkspaceTarget::Relative(path) => format!("list:{}", path.as_str()),
+                    },
                     PlatformAction::EnsureDirectory { .. } => "ensure".to_owned(),
                     PlatformAction::WriteFromExchange { .. }
                     | PlatformAction::ArtifactWrite { .. } => "write".to_owned(),
@@ -419,6 +422,296 @@ mod tests {
             chronology_epoch_ms: None,
             date_format: None,
             timestamp_format: None,
+        }
+    }
+
+    #[test]
+    fn sync_reuses_verified_bytes_only_for_the_same_metadata_observation() {
+        let context = setup_test_context();
+        let directory = context.workspace_path.join("images/2026-11");
+        fs::create_dir_all(&directory).expect("media shard");
+        let file = directory.join("photo.png");
+        fs::write(&file, b"image-one").expect("original image");
+        drop(context.session);
+        let witness = Arc::new(WorkspaceActionWitness {
+            inner: context.executor.clone(),
+            actions: Mutex::new(Vec::new()),
+        });
+        let session = WorkspaceSession::open(context.config, witness.clone()).expect("session");
+        witness.take();
+        let snapshots = || {
+            session
+                .snapshot_sync_workspace_files(|path| path == "images/2026-11/photo.png", |_| true)
+        };
+        let first = snapshots().expect("first inventory");
+        let first_stats = witness
+            .take()
+            .iter()
+            .filter(|action| action.as_str() == "stat")
+            .count();
+        assert_eq!(first_stats, 1);
+        assert_eq!(snapshots().expect("unchanged inventory"), first);
+        assert!(!witness.take().iter().any(|action| action == "stat"));
+
+        fs::write(file, b"image-two").expect("same-length edit");
+        let modified = snapshots().expect("changed inventory");
+        assert_ne!(first.documents, modified.documents);
+        assert!(witness.take().iter().any(|action| action == "stat"));
+    }
+
+    #[test]
+    fn text_inventory_prunes_media_before_opening_its_directory() {
+        let context = setup_test_context();
+        fs::write(
+            context.workspace_path.join("2026_11_03.md"),
+            "- 12:00:00 note\n",
+        )
+        .expect("journal");
+        let images = context.workspace_path.join("images");
+        fs::create_dir(&images).expect("media folder");
+        fs::write(images.join("photo.png"), b"image bytes").expect("attachment");
+        drop(context.session);
+        let witness = Arc::new(WorkspaceActionWitness {
+            inner: context.executor.clone(),
+            actions: Mutex::new(Vec::new()),
+        });
+        let session = WorkspaceSession::open(context.config, witness.clone()).expect("session");
+        witness.take();
+        let result = session
+            .snapshot_sync_workspace_files(|path| path == "2026_11_03.md", |dir| dir != "images")
+            .expect("snapshot");
+        assert_eq!(result.documents.len(), 1);
+        assert_eq!(result.documents[0].path.as_str(), "2026_11_03.md");
+        assert!(!witness.take().iter().any(|action| action == "list:images"));
+    }
+
+    #[test]
+    fn first_automatic_journal_in_an_empty_workspace_uses_a_year_directory() {
+        let context = setup_test_context();
+        let mut request = create_request("op-new-sharded-workspace", "2026_11_03.md");
+        request.relative_path = None;
+        request.chronology_epoch_ms = Some(1_793_664_000_000);
+        let created = context
+            .session
+            .create_memo(request)
+            .expect("create journal");
+        context.session.settle_workspace().expect("commit journal");
+        let memo = context
+            .session
+            .get_memo(&created.memo_id)
+            .expect("query")
+            .expect("memo");
+        assert!(memo.source_path.starts_with("2026/"));
+        assert!(context.workspace_path.join(&memo.source_path).is_file());
+    }
+
+    #[test]
+    fn sharded_media_only_workspace_keeps_the_same_layout_for_its_first_journal() {
+        let context = setup_test_context();
+        let images = context.workspace_path.join("images/2026-11");
+        fs::create_dir_all(&images).expect("media partition");
+        fs::write(images.join("photo.png"), b"image bytes").expect("attachment");
+        assert_eq!(
+            context
+                .session
+                .workspace_layout_health()
+                .expect("health")
+                .mode,
+            lomo_workspace::WorkspaceLayoutMode::Sharded,
+        );
+        assert_eq!(
+            context
+                .session
+                .workspace_layout_mode()
+                .expect("durable mode"),
+            Some(lomo_workspace::WorkspaceLayoutMode::Sharded),
+        );
+    }
+
+    #[test]
+    fn layout_discovery_rejects_mixed_media_across_pages_before_binding() {
+        let context = setup_test_context();
+        let images = context.workspace_path.join("images");
+        let sharded = images.join("2026-11");
+        fs::create_dir_all(&sharded).expect("media partition");
+        for index in 0..130 {
+            fs::write(sharded.join(format!("photo-{index:03}.png")), b"image")
+                .expect("sharded attachment");
+        }
+        let legacy = images.join("legacy.png");
+        fs::write(&legacy, b"image").expect("legacy attachment");
+
+        let error = context
+            .session
+            .workspace_layout_health()
+            .expect_err("reject mixed layout");
+        assert_eq!(error.code(), "workspace_layout_mixed");
+        assert_eq!(
+            context.session.workspace_layout_mode().expect("binding"),
+            None
+        );
+
+        fs::remove_file(legacy).expect("remove conflicting attachment");
+        let health = context.session.workspace_layout_health().expect("health");
+        assert_eq!(health.mode, lomo_workspace::WorkspaceLayoutMode::Sharded);
+    }
+
+    #[test]
+    fn layout_migration_resumes_an_interrupted_move_and_keeps_the_memo_id() {
+        let context = setup_test_context();
+        let source = "2026_11_03.md";
+        let destination = "2026/2026_11_03.md";
+        let created = context
+            .session
+            .create_memo(create_request("op-migrate-journal", source))
+            .expect("create legacy journal");
+        context
+            .session
+            .settle_workspace()
+            .expect("commit legacy journal");
+        let expected = fs::read(context.workspace_path.join(source)).expect("legacy bytes");
+        drop(context.session);
+
+        let fault = Arc::new(FaultInjectingExecutor {
+            inner: context.executor.clone(),
+            fail_on_write_path_substring: Some(destination.to_owned()),
+            failed: AtomicBool::new(false),
+        });
+        let session = WorkspaceSession::open(context.config.clone(), fault).expect("open legacy");
+        let error = session
+            .migrate_workspace_layout(lomo_application::WorkspaceLayoutDestination::Provider {
+                available_bytes: None,
+            })
+            .expect_err("interrupted migration");
+        assert_eq!(error.code(), "injected_executor_failure");
+        assert_eq!(
+            fs::read(context.workspace_path.join(source)).expect("original survives"),
+            expected
+        );
+        drop(session);
+
+        let session = WorkspaceSession::open_for_presentation(context.config, context.executor)
+            .expect("recover layout migration on startup");
+        let memo = session
+            .get_memo(&created.memo_id)
+            .expect("query")
+            .expect("original memo");
+        assert_eq!(memo.source_path, destination);
+        assert_eq!(
+            fs::read(context.workspace_path.join(destination)).expect("migrated bytes"),
+            expected
+        );
+        assert!(!context.workspace_path.join(source).exists());
+    }
+
+    #[test]
+    fn layout_migration_rewrites_media_destinations_and_preserves_literal_bytes() {
+        let context = setup_test_context();
+        let source = context.workspace_path.join("2024_02_03.md");
+        let images = context.workspace_path.join("images");
+        fs::create_dir(&images).expect("images directory");
+        let image = images.join("photo.png");
+        fs::write(&image, b"image content").expect("legacy image");
+        fs::write(
+            &source,
+            concat!(
+                "- 12:00:00\r\n",
+                "  ![photo](images/photo.png#crop)\r\n",
+                "  ![[images/photo.png|alias]]\r\n",
+                "  <img src='images/photo.png' alt='literal'>\r\n",
+                "  `<img src='images/photo.png'>`\r\n",
+            ),
+        )
+        .expect("legacy journal");
+        context
+            .session
+            .rebuild_projection()
+            .expect("index legacy journal");
+        let old_ids = context
+            .session
+            .active_memo_ids_for_source_path("2024_02_03.md")
+            .expect("legacy memo IDs");
+        assert_eq!(old_ids.len(), 1);
+
+        context
+            .session
+            .migrate_workspace_layout(lomo_application::WorkspaceLayoutDestination::Provider {
+                available_bytes: None,
+            })
+            .expect("shard library");
+        let target = "2024/2024_02_03.md";
+        let markdown =
+            fs::read_to_string(context.workspace_path.join(target)).expect("sharded Markdown");
+        let media = fs::read_dir(images.join("2024-02"))
+            .expect("media month")
+            .next()
+            .expect("one attachment")
+            .expect("attachment file")
+            .path();
+        assert_eq!(
+            fs::read(&media).expect("attachment bytes"),
+            b"image content"
+        );
+        let name = media
+            .file_name()
+            .and_then(std::ffi::OsStr::to_str)
+            .expect("attachment name");
+        assert!(markdown.contains(&format!("![photo](images/2024-02/{name}#crop)\r\n")));
+        assert!(markdown.contains(&format!("![[images/2024-02/{name}|alias]]\r\n")));
+        assert!(markdown.contains(&format!(
+            "<img src='images/2024-02/{name}' alt='literal'>\r\n"
+        )));
+        assert!(markdown.contains("`<img src='images/photo.png'>`\r\n"));
+        assert!(!image.exists());
+        assert_eq!(
+            context
+                .session
+                .active_memo_ids_for_source_path(target)
+                .expect("migrated IDs"),
+            old_ids
+        );
+    }
+
+    #[test]
+    fn layout_migration_preserves_explicit_links_to_duplicate_legacy_media_names() {
+        let context = setup_test_context();
+        let root = &context.workspace_path;
+        for path in ["images/first/photo.png", "images/second/photo.png"] {
+            let target = root.join(path);
+            fs::create_dir_all(target.parent().expect("image parent")).expect("directory");
+            fs::write(target, b"same image bytes").expect("legacy image");
+        }
+        fs::write(
+            root.join("2024_02_03.md"),
+            "- 12:00:00\n  ![first](images/first/photo.png)\n  ![second](images/second/photo.png)\n",
+        )
+        .expect("legacy journal");
+        context
+            .session
+            .rebuild_projection()
+            .expect("index legacy workspace");
+        context
+            .session
+            .migrate_workspace_layout(lomo_application::WorkspaceLayoutDestination::Provider {
+                available_bytes: None,
+            })
+            .expect("shard duplicate names");
+
+        let markdown = fs::read_to_string(root.join("2024/2024_02_03.md")).expect("journal");
+        let targets = lomo_workspace::project_markdown_facts(
+            &lomo_workspace::SourceBytes::try_from_str(&markdown).expect("source"),
+        )
+        .expect("parse journal");
+        let [first, second] = targets.attachment_destinations() else {
+            panic!("both attachments must survive");
+        };
+        assert_ne!(first.raw(), second.raw());
+        for target in [first, second] {
+            assert!(target.raw().starts_with("images/2024-02/"));
+            assert_eq!(
+                fs::read(root.join(target.raw())).expect("image"),
+                b"same image bytes"
+            );
         }
     }
 
@@ -462,6 +755,42 @@ mod tests {
             )
             .expect("retained page");
         assert_eq!(page.items.len(), 1);
+    }
+
+    #[test]
+    fn retained_projection_is_visible_only_under_its_verified_workspace_binding() {
+        let context = setup_test_context();
+        fs::write(
+            context.workspace_path.join("2026_11_01.md"),
+            "- 12:00:00\nbound workspace memo\n",
+        )
+        .expect("seed document");
+        let witness = Arc::new(WorkspaceActionWitness {
+            inner: context.executor.clone(),
+            actions: Mutex::new(Vec::new()),
+        });
+        drop(context.session);
+        let open = |binding: &str| {
+            WorkspaceSession::open_bound_for_presentation(
+                context.config.clone(),
+                witness.clone(),
+                binding.to_owned(),
+            )
+            .expect("open")
+        };
+        let first = open("workspace-a");
+        assert!(first.projection_is_verified());
+        assert_ne!(witness.take(), Vec::<String>::new());
+        drop(first);
+
+        let retained = open("workspace-a");
+        assert!(!retained.projection_is_verified());
+        assert_eq!(witness.take(), Vec::<String>::new());
+        drop(retained);
+
+        let rebound = open("workspace-b");
+        assert!(rebound.projection_is_verified());
+        assert_ne!(witness.take(), Vec::<String>::new());
     }
 
     #[test]
@@ -644,7 +973,7 @@ mod tests {
         let context = setup_test_context();
         let executor = Arc::new(FaultInjectingExecutor {
             inner: context.executor.clone(),
-            fail_on_write_path_substring: Some(".lomo/identity".to_owned()),
+            fail_on_write_path_substring: Some(".md".to_owned()),
             failed: AtomicBool::new(false),
         });
         let session = WorkspaceSession::open(context.config.clone(), executor).expect("open");
@@ -1046,9 +1375,15 @@ mod tests {
 
         let orig_device_id = ctx.session.device_id().to_string();
 
-        // Now open a brand new session in fresh, separate private directories!
-        // This simulates a cold cache or copying the workspace to another device!
+        // Now open a brand new session in a fresh cache/exchange/runtime with copied control.db
+        // (and fresh state dir except control.db, so device_id is freshly minted)!
+        drop(ctx.session);
         let new_state_dir = tempdir().expect("new state dir");
+        fs::copy(
+            ctx.config.state_dir.join("control.db"),
+            new_state_dir.path().join("control.db"),
+        )
+        .expect("copy control.db to copied device");
         let new_cache_dir = tempdir().expect("new cache dir");
         let new_runtime_dir = tempdir().expect("new runtime dir");
         let new_exchange_dir = tempdir().expect("new exchange dir");
@@ -1211,6 +1546,21 @@ mod tests {
                 matches!(action, PlatformAction::Read { path, .. }
                     if path.as_str() == "2026_09_09.md" || path.as_str().starts_with(".lomo/identity/"))
             }).count();
+            if batch.actions().iter().any(|action| {
+                matches!(action, PlatformAction::Read { path, .. } if path.as_str().starts_with(".lomo/identity/"))
+            }) {
+                let err = LomoError::from_platform_boundary(
+                    ErrorCategory::Validation,
+                    "unexpected_identity_read",
+                    RetryDisposition::Never,
+                    None,
+                    None,
+                    "identity now comes from control.db with zero platform reads",
+                );
+                return match err {
+                    Ok(e) | Err(e) => Err(e),
+                };
+            }
             self.width.fetch_max(sources, Ordering::SeqCst);
             self.inner.execute(batch)
         }
@@ -1270,8 +1620,8 @@ mod tests {
             .expect("committed writes converge");
         assert_eq!(
             witness.width.load(Ordering::SeqCst),
-            2,
-            "independent source reads must overlap"
+            1,
+            "appending reads only the document from platform storage now that control.db owns identity"
         );
         assert_eq!(
             session
@@ -1339,7 +1689,7 @@ mod tests {
 
         let fault_executor = Arc::new(FaultInjectingExecutor {
             inner: real_executor.clone(),
-            fail_on_write_path_substring: Some(".lomo/identity".to_string()),
+            fail_on_write_path_substring: Some(".md".to_string()),
             failed: AtomicBool::new(false),
         });
 
@@ -2600,11 +2950,41 @@ mod tests {
     }
 
     #[test]
+    fn reopening_recovers_a_missing_private_content_database_from_workspace_bytes() {
+        let context = setup_test_context();
+        let source = context.workspace_path.join("2026_05_01.md");
+        let document = "- 09:05:30\nprivate content recovery witness\n";
+        fs::write(&source, document).expect("seed source");
+        context
+            .session
+            .rebuild_projection()
+            .expect("build projection");
+        let ids = context
+            .session
+            .active_memo_ids_for_source_path("2026_05_01.md")
+            .expect("memo IDs");
+        let id = ids.first().expect("seeded memo");
+        drop(context.session);
+        let cold =
+            lomo_store::database_path(&context.config.cache_dir).with_file_name("content.db");
+        fs::remove_file(cold).expect("remove independently cleared cold cache");
+
+        let session = WorkspaceSession::open_for_presentation(context.config, context.executor)
+            .expect("rebuild incomplete projection");
+        assert!(session.projection_is_verified());
+        let memo = session
+            .projected_memo(id)
+            .expect("hydrate rebuilt body")
+            .expect("memo");
+        assert_eq!(memo.body, "private content recovery witness");
+        assert_eq!(fs::read_to_string(source).expect("read source"), document);
+    }
+
+    #[test]
     fn v17_upgrade_with_intact_file_listing_rebuilds_file_native_time_parts() {
         let context = setup_test_context();
         let config = context.config.clone();
         let executor = context.executor.clone();
-        let db_path = lomo_store::database_path(&config.cache_dir);
         fs::write(
             context.workspace_path.join("2026_05_01.md"),
             "- 09:05:30\nunderscore full\n",
@@ -2622,7 +3002,14 @@ mod tests {
         drop(context.session);
 
         {
-            let conn = rusqlite::Connection::open(&db_path).expect("open store db");
+            let conn = lomo_store::open_store(&config.cache_dir)
+                .expect("open store")
+                .connection;
+            conn.execute_batch(
+                "UPDATE memo SET body = lomo_read_body(body);
+                 UPDATE revision_index SET content = lomo_read_body(content);",
+            )
+            .expect("restore historical inline body columns");
             schema_support::use_external_content_fts(&conn).expect("legacy FTS shape");
             conn.execute_batch(
                 "DROP INDEX IF EXISTS idx_memo_empty_time_part;\
@@ -2667,7 +3054,6 @@ mod tests {
         let context = setup_test_context();
         let config = context.config.clone();
         let executor = context.executor.clone();
-        let db_path = lomo_store::database_path(&config.cache_dir);
         fs::write(
             context.workspace_path.join("2026_05_01.md"),
             "- 09:05:30\nunderscore full\n",
@@ -2685,7 +3071,14 @@ mod tests {
         drop(context.session);
 
         {
-            let conn = rusqlite::Connection::open(&db_path).expect("open store db");
+            let conn = lomo_store::open_store(&config.cache_dir)
+                .expect("open store")
+                .connection;
+            conn.execute_batch(
+                "UPDATE memo SET body = lomo_read_body(body);
+                 UPDATE revision_index SET content = lomo_read_body(content);",
+            )
+            .expect("restore historical inline body columns");
             schema_support::use_external_content_fts(&conn).expect("legacy FTS shape");
             conn.execute_batch(
                 "DROP INDEX IF EXISTS idx_memo_empty_time_part;\

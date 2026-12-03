@@ -159,18 +159,11 @@ fn validate_edit(io: &WorkspaceIo<'_>, record: &OperationIntentRecord) -> Result
         .and_then(PlannedFile::after)
         .ok_or_else(|| corruption("invalid_edit_batch", "edit document bytes are missing"))?;
     let logical = lomo_workspace::WorkspaceRelativePath::parse(record.path.as_str())?;
-    let identity_path = lomo_workspace::memo_identity_record_path(io.config.root_id, &logical)?;
-    let identities = record
-        .files
-        .iter()
-        .find(|file| file.path().as_str() == identity_path.as_str())
-        .and_then(PlannedFile::after)
-        .ok_or_else(|| corruption("invalid_edit_batch", "edit identity bytes are missing"))?;
+    let identities = resolve_edit_identity_map(io, record, &logical)?;
     let document = lomo_workspace::parse_workspace_document(
         &lomo_workspace::SourceBytes::try_from_bytes(source.to_vec())?,
         crate::document_plan::filename_stem(&record.path)?,
     )?;
-    let identities = lomo_workspace::MemoIdentityMap::decode(identities)?;
     let memo =
         identities
             .locator(&record.memo_id)?
@@ -186,7 +179,33 @@ fn validate_edit(io: &WorkspaceIo<'_>, record: &OperationIntentRecord) -> Result
     Ok(())
 }
 
-/// Applies the bounded, consecutive prefix recoverable from the existing logical journal.
+/// Resolves the frozen identity map either from `control.identity` (new format) or from the
+/// planned legacy `.lomo/identity/v1/<hash>.rec` write carried inside legacy journal entries.
+fn resolve_edit_identity_map(
+    io: &WorkspaceIo<'_>,
+    record: &OperationIntentRecord,
+    logical: &lomo_workspace::WorkspaceRelativePath,
+) -> Result<lomo_workspace::MemoIdentityMap, LomoError> {
+    if let Some(map) = record
+        .control
+        .as_ref()
+        .and_then(|control| control.identity.as_ref())
+    {
+        return Ok(map.clone());
+    }
+    let legacy_path = lomo_workspace::memo_identity_record_path(io.config.root_id, logical)?;
+    for file in &record.files {
+        if let PlannedFile::Write { path, after, .. } = file
+            && path.as_str() == legacy_path.as_str()
+        {
+            return lomo_workspace::MemoIdentityMap::decode(after);
+        }
+    }
+    Err(corruption(
+        "invalid_edit_batch",
+        "edit identity map is missing",
+    ))
+}
 /// Write-only composition needs no issued-delete witness: each target proves its base or final
 /// bytes independently. All logical records stay pending until every target is satisfied.
 pub fn apply_pending_prefix(

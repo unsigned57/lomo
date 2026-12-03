@@ -3,9 +3,9 @@
 use lomo_core::LomoError;
 
 use crate::{
-    error::{storage, validation},
+    error::storage,
     session::WorkspaceSession,
-    statistics::{MemoStatistics, StatisticsMemoFact, StatisticsSnapshot, calculate_statistics},
+    statistics::{MemoStatistics, StatisticsSnapshot, calculate_projected_statistics},
 };
 
 impl WorkspaceSession {
@@ -26,19 +26,7 @@ impl WorkspaceSession {
         if let Some(cached) = cached {
             return Ok(cached);
         }
-        let rows = self.with_reader(lomo_store::StoreReader::memo_statistics_rows)?;
-        let mut facts = Vec::with_capacity(rows.len());
-        for row in rows {
-            facts.push(StatisticsMemoFact::new(
-                row.created_at_ms,
-                u64::try_from(row.word_count)
-                    .map_err(|error| validation("statistics_overflow", error.to_string()))?,
-                u64::try_from(row.char_count)
-                    .map_err(|error| validation("statistics_overflow", error.to_string()))?,
-                row.tags,
-            ));
-        }
-        let stats = calculate_statistics(snapshot, &facts)?;
+        let stats = self.with_reader(|reader| calculate_projected_statistics(snapshot, reader))?;
         if revision == self.with_store(|store| Ok(store.high_water_revision()))? {
             self.query_projection
                 .lock()

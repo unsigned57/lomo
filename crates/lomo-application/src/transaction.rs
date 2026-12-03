@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     error::{conflict, corruption, expired, validation},
-    intent::{JournalEntry, OperationIntentRecord},
+    intent::{JournalEntry, OperationIntentRecord, PendingControlCommit, PendingStateChangeKind},
     session::WorkspaceSession,
     workspace_io::{FileSnapshot, WorkspaceIo, epoch_millis},
 };
@@ -232,6 +232,7 @@ pub struct TransactionInput {
     pub mutations: Vec<DocumentPublication>,
     /// Private staging leases released once the bytes reached the workspace.
     pub staging: Vec<lomo_media::PromotePlan>,
+    pub control: Option<PendingControlCommit>,
 }
 
 pub fn payload_digest(request: &impl Serialize) -> Result<String, LomoError> {
@@ -318,9 +319,11 @@ impl WorkspaceSession {
             clock_before,
             files: input.files,
             mutations: input.mutations,
+            control: input.control,
         };
         self.write_behind.prepare_submission(held, &record)?;
         self.intent_journal.record_pending(&record)?;
+        self.apply_control_commit(&record)?;
         for file in &record.files {
             if let PlannedFile::Write { path, after, .. } = file
                 && path == &record.path
@@ -390,7 +393,7 @@ impl WorkspaceSession {
         Ok(())
     }
 
-    pub(crate) fn recover_files_for_mount(&self) -> Result<Vec<OperationId>, LomoError> {
+    pub(crate) fn recover_pending_files_for_mount(&self) -> Result<Vec<OperationId>, LomoError> {
         let ids = self
             .intent_journal
             .pending_ids(&std::collections::BTreeSet::new())?;
@@ -409,6 +412,53 @@ impl WorkspaceSession {
             })?;
         }
         Ok(ids)
+    }
+
+    pub(crate) fn apply_recovered_control_commits(
+        &self,
+        ids: &[OperationId],
+    ) -> Result<(), LomoError> {
+        for id in ids {
+            if let Some(record) = self.intent_journal.pending_record(id)? {
+                self.apply_control_commit(&record)?;
+                self.apply_legacy_pending_identity_from_files(&record)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_legacy_pending_identity_from_files(
+        &self,
+        record: &OperationIntentRecord,
+    ) -> Result<(), LomoError> {
+        if record
+            .control
+            .as_ref()
+            .is_some_and(|pending| pending.identity.is_some())
+        {
+            return Ok(());
+        }
+        let logical = lomo_workspace::WorkspaceRelativePath::parse(record.path.as_str())?;
+        let expected_legacy =
+            lomo_workspace::memo_identity_record_path(self.config.root_id, &logical)?;
+        for file in &record.files {
+            if let PlannedFile::Write { path, after, .. } = file
+                && path.as_str() == expected_legacy.as_str()
+            {
+                let map = lomo_workspace::MemoIdentityMap::decode(after)?;
+                self.with_control_mut(|control| {
+                    if control
+                        .get_identity_map_for_path(self.config.root_id, map.path().as_str())?
+                        .is_none()
+                    {
+                        control.upsert_identity_map(&map, record.created_at_ms)?;
+                    }
+                    Ok(())
+                })?;
+                break;
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn acknowledge_mounted_operations(
@@ -470,6 +520,74 @@ impl WorkspaceSession {
         Ok(())
     }
 
+    /// Applies `control.db` mutations (identity, state, compressed history, purges) for one intent.
+    pub(crate) fn apply_control_commit(
+        &self,
+        record: &OperationIntentRecord,
+    ) -> Result<(), LomoError> {
+        let has_history = record
+            .mutations
+            .iter()
+            .any(|publication| publication.history.is_some());
+        if record.control.is_none() && !has_history {
+            return Ok(());
+        }
+        self.with_control_mut(|control| {
+            if let Some(pending) = &record.control {
+                if let Some(map) = &pending.identity {
+                    control.upsert_identity_map(map, record.created_at_ms)?;
+                }
+                for state_change in &pending.state_changes {
+                    let change = match state_change.change {
+                        PendingStateChangeKind::Pin { pinned_at_ms } => {
+                            lomo_store::ControlStateChange::Pin(pinned_at_ms)
+                        }
+                        PendingStateChangeKind::Trash { trashed_at_ms } => {
+                            lomo_store::ControlStateChange::Trash(trashed_at_ms)
+                        }
+                        PendingStateChangeKind::Restore => lomo_store::ControlStateChange::Restore,
+                    };
+                    let _state = control.apply_state_change(
+                        state_change.memo_id.as_str(),
+                        change,
+                        state_change.operation_id.as_str(),
+                        state_change.updated_at_ms,
+                    )?;
+                }
+                for purge in &pending.purges {
+                    control.record_purged_memo(
+                        purge.memo_id.as_str(),
+                        purge.purged_at_ms,
+                        Some(purge.operation_id.as_str()),
+                    )?;
+                }
+            }
+            for publication in &record.mutations {
+                if let Some(history) = &publication.history {
+                    let source_path = publication
+                        .mutation
+                        .projection
+                        .as_ref()
+                        .map_or(record.path.as_str(), |proj| proj.source_path.as_str());
+                    let _entry =
+                        control.append_history_revision(&lomo_store::AppendHistoryInput {
+                            memo_id: &history.memo_id,
+                            revision_seq: Some(history.revision),
+                            revision_id: Some(&history.record_id),
+                            parent_id: None,
+                            created_at_ms: history.created_at_ms,
+                            updated_at_ms: history.created_at_ms,
+                            source_path,
+                            content: &history.content,
+                            content_fingerprint: &history.file_fingerprint,
+                            pruned_at_ms: history.created_at_ms.max(1),
+                        })?;
+                }
+            }
+            Ok(())
+        })
+    }
+
     fn apply_transaction_files(&self, record: &OperationIntentRecord) -> Result<(), LomoError> {
         crate::write_behind::apply_intent_files(&self.io(), &self.intent_journal, record)
     }
@@ -482,6 +600,7 @@ impl WorkspaceSession {
     ) -> Result<SafProjectionCommitResult, LomoError> {
         self.require_verified_projection()?;
         self.apply_transaction_files(record)?;
+        self.apply_control_commit(record)?;
         let receipt = self.publish_intent(record)?;
         self.intent_journal
             .mark_committed(&record.operation_id, receipt.clone())?;

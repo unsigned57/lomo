@@ -21,24 +21,21 @@
     reason = "contract tests fail closed on missing facts"
 )]
 mod tests {
-    use std::{fs, path::PathBuf, sync::Arc};
+    use std::sync::Arc;
 
     use lomo_application::{
         CreateMemoRequest, UpdateMemoRequest, WorkspaceSession, WorkspaceSessionConfig,
     };
     use lomo_core::{CapabilityToken, OperationId, PlatformActionExecutor, RelativeWorkspacePath};
     use lomo_platform_fs::FsPlatformActionExecutor;
-    use lomo_workspace::{
-        MemoId, MemoIdentityMap, SourceFingerprint, WorkspaceRelativePath, WorkspaceRootId,
-        memo_identity_record_path,
-    };
+    use lomo_store::ControlStore;
+    use lomo_workspace::{MemoId, MemoIdentityMap, SourceFingerprint, WorkspaceRootId};
     use tempfile::tempdir;
 
     struct Ctx {
         session: WorkspaceSession,
-        workspace_path: PathBuf,
         _workspace: tempfile::TempDir,
-        _state: tempfile::TempDir,
+        state: tempfile::TempDir,
         _cache: tempfile::TempDir,
         _runtime: tempfile::TempDir,
         _exchange: tempfile::TempDir,
@@ -75,10 +72,9 @@ mod tests {
         )
         .expect("open");
         Ctx {
-            workspace_path: workspace.path().to_path_buf(),
             session,
             _workspace: workspace,
-            _state: state,
+            state,
             _cache: cache,
             _runtime: runtime,
             _exchange: exchange,
@@ -118,13 +114,11 @@ mod tests {
         ctx.session
             .settle_workspace()
             .expect("committed writes converge");
-        let record_path = memo_identity_record_path(
-            WorkspaceRootId::Notes,
-            &WorkspaceRelativePath::parse(DOCUMENT).expect("path"),
-        )
-        .expect("record path");
-        let bytes = fs::read(ctx.workspace_path.join(record_path.as_str())).expect("record bytes");
-        MemoIdentityMap::decode(&bytes).expect("decode durable identity record")
+        let control = ControlStore::open(ctx.state.path()).expect("open control store");
+        control
+            .get_identity_map_for_path(WorkspaceRootId::Notes, DOCUMENT)
+            .expect("query identity map")
+            .expect("durable identity map")
     }
 
     fn binding<'a>(map: &'a MemoIdentityMap, memo_id: &MemoId) -> &'a lomo_workspace::MemoBinding {

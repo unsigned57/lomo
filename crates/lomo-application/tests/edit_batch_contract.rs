@@ -61,6 +61,7 @@ mod tests {
         let executor = Arc::new(ControlledExecutor {
             inner: FsPlatformActionExecutor::new(exchange_dir.path()).expect("executor"),
             failure_path: Mutex::new(None),
+            fail_after_write: Mutex::new(None),
             foreign_on_read: Mutex::new(None),
             workspace: workspace_dir.path().to_path_buf(),
             document_writes: AtomicUsize::new(0),
@@ -128,6 +129,7 @@ mod tests {
     struct ControlledExecutor {
         inner: FsPlatformActionExecutor,
         failure_path: Mutex<Option<String>>,
+        fail_after_write: Mutex<Option<String>>,
         foreign_on_read: Mutex<Option<Vec<u8>>>,
         workspace: PathBuf,
         document_writes: AtomicUsize,
@@ -167,6 +169,25 @@ mod tests {
                 {
                     self.document_writes.fetch_add(1, Ordering::SeqCst);
                 }
+            }
+            if let Some(needle) = self.fail_after_write.lock().expect("post-write fault").as_deref()
+                && batch.actions().iter().any(|action| {
+                    matches!(action, PlatformAction::WriteFromExchange { path, .. } if path.as_str().contains(needle))
+                })
+            {
+                return Ok(PlatformBatchResult::new(
+                    batch.schema_version(),
+                    batch.job_id().clone(),
+                    batch.batch_id().clone(),
+                    batch.attempt(),
+                    vec![ActionResult::new(
+                        batch.actions().first().expect("action").id().clone(),
+                        ActionOutcome::Failed(lomo_application::error::storage(
+                            "injected_batch_write",
+                            "controlled post-write failure",
+                        )),
+                    )],
+                ));
             }
             Ok(result)
         }
@@ -211,10 +232,17 @@ mod tests {
     }
     #[test]
     fn consecutive_edits_recover_as_one_write_after_a_partial_batch_failure() {
-        let ctx = setup_test_context();
+        let mut ctx = setup_test_context();
         let created = create(&ctx, "initial-body");
         let original = snapshot(&ctx.workspace_path);
         let state = SessionStateLayout::for_state_dir(&ctx.config.state_dir);
+        drop(ctx.session);
+        let original_state = snapshot(&ctx.config.state_dir);
+        ctx.session = WorkspaceSession::open(
+            ctx.config.clone(),
+            Arc::<ControlledExecutor>::clone(&ctx.executor),
+        )
+        .expect("reopen baseline session");
         let mut pending = BTreeMap::new();
         let mut payloads = BTreeMap::new();
         let mut expected = created.commit_result.file_fingerprint;
@@ -251,19 +279,18 @@ mod tests {
         clear(&ctx.workspace_path);
         restore(&ctx.workspace_path, &original);
         clear(&ctx.config.cache_dir);
-        restore(&state.intents.join("pending"), &pending);
-        restore(&state.intent_payloads, &payloads);
-        for (request, _) in &attempts {
-            fs::remove_file(
-                state
-                    .intents
-                    .join("committed")
-                    .join(format!("{}.rec", request.operation_id.as_str())),
-            )
-            .expect("remove captured receipt");
+        clear(&ctx.config.state_dir);
+        restore(&ctx.config.state_dir, &original_state);
+        if state.intents.join("pending").exists() {
+            clear(&state.intents.join("pending"));
         }
+        restore(&state.intents.join("pending"), &pending);
+        if state.intent_payloads.exists() {
+            clear(&state.intent_payloads);
+        }
+        restore(&state.intent_payloads, &payloads);
         ctx.executor.document_writes.store(0, Ordering::SeqCst);
-        *ctx.executor.failure_path.lock().expect("fault") = Some(".lomo/identity".to_owned());
+        *ctx.executor.fail_after_write.lock().expect("fault") = Some("2026_11_04.md".to_owned());
         let Err(failure) = WorkspaceSession::open(
             ctx.config.clone(),
             Arc::<ControlledExecutor>::clone(&ctx.executor),
@@ -273,7 +300,7 @@ mod tests {
         assert_eq!(failure.code(), "injected_batch_write");
         assert_eq!(ctx.executor.document_writes.load(Ordering::SeqCst), 1);
         assert_eq!(snapshot(&state.intents.join("pending")).len(), 2);
-        *ctx.executor.failure_path.lock().expect("fault") = None;
+        *ctx.executor.fail_after_write.lock().expect("fault") = None;
         let recovered =
             WorkspaceSession::open(ctx.config, Arc::<ControlledExecutor>::clone(&ctx.executor))
                 .expect("resume batch");

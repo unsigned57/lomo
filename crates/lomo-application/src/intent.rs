@@ -99,6 +99,39 @@ impl JournalLifecycle {
     }
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct PendingControlStateChange {
+    pub memo_id: MemoId,
+    pub change: PendingStateChangeKind,
+    pub operation_id: OperationId,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PendingStateChangeKind {
+    Pin { pinned_at_ms: Option<i64> },
+    Trash { trashed_at_ms: i64 },
+    Restore,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct PendingControlPurge {
+    pub memo_id: MemoId,
+    pub purged_at_ms: i64,
+    pub operation_id: OperationId,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct PendingControlCommit {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<lomo_workspace::MemoIdentityMap>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub state_changes: Vec<PendingControlStateChange>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub purges: Vec<PendingControlPurge>,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct OperationIntentRecord {
     pub operation_id: OperationId,
@@ -110,11 +143,12 @@ pub struct OperationIntentRecord {
     pub started_files: usize,
     pub files: Vec<PlannedFile>,
     pub mutations: Vec<DocumentPublication>,
+    pub control: Option<PendingControlCommit>,
 }
 
 impl OperationIntentRecord {
     fn validate(&self) -> Result<(), LomoError> {
-        if self.files.is_empty()
+        if (self.files.is_empty() && self.control.is_none())
             || self.files.len() > MAX_TRANSACTION_FILES
             || self.mutations.is_empty()
             || self.started_files > self.files.len()
@@ -173,7 +207,7 @@ pub struct CommittedOperation {
 }
 
 pub enum JournalEntry {
-    Pending(OperationIntentRecord),
+    Pending(Box<OperationIntentRecord>),
     Committed(CommittedOperation),
     /// The operation was committed in a closed epoch whose receipt is already deleted.
     Retired,
@@ -193,6 +227,8 @@ struct PendingOperation {
     started_files: usize,
     files: Vec<StoredFile>,
     mutations: PayloadRef,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    control: Option<PayloadRef>,
 }
 
 impl PendingOperation {
@@ -201,6 +237,7 @@ impl PendingOperation {
             .iter()
             .flat_map(StoredFile::references)
             .chain(std::iter::once(&self.mutations))
+            .chain(self.control.iter())
             .map(|reference| reference.name().to_owned())
             .collect()
     }
@@ -392,7 +429,7 @@ impl IntentJournal {
         if let Some(record) = self.pending_metadata(id)? {
             return self
                 .thaw(record)
-                .map(|record| Some(JournalEntry::Pending(record)));
+                .map(|record| Some(JournalEntry::Pending(Box::new(record))));
         }
         if self.lifecycle_snapshot()?.is_retired(id) {
             return Ok(Some(JournalEntry::Retired));
@@ -420,9 +457,9 @@ impl IntentJournal {
         let pending: Option<PendingOperation> =
             read_record(&self.path("pending", id), id.as_str())?;
         if let Some(record) = &pending {
-            if record.schema != 2
+            if (record.schema != 2 && record.schema != 3)
                 || record.operation_id != *id
-                || record.files.is_empty()
+                || (record.files.is_empty() && record.control.is_none())
                 || record.files.len() > MAX_TRANSACTION_FILES
                 || record.started_files > record.files.len()
                 || !(1..=128).contains(&record.mutation_count)
@@ -438,6 +475,7 @@ impl IntentJournal {
                 .iter()
                 .flat_map(StoredFile::references)
                 .chain(std::iter::once(&record.mutations))
+                .chain(record.control.iter())
                 .try_fold(0_u64, |total, reference| {
                     total.checked_add(reference.length()).ok_or_else(|| {
                         resource_limit("transaction_too_large", "pending payload lengths overflow")
@@ -479,8 +517,16 @@ impl IntentJournal {
         }
         let mutations = serde_json::to_vec(&record.mutations)
             .map_err(|error| corruption("intent_encode_failed", error.to_string()))?;
+        let control = match &record.control {
+            Some(control) => {
+                let bytes = serde_json::to_vec(control)
+                    .map_err(|error| corruption("intent_encode_failed", error.to_string()))?;
+                Some(self.payloads.store(&bytes)?)
+            }
+            None => None,
+        };
         let pending = PendingOperation {
-            schema: 2,
+            schema: 3,
             operation_id: record.operation_id.clone(),
             memo_id: record.memo_id.clone(),
             path: record.path.clone(),
@@ -496,6 +542,7 @@ impl IntentJournal {
                 .map(|file| self.payloads.freeze(file))
                 .collect::<Result<_, _>>()?,
             mutations: self.payloads.store(&mutations)?,
+            control,
         };
         save_record(
             &self.path("pending", &record.operation_id),
@@ -670,6 +717,14 @@ impl IntentJournal {
                 "publication count changed",
             ));
         }
+        let control: Option<PendingControlCommit> = pending
+            .control
+            .as_ref()
+            .map(|reference| {
+                serde_json::from_slice(&self.payloads.load(reference)?)
+                    .map_err(|error| corruption("invalid_operation_plan", error.to_string()))
+            })
+            .transpose()?;
         let record = OperationIntentRecord {
             operation_id: pending.operation_id,
             memo_id: pending.memo_id,
@@ -684,6 +739,7 @@ impl IntentJournal {
                 .map(|file| self.payloads.thaw(file))
                 .collect::<Result<_, _>>()?,
             mutations,
+            control,
         };
         record.validate()?;
         Ok(record)
@@ -733,6 +789,7 @@ impl IntentJournal {
                     started_files: 0,
                     files,
                     mutations: legacy.mutations,
+                    control: None,
                 };
                 self.record_pending(&record)?;
                 if let LegacyStatus::Committed(receipt) = legacy.status {

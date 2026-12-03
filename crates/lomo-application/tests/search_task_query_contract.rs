@@ -800,7 +800,7 @@ mod tests {
      *   `FuzzyResult`, `FUZZY_CACHE_ENTRIES`, and `FuzzyScanStats` no longer exist.
      * Coverage preserved by: Verifying lazy zero-write overhead before first search, `warmup_search_index`
      *   and incremental changelog sync counters via `search_index_stats`, `Fulltext` vs `Fuzzy` mode
-     *   capabilities (Traditional/Simplified, typo edit distance, within-term subsequence, heteronym
+     *   capabilities (Traditional/Simplified, bounded typo edit distance, heteronym
      *   pinyin), `search_window_sides`, and stale epoch discarding.
      * Why this is not fitting the test to the implementation: Directly tests observable search contracts.
      */
@@ -1333,16 +1333,7 @@ mod tests {
                 10,
             ),
         );
-        assert_eq!(long_hit.items.len(), 1);
-        let long_first = long_hit.items.first().expect("long fuzzy hit");
-        assert_eq!(
-            long_first.excerpt.source,
-            lomo_application::search_excerpt::MatchSource::Body
-        );
-        assert_ne!(
-            long_first.excerpt.highlights,
-            Vec::<std::ops::Range<usize>>::new()
-        );
+        assert_eq!(long_hit.items.len(), 0);
 
         let path_hit = ready_search(
             &ctx.session,
@@ -1494,27 +1485,46 @@ mod tests {
         use std::fmt::Write as _;
 
         let ctx = open_session();
-        let mut doc_body = String::new();
+        let seed = "- 23:59:59\nexisting memo\n\n";
+        let journal = ctx.workspace_path.join("2026_09_10.md");
+        std::fs::write(&journal, seed).expect("seed journal");
+        ctx.session
+            .rebuild_projection()
+            .expect("materialize initial projection");
+        assert_eq!(
+            ctx.session
+                .warmup_search_index()
+                .expect("initial index")
+                .doc_count,
+            1
+        );
+
+        let mut doc_body = String::from(seed);
         for idx in 0..1_106_u32 {
             let hh = idx / 3600;
             let mm = (idx % 3600) / 60;
             let ss = idx % 60;
             writeln!(doc_body, "- {hh:02}:{mm:02}:{ss:02}\nitem {idx}\n").expect("write item");
         }
-        std::fs::write(ctx.workspace_path.join("2026_09_10.md"), doc_body).expect("seed bulk doc");
-        ctx.session.rebuild_projection().expect("rebuild 1106 rows");
+        std::fs::write(&journal, doc_body).expect("append bulk edits");
+        let path = RelativeWorkspacePath::parse("2026_09_10.md").expect("journal");
+        ctx.session
+            .reconcile_observed_paths(&[path])
+            .expect("reconcile bulk edits");
 
         let db_path = lomo_store::database_path(&ctx.cache_path);
         let inspect = rusqlite::Connection::open(&db_path).expect("open store db");
-        let before_count: i64 = inspect
-            .query_row("SELECT COUNT(*) FROM search_changelog", [], |row| {
-                row.get(0)
-            })
-            .expect("count before");
-        assert_eq!(before_count, 1_106);
+        let (before_count, before_seq): (i64, i64) = inspect
+            .query_row(
+                "SELECT COUNT(*), COALESCE(MAX(seq), 0) FROM search_changelog",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("changelog before compaction");
+        assert!(before_count >= 1_106, "each new memo must be indexed");
 
         let warmed = ctx.session.warmup_search_index().expect("session warmup");
-        assert_eq!(warmed.doc_count, 1_106);
+        assert_eq!(warmed.doc_count, 1_107);
         assert_eq!(warmed.full_rebuilds, 1);
 
         let after_count: i64 = inspect
@@ -1530,7 +1540,7 @@ mod tests {
             )
             .expect("max seq");
         assert_eq!(after_count, 1);
-        assert_eq!(max_seq, 1_106);
+        assert_eq!(max_seq, before_seq);
 
         create(
             &ctx,
@@ -1560,7 +1570,7 @@ mod tests {
         assert_eq!(hit.total, 1);
         let stats = ctx.session.search_index_stats();
         assert_eq!(stats.full_rebuilds, 1);
-        assert_eq!(stats.incremental_syncs, 1);
+        assert_eq!(stats.incremental_syncs, 2);
     }
 
     fn edit_memo_several_times(session: &WorkspaceSession, target_id: &str, count: u32) {
@@ -1757,6 +1767,67 @@ mod tests {
                 ("active older", false),
                 ("completed old", true),
             ]
+        );
+    }
+
+    #[test]
+    fn list_tasks_limited_matches_hot_cache_with_256_newer_completed_and_one_older_open() {
+        let ctx = open_session();
+        std::fs::write(
+            ctx.workspace_path.join("2026_09_09.md"),
+            "- 08:00:00\n- [ ] oldest open\n",
+        )
+        .expect("write older open memo");
+        for day_offset in 0..4_u32 {
+            let mut doc = String::new();
+            for index in 0..64_u32 {
+                use std::fmt::Write as _;
+
+                let total_minutes = index * 10;
+                let hour = total_minutes / 60;
+                let minute = total_minutes % 60;
+                let global = day_offset * 64 + index;
+                writeln!(doc, "- {hour:02}:{minute:02}:00\n- [x] done {global}\n")
+                    .expect("append done memo");
+            }
+            let day = 10 + day_offset;
+            std::fs::write(ctx.workspace_path.join(format!("2026_09_{day:02}.md")), doc)
+                .expect("write newer completed memos");
+        }
+        ctx.session
+            .rebuild_projection()
+            .expect("rebuild projection");
+
+        let cold = ctx
+            .session
+            .list_tasks_limited(12)
+            .expect("cold bounded task query");
+        assert_eq!(cold.len(), 12);
+        assert_eq!(
+            cold.first().map(|task| (task.text.as_str(), task.done)),
+            Some(("oldest open", false)),
+            "cold query must still return the older active task first past 256 completed memos"
+        );
+        assert!(
+            cold[1..].iter().all(|task| task.done),
+            "remaining 11 slots must hold newest completed tasks"
+        );
+        let cold_stats = ctx.session.projection_query_stats().expect("cold stats");
+        assert_eq!(
+            cold_stats.task_builds, 0,
+            "cold limited walk must not populate the full task cache"
+        );
+
+        let all = ctx.session.list_tasks().expect("warm full task cache");
+        assert_eq!(all.len(), 257);
+
+        let hot = ctx
+            .session
+            .list_tasks_limited(12)
+            .expect("hot bounded task query");
+        assert_eq!(
+            cold, hot,
+            "cold and hot bounded task queries must produce the identical active-first prefix"
         );
     }
 }

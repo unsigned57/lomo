@@ -1,6 +1,8 @@
 //! One application boundary for capability I/O and byte-exact postcondition verification.
 
 use std::{
+    convert::Infallible,
+    ops::ControlFlow,
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -12,10 +14,10 @@ use crate::{
     exchange_io::stage_content,
 };
 use lomo_core::{
-    ActionEvidence, ActionId, ActionOutcome, ActionResult, BatchId, DocumentMetadata,
-    ExpectedFingerprint, JobId, LomoError, PlatformAction, PlatformActionBatch,
-    PlatformActionExecutor, PlatformActionOutput, RelativeWorkspacePath, StagedArtifactSource,
-    WriteMode,
+    ActionEvidence, ActionId, ActionOutcome, ActionResult, BatchId, DocumentKind, DocumentMetadata,
+    ExpectedFingerprint, JobId, ListingView, LomoError, PageSize, PlatformAction,
+    PlatformActionBatch, PlatformActionExecutor, PlatformActionOutput, RelativeWorkspacePath,
+    StagedArtifactSource, WorkspaceTarget, WriteMode,
 };
 
 /// Maximum independent file observations (source reads or metadata) in one platform batch.
@@ -84,6 +86,138 @@ impl<'a> WorkspaceIo<'a> {
                 "a single action requires one verified result",
             )
         })
+    }
+
+    pub fn visit_workspace_files<T>(
+        &self,
+        state: T,
+        descend: impl Fn(&str) -> bool,
+        mut visit: impl FnMut(T, &[DocumentMetadata]) -> Result<T, LomoError>,
+    ) -> Result<T, LomoError> {
+        self.visit_workspace_directory(
+            &WorkspaceTarget::Root,
+            state,
+            &mut |path, _| Ok(descend(path)),
+            &mut |state, files| visit(state, files).map(ControlFlow::Continue),
+        )
+        .map(walk_value)
+    }
+
+    pub(crate) fn observe_workspace_directories(
+        &self,
+        mut observe: impl FnMut(&str, &DocumentMetadata) -> Result<bool, LomoError>,
+    ) -> Result<(), LomoError> {
+        self.visit_workspace_directory(&WorkspaceTarget::Root, (), &mut observe, &mut |(), _| {
+            Ok(ControlFlow::Continue(()))
+        })
+        .map(walk_value)
+    }
+
+    pub(crate) fn visit_workspace_subtree<T>(
+        &self,
+        root: &RelativeWorkspacePath,
+        state: T,
+        descend: impl Fn(&str) -> bool,
+        mut visit: impl FnMut(T, &[DocumentMetadata]) -> Result<T, LomoError>,
+    ) -> Result<T, LomoError> {
+        self.visit_workspace_directory(
+            &WorkspaceTarget::Relative(root.clone()),
+            state,
+            &mut |path, _| Ok(descend(path)),
+            &mut |state, files| visit(state, files).map(ControlFlow::Continue),
+        )
+        .map(walk_value)
+    }
+
+    pub(crate) fn visit_workspace_directory<T, Stop>(
+        &self,
+        target: &WorkspaceTarget,
+        mut state: T,
+        descend: &mut impl FnMut(&str, &DocumentMetadata) -> Result<bool, LomoError>,
+        visit: &mut impl FnMut(T, &[DocumentMetadata]) -> Result<ControlFlow<Stop, T>, LomoError>,
+    ) -> Result<ControlFlow<Stop, T>, LomoError> {
+        let mut cursor = None;
+        let max_items = PageSize::new(128)?;
+        let prefix = match target {
+            WorkspaceTarget::Root => "",
+            WorkspaceTarget::Relative(path) => path.as_str(),
+        };
+        let mut prior = String::new();
+        loop {
+            let action = PlatformAction::list_directory(
+                ActionId::parse(&format!("walk-{}", generate_hex_token(8)?))?,
+                self.config.capability.clone(),
+                target.clone(),
+                cursor.clone(),
+                max_items,
+                ListingView::Workspace,
+            );
+            let PlatformActionOutput::Listed { page } = self.execute(action)? else {
+                return Err(validation(
+                    "workspace_listing_invalid",
+                    "expected a directory listing",
+                ));
+            };
+            let mut files = Vec::new();
+            for item in page.items() {
+                let WorkspaceTarget::Relative(path) = item.target() else {
+                    return Err(validation(
+                        "workspace_listing_invalid",
+                        "listing item must have a relative path",
+                    ));
+                };
+                let (parent, leaf) = path
+                    .as_str()
+                    .rsplit_once('/')
+                    .unwrap_or(("", path.as_str()));
+                if parent != prefix || prior.as_str() >= leaf {
+                    return Err(validation(
+                        "workspace_listing_invalid",
+                        "directory listing is duplicated, unordered or outside its requested directory",
+                    ));
+                }
+                prior.clear();
+                prior.push_str(leaf);
+                match item.kind() {
+                    DocumentKind::Directory if descend(path.as_str(), item)? => {
+                        if !files.is_empty() {
+                            state = match visit(state, &files)? {
+                                ControlFlow::Continue(state) => state,
+                                stopped @ ControlFlow::Break(_) => return Ok(stopped),
+                            };
+                            files.clear();
+                        }
+                        state = match self.visit_workspace_directory(
+                            item.target(),
+                            state,
+                            descend,
+                            visit,
+                        )? {
+                            ControlFlow::Continue(state) => state,
+                            stopped @ ControlFlow::Break(_) => return Ok(stopped),
+                        };
+                    }
+                    DocumentKind::File => files.push(item.clone()),
+                    DocumentKind::Directory => {}
+                }
+            }
+            if !files.is_empty() {
+                state = match visit(state, &files)? {
+                    ControlFlow::Continue(state) => state,
+                    stopped @ ControlFlow::Break(_) => return Ok(stopped),
+                };
+            }
+            let Some(next) = page.next_cursor().map(|token| token.as_str().to_owned()) else {
+                return Ok(ControlFlow::Continue(state));
+            };
+            if cursor.as_deref() == Some(next.as_str()) || page.items().is_empty() {
+                return Err(validation(
+                    "workspace_listing_invalid",
+                    "directory cursor did not advance",
+                ));
+            }
+            cursor = Some(next);
+        }
     }
 
     fn execute_batch(
@@ -248,45 +382,6 @@ impl<'a> WorkspaceIo<'a> {
             .collect()
     }
 
-    /// Metadata-only observations for a bounded set of exact paths, never sibling enumeration.
-    pub fn inspect_batch(
-        &self,
-        paths: &[RelativeWorkspacePath],
-    ) -> Result<Vec<DocumentMetadata>, LomoError> {
-        if paths.is_empty() || paths.len() > MAX_WORKSPACE_READ_BATCH {
-            return Err(validation(
-                "invalid_workspace_inspect_batch",
-                "metadata batch must contain 1..=8 paths",
-            ));
-        }
-        let actions = paths
-            .iter()
-            .map(|path| {
-                Ok(PlatformAction::inspect(
-                    ActionId::parse(&format!("inspect-{}", generate_hex_token(16)?))?,
-                    self.config.capability.clone(),
-                    lomo_core::WorkspaceTarget::Relative(path.clone()),
-                ))
-            })
-            .collect::<Result<Vec<_>, LomoError>>()?;
-        self.execute_batch(actions)?
-            .into_iter()
-            .map(|output| match output {
-                PlatformActionOutput::Stat { metadata } => Ok(metadata),
-                PlatformActionOutput::Listed { .. }
-                | PlatformActionOutput::DirectoryReady { .. }
-                | PlatformActionOutput::ReadToExchange { .. }
-                | PlatformActionOutput::Read { .. }
-                | PlatformActionOutput::WriteComplete { .. }
-                | PlatformActionOutput::MoveComplete { .. }
-                | PlatformActionOutput::DeleteComplete { .. } => Err(corruption(
-                    "invalid_inspect_output",
-                    "expected metadata observation",
-                )),
-            })
-            .collect()
-    }
-
     /// Direct source read: the executor's verified evidence attests the returned bytes, so a
     /// logical read is one streaming pass — no exchange artifact, no re-read, no baseline write.
     pub fn read(&self, path: &RelativeWorkspacePath) -> Result<Option<FileSnapshot>, LomoError> {
@@ -298,6 +393,28 @@ impl<'a> WorkspaceIo<'a> {
                     "source read returned no observation",
                 )
             })
+    }
+
+    /// Metadata-only observation without reading content or computing digests.
+    pub fn inspect(
+        &self,
+        path: &RelativeWorkspacePath,
+    ) -> Result<Option<DocumentMetadata>, LomoError> {
+        let nonce = generate_hex_token(16)?;
+        let action = PlatformAction::inspect(
+            ActionId::parse(&format!("inspect-{nonce}"))?,
+            self.config.capability.clone(),
+            WorkspaceTarget::Relative(path.clone()),
+        );
+        match self.execute(action) {
+            Ok(PlatformActionOutput::Stat { metadata }) => Ok(Some(metadata)),
+            Err(error) if error.code() == "document_not_found" => Ok(None),
+            Err(error) => Err(error),
+            Ok(_) => Err(corruption(
+                "invalid_inspect_output",
+                "expected metadata observation",
+            )),
+        }
     }
 
     /// Metadata-only observation for artifact plans: recovery and satisfaction checks never
@@ -367,12 +484,31 @@ impl<'a> WorkspaceIo<'a> {
         before: Option<&FileSnapshot>,
         bytes: &[u8],
     ) -> Result<FileSnapshot, LomoError> {
-        let expected = before
-            .map(FileSnapshot::observed_evidence)
-            .transpose()?
-            .map_or_else(ExpectedFingerprint::absent, |evidence| {
-                ExpectedFingerprint::matching(evidence.clone())
-            });
+        let before = before.map(FileSnapshot::observed_evidence).transpose()?;
+        let metadata = self.write_against(path, before, bytes)?;
+        // Committed Markdown bytes are the editing baseline future conflicts may cite.
+        if baseline_worthy(path) {
+            crate::private_io::remember_baseline(
+                &lomo_workspace::SessionStateLayout::for_state_dir(&self.config.state_dir)
+                    .baselines,
+                bytes,
+            )?;
+        }
+        Ok(FileSnapshot {
+            bytes: bytes.to_vec(),
+            evidence: SourceEvidence::Observed(metadata.evidence().clone()),
+        })
+    }
+
+    pub(crate) fn write_against(
+        &self,
+        path: &RelativeWorkspacePath,
+        before: Option<&ActionEvidence>,
+        bytes: &[u8],
+    ) -> Result<DocumentMetadata, LomoError> {
+        let expected = before.map_or_else(ExpectedFingerprint::absent, |evidence| {
+            ExpectedFingerprint::matching(evidence.clone())
+        });
         let artifact = stage_content(&self.config.exchange_dir, bytes)?;
         let action = PlatformAction::write_from_exchange(
             ActionId::parse(&format!("write-{}", generate_hex_token(16)?))?,
@@ -409,22 +545,7 @@ impl<'a> WorkspaceIo<'a> {
                 "write receipt differs from staged bytes",
             ));
         }
-        // The verified receipt already pins target digest and length to the staged artifact;
-        // a byte-level read-back would only restate it. Committed bytes are the editing
-        // baseline future conflicts may cite — retain them as the CAS baseline at the
-        // commit boundary instead of baselining every read. Internal record writes are
-        // categorically excluded: they produce baselines no fingerprint can cite.
-        if baseline_worthy(path) {
-            crate::private_io::remember_baseline(
-                &lomo_workspace::SessionStateLayout::for_state_dir(&self.config.state_dir)
-                    .baselines,
-                bytes,
-            )?;
-        }
-        Ok(FileSnapshot {
-            bytes: bytes.to_vec(),
-            evidence: SourceEvidence::Observed(metadata.evidence().clone()),
-        })
+        Ok(metadata)
     }
 
     pub fn delete(
@@ -432,11 +553,19 @@ impl<'a> WorkspaceIo<'a> {
         path: &RelativeWorkspacePath,
         before: &FileSnapshot,
     ) -> Result<(), LomoError> {
+        self.delete_observed(path, before.observed_evidence()?)
+    }
+
+    pub(crate) fn delete_observed(
+        &self,
+        path: &RelativeWorkspacePath,
+        evidence: &ActionEvidence,
+    ) -> Result<(), LomoError> {
         let action = PlatformAction::delete(
             ActionId::parse(&format!("delete-{}", generate_hex_token(16)?))?,
             self.config.capability.clone(),
             path.clone(),
-            ExpectedFingerprint::matching(before.observed_evidence()?.clone()),
+            ExpectedFingerprint::matching(evidence.clone()),
         );
         let output = self.execute(action)?;
         match output {
@@ -462,6 +591,45 @@ impl<'a> WorkspaceIo<'a> {
         target: &RelativeWorkspacePath,
         observed: &DocumentMetadata,
     ) -> Result<(), LomoError> {
+        self.with_observed_artifact(source, observed, |artifact, evidence| {
+            self.copy_observed_artifact(target, artifact)?;
+            self.delete_observed(source, evidence)
+        })
+    }
+
+    pub(crate) fn copy_observed(
+        &self,
+        source: &RelativeWorkspacePath,
+        target: &RelativeWorkspacePath,
+        observed: &DocumentMetadata,
+    ) -> Result<(), LomoError> {
+        self.with_observed_artifact(source, observed, |artifact, _| {
+            self.copy_observed_artifact(target, artifact)
+        })
+    }
+
+    fn copy_observed_artifact(
+        &self,
+        target: &RelativeWorkspacePath,
+        artifact: &lomo_core::ExchangeArtifact,
+    ) -> Result<(), LomoError> {
+        self.execute(PlatformAction::write_from_exchange(
+            ActionId::parse(&format!("relocate-write-{}", generate_hex_token(8)?))?,
+            self.config.capability.clone(),
+            artifact.clone(),
+            target.clone(),
+            WriteMode::Create,
+            ExpectedFingerprint::absent(),
+        ))?;
+        Ok(())
+    }
+
+    pub(crate) fn with_observed_artifact<T>(
+        &self,
+        source: &RelativeWorkspacePath,
+        observed: &DocumentMetadata,
+        visit: impl FnOnce(&lomo_core::ExchangeArtifact, &ActionEvidence) -> Result<T, LomoError>,
+    ) -> Result<T, LomoError> {
         let token = format!("relocate-{}", generate_hex_token(16)?);
         let output = self.execute(PlatformAction::read_to_exchange(
             ActionId::parse(&format!("relocate-read-{}", generate_hex_token(8)?))?,
@@ -480,32 +648,23 @@ impl<'a> WorkspaceIo<'a> {
                 "relocation requires a verified artifact",
             ));
         };
-        let result = (|| {
-            self.execute(PlatformAction::write_from_exchange(
-                ActionId::parse(&format!("relocate-write-{}", generate_hex_token(8)?))?,
-                self.config.capability.clone(),
-                artifact.clone(),
-                target.clone(),
-                WriteMode::Create,
-                ExpectedFingerprint::absent(),
-            ))?;
-            self.execute(PlatformAction::delete(
-                ActionId::parse(&format!("relocate-delete-{}", generate_hex_token(8)?))?,
-                self.config.capability.clone(),
-                source.clone(),
-                ExpectedFingerprint::matching(source_metadata.evidence().clone()),
-            ))?;
-            Ok(())
-        })();
+        let result = visit(&artifact, source_metadata.evidence());
         std::fs::remove_file(self.config.exchange_dir.join(artifact.token().as_str())).map_err(
             |error| {
                 storage(
                     "exchange_cleanup_failed",
-                    format!("{error}; relocation result: {result:?}"),
+                    format!("{error}; relocation successful: {}", result.is_ok()),
                 )
             },
         )?;
         result
+    }
+}
+
+fn walk_value<T>(flow: ControlFlow<Infallible, T>) -> T {
+    match flow {
+        ControlFlow::Continue(state) => state,
+        ControlFlow::Break(never) => match never {},
     }
 }
 

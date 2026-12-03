@@ -19,10 +19,6 @@
 //! operation ID arrives, Then it is admitted normally.
 //! Epoch TDD proof: without the retirement witness the retry falls through to the new-command path
 //! and fails with `identity_operation_mismatch`; GREEN returns `operation_expired`.
-//! Startup integrity scenario: Given one admitted projection generation, When the session opens
-//! and pooled readers serve reads, Then exactly one `quick_check` runs — at the writer's open —
-//! and a rebuild swap re-seeds the same rule for the next generation (probe:
-//! `reader_integrity_checks` stays 0).
 //! Excludes: UI, network providers, terminal rendering and Android lifecycle.
 
 #[cfg(test)]
@@ -46,9 +42,8 @@ mod tests {
         RelativeWorkspacePath, RetryDisposition,
     };
     use lomo_platform_fs::FsPlatformActionExecutor;
-    use lomo_workspace::{
-        MemoIdentityMap, WorkspaceRelativePath, WorkspaceRootId, memo_identity_record_path,
-    };
+    use lomo_store::ControlStore;
+    use lomo_workspace::WorkspaceRootId;
 
     trait TestResult<T> {
         fn value(self) -> T;
@@ -60,6 +55,16 @@ mod tests {
                 Ok(value) => value,
                 Err(error) => panic!("unexpected failure: {error:?}"),
             }
+        }
+    }
+
+    trait TestOption<T> {
+        fn some(self) -> T;
+    }
+
+    impl<T> TestOption<T> for Option<T> {
+        fn some(self) -> T {
+            self.unwrap_or_else(|| panic!("unexpected None in test"))
         }
     }
 
@@ -299,9 +304,19 @@ mod tests {
         fn execute(&self, batch: &PlatformActionBatch) -> Result<PlatformBatchResult, LomoError> {
             let mut results = Vec::new();
             for action in batch.actions() {
-                let target = matches!(action, PlatformAction::WriteFromExchange { path, .. }
-                    if path.as_str().starts_with(".lomo/identity/"));
-                if target && !self.failed.swap(true, Ordering::SeqCst) {
+                let is_markdown_write = matches!(
+                    action,
+                    PlatformAction::WriteFromExchange { path, .. }
+                        if std::path::Path::new(path.as_str())
+                            .extension()
+                            .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
+                );
+                let result = self.executor.execute_action(action);
+                if matches!(result.outcome(), ActionOutcome::Failed(_)) {
+                    results.push(result);
+                    break;
+                }
+                if is_markdown_write && !self.failed.swap(true, Ordering::SeqCst) {
                     let failure = LomoError::from_platform_boundary(
                         ErrorCategory::Storage,
                         "injected_identity_failure",
@@ -316,12 +331,7 @@ mod tests {
                     ));
                     break;
                 }
-                let result = self.executor.execute_action(action);
-                let failed = matches!(result.outcome(), ActionOutcome::Failed(_));
                 results.push(result);
-                if failed {
-                    break;
-                }
             }
             Ok(PlatformBatchResult::new(
                 batch.schema_version(),
@@ -429,18 +439,14 @@ mod tests {
         if let Err(error) = result {
             assert_eq!(error.category(), ErrorCategory::Conflict);
         }
-        let record_path = memo_identity_record_path(
-            WorkspaceRootId::Notes,
-            &WorkspaceRelativePath::parse("2026_09_09.md").value(),
-        )
-        .value();
-        let map = MemoIdentityMap::decode(
-            &fs::read(fixture.temp.path().join("notes").join(record_path.as_str())).value(),
-        )
-        .value();
+        let control = ControlStore::open(&fixture.config.state_dir).value();
+        let map = control
+            .get_identity_map_for_path(WorkspaceRootId::Notes, "2026_09_09.md")
+            .value()
+            .unwrap_or_else(|| panic!("missing identity map"));
         assert!(
             !map.conflicts().is_empty(),
-            "external ambiguity must be recorded in .lomo"
+            "external ambiguity must be recorded in control.db"
         );
     }
 
@@ -459,7 +465,9 @@ mod tests {
             .unwrap_or_else(|| panic!("created memo must be projected"));
         let stem = memo
             .source_path
-            .strip_suffix(".md")
+            .rsplit('/')
+            .next()
+            .and_then(|name| name.strip_suffix(".md"))
             .unwrap_or_else(|| panic!("Markdown extension"));
         let parts: Vec<_> = stem.split('_').map(str::len).collect();
         assert_eq!(parts, vec![4, 2, 2]);
@@ -534,7 +542,9 @@ mod tests {
             .unwrap_or_else(|| panic!("created memo"));
         let stem = memo
             .source_path
-            .strip_suffix(".md")
+            .rsplit('/')
+            .next()
+            .and_then(|name| name.strip_suffix(".md"))
             .unwrap_or_else(|| panic!("Markdown filename"));
         assert_eq!(
             stem.split('-').map(str::len).collect::<Vec<_>>(),
@@ -646,31 +656,26 @@ mod tests {
             .create_memo(Fixture::request("create", "version one"))
             .value();
         session.settle_workspace().value();
-        let paths = lomo_workspace::WorkspaceLayout::for_workspace_with_layout(
-            &fixture.temp.path().join("notes"),
-            lomo_workspace::LomoLayoutVersion::V2,
-        );
-        let head_path = lomo_workspace::history_head_path(&paths, first.memo_id.as_str());
-        let old_head: lomo_workspace::HistoryHead = serde_json::from_str(
-            &lomo_workspace::decode_record(&fs::read(&head_path).value())
-                .value()
-                .payload
-                .body_json,
-        )
-        .value();
+        let control = ControlStore::open(&fixture.config.state_dir).value();
+        let old_head = control
+            .get_latest_history(first.memo_id.as_str())
+            .value()
+            .unwrap_or_else(|| panic!("old head"));
         update(&session, &first.memo_id, "edit", "version two");
-        let new_head: lomo_workspace::HistoryHead = serde_json::from_str(
-            &lomo_workspace::decode_record(&fs::read(head_path).value())
-                .value()
-                .payload
-                .body_json,
-        )
-        .value();
-        let revision =
-            lomo_workspace::read_history_revision(&paths, &new_head.head_revision_id).value();
-        assert_eq!(revision.parent_ids, vec![old_head.head_revision_id]);
-        assert_eq!(revision.generation, 2);
-        assert_eq!(revision.content, "version two");
+        let new_head = control
+            .get_latest_history(first.memo_id.as_str())
+            .value()
+            .unwrap_or_else(|| panic!("new head"));
+        assert_eq!(
+            new_head.parent_id.as_deref(),
+            Some(old_head.revision_id.as_str())
+        );
+        assert_eq!(new_head.revision_seq, 2);
+        assert_eq!(new_head.content, "version two");
+        let chain = control
+            .list_history_revisions(first.memo_id.as_str())
+            .value();
+        assert_eq!(chain.len(), 2);
     }
 
     #[test]
@@ -695,24 +700,37 @@ mod tests {
             .create_memo(Fixture::request("create", "merged body"))
             .value();
         session.settle_workspace().value();
+        let control = ControlStore::open(&fixture.config.state_dir).value();
+        let identity_map = control
+            .get_identity_map_for_path(WorkspaceRootId::Notes, "2026_09_09.md")
+            .value()
+            .unwrap_or_else(|| panic!("missing identity map"));
+        drop(control);
+        drop(session);
+
+        // Build a fresh state directory with legacy `.lomo/{identity,history}` containing a diamond merge DAG.
+        let legacy_state = fixture.temp.path().join("legacy-import-state");
+        let legacy_cache = fixture.temp.path().join("legacy-import-cache");
+        let id_rel =
+            lomo_workspace::memo_identity_record_path(identity_map.root_id(), identity_map.path())
+                .value();
+        let id_file = legacy_state.join(id_rel.as_str());
+        fs::create_dir_all(id_file.parent().unwrap_or_else(|| panic!("id parent"))).value();
+        fs::write(&id_file, identity_map.encode().value()).value();
+
         let paths = lomo_workspace::WorkspaceLayout::for_workspace_with_layout(
-            &fixture.temp.path().join("notes"),
+            &legacy_state,
             lomo_workspace::LomoLayoutVersion::V2,
         );
-        let head: lomo_workspace::HistoryHead = serde_json::from_str(
-            &lomo_workspace::decode_record(
-                &fs::read(lomo_workspace::history_head_path(
-                    &paths,
-                    created.memo_id.as_str(),
-                ))
-                .value(),
-            )
-            .value()
-            .payload
-            .body_json,
+        let root = lomo_workspace::HistoryRevisionV2::create(
+            created.memo_id.as_str(),
+            &[],
+            "merged body".to_owned(),
+            lomo_workspace::SourceFingerprint::of_bytes(b"merged body").as_str(),
+            "",
+            5_000,
         )
         .value();
-        let root = lomo_workspace::read_history_revision(&paths, &head.head_revision_id).value();
         let branch = |content: &str| {
             lomo_workspace::HistoryRevisionV2::create(
                 created.memo_id.as_str(),
@@ -735,7 +753,7 @@ mod tests {
             20_000,
         )
         .value();
-        for revision in [&left, &right, &merged] {
+        for revision in [&root, &left, &right, &merged] {
             lomo_workspace::write_history_revision(&paths, revision).value();
         }
         lomo_workspace::write_history_head(
@@ -746,8 +764,15 @@ mod tests {
             },
         )
         .value();
-        session.rebuild_projection().value();
-        let store = lomo_store::Store::open_projection(&fixture.config.cache_dir).value();
+
+        let mut legacy_config = fixture.config.clone();
+        legacy_config.state_dir = legacy_state;
+        legacy_config.cache_dir = legacy_cache.clone();
+        let executor: Arc<dyn PlatformActionExecutor> =
+            Arc::<FsPlatformActionExecutor>::clone(&fixture.executor);
+        let legacy_session = WorkspaceSession::open(legacy_config, executor).value();
+        legacy_session.rebuild_projection().value();
+        let store = lomo_store::Store::open_projection(&legacy_cache).value();
         let page = store
             .list_memo_history(created.memo_id.as_str(), None, 20)
             .value();
@@ -764,18 +789,26 @@ mod tests {
     #[test]
     fn a_workspace_unpin_overrides_another_devices_stale_cached_pin() {
         let fixture = Fixture::new();
-        let first_device = fixture.open();
+        let session = fixture.open();
         let mut request = Fixture::request("create", "shared pin state");
         request.pinned = true;
-        let created = first_device.create_memo(request).value();
-        first_device.settle_workspace().value();
-        let mut second_config = fixture.config.clone();
-        second_config.cache_dir = fixture.temp.path().join("second/cache");
-        second_config.state_dir = fixture.temp.path().join("second/state");
-        let executor = Arc::clone(&fixture.executor);
-        let second_device = WorkspaceSession::open(second_config, executor).value();
-        second_device.rebuild_projection().value();
-        second_device
+        let created = session.create_memo(request).value();
+        session.settle_workspace().value();
+        drop(session);
+
+        // Snapshot `cache_dir` while the projection still holds `is_pinned = true`.
+        let stale_cache_dir = fixture.temp.path().join("stale-cache");
+        fs::create_dir_all(&stale_cache_dir).value();
+        for entry in fs::read_dir(&fixture.config.cache_dir).value() {
+            let entry = entry.value();
+            if entry.path().is_file() {
+                fs::copy(entry.path(), stale_cache_dir.join(entry.file_name())).value();
+            }
+        }
+
+        // Unpin in `control.db`, leaving the stale projection snapshot behind.
+        let active = fixture.open();
+        active
             .pin_memo(
                 PinMemoRequest::new(
                     OperationId::parse("unpin").value(),
@@ -785,10 +818,18 @@ mod tests {
                 .value(),
             )
             .value();
-        second_device.settle_workspace().value();
-        first_device.rebuild_projection().value();
+        active.settle_workspace().value();
+        drop(active);
+
+        // Mounting with the stale projection cache must reconcile from `control.db` unpin authority.
+        let mut stale_config = fixture.config.clone();
+        stale_config.cache_dir = stale_cache_dir;
+        let executor: Arc<dyn PlatformActionExecutor> =
+            Arc::<FsPlatformActionExecutor>::clone(&fixture.executor);
+        let reopened = WorkspaceSession::open(stale_config, executor).value();
+        reopened.rebuild_projection().value();
         assert_eq!(
-            first_device
+            reopened
                 .get_memo(&created.memo_id)
                 .value()
                 .map(|memo| memo.is_pinned),
@@ -947,47 +988,515 @@ mod tests {
         }
     }
 
-    /// One projection generation pays exactly one `PRAGMA quick_check`: the
-    /// writer's `open_projection`. Every pooled reader the session opens
-    /// afterwards inherits the verdict through the database-file token, so the
-    /// pool's `integrity_checks` counter stays at zero; a rebuild's atomic swap
-    /// re-seeds the same one-check-per-generation rule.
     #[test]
-    fn session_open_pays_one_integrity_check_per_projection_generation() {
+    fn maintenance_checks_the_verified_projection_once_until_due_again() {
         let fixture = Fixture::new();
         let session = fixture.open();
-        let page = || {
-            session
-                .query_memos_page(
-                    &lomo_store::MemoQuery {
-                        search_text: None,
-                        filters: lomo_store::MemoFilters::default(),
-                        sort: lomo_store::MemoSort::default(),
-                    },
-                    None,
-                    None,
-                    lomo_core::PageSize::new(8).value(),
-                )
-                .value()
-        };
-        page();
-        session
-            .create_memo(Fixture::request("qc-one", "first memo"))
+        assert!(session.check_projection_integrity_if_due().value());
+        assert!(!session.check_projection_integrity_if_due().value());
+    }
+
+    fn remove_control_db(state_dir: &std::path::Path) {
+        for suffix in ["", "-wal", "-shm"] {
+            let candidate = state_dir.join(format!("control.db{suffix}"));
+            if candidate.exists() {
+                fs::remove_file(candidate).value();
+            }
+        }
+    }
+
+    fn seed_legacy_history_chain(
+        state_dir: &std::path::Path,
+        memo_id: &str,
+        count: u64,
+        first_body: Option<&str>,
+    ) -> lomo_workspace::WorkspaceLayout {
+        let layout = lomo_workspace::WorkspaceLayout::for_workspace_with_layout(
+            state_dir,
+            lomo_workspace::LomoLayoutVersion::V2,
+        );
+        fs::create_dir_all(layout.history.join("heads")).value();
+        fs::create_dir_all(layout.history.join("objects")).value();
+        let mut chain = Vec::new();
+        for generation in 1..=count {
+            let body = if generation == 1
+                && let Some(initial) = first_body
+            {
+                initial.to_owned()
+            } else {
+                format!("legacy rev {generation}")
+            };
+            let fp = lomo_workspace::SourceFingerprint::of_bytes(body.as_bytes())
+                .as_str()
+                .to_owned();
+            let parents: Vec<lomo_workspace::HistoryRevisionV2> = chain
+                .last()
+                .cloned()
+                .map_or_else(Vec::new, |prev| vec![prev]);
+            let rev = lomo_workspace::HistoryRevisionV2::create(
+                memo_id,
+                &parents,
+                body,
+                &fp,
+                "",
+                1_700_000_000_000 + i64::try_from(generation).value(),
+            )
             .value();
-        session.settle_workspace().value();
-        page();
-        assert_eq!(
-            session.reader_integrity_checks(),
-            0,
-            "a witnessed generation pays no reader-side quick_check"
+            lomo_workspace::write_history_revision(&layout, &rev).value();
+            chain.push(rev);
+        }
+        lomo_workspace::write_history_head(
+            &layout,
+            &lomo_workspace::HistoryHead {
+                memo_id: memo_id.to_owned(),
+                head_revision_id: chain.last().some().revision_id.clone(),
+            },
+        )
+        .value();
+        layout
+    }
+
+    struct PendingLegacyEditSeed<'a> {
+        state_dir: &'a std::path::Path,
+        memo_id: &'a lomo_workspace::MemoId,
+        update_op: &'a OperationId,
+        before_fp: String,
+        after_fp: String,
+        before_md: &'a [u8],
+        after_md: &'a [u8],
+        legacy_id_rel: &'a str,
+        old_id_bytes: &'a [u8],
+        new_id_bytes: &'a [u8],
+    }
+
+    fn write_pending_legacy_edit_record(seed: PendingLegacyEditSeed<'_>) {
+        let state_layout = lomo_workspace::SessionStateLayout::for_state_dir(seed.state_dir);
+        fs::create_dir_all(&state_layout.intent_payloads).value();
+        fs::create_dir_all(state_layout.intents.join("pending")).value();
+        let store_payload = |bytes: &[u8]| -> serde_json::Value {
+            let digest = lomo_workspace::SourceFingerprint::of_bytes(bytes);
+            fs::write(state_layout.intent_payloads.join(digest.as_str()), bytes).value();
+            serde_json::json!({
+                "digest": digest.as_str(),
+                "length": u64::try_from(bytes.len()).value(),
+            })
+        };
+        let body_digest =
+            lomo_workspace::SourceFingerprint::of_bytes(b"recovered after legacy crash");
+        let rev_id = lomo_workspace::RevisionId::compute(
+            seed.memo_id.as_str(),
+            &[],
+            body_digest.as_str(),
+            "",
+        );
+        let mutations = vec![lomo_store::DocumentPublication {
+            mutation: lomo_store::SafProjectionMutation {
+                operation_id: seed.update_op.as_str().to_owned(),
+                kind: lomo_store::SafProjectionMutationKind::Update,
+                memo_id: seed.memo_id.as_str().to_owned(),
+                expected_revision: 1,
+                expected_fingerprint: Some(seed.before_fp),
+                projection: Some(lomo_store::ScannedMemoProjection {
+                    memo_id: seed.memo_id.as_str().to_owned(),
+                    source_path: "2026_09_09.md".to_owned(),
+                    time_part: "09:00:00".to_owned(),
+                    file_fingerprint: seed.after_fp,
+                    chronology_epoch_ms: 1_700_000_000_000,
+                    body: "recovered after legacy crash".to_owned(),
+                    tags: Vec::new(),
+                    attachment_paths: Vec::new(),
+                    has_todo: false,
+                    has_url: false,
+                    reminders: Vec::new(),
+                }),
+                trashed_at_ms: None,
+                batch_targets: Vec::new(),
+            },
+            history: Some(lomo_store::ScannedHistoryProjection {
+                memo_id: seed.memo_id.as_str().to_owned(),
+                record_id: rev_id.as_str().to_owned(),
+                revision: 2,
+                created_at_ms: 1_700_000_001_000,
+                content: "recovered after legacy crash".to_owned(),
+                file_fingerprint: body_digest.as_str().to_owned(),
+            }),
+        }];
+        let mutations_bytes = serde_json::to_vec(&mutations).value();
+        let pending_body = serde_json::json!({
+            "schema": 2_u32,
+            "operation_id": seed.update_op.as_str(),
+            "memo_id": seed.memo_id.as_str(),
+            "path": "2026_09_09.md",
+            "payload_digest": lomo_workspace::SourceFingerprint::of_bytes(b"legacy-edit-payload").as_str(),
+            "created_at_ms": 1_700_000_001_000_i64,
+            "clock_before": { "core_revision": 10_u64, "event_sequence": 10_u64 },
+            "mutation_count": 1_u64,
+            "started_files": 1_usize,
+            "files": [
+                {
+                    "action": "Write",
+                    "path": "2026_09_09.md",
+                    "before": store_payload(seed.before_md),
+                    "after": store_payload(seed.after_md)
+                },
+                {
+                    "action": "Write",
+                    "path": seed.legacy_id_rel,
+                    "before": store_payload(seed.old_id_bytes),
+                    "after": store_payload(seed.new_id_bytes)
+                }
+            ],
+            "mutations": store_payload(&mutations_bytes)
+        });
+        lomo_store::write_record_atomic(
+            &state_layout
+                .intents
+                .join("pending")
+                .join(format!("{}.rec", seed.update_op.as_str())),
+            &lomo_store::LomoPayload {
+                kind: lomo_store::LomoRecordKind::Operation,
+                record_id: seed.update_op.as_str().to_owned(),
+                body_json: pending_body.to_string(),
+            },
+        )
+        .value();
+    }
+
+    #[test]
+    fn upgrade_recovers_legacy_pending_edit_without_control_identity_before_retiring_lomo() {
+        let fixture = Fixture::new();
+        fs::create_dir_all(&fixture.config.state_dir).value();
+        let records_executor =
+            Arc::new(FsPlatformActionExecutor::new(&fixture.config.exchange_dir).value());
+        records_executor
+            .bind_root(fixture.config.capability.clone(), &fixture.config.state_dir)
+            .value();
+        let workspace_concrete = Arc::clone(&fixture.executor);
+        let workspace_executor: Arc<dyn PlatformActionExecutor> = workspace_concrete;
+        let records_dyn: Arc<dyn PlatformActionExecutor> = records_executor;
+        let split_executor: Arc<dyn PlatformActionExecutor> = Arc::new(
+            lomo_application::WorkspaceStorageExecutor::new(workspace_executor, records_dyn),
         );
 
-        session.rebuild_projection().value();
-        page();
+        let seed_session =
+            WorkspaceSession::open(fixture.config.clone(), Arc::clone(&split_executor)).value();
+        let created = seed_session
+            .create_memo(Fixture::request("seed-edit", "initial memo body"))
+            .value();
+        seed_session.settle_workspace().value();
+        drop(seed_session);
+
+        let doc_rel = lomo_workspace::WorkspaceRelativePath::parse("2026_09_09.md").value();
+        let control = ControlStore::open(&fixture.config.state_dir).value();
+        let prev_map = control
+            .get_identity_map_for_path(WorkspaceRootId::Notes, doc_rel.as_str())
+            .value()
+            .some();
+        drop(control);
+
+        let before_md = fs::read(fixture.path()).value();
+        let before_doc = lomo_workspace::parse_workspace_document(
+            &lomo_workspace::SourceBytes::try_from_bytes(before_md.clone()).value(),
+            "2026_09_09",
+        )
+        .value();
+        let update_op = OperationId::parse("legacy-pending-edit").value();
+        let target_identity = prev_map
+            .locator(&created.memo_id)
+            .value()
+            .resolve(WorkspaceRootId::Notes, &doc_rel, &before_doc)
+            .value()
+            .identity()
+            .clone();
+        let cmd = lomo_workspace::DocumentPatchCommand::Replace {
+            path: doc_rel.clone(),
+            expected_fingerprint: before_doc.source().fingerprint().clone(),
+            identity: target_identity,
+            content: "recovered after legacy crash".to_owned(),
+        };
+        let patched = lomo_workspace::plan_document_patch(&before_doc, &cmd).value();
+        let patch_outcome = prev_map
+            .apply_patch(
+                update_op.clone(),
+                lomo_workspace::MemoIdentityChange::Update(created.memo_id.clone()),
+                &before_doc,
+                &patched,
+            )
+            .value();
+        let updated_map = patch_outcome.map;
+        let legacy_id_rel =
+            lomo_workspace::memo_identity_record_path(WorkspaceRootId::Notes, &doc_rel).value();
+        let legacy_id_abs = fixture.config.state_dir.join(legacy_id_rel.as_str());
+        fs::create_dir_all(legacy_id_abs.parent().some()).value();
+        let old_id_bytes = prev_map.encode().value();
+        let new_id_bytes = updated_map.encode().value();
+        fs::write(&legacy_id_abs, &old_id_bytes).value();
+        remove_control_db(&fixture.config.state_dir);
+
+        fs::write(fixture.path(), patched.result_bytes()).value();
+        write_pending_legacy_edit_record(PendingLegacyEditSeed {
+            state_dir: &fixture.config.state_dir,
+            memo_id: &created.memo_id,
+            update_op: &update_op,
+            before_fp: before_doc.source().fingerprint().as_str().to_owned(),
+            after_fp: patch_outcome
+                .document
+                .source()
+                .fingerprint()
+                .as_str()
+                .to_owned(),
+            before_md: &before_md,
+            after_md: patched.result_bytes(),
+            legacy_id_rel: legacy_id_rel.as_str(),
+            old_id_bytes: &old_id_bytes,
+            new_id_bytes: &new_id_bytes,
+        });
+
+        let reopened = WorkspaceSession::open(fixture.config.clone(), split_executor).value();
+        reopened.settle_legacy_migration().value();
+        let view = reopened
+            .projected_memo(created.memo_id.as_str())
+            .value()
+            .some();
+        assert_eq!(view.body, "recovered after legacy crash");
+
+        let control_after = ControlStore::open(&fixture.config.state_dir).value();
         assert_eq!(
-            session.reader_integrity_checks(),
-            0,
-            "the swapped generation verified once at reopen and readers inherit it"
+            control_after
+                .get_identity_map_for_path(WorkspaceRootId::Notes, "2026_09_09.md")
+                .value()
+                .some(),
+            updated_map
         );
+        assert!(!fixture.config.state_dir.join(".lomo/identity").exists());
+    }
+
+    #[test]
+    fn upgrade_retries_cleanup_when_control_db_already_committed_and_objects_missing() {
+        let fixture = Fixture::new();
+        let legacy_lomo = fixture.config.state_dir.join(".lomo");
+        let layout = lomo_workspace::WorkspaceLayout::for_workspace_with_layout(
+            &fixture.config.state_dir,
+            lomo_workspace::LomoLayoutVersion::V2,
+        );
+        fs::create_dir_all(layout.history.join("heads")).value();
+        fs::create_dir_all(layout.history.join("objects")).value();
+
+        let memo_id = lomo_workspace::MemoId::parse("dddddddddddddddddddddddddddddddd").value();
+        let fp = lomo_workspace::SourceFingerprint::of_bytes(b"already committed in db")
+            .as_str()
+            .to_owned();
+        let mut control = ControlStore::open(&fixture.config.state_dir).value();
+        control
+            .append_history_revision(&lomo_store::AppendHistoryInput {
+                memo_id: memo_id.as_str(),
+                revision_seq: Some(1),
+                revision_id: None,
+                parent_id: None,
+                created_at_ms: 1_700_000_000_001,
+                updated_at_ms: 1_700_000_000_001,
+                source_path: "2026_09_09.md",
+                content: "already committed in db",
+                content_fingerprint: &fp,
+                pruned_at_ms: 1_700_000_000_001,
+            })
+            .value();
+        let dummy_fp = lomo_workspace::SourceFingerprint::of_bytes(b"seed")
+            .as_str()
+            .to_owned();
+        let seed_rev = lomo_workspace::HistoryRevisionV2::create(
+            "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+            &[],
+            "seed".to_owned(),
+            &dummy_fp,
+            "",
+            1_700_000_000_000,
+        )
+        .value();
+        lomo_workspace::write_history_revision(&layout, &seed_rev).value();
+        lomo_workspace::write_history_head(
+            &layout,
+            &lomo_workspace::HistoryHead {
+                memo_id: "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee".to_owned(),
+                head_revision_id: seed_rev.revision_id.clone(),
+            },
+        )
+        .value();
+        control.import_legacy_lomo_dir(&legacy_lomo, 16).value();
+        assert!(control.legacy_import_completed().value());
+        drop(control);
+
+        fs::create_dir_all(layout.history.join("heads")).value();
+        lomo_workspace::write_history_head(
+            &layout,
+            &lomo_workspace::HistoryHead {
+                memo_id: memo_id.as_str().to_owned(),
+                head_revision_id: seed_rev.revision_id,
+            },
+        )
+        .value();
+
+        let session = fixture.open();
+        session.settle_legacy_migration().value();
+        assert!(!layout.history.exists());
+        let check = ControlStore::open(&fixture.config.state_dir).value();
+        assert_eq!(
+            check
+                .get_latest_history(memo_id.as_str())
+                .value()
+                .some()
+                .content,
+            "already committed in db"
+        );
+    }
+
+    #[test]
+    fn upgrade_preserves_21_legacy_history_revisions_so_next_edit_allocates_22() {
+        let fixture = Fixture::new();
+        let initial = fixture.open();
+        let created = initial
+            .create_memo(Fixture::request("base-create", "rev 1 body"))
+            .value();
+        initial.settle_workspace().value();
+        drop(initial);
+
+        let doc_rel = lomo_workspace::WorkspaceRelativePath::parse("2026_09_09.md").value();
+        let existing_control = ControlStore::open(&fixture.config.state_dir).value();
+        let id_map = existing_control
+            .get_identity_map_for_path(WorkspaceRootId::Notes, "2026_09_09.md")
+            .value()
+            .some();
+        drop(existing_control);
+
+        let md_bytes = fs::read(fixture.path()).value();
+        let md_doc = lomo_workspace::parse_workspace_document(
+            &lomo_workspace::SourceBytes::try_from_bytes(md_bytes).value(),
+            "2026_09_09",
+        )
+        .value();
+        let fp_doc = md_doc.source().fingerprint().as_str().to_owned();
+
+        remove_control_db(&fixture.config.state_dir);
+        fs::remove_dir_all(&fixture.config.cache_dir).value();
+        fs::create_dir_all(&fixture.config.cache_dir).value();
+
+        let id_rel =
+            lomo_workspace::memo_identity_record_path(WorkspaceRootId::Notes, &doc_rel).value();
+        let id_abs = fixture.config.state_dir.join(id_rel.as_str());
+        fs::create_dir_all(id_abs.parent().some()).value();
+        fs::write(&id_abs, id_map.encode().value()).value();
+        let _layout = seed_legacy_history_chain(
+            &fixture.config.state_dir,
+            created.memo_id.as_str(),
+            21,
+            None,
+        );
+
+        let upgraded = fixture.open();
+        upgraded.settle_legacy_migration().value();
+        let before_edit = upgraded
+            .projected_memo(created.memo_id.as_str())
+            .value()
+            .some();
+        assert_eq!(before_edit.summary.content_revision, 21);
+
+        let updated = upgraded
+            .update_memo(UpdateMemoRequest {
+                operation_id: OperationId::parse("edit-after-21").value(),
+                memo_id: created.memo_id.clone(),
+                content: "edited body rev 22".to_owned(),
+                expected_document_fingerprint: fp_doc,
+                pending_promotes: Vec::new(),
+            })
+            .value();
+        assert_eq!(updated.commit_result.content_revision, 22);
+
+        let control = ControlStore::open(&fixture.config.state_dir).value();
+        let retained = control
+            .list_history_revisions(created.memo_id.as_str())
+            .value();
+        assert_eq!(retained.len(), 20);
+        assert_eq!(retained.first().some().revision_seq, 22);
+        assert_eq!(retained.last().some().revision_seq, 3);
+    }
+
+    #[test]
+    fn open_for_presentation_migrates_and_cleans_legacy_tree_in_background() {
+        let fixture = Fixture::new();
+        let initial = fixture.open();
+        let created = initial
+            .create_memo(Fixture::request("bg-create", "bg initial"))
+            .value();
+        initial.settle_workspace().value();
+        let mut expected_fp = initial
+            .projected_memo(created.memo_id.as_str())
+            .value()
+            .some()
+            .summary
+            .file_fingerprint;
+        for rev in 2..=21_u64 {
+            let res = initial
+                .update_memo(UpdateMemoRequest {
+                    operation_id: OperationId::parse(&format!("bg-upd-{rev}")).value(),
+                    memo_id: created.memo_id.clone(),
+                    content: format!("bg rev {rev}"),
+                    expected_document_fingerprint: expected_fp,
+                    pending_promotes: Vec::new(),
+                })
+                .value();
+            expected_fp = res.commit_result.file_fingerprint;
+        }
+        initial.settle_workspace().value();
+        drop(initial);
+
+        let doc_rel = lomo_workspace::WorkspaceRelativePath::parse("2026_09_09.md").value();
+        let control = ControlStore::open(&fixture.config.state_dir).value();
+        let id_map = control
+            .get_identity_map_for_path(WorkspaceRootId::Notes, "2026_09_09.md")
+            .value()
+            .some();
+        drop(control);
+
+        remove_control_db(&fixture.config.state_dir);
+        let id_rel =
+            lomo_workspace::memo_identity_record_path(WorkspaceRootId::Notes, &doc_rel).value();
+        let id_abs = fixture.config.state_dir.join(id_rel.as_str());
+        fs::create_dir_all(id_abs.parent().some()).value();
+        fs::write(&id_abs, id_map.encode().value()).value();
+        let layout = seed_legacy_history_chain(
+            &fixture.config.state_dir,
+            created.memo_id.as_str(),
+            21,
+            Some("bg initial"),
+        );
+
+        let executor: Arc<dyn PlatformActionExecutor> =
+            Arc::<FsPlatformActionExecutor>::clone(&fixture.executor);
+        let retained_session =
+            WorkspaceSession::open_for_presentation(fixture.config, executor).value();
+        assert!(!retained_session.projection_is_verified());
+        // Retained presentation read succeeds immediately without waiting on synchronous migration.
+        assert_eq!(
+            retained_session
+                .projected_memo(created.memo_id.as_str())
+                .value()
+                .some()
+                .summary
+                .content_revision,
+            21
+        );
+        retained_session.settle_legacy_migration().value();
+        assert!(!layout.history.exists());
+        retained_session.rebuild_projection().value();
+        let next = retained_session
+            .update_memo(UpdateMemoRequest {
+                operation_id: OperationId::parse("bg-upd-22").value(),
+                memo_id: created.memo_id,
+                content: "bg rev 22".to_owned(),
+                expected_document_fingerprint: expected_fp,
+                pending_promotes: Vec::new(),
+            })
+            .value();
+        assert_eq!(next.commit_result.content_revision, 22);
     }
 }

@@ -47,16 +47,15 @@
     reason = "contract tests fail closed with panics on missing facts"
 )]
 mod tests {
-    use std::{fs, path::PathBuf, sync::Arc, time::Duration, time::Instant};
+    use std::{path::PathBuf, sync::Arc, time::Duration, time::Instant};
 
     use lomo_application::{
         CreateMemoRequest, UpdateMemoRequest, WorkspaceSession, WorkspaceSessionConfig,
     };
     use lomo_core::{CapabilityToken, OperationId, RelativeWorkspacePath};
     use lomo_platform_fs::FsPlatformActionExecutor;
-    use lomo_workspace::{
-        MemoId, MemoIdentityMap, WorkspaceRelativePath, WorkspaceRootId, memo_identity_record_path,
-    };
+    use lomo_store::ControlStore;
+    use lomo_workspace::{MemoId, MemoIdentityMap, WorkspaceRootId};
     use tempfile::tempdir;
 
     /// Retained durable witness window per document, pinned by the workspace contract.
@@ -75,7 +74,7 @@ mod tests {
         _cache_dir: tempfile::TempDir,
         _runtime_dir: tempfile::TempDir,
         _exchange_dir: tempfile::TempDir,
-        workspace_path: PathBuf,
+        state_path: PathBuf,
         session: WorkspaceSession,
     }
 
@@ -108,7 +107,7 @@ mod tests {
         };
 
         let session = WorkspaceSession::open(config, executor).expect("open session");
-        let workspace_path = workspace_dir.path().to_path_buf();
+        let state_path = state_dir.path().to_path_buf();
 
         TestContext {
             _workspace_dir: workspace_dir,
@@ -116,7 +115,7 @@ mod tests {
             _cache_dir: cache_dir,
             _runtime_dir: runtime_dir,
             _exchange_dir: exchange_dir,
-            workspace_path,
+            state_path,
             session,
         }
     }
@@ -174,12 +173,12 @@ mod tests {
     }
 
     fn identity_record(ctx: &TestContext) -> Vec<u8> {
-        let relative = memo_identity_record_path(
-            WorkspaceRootId::Notes,
-            &WorkspaceRelativePath::parse("2026_10_01.md").expect("workspace path"),
-        )
-        .expect("identity record path");
-        fs::read(ctx.workspace_path.join(relative.as_str())).expect("identity record bytes")
+        let control = ControlStore::open(&ctx.state_path).expect("open control store");
+        let map = control
+            .get_identity_map_for_path(WorkspaceRootId::Notes, "2026_10_01.md")
+            .expect("query identity map")
+            .expect("identity map");
+        map.encode().expect("encode identity map")
     }
 
     fn median(durations: &[Duration]) -> Duration {

@@ -27,6 +27,50 @@ pub enum AttachmentBaseline<'a> {
     ExistingMemo(&'a [String]),
 }
 
+pub fn shard_pending_attachments(
+    content: &mut String,
+    pending: &mut [PromotePlan],
+    date: crate::calendar::CivilDate,
+) -> Result<(), LomoError> {
+    let selected = select_pending_promotes(content, pending)?;
+    let selected_keys: BTreeSet<_> = selected
+        .iter()
+        .map(|plan| {
+            (
+                plan.final_relative_path.as_str(),
+                plan.staged.digest.as_str(),
+            )
+        })
+        .collect();
+    let mut mappings = std::collections::BTreeMap::new();
+    for plan in pending {
+        if !selected_keys.contains(&(
+            plan.final_relative_path.as_str(),
+            plan.staged.digest.as_str(),
+        )) {
+            continue;
+        }
+        let original = plan.final_relative_path.as_str();
+        let target = lomo_media::sharded_media_path(
+            &plan.staged.staging_path,
+            original,
+            date.year(),
+            date.month(),
+        )?;
+        if let Some(previous) = mappings.insert(original.to_owned(), target.as_str().to_owned())
+            && previous != target.as_str()
+        {
+            return Err(validation(
+                "ambiguous_staged_attachment",
+                "multiple staged items claim the same attachment path",
+            ));
+        }
+        plan.final_relative_path = target;
+    }
+    *content = lomo_workspace::remap_attachment_destinations(content, &mappings)?;
+    Ok(())
+}
+
 pub fn plan_attachment_files(
     io: &WorkspaceIo<'_>,
     operation_id: &OperationId,
@@ -218,6 +262,14 @@ impl crate::session::WorkspaceSession {
         }
         StageLedger::load(&stage_dir)?.record_with_probe(staged, lease, |candidate| {
             let path = RelativeWorkspacePath::parse(candidate.as_str())?;
+            let Some(inspected) = self.io().inspect(&path)? else {
+                return Ok(true);
+            };
+            if inspected.kind() != lomo_core::DocumentKind::File
+                || inspected.evidence().length() != staged.size
+            {
+                return Ok(false);
+            }
             let Some(metadata) = self.io().stat(&path)? else {
                 return Ok(true);
             };

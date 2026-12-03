@@ -20,11 +20,10 @@
 //! and fail-closed soft delete when the activity Markdown source has been removed externally.
 //! Scenarios: wikilink attachments survive soft delete via history/trash refs; restore rebinds
 //! the original `MemoId` and returns a full store commit (`core_revision` + scopes); archive
-//! export is self-contained and its target path is session-env derived (`<exchange>/exports`),
-//! with foreign file-name hints rejected (`archive_export_name_invalid`); a corrupt archive
+//! volumes restore independent media roots and preserve sealed years; a corrupt legacy ZIP
 //! fails closed; deleting a projected memo whose `.md`
 //! was unlinked outside Lomo returns `memo_source_missing` and does not invent a trash record.
-//! Observable outcomes: protected paths, restored bodies, restore commit clocks, zip entries,
+//! Observable outcomes: protected paths, restored bodies, restore commit clocks, volume contents,
 //! unchanged live files, error code `memo_source_missing`, and no `.trash` record for the
 //! rejected delete.
 //! TDD proof: session lifecycle/media/archive APIs did not exist; missing-source delete used to
@@ -37,11 +36,18 @@
     reason = "contract tests fail closed on missing facts"
 )]
 mod tests {
-    use std::{fs, sync::Arc};
+    use std::{
+        fs,
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
+    };
 
     use lomo_application::{
         CreateMemoRequest, DeleteMemoRequest, PermanentDeleteManyRequest,
-        PermanentDeleteManyTarget, RestoreMemoRequest, WorkspaceSession, WorkspaceSessionConfig,
+        PermanentDeleteManyTarget, RestoreMemoRequest, UpdateMemoRequest, WorkspaceSession,
+        WorkspaceSessionConfig, archive_cmd::ArchiveVolumeSource,
     };
     use lomo_core::{
         CapabilityToken, LomoError, OperationId, PlatformAction, PlatformActionBatch,
@@ -66,7 +72,6 @@ mod tests {
         session: WorkspaceSession,
         executor: Arc<FsPlatformActionExecutor>,
         workspace_path: std::path::PathBuf,
-        exchange_path: std::path::PathBuf,
         _workspace: tempfile::TempDir,
         _state: tempfile::TempDir,
         _cache: tempfile::TempDir,
@@ -115,7 +120,6 @@ mod tests {
         Ctx {
             executor,
             workspace_path: workspace.path().to_path_buf(),
-            exchange_path: exchange.path().to_path_buf(),
             session,
             _workspace: workspace,
             _state: state,
@@ -123,6 +127,139 @@ mod tests {
             _runtime: runtime,
             _exchange: exchange,
         }
+    }
+
+    struct SealedListingProbe {
+        inner: Arc<FsPlatformActionExecutor>,
+        deny_sealed: Arc<AtomicBool>,
+    }
+
+    impl PlatformActionExecutor for SealedListingProbe {
+        fn execute(&self, batch: &PlatformActionBatch) -> Result<PlatformBatchResult, LomoError> {
+            if self.deny_sealed.load(Ordering::Relaxed) && batch.actions().iter().any(|action| {
+                matches!(action, PlatformAction::ListChildren { target: lomo_core::WorkspaceTarget::Relative(path), .. }
+                    if path.as_str() == "images/2025-01")
+            }) {
+                return Err(lomo_application::error::storage(
+                    "sealed_directory_unavailable", "a sealed directory must not be listed",
+                ));
+            }
+            self.inner.execute(batch)
+        }
+    }
+
+    #[test]
+    fn folder_backup_reuses_sealed_volumes_without_listing_their_original_directories() {
+        let deny_sealed = Arc::new(AtomicBool::new(false));
+        let ctx = open_session_with_executor(|inner, _| {
+            Arc::new(SealedListingProbe {
+                inner,
+                deny_sealed: Arc::clone(&deny_sealed),
+            })
+        });
+        let images = ctx.workspace_path.join("images/2025-01");
+        fs::create_dir_all(&images).expect("sealed image folder");
+        fs::write(images.join("old.png"), PNG).expect("original image");
+        let roots = tempdir().expect("backups");
+        let previous = roots.path().join("previous");
+        ctx.session
+            .export_archive_volumes(
+                &previous,
+                None,
+                ArchiveVolumeSource::PlatformExchange,
+                false,
+            )
+            .expect("initial backup");
+        deny_sealed.store(true, Ordering::Relaxed);
+
+        let current = roots.path().join("current");
+        fs::create_dir(&current).expect("new backup folder");
+        ctx.session
+            .export_archive_to_folder(
+                &[],
+                &[2025],
+                false,
+                |name, target, _| copy_archive_file(&previous.join(name), target),
+                |name, source| copy_archive_file(source, &current.join(name)),
+            )
+            .expect("incremental backup");
+        let restored = roots.path().join("restored");
+        lomo_application::restore_archive_volumes(&current, &restored).expect("restore");
+        assert_eq!(
+            fs::read(restored.join("images/2025-01/old.png")).expect("sealed image"),
+            PNG
+        );
+    }
+
+    #[test]
+    fn folder_restore_rejects_divergent_control_before_publishing_any_files() {
+        let source = open_session();
+        let destination = open_session();
+        for (ctx, body) in [(&source, "source entry"), (&destination, "local entry")] {
+            ctx.session
+                .create_memo(CreateMemoRequest {
+                    operation_id: OperationId::parse("archive-divergence").expect("operation"),
+                    relative_path: Some(
+                        RelativeWorkspacePath::parse("2026_09_10.md").expect("path"),
+                    ),
+                    time_token: Some("12:00:00".to_owned()),
+                    content: body.to_owned(),
+                    expected_document_fingerprint: None,
+                    pinned: false,
+                    pending_promotes: Vec::new(),
+                    chronology_epoch_ms: None,
+                    date_format: None,
+                    timestamp_format: None,
+                })
+                .expect("create");
+            ctx.session.settle_workspace().expect("commit");
+        }
+        fs::write(
+            source.workspace_path.join("2025_12_01.md"),
+            "- 10:00:00\nNew to destination\n",
+        )
+        .expect("additional note");
+        let backups = tempdir().expect("backup parent");
+        let archive = backups.path().join("backup");
+        source
+            .session
+            .export_archive_volumes(&archive, None, ArchiveVolumeSource::PlatformExchange, false)
+            .expect("backup");
+
+        let fetch = |name: &str, target: &std::path::Path, _| {
+            copy_archive_file(&archive.join(name), target)
+        };
+        let open = |name: &str| {
+            fs::File::open(archive.join(name)).map_err(|error| {
+                lomo_application::error::storage("test_archive_io", error.to_string())
+            })
+        };
+        let error = destination
+            .session
+            .restore_archive_through_capability(fetch, open)
+            .expect_err("divergent control fails before publishing");
+        assert_eq!(error.code(), "library_control_conflict");
+        assert!(!destination.workspace_path.join("2025_12_01.md").exists());
+
+        let clean_destination = open_session();
+        clean_destination
+            .session
+            .restore_archive_through_capability(fetch, open)
+            .expect("restore without divergent records");
+        assert_eq!(
+            fs::read(clean_destination.workspace_path.join("2026_09_10.md"))
+                .expect("restored note"),
+            fs::read(source.workspace_path.join("2026_09_10.md")).expect("source note"),
+        );
+    }
+
+    fn copy_archive_file(
+        source: &std::path::Path,
+        target: &std::path::Path,
+    ) -> Result<(), LomoError> {
+        fs::copy(source, target)
+            .map(|_| ())
+            .map_err(|err| lomo_application::error::storage("test_archive_io", err.to_string()))
     }
 
     struct ExportReadProbe {
@@ -161,56 +298,174 @@ mod tests {
     }
 
     #[test]
-    fn archive_export_reclaims_each_media_payload_before_opening_the_next() {
+    fn volume_backup_reads_the_bound_workspace_and_restores_portable_bytes() {
         let ctx = open_session_with_executor(|inner, exchange| {
             Arc::new(ExportReadProbe {
                 inner,
                 exchange: exchange.to_path_buf(),
             })
         });
-        fs::write(ctx.workspace_path.join("photo.png"), PNG).expect("photo");
-        let recording = vec![0_u8; 1024 * 1024];
-        fs::write(ctx.workspace_path.join("recording.wav"), &recording).expect("audio");
-
-        let exported = ctx.session.export_archive(None, &[]).expect("export");
-        let output = tempdir().expect("restore parent");
+        let note = "- 10:00:00\nPortfolio ![photo](images/2025-01/photo.png)\n";
+        fs::write(ctx.workspace_path.join("2026_10_26.md"), note).expect("seed note");
+        let images = ctx.workspace_path.join("images/2025-01");
+        fs::create_dir_all(&images).expect("image folder");
+        fs::write(images.join("photo.png"), PNG).expect("seed image");
+        let operations = ctx.workspace_path.join(".lomo/operations/v1");
+        fs::create_dir_all(&operations).expect("old operations directory");
+        fs::write(operations.join("operation.json"), b"device-local").expect("local operation");
+        fs::write(ctx.workspace_path.join("local.db"), b"cache bytes").expect("local cache");
+        let output = tempdir().expect("output");
+        let archive = output.path().join("backup");
         let restored = output.path().join("restored");
-        lomo_store::archive_inspect(&exported.archive_path, &restored).expect("verify archive");
         assert_eq!(
-            fs::read(restored.join("photo.png")).expect("restored image"),
-            PNG
+            ctx.session
+                .export_archive_volumes(&archive, None, ArchiveVolumeSource::PlatformExchange, true)
+                .expect("backup"),
+            2
         );
         assert_eq!(
-            fs::read(restored.join("recording.wav")).expect("restored audio"),
-            recording
+            lomo_application::restore_archive_volumes(&archive, &restored).expect("restore"),
+            2
+        );
+        assert_eq!(
+            fs::read_to_string(restored.join("2026_10_26.md")).expect("note"),
+            note
+        );
+        assert_eq!(
+            fs::read(restored.join("images/2025-01/photo.png")).expect("image"),
+            PNG
+        );
+        assert!(!restored.join(".lomo/operations").exists());
+        assert!(!restored.join("local.db").exists());
+        let newer_note = "- 10:00:00\nRevised portfolio\n";
+        fs::write(ctx.workspace_path.join("2026_10_26.md"), newer_note).expect("edit active note");
+        fs::remove_file(images.join("photo.png")).expect("remove original sealed image");
+        let incremental = output.path().join("incremental");
+        let incremental_restore = output.path().join("incremental-restored");
+        assert_eq!(
+            ctx.session
+                .export_archive_volumes(
+                    &incremental,
+                    Some((&archive, &[2025])),
+                    ArchiveVolumeSource::PlatformExchange,
+                    false,
+                )
+                .expect("backup with sealed volume"),
+            2
+        );
+        lomo_application::restore_archive_volumes(&incremental, &incremental_restore)
+            .expect("restore incremental backup");
+        assert_eq!(
+            fs::read_to_string(incremental_restore.join("2026_10_26.md")).expect("active note"),
+            newer_note
+        );
+        assert_eq!(
+            fs::read(incremental_restore.join("images/2025-01/photo.png")).expect("sealed image"),
+            PNG
         );
     }
 
     #[test]
-    fn export_reads_bound_capability_without_a_host_workspace_path() {
+    fn complete_volume_restore_preserves_memo_identity_pins_and_history() {
         let ctx = open_session();
-        fs::write(
-            ctx.workspace_path.join("2026_10_26.md"),
-            "- 10:00:00\nSAF export\n",
-        )
-        .expect("seed");
-        let exported = ctx
+        let created = ctx
             .session
-            .export_archive(None, &[])
-            .expect("capability export");
-        let staging = tempdir().expect("staging parent");
-        let inspected = lomo_store::archive_inspect(
-            &exported.archive_path,
-            &staging.path().join("archive-inspect"),
+            .create_memo(CreateMemoRequest {
+                operation_id: OperationId::parse("archive-create-history").expect("operation"),
+                relative_path: Some(RelativeWorkspacePath::parse("2026_09_10.md").expect("path")),
+                time_token: Some("12:00:00".to_owned()),
+                content: "original content before backup".to_owned(),
+                expected_document_fingerprint: None,
+                pinned: true,
+                pending_promotes: Vec::new(),
+                chronology_epoch_ms: None,
+                date_format: None,
+                timestamp_format: None,
+            })
+            .expect("create");
+        ctx.session.settle_workspace().expect("commit");
+        ctx.session
+            .update_memo(UpdateMemoRequest {
+                operation_id: OperationId::parse("archive-edit-history").expect("operation"),
+                memo_id: created.memo_id.clone(),
+                content: "new content in the backup".to_owned(),
+                expected_document_fingerprint: created.commit_result.file_fingerprint,
+                pending_promotes: Vec::new(),
+            })
+            .expect("edit");
+        ctx.session.settle_workspace().expect("commit update");
+        let before = ctx
+            .session
+            .list_history(&created.memo_id, None, 10)
+            .expect("history");
+        assert_eq!(before.items.len(), 2);
+        let output = tempdir().expect("backup parent");
+        let archive = output.path().join("backup");
+        ctx.session
+            .export_archive_volumes(
+                &archive,
+                None,
+                ArchiveVolumeSource::BoundFile(&|path| {
+                    ctx.executor
+                        .open_document(&CapabilityToken::parse("notes")?, path)
+                }),
+                true,
+            )
+            .expect("backup");
+        let restored = output.path().join("complete");
+        lomo_application::restore_archive_volumes_with_control(&archive, &restored)
+            .expect("restore");
+        let workspace = restored.join("workspace");
+        let exchange = tempdir().expect("exchange");
+        let cache = tempdir().expect("cache");
+        let runtime = tempdir().expect("runtime");
+        let executor = Arc::new(FsPlatformActionExecutor::new(exchange.path()).expect("executor"));
+        let capability = CapabilityToken::parse("restored-notes").expect("capability");
+        executor
+            .bind_root(capability.clone(), &workspace)
+            .expect("bind");
+        let session = WorkspaceSession::open(
+            WorkspaceSessionConfig {
+                capability,
+                root_id: WorkspaceRootId::Notes,
+                workspace_generation: lomo_workspace::WorkspaceGenerationId::mint()
+                    .expect("generation"),
+                time_zone: "UTC".to_owned(),
+                date_format: lomo_application::calendar::DateFormat::default(),
+                state_dir: restored.join("private"),
+                cache_dir: cache.path().to_owned(),
+                runtime_dir: runtime.path().to_owned(),
+                exchange_dir: exchange.path().to_owned(),
+                media_stage_root: workspace,
+            },
+            executor,
         )
-        .expect("inspect");
-        assert!(
-            inspected
-                .manifest
-                .entries
-                .iter()
-                .any(|entry| entry.path == "2026_10_26.md")
+        .expect("open restored session");
+        let memo = session
+            .get_memo(&created.memo_id)
+            .expect("lookup")
+            .expect("same ID");
+        assert!(memo.is_pinned);
+        assert_eq!(memo.body, "new content in the backup");
+        assert_eq!(
+            session
+                .list_history(&created.memo_id, None, 10)
+                .expect("history")
+                .items,
+            before.items
         );
+        let corrupt = output.path().join("corrupt-control");
+        lomo_archive::VolumeWriter::begin(&corrupt)
+            .expect("begin archive")
+            .append_control(8, b"not a db".as_slice())
+            .expect("append invalid database")
+            .finish()
+            .expect("publish archive");
+        let rejected = output.path().join("rejected");
+        let error = lomo_application::restore_archive_volumes_with_control(&corrupt, &rejected)
+            .expect_err("reject invalid SQLite snapshot");
+        assert_eq!(error.code(), "sqlite_error");
+        assert!(!rejected.exists());
     }
 
     // Given independent notes/media grants, when exported, then the portable archive retains
@@ -231,51 +486,63 @@ mod tests {
             "- 10:00:00\n![z](z.png)\n",
         )
         .expect("note");
-        let exported = ctx
-            .session
-            .export_archive(None, std::slice::from_ref(&capability))
-            .expect("export media");
-        let staging = tempdir().expect("inspect");
-        let inspected =
-            lomo_store::archive_inspect(&exported.archive_path, &staging.path().join("contents"))
-                .expect("inspect archive");
-        assert!(
-            inspected
-                .manifest
-                .entries
-                .iter()
-                .any(|entry| entry.path == "z.png")
+        ctx.session.settle_workspace().expect("project workspace");
+        let staging = tempdir().expect("backup folder");
+        let publish = |folder: &std::path::Path| {
+            fs::create_dir_all(folder).expect("create backup folder");
+            let folder = folder.to_path_buf();
+            move |name: &str, source: &std::path::Path| {
+                fs::copy(source, folder.join(name)).map_err(|error| {
+                    lomo_application::error::storage("test_archive_io", error.to_string())
+                })?;
+                Ok(())
+            }
+        };
+        let backup = staging.path().join("backup");
+        ctx.session
+            .export_archive_to_folder(
+                std::slice::from_ref(&capability),
+                &[],
+                false,
+                |_, _, _| panic!("no sealed volumes"),
+                publish(&backup),
+            )
+            .expect("backup independent media roots");
+        let restored = staging.path().join("restored");
+        lomo_application::restore_archive_volumes(&backup, &restored).expect("restore");
+        assert_eq!(fs::read(restored.join("z.png")).expect("image"), PNG);
+        assert_eq!(
+            fs::read(restored.join("voice.m4a")).expect("voice"),
+            b"voice bytes"
         );
-        assert!(
-            inspected
-                .manifest
-                .entries
-                .iter()
-                .any(|entry| entry.path == "voice.m4a")
-        );
-        assert!(
-            !inspected
-                .manifest
-                .entries
-                .iter()
-                .any(|entry| entry.path == "secret.md")
-        );
+        assert!(!restored.join("secret.md").exists());
+
         fs::write(ctx.workspace_path.join("z.png"), PNG).expect("identical copy");
-        let saved = ctx
-            .session
-            .export_archive(Some("keep"), std::slice::from_ref(&capability))
+        let duplicate = staging.path().join("identical");
+        ctx.session
+            .export_archive_to_folder(
+                std::slice::from_ref(&capability),
+                &[],
+                false,
+                |_, _, _| panic!("no sealed volumes"),
+                publish(&duplicate),
+            )
             .expect("identical media coalesce");
-        let before = fs::read(&saved.archive_path).expect("existing archive");
+
         fs::write(ctx.workspace_path.join("z.png"), b"different image").expect("collision");
+        let conflicting = staging.path().join("conflicting");
         let error = ctx
             .session
-            .export_archive(Some("keep"), &[capability])
+            .export_archive_to_folder(
+                &[capability],
+                &[],
+                false,
+                |_, _, _| panic!("no sealed volumes"),
+                publish(&conflicting),
+            )
             .expect_err("reject collision");
-        assert_eq!(error.code(), "archive_media_path_collision");
-        assert_eq!(
-            fs::read(&saved.archive_path).expect("previous archive still available"),
-            before
-        );
+        assert_eq!(error.code(), "archive_media_collision");
+        assert!(!conflicting.join("manifest.ndjson").exists());
     }
 
     #[test]
@@ -398,7 +665,7 @@ mod tests {
     }
 
     #[test]
-    fn archive_export_contains_notes_and_corrupt_import_leaves_live_workspace() {
+    fn corrupt_legacy_archive_leaves_live_workspace() {
         let ctx = open_session();
         ctx.session
             .create_memo(CreateMemoRequest {
@@ -417,22 +684,6 @@ mod tests {
         ctx.session
             .settle_workspace()
             .expect("committed writes converge");
-        let exported = ctx
-            .session
-            .export_archive(Some("contract-archive"), &[])
-            .expect("export");
-        let archive_path = exported.archive_path;
-        assert!(archive_path.is_file());
-        // The export destination is derived from the frozen session environment:
-        // <exchange>/exports/<name>.zip — the caller never nominates a path.
-        assert_eq!(
-            archive_path.parent().expect("export parent"),
-            ctx.exchange_path.join("exports")
-        );
-        assert_eq!(
-            archive_path.file_name().expect("export name"),
-            "contract-archive.zip"
-        );
         let original =
             fs::read_to_string(ctx.workspace_path.join("2026_09_10.md")).expect("original");
         let archives = tempdir().expect("archives");
@@ -453,69 +704,6 @@ mod tests {
             .settle_workspace()
             .expect("committed writes converge");
         assert_eq!(original, after);
-    }
-
-    #[test]
-    fn archive_export_names_target_from_session_env_and_rejects_foreign_hints() {
-        let ctx = open_session();
-
-        // No hint: the session mints a collision-free name inside its export root.
-        let generated = ctx
-            .session
-            .export_archive(None, &[])
-            .expect("default-name export");
-        let generated_name = generated
-            .archive_path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .expect("generated name");
-        assert!(
-            generated_name.starts_with("lomo-archive-")
-                && generated
-                    .archive_path
-                    .extension()
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("zip")),
-            "generated export name must follow lomo-archive-<token>.zip, got {generated_name}"
-        );
-        assert!(
-            generated
-                .archive_path
-                .starts_with(ctx.exchange_path.join("exports")),
-            "export target must stay under the session-env export root"
-        );
-
-        // A hint contributes only a file-name stem; the session owns the `.zip` suffix
-        // idempotently and never lets the hint escape its export root.
-        let hinted = ctx
-            .session
-            .export_archive(Some("backup-2026_10.zip"), &[])
-            .expect("hinted export");
-        assert_eq!(
-            hinted.archive_path.file_name().and_then(|n| n.to_str()),
-            Some("backup-2026_10.zip")
-        );
-        assert_eq!(
-            hinted.archive_path.parent().expect("hinted parent"),
-            ctx.exchange_path.join("exports")
-        );
-
-        // Foreign path nominations are rejected before any I/O.
-        for hint in [
-            "../escape",
-            "nested/out",
-            "a\\b",
-            "",
-            "   ",
-            ".hidden",
-            "..",
-            "bad name.zip",
-        ] {
-            let error = ctx
-                .session
-                .export_archive(Some(hint), &[])
-                .expect_err("foreign file name must be rejected");
-            assert_eq!(error.code(), "archive_export_name_invalid", "hint={hint:?}");
-        }
     }
 
     #[test]
@@ -655,8 +843,11 @@ mod tests {
             .settle_workspace()
             .expect("committed writes converge");
         assert!(
-            ctx.workspace_path.join(&stamp.filename).is_file(),
-            "dated file must follow sender chronology, expected {}",
+            ctx.workspace_path
+                .join("2025")
+                .join(&stamp.filename)
+                .is_file(),
+            "dated file must follow sender chronology, expected 2025/{}",
             stamp.filename
         );
         let loaded = ctx

@@ -1,115 +1,157 @@
-//! Workspace archive export/import through the store-owned ZIP contract.
+//! Workspace archive export and restore through bound platform capabilities.
 
 use std::{
     ffi::OsString,
+    fs::File,
     path::{Path, PathBuf},
 };
 
-use lomo_core::LomoError;
-use lomo_store::{
-    ArchiveExportResult, ArchiveExporter, RebuildResult, archive_activate, archive_import,
+use lomo_core::{
+    ActionId, LomoError, PlatformAction, PlatformActionOutput, RelativeWorkspacePath,
+    WorkspaceTarget,
 };
+use lomo_store::{ControlStore, ProjectionDigest, RebuildResult, archive_activate, archive_import};
 
 use crate::{csprng::generate_hex_token, error::validation, session::WorkspaceSession};
 
+/// Read capability for volume export on the selected platform.
 #[derive(Clone, Copy)]
-enum ArchiveRoot<'a> {
-    Workspace,
-    Media(&'a lomo_core::CapabilityToken),
+pub enum ArchiveVolumeSource<'a> {
+    /// Read through the bound platform's verified exchange action.
+    PlatformExchange,
+    /// Open a regular file through the same workspace binding as the listing.
+    BoundFile(&'a dyn Fn(&RelativeWorkspacePath) -> Result<File, LomoError>),
+}
+
+/// Restores a verified volume backup into a new directory with workspace and private state.
+///
+/// # Errors
+/// Invalid or missing control data, archive integrity, or publication failures.
+pub fn restore_archive_volumes_with_control(
+    archive: &Path,
+    destination: &Path,
+) -> Result<u64, LomoError> {
+    lomo_archive::restore_volumes_with_control(
+        archive,
+        destination,
+        ControlStore::validate_backup_snapshot,
+    )
 }
 
 impl WorkspaceSession {
-    /// Exports Markdown, attachments, and portable `.lomo` facts to a plaintext ZIP.
-    ///
-    /// The export target is derived from the frozen session environment, never nominated by a
-    /// caller: artifacts land in `<exchange_dir>/exports/`, the single export whitelist fixed
-    /// when this session was opened. `file_name_hint` contributes only a bare file-name stem
-    /// (`[A-Za-z0-9._-]`, `.zip` appended idempotently); `None` mints a collision-free name.
-    ///
-    /// Source bytes come through bound platform capabilities for both SAF and Direct roots.
-    /// Additional selected media roots contribute image, audio and video files under their
-    /// relative names, including historical/unreferenced media. Identical duplicates coalesce;
-    /// conflicting bytes at the same archive path fail instead of losing one source.
+    /// Exports portable Markdown, media and control state into a new set of PAX volumes.
     ///
     /// # Errors
-    /// Walk, zip, lock, and `archive_export_name_invalid` failures.
-    pub fn export_archive(
+    /// Workspace listing, read, validation, or archive publication failures.
+    pub fn export_archive_volumes(
         &self,
-        file_name_hint: Option<&str>,
-        media_capabilities: &[lomo_core::CapabilityToken],
-    ) -> Result<ArchiveExportResult, LomoError> {
-        let archive_path = self
-            .config
-            .exchange_dir
-            .join("exports")
-            .join(export_file_name(file_name_hint)?);
-        let _held = self.write_behind.exclusive()?;
-        let mut archive = ArchiveExporter::begin(&archive_path)?;
-        self.append_archive_root(&mut archive, ArchiveRoot::Workspace)?;
-        for capability in media_capabilities {
-            self.append_archive_root(&mut archive, ArchiveRoot::Media(capability))?;
+        destination: &Path,
+        sealed: Option<(&Path, &[u16])>,
+        source: ArchiveVolumeSource<'_>,
+        compress_text: bool,
+    ) -> Result<u64, LomoError> {
+        let held = self.write_behind.exclusive()?;
+        self.require_verified_projection()?;
+        self.recover_pending(&held)?;
+        let (control, control_bytes) = self.with_control(ControlStore::backup_snapshot)?;
+        let mut archive = lomo_archive::VolumeWriter::begin(destination)?;
+        if compress_text {
+            archive = archive.with_text_compression();
         }
-        archive.finish()
-    }
-
-    fn append_archive_root(
-        &self,
-        archive: &mut ArchiveExporter,
-        root: ArchiveRoot<'_>,
-    ) -> Result<(), LomoError> {
-        let capability = match root {
-            ArchiveRoot::Workspace => &self.config.capability,
-            ArchiveRoot::Media(capability) => capability,
-        };
-        let mut config = self.config.clone();
-        config.capability = capability.clone();
-        let evidence = crate::rebuild::list_document_listing(&config, &self.executor)?;
-        for metadata in evidence.admitted_listing()? {
-            let lomo_core::WorkspaceTarget::Relative(path) = metadata.target() else {
-                return Err(validation(
-                    "archive_root_entry",
-                    "export listing contains a root file",
-                ));
-            };
-            if !ArchiveExporter::includes(path.as_str())
-                || (matches!(root, ArchiveRoot::Media(_))
-                    && (path.as_str().starts_with(".lomo/")
-                        || lomo_workspace::attachment_media_class(path.as_str())
-                            == lomo_workspace::MediaClass::File))
-            {
-                continue;
-            }
-            let token = format!("ex_{}", generate_hex_token(16)?);
-            let action = lomo_core::PlatformAction::read_to_exchange(
-                lomo_core::ActionId::parse(&format!("archive-{}", generate_hex_token(16)?))?,
-                capability.clone(),
-                path.clone(),
-                &token,
-                lomo_core::ExpectedFingerprint::absent(),
-            )?;
-            let output = self.io().execute(action)?;
-            let lomo_core::PlatformActionOutput::ReadToExchange { artifact, .. } = output else {
-                return Err(validation(
-                    "archive_read_output_invalid",
-                    "export requires a verified streaming read",
-                ));
-            };
-            let source = self.config.exchange_dir.join(artifact.token().as_str());
-            let appended = archive.append(path.as_str(), &source);
-            let cleanup = std::fs::remove_file(&source).map_err(|error| {
-                crate::error::storage("archive_exchange_cleanup_failed", error.to_string())
-            });
-            appended?;
-            cleanup?;
+        let mut sealed_years = std::collections::BTreeSet::new();
+        if let Some((previous, years)) = sealed {
+            archive = archive.reuse_sealed_years(previous, years)?;
+            sealed_years.extend(years.iter().map(|year| format!("{year:04}")));
         }
-        let after = crate::rebuild::list_document_listing(&config, &self.executor)?;
-        if evidence.listing_digest() != after.listing_digest() {
+        let (archive, before) = self.visit_volume_sources(
+            archive,
+            &sealed_years,
+            |writer, path, length| match source {
+                ArchiveVolumeSource::BoundFile(open) => {
+                    writer.append(path.as_str(), length, open(path)?)
+                }
+                ArchiveVolumeSource::PlatformExchange => {
+                    self.with_archive_source(&self.config.capability, path, |source, length| {
+                        let reader = File::open(source).map_err(|error| {
+                            crate::error::storage("archive_exchange_read_failed", error.to_string())
+                        })?;
+                        writer.append(path.as_str(), length, reader)
+                    })
+                }
+            },
+        )?;
+        let ((), after) =
+            self.visit_volume_sources((), &sealed_years, |(), _path, _length| Ok(()))?;
+        if before != after {
             return Err(crate::error::conflict(
                 "archive_source_changed",
                 "workspace changed during export",
             ));
         }
-        Ok(())
+        archive.append_control(control_bytes, control)?.finish()
+    }
+
+    fn visit_volume_sources<T>(
+        &self,
+        state: T,
+        sealed_years: &std::collections::BTreeSet<String>,
+        mut visit: impl FnMut(T, &RelativeWorkspacePath, u64) -> Result<T, LomoError>,
+    ) -> Result<(T, String), LomoError> {
+        let mut digest = ProjectionDigest::default();
+        let active = |path: &str| {
+            lomo_archive::archive_year(path).is_none_or(|year| !sealed_years.contains(year))
+        };
+        let state = self.io().visit_workspace_files(
+            state,
+            |path| lomo_archive::includes_directory(path) && active(path),
+            |mut state, page| {
+                for entry in page {
+                    let WorkspaceTarget::Relative(path) = entry.target() else {
+                        return Err(validation(
+                            "archive_listing_invalid",
+                            "expected a relative file path",
+                        ));
+                    };
+                    if lomo_archive::includes(path.as_str()) && active(path.as_str()) {
+                        digest.update(path.as_str(), entry.evidence().fingerprint());
+                        state = visit(state, path, entry.evidence().length())?;
+                    }
+                }
+                Ok(state)
+            },
+        )?;
+        Ok((state, digest.finish()))
+    }
+
+    pub(crate) fn with_archive_source<T>(
+        &self,
+        capability: &lomo_core::CapabilityToken,
+        path: &RelativeWorkspacePath,
+        process: impl FnOnce(&Path, u64) -> Result<T, LomoError>,
+    ) -> Result<T, LomoError> {
+        let token = format!("ex_{}", generate_hex_token(16)?);
+        let action = PlatformAction::read_to_exchange(
+            ActionId::parse(&format!("archive-{}", generate_hex_token(16)?))?,
+            capability.clone(),
+            path.clone(),
+            &token,
+            lomo_core::ExpectedFingerprint::absent(),
+        )?;
+        let output = self.io().execute(action)?;
+        let PlatformActionOutput::ReadToExchange { artifact, .. } = output else {
+            return Err(validation(
+                "archive_read_output_invalid",
+                "export requires a verified streaming read",
+            ));
+        };
+        let source = self.config.exchange_dir.join(artifact.token().as_str());
+        let result = process(&source, artifact.length());
+        let cleanup = std::fs::remove_file(&source).map_err(|error| {
+            crate::error::storage("archive_exchange_cleanup_failed", error.to_string())
+        });
+        let value = result?;
+        cleanup?;
+        Ok(value)
     }
 
     /// Imports an archive over the live workspace, then rebuilds the private projection.
@@ -138,36 +180,6 @@ impl WorkspaceSession {
         lomo_workspace::migrate_history_state_v1_to_v2(workspace_root)?;
         self.rebuild_locked(false)
     }
-}
-
-/// Resolves the artifact file name for one export under the session export root.
-///
-/// The whitelist of export directories is decided once at session-env construction; this
-/// function is the only place a hint may contribute, and it may contribute nothing but the
-/// stem of one file name. A supplied `.zip` suffix is stripped so the suffix law is
-/// idempotent; any hint that is not a single portable file-name stem is rejected.
-fn export_file_name(file_name_hint: Option<&str>) -> Result<String, LomoError> {
-    let Some(raw) = file_name_hint else {
-        return Ok(format!("lomo-archive-{}.zip", generate_hex_token(8)?));
-    };
-    let stem = raw.strip_suffix(".zip").unwrap_or(raw);
-    let mut bytes = stem.bytes();
-    let valid = !stem.is_empty()
-        && stem.len() <= 96
-        && bytes
-            .next()
-            .is_some_and(|first| first.is_ascii_alphanumeric())
-        && stem
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'));
-    if !valid {
-        return Err(validation(
-            "archive_export_name_invalid",
-            "archive file name hint must be a single file name stem of [A-Za-z0-9._-] \
-             starting with a letter or digit",
-        ));
-    }
-    Ok(format!("{stem}.zip"))
 }
 
 fn previous_generation_root(staging_root: &Path) -> Result<PathBuf, LomoError> {

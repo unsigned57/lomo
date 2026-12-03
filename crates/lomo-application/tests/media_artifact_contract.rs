@@ -39,9 +39,9 @@ mod tests {
 
     use lomo_application::{CreateMemoRequest, WorkspaceSession, WorkspaceSessionConfig};
     use lomo_core::{
-        CapabilityToken, ErrorCategory, LomoError, OperationId, PlatformAction,
-        PlatformActionBatch, PlatformActionExecutor, PlatformBatchResult, RelativeWorkspacePath,
-        RetryDisposition,
+        ActionOutcome, CapabilityToken, ErrorCategory, LomoError, OperationId, PlatformAction,
+        PlatformActionBatch, PlatformActionExecutor, PlatformActionOutput, PlatformBatchResult,
+        RelativeWorkspacePath, RetryDisposition,
     };
     use lomo_media::{
         ArtifactId, MediaSource, MediaStaged, PromotePlan, StageLease, StageLedger, StageOwnerKind,
@@ -55,7 +55,7 @@ mod tests {
         0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n', 0x00, 0x00, 0x00, 0x0d, b'I', b'H',
         b'D', b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00,
         0x90, 0x77, 0x53, 0xde, 0x00, 0x00, 0x00, 0x0c, b'I', b'D', b'A', b'T', 0x08, 0xd7, 0x63,
-        0xf8, 0xcf, 0xc0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xdd, 0x8d, 0xb4, 0x00, 0x00,
+        0xf8, 0xcf, 0xc0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xdd, 0x8d, 0xb0, 0x00, 0x00,
         0x00, 0x00, b'I', b'E', b'N', b'D', 0xae, 0x42, 0x60, 0x82,
     ];
 
@@ -63,6 +63,44 @@ mod tests {
     /// the transaction budget and independent of attached media volume. 256 KiB leaves generous
     /// headroom for metadata payloads while staying orders of magnitude below a media file.
     const MAX_FROZEN_PAYLOAD_BYTES: u64 = 256 * 1024;
+
+    #[cfg(unix)]
+    #[test]
+    fn image_preview_rechecks_file_identity_after_an_equal_size_replacement() {
+        let ctx = open_ctx();
+        let path = ctx.workspace_path.join("image.png");
+        let replacement = ctx.workspace_path.join("replacement.png");
+        let original_bytes = [PNG, b"a"].concat();
+        let replacement_bytes = [PNG, b"b"].concat();
+        fs::write(&path, original_bytes).expect("write original");
+        let modified = fs::metadata(&path)
+            .expect("stat original")
+            .modified()
+            .expect("mtime");
+        let tier = lomo_store::ImagePreviewTier::Grid;
+        let original = ctx
+            .session
+            .image_preview("image.png", &path, tier)
+            .expect("build original preview");
+
+        fs::write(&replacement, replacement_bytes).expect("write replacement");
+        fs::File::options()
+            .write(true)
+            .open(&replacement)
+            .expect("open replacement")
+            .set_modified(modified)
+            .expect("preserve mtime");
+        fs::rename(replacement, &path).expect("replace original atomically");
+
+        let updated = ctx
+            .session
+            .image_preview("image.png", &path, tier)
+            .expect("build replacement preview");
+        assert_ne!(
+            updated.metadata.content_blake3,
+            original.metadata.content_blake3
+        );
+    }
 
     /// Fails durable `.lomo/history/` record writes so a commit freezes mid-apply: the Markdown
     /// document, identity map and media target are already published while history is not.
@@ -73,26 +111,34 @@ mod tests {
 
     impl PlatformActionExecutor for FailOnInternalWrite {
         fn execute(&self, batch: &PlatformActionBatch) -> Result<PlatformBatchResult, LomoError> {
-            if self.fail.load(Ordering::SeqCst)
-                && batch.actions().iter().any(|action| {
+            let has_artifact_write = batch
+                .actions()
+                .iter()
+                .any(|action| matches!(action, PlatformAction::ArtifactWrite { .. }));
+            let has_stat = batch
+                .actions()
+                .iter()
+                .any(|action| matches!(action, PlatformAction::Stat { .. }));
+            let result = self.inner.execute(batch)?;
+            let existing_stat = has_stat
+                && result.action_results().iter().any(|action_result| {
                     matches!(
-                        action,
-                        PlatformAction::WriteFromExchange { path, .. }
-                            if path.as_str().starts_with(".lomo/history/")
+                        action_result.outcome(),
+                        ActionOutcome::Applied(PlatformActionOutput::Stat { .. })
                     )
-                })
-            {
+                });
+            if self.fail.load(Ordering::SeqCst) && (has_artifact_write || existing_stat) {
                 return Err(LomoError::from_platform_boundary(
                     ErrorCategory::Storage,
                     "injected_internal_write_failure",
                     RetryDisposition::Transient,
                     None,
                     None,
-                    "test-injected durable write failure",
+                    "test-injected durable write failure after artifact write",
                 )
                 .unwrap_or_else(|error| error));
             }
-            self.inner.execute(batch)
+            Ok(result)
         }
     }
 
@@ -378,6 +424,128 @@ mod tests {
         assert_eq!(
             fs::read(existing).expect("existing bytes"),
             b"unrelated existing image"
+        );
+    }
+
+    fn target_label(target: &lomo_core::WorkspaceTarget) -> String {
+        match target {
+            lomo_core::WorkspaceTarget::Root => String::new(),
+            lomo_core::WorkspaceTarget::Relative(path) => path.as_str().to_owned(),
+        }
+    }
+
+    struct RecordingExecutor {
+        inner: FsPlatformActionExecutor,
+        recorded: Arc<std::sync::Mutex<Vec<(&'static str, String)>>>,
+    }
+
+    impl PlatformActionExecutor for RecordingExecutor {
+        fn execute(&self, batch: &PlatformActionBatch) -> Result<PlatformBatchResult, LomoError> {
+            let mut log = self.recorded.lock().expect("lock recorded");
+            for action in batch.actions() {
+                match action {
+                    PlatformAction::Inspect { target, .. } => {
+                        log.push(("inspect", target_label(target)));
+                    }
+                    PlatformAction::Stat { target, .. } => {
+                        log.push(("stat", target_label(target)));
+                    }
+                    PlatformAction::ListChildren { .. }
+                    | PlatformAction::EnsureDirectory { .. }
+                    | PlatformAction::ReadToExchange { .. }
+                    | PlatformAction::Read { .. }
+                    | PlatformAction::WriteFromExchange { .. }
+                    | PlatformAction::ArtifactWrite { .. }
+                    | PlatformAction::Move { .. }
+                    | PlatformAction::Delete { .. } => {}
+                }
+            }
+            drop(log);
+            self.inner.execute(batch)
+        }
+    }
+
+    #[test]
+    fn stage_destination_short_circuits_size_mismatch_with_inspect_before_stat() {
+        let workspace = tempdir().expect("ws");
+        let state = tempdir().expect("st");
+        let cache = tempdir().expect("ca");
+        let runtime = tempdir().expect("rt");
+        let exchange = tempdir().expect("ex");
+        let recorded = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let inner = FsPlatformActionExecutor::new(exchange.path()).expect("exec");
+        let capability = CapabilityToken::parse("notes").expect("cap");
+        inner
+            .bind_root(capability.clone(), workspace.path())
+            .expect("bind");
+        let executor: Arc<dyn PlatformActionExecutor> = Arc::new(RecordingExecutor {
+            inner,
+            recorded: Arc::clone(&recorded),
+        });
+        let session = WorkspaceSession::open(
+            WorkspaceSessionConfig {
+                capability,
+                root_id: WorkspaceRootId::Notes,
+                workspace_generation: lomo_workspace::WorkspaceGenerationId::mint()
+                    .expect("workspace generation"),
+                time_zone: "UTC".to_owned(),
+                date_format: lomo_application::calendar::DateFormat::default(),
+                state_dir: state.path().to_path_buf(),
+                cache_dir: cache.path().to_path_buf(),
+                runtime_dir: runtime.path().to_path_buf(),
+                exchange_dir: exchange.path().to_path_buf(),
+                media_stage_root: workspace.path().to_path_buf(),
+            },
+            executor,
+        )
+        .expect("open");
+
+        let src = workspace.path().join("src-size-probe.png");
+        let mut bytes = Vec::with_capacity(8192);
+        bytes.extend_from_slice(PNG);
+        bytes.resize(8192, 0xAB);
+        write_bytes_for_tests(&src, &bytes).expect("write source");
+        let mut staged = stage_media(
+            workspace.path(),
+            MediaSource::DirectPath { path: src },
+            "probe.png",
+        )
+        .expect("stage");
+        staged.suggested_final_relative_path = "images/photo.png".to_owned();
+
+        fs::create_dir_all(workspace.path().join("images")).expect("images");
+        // Size differs from 8192: Inspect alone must reject without Stat digest computation.
+        fs::write(workspace.path().join("images/photo.png"), b"different-len")
+            .expect("write different len");
+        // Same size, different bytes: Inspect passes length, Stat checks digest and rejects.
+        fs::write(
+            workspace.path().join("images/photo_1.png"),
+            vec![0xCD_u8; 8192],
+        )
+        .expect("write same len different bytes");
+        // Clear recorded actions from open/rebuild.
+        recorded.lock().expect("lock").clear();
+
+        let lease = StageLease::new(
+            ArtifactId::of_digest(&staged.digest),
+            StageOwnerKind::Draft,
+            "draft-size-short-circuit",
+        )
+        .expect("lease");
+        let record = session
+            .record_media_stage_lease(&staged, lease)
+            .expect("lease destination");
+        assert_eq!(record.suggested_final_relative_path, "images/photo_2.png");
+
+        let ops = recorded.lock().expect("lock").clone();
+        assert_eq!(
+            ops,
+            vec![
+                ("inspect", "images/photo.png".to_owned()),
+                ("inspect", "images/photo_1.png".to_owned()),
+                ("stat", "images/photo_1.png".to_owned()),
+                ("inspect", "images/photo_2.png".to_owned()),
+            ]
         );
     }
 

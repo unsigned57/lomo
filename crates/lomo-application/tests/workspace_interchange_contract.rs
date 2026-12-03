@@ -44,7 +44,7 @@ mod tests {
         session: WorkspaceSession,
         workspace_path: std::path::PathBuf,
         _workspace: tempfile::TempDir,
-        _state: tempfile::TempDir,
+        state: tempfile::TempDir,
         _cache: tempfile::TempDir,
         _runtime: tempfile::TempDir,
         _exchange: tempfile::TempDir,
@@ -78,7 +78,47 @@ mod tests {
             workspace_path: workspace.path().to_path_buf(),
             session,
             _workspace: workspace,
-            _state: state,
+            state,
+            _cache: cache,
+            _runtime: runtime,
+            _exchange: exchange,
+        }
+    }
+
+    fn open_with_control_from(workspace: tempfile::TempDir, src_state: &Path) -> SessionCtx {
+        let state = tempdir().expect("state");
+        fs::copy(
+            src_state.join("control.db"),
+            state.path().join("control.db"),
+        )
+        .expect("copy control.db");
+        let cache = tempdir().expect("cache");
+        let runtime = tempdir().expect("runtime");
+        let exchange = tempdir().expect("exchange");
+        let executor = Arc::new(FsPlatformActionExecutor::new(exchange.path()).expect("exec"));
+        let capability = CapabilityToken::parse("notes").expect("cap");
+        executor
+            .bind_root(capability.clone(), workspace.path())
+            .expect("bind");
+        let config = WorkspaceSessionConfig {
+            capability,
+            root_id: WorkspaceRootId::Notes,
+            workspace_generation: lomo_workspace::WorkspaceGenerationId::mint()
+                .expect("workspace generation"),
+            time_zone: "UTC".to_owned(),
+            date_format: lomo_application::calendar::DateFormat::default(),
+            state_dir: state.path().to_path_buf(),
+            cache_dir: cache.path().to_path_buf(),
+            runtime_dir: runtime.path().to_path_buf(),
+            exchange_dir: exchange.path().to_path_buf(),
+            media_stage_root: state.path().join("media-stage"),
+        };
+        let session = WorkspaceSession::open(config, executor).expect("open");
+        SessionCtx {
+            workspace_path: workspace.path().to_path_buf(),
+            session,
+            _workspace: workspace,
+            state,
             _cache: cache,
             _runtime: runtime,
             _exchange: exchange,
@@ -111,10 +151,11 @@ mod tests {
 
     fn assert_rebuilt_memo(
         path: &Path,
+        src_state: &Path,
         memo_id: &lomo_workspace::MemoId,
         expected_body: &str,
     ) -> SessionCtx {
-        let ctx = open_on(copy_workspace(path));
+        let ctx = open_with_control_from(copy_workspace(path), src_state);
         ctx.session.rebuild_projection().expect("rebuild copy");
         let viewed = ctx
             .session
@@ -173,7 +214,12 @@ mod tests {
             .settle_workspace()
             .expect("committed writes converge");
 
-        let ctx_b = assert_rebuilt_memo(&ctx_a.workspace_path, &memo_id, "- [ ] buy milk");
+        let ctx_b = {
+            let workspace_a = ctx_a.workspace_path.clone();
+            let state_a = ctx_a.state;
+            drop(ctx_a.session);
+            assert_rebuilt_memo(&workspace_a, state_a.path(), &memo_id, "- [ ] buy milk")
+        };
         ctx_b
             .session
             .toggle_task(ToggleTaskRequest {
@@ -194,7 +240,12 @@ mod tests {
             "toggle must write checkbox bytes, got {markdown_b}"
         );
 
-        let ctx_c = assert_rebuilt_memo(&ctx_b.workspace_path, &memo_id, "- [x] buy milk");
+        let ctx_c = {
+            let workspace_b = ctx_b.workspace_path.clone();
+            let state_b = ctx_b.state;
+            drop(ctx_b.session);
+            assert_rebuilt_memo(&workspace_b, state_b.path(), &memo_id, "- [x] buy milk")
+        };
         let tasks = ctx_c.session.list_tasks().expect("tasks");
         assert!(
             tasks

@@ -6,6 +6,7 @@ use lomo_core::{
     ActionOutcome, LomoError, PlatformAction, PlatformActionBatch, PlatformActionExecutor,
     PlatformBatchResult, RelativeWorkspacePath, WorkspaceTarget,
 };
+use lomo_workspace::layout::relative as lomo_rel;
 
 /// The application owns the storage split; hosts supply the two capability executors.
 pub struct WorkspaceStorageExecutor {
@@ -35,17 +36,34 @@ fn private_path(path: &RelativeWorkspacePath) -> bool {
     )
 }
 
+fn private_read_path(path: &RelativeWorkspacePath) -> bool {
+    let raw = path.as_str();
+    let retired_records = [
+        lomo_rel::HISTORY_V2,
+        lomo_rel::STATE_V2,
+        lomo_rel::PURGED_V1,
+        lomo_rel::IDENTITY_V1_PREFIX.trim_end_matches('/'),
+    ];
+    private_path(path)
+        && !retired_records.iter().any(|prefix| {
+            raw.strip_prefix(prefix)
+                .is_some_and(|tail| tail.is_empty() || tail.starts_with('/'))
+        })
+}
+
 fn private_action(action: &PlatformAction) -> Result<bool, LomoError> {
     match action {
         PlatformAction::Stat { target, .. }
         | PlatformAction::Inspect { target, .. }
         | PlatformAction::ListChildren { target, .. } => Ok(match target {
             WorkspaceTarget::Root => false,
-            WorkspaceTarget::Relative(path) => private_path(path),
+            WorkspaceTarget::Relative(path) => private_read_path(path),
         }),
-        PlatformAction::EnsureDirectory { path, .. }
-        | PlatformAction::Read { path, .. }
-        | PlatformAction::ReadToExchange { path, .. }
+        // External legacy import inspects and streams originals into exchange.
+        PlatformAction::ReadToExchange { path, .. } => Ok(private_read_path(path)),
+        // Frozen pre-upgrade writes still compare their private record bytes during replay.
+        PlatformAction::Read { path, .. }
+        | PlatformAction::EnsureDirectory { path, .. }
         | PlatformAction::WriteFromExchange { path, .. }
         | PlatformAction::ArtifactWrite { path, .. }
         | PlatformAction::Delete { path, .. } => Ok(private_path(path)),

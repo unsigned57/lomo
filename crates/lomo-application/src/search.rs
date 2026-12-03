@@ -69,9 +69,9 @@ pub struct SearchPage {
     pub total: u64,
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub enum SearchOutcome {
-    Ready(Box<SearchPage>),
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SearchOutcome<Page = SearchPage> {
+    Ready(Box<Page>),
     Discarded { query_epoch: u64, active_epoch: u64 },
 }
 
@@ -82,6 +82,28 @@ impl WorkspaceSession {
     /// # Errors
     /// Propagates query validation, snapshot conflict, and projection failures.
     pub fn search(&self, request: &SearchRequest) -> Result<SearchOutcome, LomoError> {
+        self.search_if_current(request, || execute_search(self, request))
+    }
+
+    /// Returns bounded projected summaries for cursor-only clients.
+    /// # Errors
+    /// Propagates query validation, stale cursors, and projection failures.
+    pub fn search_window(
+        &self,
+        request: &SearchRequest,
+    ) -> Result<SearchOutcome<lomo_store::MemoCursorWindow>, LomoError> {
+        self.search_if_current(request, || {
+            let page = self.with_reader(|reader| reader.search_window(store_request(request)))?;
+            self.maybe_compact_search_changelog()?;
+            Ok(page)
+        })
+    }
+
+    fn search_if_current<Page>(
+        &self,
+        request: &SearchRequest,
+        execute: impl FnOnce() -> Result<Page, LomoError>,
+    ) -> Result<SearchOutcome<Page>, LomoError> {
         validate_filters(&request.filters)?;
         if request.text.len() > 4096 {
             return Err(validation(
@@ -107,7 +129,7 @@ impl WorkspaceSession {
                 active_epoch: active,
             });
         }
-        let page = execute_search(self, request)?;
+        let page = execute()?;
         let current = self.search_epoch.load(Ordering::Acquire);
         if request.query_epoch < current {
             return Ok(SearchOutcome::Discarded {
@@ -159,29 +181,31 @@ pub(crate) fn validate_filters(filters: &MemoFilters) -> Result<(), LomoError> {
     Ok(())
 }
 
-fn execute_search(
-    session: &WorkspaceSession,
-    request: &SearchRequest,
-) -> Result<SearchPage, LomoError> {
+fn store_request(request: &SearchRequest) -> SearchPageRequest<'_> {
     let start = match (&request.anchor, request.cursor.as_ref(), request.backward) {
         (Some(anchor), None, false) => MemoQueryStart::AtMemo(anchor.as_str()),
         (None, Some(cursor), true) => MemoQueryStart::Before(cursor),
         (None, Some(cursor), false) => MemoQueryStart::After(cursor),
         _ => MemoQueryStart::Head,
     };
-    let trimmed = nonempty(&request.text);
-    let store_mode = StoreSearchMode::from(request.mode);
+    let trimmed = request.text.trim();
+    SearchPageRequest {
+        text: (!trimmed.is_empty()).then_some(trimmed),
+        mode: request.mode.into(),
+        filters: &request.filters,
+        sort: &request.sort,
+        boundary: None,
+        start,
+        page_size: request.page_size,
+    }
+}
 
+fn execute_search(
+    session: &WorkspaceSession,
+    request: &SearchRequest,
+) -> Result<SearchPage, LomoError> {
     let search_page = session.with_reader(|reader| {
-        let page = reader.search_memos(SearchPageRequest {
-            text: trimmed.as_deref(),
-            mode: store_mode,
-            filters: &request.filters,
-            sort: &request.sort,
-            boundary: None,
-            start,
-            page_size: request.page_size,
-        })?;
+        let page = reader.search_memos(store_request(request))?;
         let total = page
             .items_before
             .saturating_add(u64::try_from(page.items.len()).unwrap_or(u64::MAX))
@@ -245,16 +269,8 @@ fn verify_version(expected: &MemoSummary, actual: &MemoSummary) -> Result<(), Lo
     Ok(())
 }
 
-fn nonempty(text: &str) -> Option<String> {
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(trimmed.to_owned())
-    }
-}
-
-fn rank_score(rank: Option<f64>) -> i64 {
+#[must_use]
+pub fn rank_score(rank: Option<f64>) -> i64 {
     let Some(value) = rank.filter(|value| value.is_finite() && *value > 0.0) else {
         return 0;
     };

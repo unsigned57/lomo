@@ -73,13 +73,12 @@
 )]
 mod tests {
     use std::{
-        collections::{BTreeMap, BTreeSet},
+        collections::BTreeMap,
         fs,
         path::{Path, PathBuf},
         sync::{
-            Arc, Condvar, Mutex,
-            atomic::{AtomicBool, AtomicUsize, Ordering},
-            mpsc,
+            Arc, Mutex,
+            atomic::{AtomicUsize, Ordering},
         },
         time::Duration,
     };
@@ -108,7 +107,7 @@ mod tests {
         tombstone_reads: AtomicUsize,
         state_head_reads: AtomicUsize,
         listing_starts: Mutex<BTreeMap<String, usize>>,
-        metadata_inspections: AtomicUsize,
+        record_inspections: AtomicUsize,
         max_markdown_read_batch: AtomicUsize,
     }
 
@@ -124,7 +123,7 @@ mod tests {
             self.tombstone_reads.store(0, Ordering::SeqCst);
             self.state_head_reads.store(0, Ordering::SeqCst);
             self.listing_starts.lock().expect("listing counts").clear();
-            self.metadata_inspections.store(0, Ordering::SeqCst);
+            self.record_inspections.store(0, Ordering::SeqCst);
             self.max_listing_batch.store(0, Ordering::SeqCst);
         }
     }
@@ -162,11 +161,18 @@ mod tests {
             }).count();
             self.max_markdown_read_batch
                 .fetch_max(markdown_reads, Ordering::SeqCst);
-            self.metadata_inspections.fetch_add(
+            self.record_inspections.fetch_add(
                 batch
                     .actions()
                     .iter()
-                    .filter(|action| matches!(action, PlatformAction::Inspect { .. }))
+                    .filter(|action| {
+                        matches!(action, PlatformAction::Inspect {
+                            target: lomo_core::WorkspaceTarget::Relative(path),
+                            ..
+                        }
+                        if Path::new(path.as_str()).extension()
+                            .is_some_and(|extension| extension.eq_ignore_ascii_case("rec")))
+                    })
                     .count(),
                 Ordering::SeqCst,
             );
@@ -217,6 +223,7 @@ mod tests {
     struct Ctx {
         session: WorkspaceSession,
         workspace: PathBuf,
+        state_dir: PathBuf,
         counting: Arc<CountingExecutor>,
         /// The session's projection root — `store_meta` telemetry counters are
         /// readable here through a second `Store::open_projection` handle.
@@ -229,7 +236,21 @@ mod tests {
         dirs.get(index).expect("fixture dir slot").path()
     }
 
-    fn open_session(workspace: &Path) -> Ctx {
+    fn copy_control_db(src_state: &Path, dst_state: &Path) {
+        let src_path = src_state.join("control.db");
+        if !src_path.exists() {
+            return;
+        }
+        let src = rusqlite::Connection::open(src_path).expect("open src control.db");
+        let mut dst =
+            rusqlite::Connection::open(dst_state.join("control.db")).expect("open dst control.db");
+        let backup = rusqlite::backup::Backup::new(&src, &mut dst).expect("init control.db backup");
+        backup
+            .run_to_completion(100, Duration::ZERO, None)
+            .expect("complete control.db backup");
+    }
+
+    fn open_session_with_control(workspace: &Path, src_state: Option<&Path>) -> Ctx {
         let dirs = (0..6)
             .map(|_| tempdir().expect("fixture dir"))
             .collect::<Vec<_>>();
@@ -238,6 +259,10 @@ mod tests {
         } else {
             workspace.to_path_buf()
         };
+        let state_dir = fixture_dir(&dirs, 1).to_path_buf();
+        if let Some(src) = src_state {
+            copy_control_db(src, &state_dir);
+        }
         let real = Arc::new(FsPlatformActionExecutor::new(fixture_dir(&dirs, 4)).expect("exec"));
         let capability = CapabilityToken::parse("notes").expect("cap");
         real.bind_root(capability.clone(), &workspace_path)
@@ -252,7 +277,7 @@ mod tests {
             tombstone_reads: AtomicUsize::new(0),
             state_head_reads: AtomicUsize::new(0),
             listing_starts: Mutex::new(BTreeMap::new()),
-            metadata_inspections: AtomicUsize::new(0),
+            record_inspections: AtomicUsize::new(0),
             max_markdown_read_batch: AtomicUsize::new(0),
         });
         let executor: Arc<dyn PlatformActionExecutor> = Arc::<CountingExecutor>::clone(&counting);
@@ -264,7 +289,7 @@ mod tests {
                 workspace_generation: WorkspaceGenerationId::mint().expect("generation"),
                 time_zone: "UTC".to_owned(),
                 date_format: lomo_application::calendar::DateFormat::default(),
-                state_dir: fixture_dir(&dirs, 1).to_path_buf(),
+                state_dir: state_dir.clone(),
                 cache_dir: cache_dir.clone(),
                 runtime_dir: fixture_dir(&dirs, 3).to_path_buf(),
                 exchange_dir: fixture_dir(&dirs, 4).to_path_buf(),
@@ -276,68 +301,21 @@ mod tests {
         Ctx {
             session,
             workspace: workspace_path,
+            state_dir,
             counting,
             cache_dir,
             _dirs: dirs,
         }
     }
 
-    fn try_open_session(workspace: &Path) -> Result<Ctx, lomo_core::LomoError> {
-        let dirs = (0..6)
-            .map(|_| tempdir().expect("fixture dir"))
-            .collect::<Vec<_>>();
-        let workspace_path = if workspace.as_os_str().is_empty() {
-            fixture_dir(&dirs, 0).to_path_buf()
-        } else {
-            workspace.to_path_buf()
-        };
-        let real = Arc::new(FsPlatformActionExecutor::new(fixture_dir(&dirs, 4))?);
-        let capability = CapabilityToken::parse("notes")?;
-        real.bind_root(capability.clone(), &workspace_path)?;
-        let counting = Arc::new(CountingExecutor {
-            inner: real,
-            reads: AtomicUsize::new(0),
-            max_listing_batch: AtomicUsize::new(0),
-            max_history_read_batch: AtomicUsize::new(0),
-            history_object_reads: AtomicUsize::new(0),
-            singleton_history_batches: AtomicUsize::new(0),
-            tombstone_reads: AtomicUsize::new(0),
-            state_head_reads: AtomicUsize::new(0),
-            listing_starts: Mutex::new(BTreeMap::new()),
-            metadata_inspections: AtomicUsize::new(0),
-            max_markdown_read_batch: AtomicUsize::new(0),
-        });
-        let executor: Arc<dyn PlatformActionExecutor> = Arc::<CountingExecutor>::clone(&counting);
-        let cache_dir = fixture_dir(&dirs, 2).to_path_buf();
-        let session = WorkspaceSession::open(
-            WorkspaceSessionConfig {
-                capability,
-                root_id: WorkspaceRootId::Notes,
-                workspace_generation: WorkspaceGenerationId::mint()?,
-                time_zone: "UTC".to_owned(),
-                date_format: lomo_application::calendar::DateFormat::default(),
-                state_dir: fixture_dir(&dirs, 1).to_path_buf(),
-                cache_dir: cache_dir.clone(),
-                runtime_dir: fixture_dir(&dirs, 3).to_path_buf(),
-                exchange_dir: fixture_dir(&dirs, 4).to_path_buf(),
-                media_stage_root: fixture_dir(&dirs, 5).to_path_buf(),
-            },
-            executor,
-        )?;
-        Ok(Ctx {
-            session,
-            workspace: workspace_path,
-            counting,
-            cache_dir,
-            _dirs: dirs,
-        })
+    fn open_session(workspace: &Path) -> Ctx {
+        open_session_with_control(workspace, None)
     }
 
-    /// Opens a second, independent session on the same workspace: a fresh private store
-    /// means its open can only materialize from durable facts — the equivalence oracle.
-    /// The returned fixture keeps its private directories alive for the comparison.
-    fn fresh_oracle(workspace: &Path) -> Ctx {
-        try_open_session(workspace).expect("oracle session")
+    /// Opens a second, independent session on the same workspace and durable `control.db`:
+    /// a fresh `cache_dir` means its open can only materialize from physical files + `control.db`.
+    fn fresh_oracle(workspace: &Path, src_state: &Path) -> Ctx {
+        open_session_with_control(workspace, Some(src_state))
     }
 
     /// `memos_per_doc` memos in each of `docs` dated documents. Day-of-month rolls over into
@@ -456,10 +434,10 @@ mod tests {
 
     /// The result of the same workspace under a scoped reconcile (the live session) must
     /// equal a sibling session that could only fully materialize the durable facts.
-    fn assert_equivalent_to_fresh_scan(session: &WorkspaceSession, workspace: &Path) {
-        let oracle = fresh_oracle(workspace);
+    fn assert_equivalent_to_fresh_scan(ctx: &Ctx) {
+        let oracle = fresh_oracle(&ctx.workspace, &ctx.state_dir);
         assert_eq!(
-            dump(session),
+            dump(&ctx.session),
             dump(&oracle.session),
             "incremental projection must match a fresh full materialize"
         );
@@ -491,7 +469,7 @@ mod tests {
         ctx.counting.reset();
         ctx.session.rebuild_projection().expect("reconcile");
         let reads = ctx.counting.reads();
-        assert_equivalent_to_fresh_scan(&ctx.session, &ctx.workspace);
+        assert_equivalent_to_fresh_scan(&ctx);
         assert!(
             reads <= 24,
             "one modified document must not re-parse the library: {reads} file reads",
@@ -510,7 +488,7 @@ mod tests {
         ctx.counting.reset();
         ctx.session.rebuild_projection().expect("reconcile");
         let reads = ctx.counting.reads();
-        assert_equivalent_to_fresh_scan(&ctx.session, &ctx.workspace);
+        assert_equivalent_to_fresh_scan(&ctx);
         assert!(
             reads <= 24,
             "one deleted document must not re-parse the library: {reads} file reads",
@@ -533,7 +511,7 @@ mod tests {
         ctx.counting.reset();
         ctx.session.rebuild_projection().expect("reconcile");
         let reads = ctx.counting.reads();
-        assert_equivalent_to_fresh_scan(&ctx.session, &ctx.workspace);
+        assert_equivalent_to_fresh_scan(&ctx);
         assert!(
             reads <= 32,
             "one added document must not re-parse the library: {reads} file reads",
@@ -560,7 +538,7 @@ mod tests {
             ])
             .expect("scoped reconcile");
         let reads = ctx.counting.reads();
-        assert_equivalent_to_fresh_scan(&ctx.session, &ctx.workspace);
+        assert_equivalent_to_fresh_scan(&ctx);
         assert!(
             reads <= 24,
             "one reported path must scope the reconcile: {reads} file reads",
@@ -627,66 +605,7 @@ mod tests {
             "a blocked scope must run the full scan: {} reads",
             ctx.counting.reads()
         );
-        assert_equivalent_to_fresh_scan(&ctx.session, &ctx.workspace);
-    }
-
-    #[test]
-    fn deleted_state_object_fails_like_a_cold_rebuild() {
-        let scratch = tempdir().expect("workspace");
-        seed_docs(scratch.path(), 4, 4);
-        let ctx = open_session(scratch.path());
-        ctx.session.rebuild_projection().expect("seed rebuild");
-        let summaries = summaries(&ctx.session, false);
-        let memo =
-            MemoId::parse(&summaries.first().expect("seeded summary").memo_id).expect("memo id");
-        ctx.session
-            .pin_memo(
-                lomo_application::PinMemoRequest::new(
-                    lomo_core::OperationId::parse("pin-op").expect("op"),
-                    memo,
-                    lomo_application::PinPolicy::Pinned { at_ms: None },
-                )
-                .expect("pin request"),
-            )
-            .expect("pin");
-        ctx.session
-            .settle_workspace()
-            .expect("committed writes converge");
-
-        // Delete one durable state object: the owner cannot be proven from the path
-        // alone, so the scoped pass must refuse and the full scan must surface the same
-        // corruption a cold rebuild surfaces — never a half-updated projection.
-        let objects = ctx.workspace.join(".lomo/state/v2/objects");
-        let mut removed = BTreeSet::new();
-        ctx.session
-            .settle_workspace()
-            .expect("committed writes converge");
-        for entry in fs::read_dir(&objects).expect("read objects") {
-            let path = entry.expect("entry").path();
-            fs::remove_file(&path).expect("remove state object");
-            removed.insert(path);
-        }
-        assert_eq!(removed.len(), 1, "pin writes exactly one state object");
-
-        let outcome = ctx.session.rebuild_projection();
-        let oracle = try_open_session(&ctx.workspace);
-        match (outcome, oracle) {
-            (Ok(_), Ok(oracle)) => assert_eq!(dump(&ctx.session), dump(&oracle.session)),
-            (Err(error), Err(cold)) => {
-                assert_eq!(
-                    error.code(),
-                    cold.code(),
-                    "a live reconcile and a cold rebuild must surface the same corruption"
-                );
-            }
-            (Ok(_), Err(cold)) => {
-                panic!("live reconcile succeeded where a cold rebuild rejects: {cold:?}")
-            }
-            (Err(error), Ok(oracle)) => panic!(
-                "live reconcile failed ({error:?}) where a cold rebuild accepts: {}",
-                dump(&oracle.session)
-            ),
-        }
+        assert_equivalent_to_fresh_scan(&ctx);
     }
 
     #[test]
@@ -713,7 +632,7 @@ mod tests {
             "sync churn must not re-read the workspace: {} reads",
             ctx.counting.reads()
         );
-        assert_equivalent_to_fresh_scan(&ctx.session, &ctx.workspace);
+        assert_equivalent_to_fresh_scan(&ctx);
     }
 
     #[test]
@@ -739,7 +658,7 @@ mod tests {
             "a watcher-reported sync path must not scope or re-read the workspace: {} reads",
             ctx.counting.reads()
         );
-        assert_equivalent_to_fresh_scan(&ctx.session, &ctx.workspace);
+        assert_equivalent_to_fresh_scan(&ctx);
     }
 
     /// The reconcile fallback/skip instrumentation is observable state: a pass that
@@ -783,154 +702,7 @@ mod tests {
             (fallbacks, skipped + 1),
             "committed reconcile counts the skipped subtree, no new fallback"
         );
-        assert_equivalent_to_fresh_scan(&ctx.session, &ctx.workspace);
-    }
-
-    #[test]
-    fn deleted_identity_record_recreates_scoped() {
-        let scratch = tempdir().expect("workspace");
-        seed_docs(scratch.path(), 6, 4);
-        let ctx = open_session(scratch.path());
-        ctx.session.rebuild_projection().expect("seed rebuild");
-
-        // Delete exactly one identity map: the hashed record name provably belongs to one
-        // source document, so only that document is reparsed and the map rewritten — never
-        // a library-wide scan.
-        let identity_dir = ctx.workspace.join(".lomo/identity/v1");
-        let record = fs::read_dir(&identity_dir)
-            .expect("identity dir")
-            .next()
-            .expect("one identity record")
-            .expect("entry")
-            .path();
-        fs::remove_file(&record).expect("remove identity record");
-
-        ctx.counting.reset();
-        ctx.session.rebuild_projection().expect("reconcile");
-        let reads = ctx.counting.reads();
-        // The rewrite is genuinely scoped to the owning document: its four memos re-mint
-        // identities, retire the old ones, and write fresh initial chains — reads scale
-        // with that one document (~8 per memo), never with the six-document library.
-        assert!(
-            reads <= 40,
-            "a provable identity-record removal must stay scoped: {reads} file reads",
-        );
-        assert_eq!(
-            fs::read_dir(&identity_dir).expect("identity dir").count(),
-            6,
-            "the scoped pass must rewrite the deleted identity record"
-        );
-        assert_equivalent_to_fresh_scan(&ctx.session, &ctx.workspace);
-    }
-
-    #[test]
-    fn deleted_identity_record_with_deleted_document_stays_scoped() {
-        let scratch = tempdir().expect("workspace");
-        seed_docs(scratch.path(), 6, 4);
-        let ctx = open_session(scratch.path());
-        ctx.session.rebuild_projection().expect("seed rebuild");
-
-        // Delete a document together with its identity record: the record's owner is
-        // provable from the committed baseline, and the document's own removal lane
-        // already retires every identity it emitted.
-        let record_rel = lomo_workspace::memo_identity_record_path(
-            WorkspaceRootId::Notes,
-            &lomo_workspace::WorkspaceRelativePath::parse("2026_09_12.md").expect("doc path"),
-        )
-        .expect("identity record path");
-        fs::remove_file(ctx.workspace.join("2026_09_12.md")).expect("delete doc");
-        fs::remove_file(ctx.workspace.join(record_rel.as_str())).expect("delete record");
-
-        ctx.counting.reset();
-        ctx.session.rebuild_projection().expect("reconcile");
-        let reads = ctx.counting.reads();
-        assert!(
-            reads <= 24,
-            "a co-deleted identity record must not force a full scan: {reads} file reads",
-        );
-        assert_equivalent_to_fresh_scan(&ctx.session, &ctx.workspace);
-    }
-
-    #[test]
-    fn unprovable_identity_record_removal_falls_back() {
-        let scratch = tempdir().expect("workspace");
-        seed_docs(scratch.path(), 6, 4);
-        let ctx = open_session(scratch.path());
-        ctx.session.rebuild_projection().expect("seed rebuild");
-
-        // Commit a foreign identity record whose hashed name no live or committed
-        // document produces, then delete it: the owner can never be proven, so the
-        // reconcile must fall back to the full scan — fail closed, never a guessed scope.
-        let foreign = ctx
-            .workspace
-            .join(".lomo/identity/v1/ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff.rec");
-        fs::write(&foreign, b"foreign identity").expect("foreign record");
-        ctx.session.rebuild_projection().expect("commit baseline");
-
-        fs::remove_file(&foreign).expect("remove foreign record");
-        ctx.counting.reset();
-        ctx.session.rebuild_projection().expect("reconcile");
-        assert!(
-            ctx.counting.reads() >= 6,
-            "an identity record whose owner is unprovable must trigger the full scan: {} reads",
-            ctx.counting.reads()
-        );
-        assert_equivalent_to_fresh_scan(&ctx.session, &ctx.workspace);
-    }
-
-    #[test]
-    fn unclaimed_state_object_removal_is_inert() {
-        let scratch = tempdir().expect("workspace");
-        seed_docs(scratch.path(), 4, 4);
-        let ctx = open_session(scratch.path());
-        ctx.session.rebuild_projection().expect("seed rebuild");
-        let summaries = summaries(&ctx.session, false);
-        let memo =
-            MemoId::parse(&summaries.first().expect("seeded summary").memo_id).expect("memo id");
-        let pin = |op: &str| {
-            ctx.session
-                .pin_memo(
-                    lomo_application::PinMemoRequest::new(
-                        lomo_core::OperationId::parse(op).expect("op"),
-                        memo.clone(),
-                        lomo_application::PinPolicy::Pinned { at_ms: None },
-                    )
-                    .expect("pin request"),
-                )
-                .expect("pin");
-            ctx.session
-                .settle_workspace()
-                .expect("committed writes converge");
-        };
-        let objects_dir = ctx.workspace.join(".lomo/state/v2/objects");
-        let object_names = || {
-            ctx.session
-                .settle_workspace()
-                .expect("committed writes converge");
-            fs::read_dir(&objects_dir)
-                .expect("objects dir")
-                .map(|entry| entry.expect("entry").file_name())
-                .collect::<BTreeSet<_>>()
-        };
-        pin("pin-superseded");
-        let after_first = object_names();
-        pin("pin-current");
-        let after_second = object_names();
-        assert_eq!(after_second.len(), 2, "two pins mint two state objects");
-
-        // The first object is a chain ancestor the pin walk never reaches: heads only
-        // resolve their tip, so deleting it is provably inert — no claimant exists.
-        let orphan = after_first.iter().next().expect("first object").clone();
-        fs::remove_file(objects_dir.join(&orphan)).expect("remove orphan object");
-
-        ctx.counting.reset();
-        ctx.session.rebuild_projection().expect("reconcile");
-        let reads = ctx.counting.reads();
-        assert!(
-            reads <= 12,
-            "a state object no head claims must not re-scan the workspace: {reads} reads",
-        );
-        assert_equivalent_to_fresh_scan(&ctx.session, &ctx.workspace);
+        assert_equivalent_to_fresh_scan(&ctx);
     }
 
     #[test]
@@ -967,21 +739,21 @@ mod tests {
             "inert .lomo family removals must stay scoped: {} reads",
             ctx.counting.reads()
         );
-        assert_equivalent_to_fresh_scan(&ctx.session, &ctx.workspace);
+        assert_equivalent_to_fresh_scan(&ctx);
     }
 
     #[test]
-    fn first_import_of_new_large_record_directories_observes_metadata_in_bulk() {
+    fn first_index_provisions_control_rows_without_probing_workspace_records() {
         let scratch = tempdir().expect("workspace");
         seed_docs(scratch.path(), 12, 4);
         let ctx = open_session(scratch.path());
         assert_eq!(
-            ctx.counting.metadata_inspections.load(Ordering::SeqCst),
+            ctx.counting.record_inspections.load(Ordering::SeqCst),
             0,
-            "new large parents must use one bulk observation rather than individual per-file queries"
+            "first index may discover legacy namespaces but must not probe individual records"
         );
         assert_eq!(summaries(&ctx.session, false).len(), 48);
-        assert_equivalent_to_fresh_scan(&ctx.session, &ctx.workspace);
+        assert_equivalent_to_fresh_scan(&ctx);
     }
 
     #[test]
@@ -1011,7 +783,7 @@ mod tests {
             "post-write fingerprints must observe exact targets instead of listing large parents again: {starts:?}"
         );
         assert_eq!(summaries(&ctx.session, false).len(), 4);
-        assert_equivalent_to_fresh_scan(&ctx.session, &ctx.workspace);
+        assert_equivalent_to_fresh_scan(&ctx);
     }
 
     #[test]
@@ -1039,83 +811,42 @@ mod tests {
             "small delta inside large existing parents must use their complete membership: {starts:?}"
         );
         assert_eq!(summaries(&ctx.session, false).len(), 132);
-        assert_equivalent_to_fresh_scan(&ctx.session, &ctx.workspace);
+        assert_equivalent_to_fresh_scan(&ctx);
     }
 
     #[test]
-    fn scoped_history_admits_heads_written_after_the_listing_that_provoked_rebuild() {
-        use std::io::Write as _;
-        let scratch = tempdir().expect("workspace");
-        seed_docs(scratch.path(), 1, 2);
-        let ctx = open_session(scratch.path());
-        let views = summaries(&ctx.session, false);
-        let first = views.first().expect("seeded memo");
-        let id = MemoId::parse(&first.memo_id).expect("memo identity");
-        let before = ctx.session.get_memo(&id).expect("read").expect("memo");
-        fs::remove_file(
-            scratch
-                .path()
-                .join(".lomo/history/v2/heads")
-                .join(format!("{}.rec", id.as_str())),
-        )
-        .expect("external head deletion");
-        fs::OpenOptions::new()
-            .append(true)
-            .open(scratch.path().join(&before.source_path))
-            .expect("source file")
-            .write_all(b"- 12:00\nnew third memo\n\n")
-            .expect("external append");
-        ctx.session
-            .rebuild_projection()
-            .expect("rebuild with initial history repair");
-        let history = ctx
-            .session
-            .list_history(&id, None, 10)
-            .expect("repaired history");
-        assert_eq!(
-            history.items.len(),
-            1,
-            "the verified new head must outrank pre-write absence evidence"
-        );
-        assert_eq!(
-            history.items.first().expect("initial history").content,
-            before.body
-        );
-        assert_eq!(summaries(&ctx.session, false).len(), 3);
-        assert_equivalent_to_fresh_scan(&ctx.session, &ctx.workspace);
-    }
-
-    #[test]
-    fn complete_inventory_avoids_reading_absent_history_tombstones() {
-        use std::time::UNIX_EPOCH;
+    fn cold_and_scoped_rebuild_issue_zero_legacy_control_reads() {
         let scratch = tempdir().expect("workspace");
         seed_docs(scratch.path(), 6, 4);
         let ctx = open_session(scratch.path());
-        for entry in fs::read_dir(scratch.path().join(".lomo/history/v2/heads")).expect("heads") {
-            let file = fs::File::open(entry.expect("head entry").path()).expect("head file");
-            let old = file
-                .metadata()
-                .expect("head metadata")
-                .modified()
-                .expect("mtime")
-                .duration_since(UNIX_EPOCH)
-                .expect("modern time")
-                .subsec_nanos();
-            let nanos = if old == 1 { 2 } else { 1 };
-            file.set_modified(UNIX_EPOCH + Duration::new(2_000_000_000, nanos))
-                .expect("changed head token");
-        }
+        assert_eq!(
+            ctx.counting.history_object_reads.load(Ordering::SeqCst),
+            0,
+            "cold rebuild must read history from control.db, not workspace files"
+        );
+        assert_eq!(
+            ctx.counting.max_history_read_batch.load(Ordering::SeqCst),
+            0
+        );
+        assert_eq!(ctx.counting.tombstone_reads.load(Ordering::SeqCst), 0);
+        assert_eq!(ctx.counting.state_head_reads.load(Ordering::SeqCst), 0);
+        assert_eq!(summaries(&ctx.session, false).len(), 24);
+        assert_equivalent_to_fresh_scan(&ctx);
+
         ctx.counting.reset();
+        append_memo(
+            &ctx.workspace.join("2026_09_10.md"),
+            "12:00:00",
+            "new third memo",
+        );
         ctx.session
             .rebuild_projection()
-            .expect("scoped history refresh");
-        assert_eq!(
-            ctx.counting.tombstone_reads.load(Ordering::SeqCst),
-            0,
-            "complete enumeration already proves that no tombstone slots exist"
-        );
-        assert_eq!(summaries(&ctx.session, false).len(), 24);
-        assert_equivalent_to_fresh_scan(&ctx.session, &ctx.workspace);
+            .expect("scoped rebuild with appended memo");
+        assert_eq!(ctx.counting.history_object_reads.load(Ordering::SeqCst), 0);
+        assert_eq!(ctx.counting.tombstone_reads.load(Ordering::SeqCst), 0);
+        assert_eq!(ctx.counting.state_head_reads.load(Ordering::SeqCst), 0);
+        assert_eq!(summaries(&ctx.session, false).len(), 25);
+        assert_equivalent_to_fresh_scan(&ctx);
     }
 
     #[test]
@@ -1138,62 +869,7 @@ mod tests {
             "unlisted state heads are unattested, not per-memo missing-file probes"
         );
         assert_eq!(summaries(&ctx.session, false).len(), 4);
-        assert_equivalent_to_fresh_scan(&ctx.session, &ctx.workspace);
-    }
-
-    #[test]
-    fn cold_rebuild_batches_independent_history_record_reads() {
-        let scratch = tempdir().expect("workspace");
-        seed_docs(scratch.path(), 6, 4);
-        let seeded = open_session(scratch.path());
-        seeded
-            .session
-            .rebuild_projection()
-            .expect("seed durable history");
-        drop(seeded);
-        let cold = open_session(scratch.path());
-        let widest = cold.counting.max_history_read_batch.load(Ordering::SeqCst);
-        assert!(
-            widest > 1,
-            "independent history records must share a batch, widest={widest}"
-        );
-        assert!(
-            widest <= 8,
-            "record read batches must stay within the bounded read lane"
-        );
-        assert_eq!(summaries(&cold.session, false).len(), 24);
-        assert_equivalent_to_fresh_scan(&cold.session, &cold.workspace);
-    }
-
-    #[test]
-    fn cold_rebuild_batches_existing_heads_and_tips_instead_of_reading_per_memo() {
-        let scratch = tempdir().expect("workspace");
-        seed_docs(scratch.path(), 6, 4);
-        drop(open_session(scratch.path()));
-        let cold = open_session(scratch.path());
-        assert_eq!(
-            cold.counting
-                .singleton_history_batches
-                .load(Ordering::SeqCst),
-            0,
-            "existing history must be loaded by the batched graph admission stage"
-        );
-        assert_eq!(summaries(&cold.session, false).len(), 24);
-        assert_equivalent_to_fresh_scan(&cold.session, &cold.workspace);
-    }
-
-    #[test]
-    fn cold_rebuild_reads_each_history_object_once() {
-        let scratch = tempdir().expect("workspace");
-        seed_docs(scratch.path(), 6, 4);
-        drop(open_session(scratch.path()));
-        let cold = open_session(scratch.path());
-        assert_eq!(
-            cold.counting.history_object_reads.load(Ordering::SeqCst),
-            24,
-            "a full scan must load each immutable history object once"
-        );
-        assert_equivalent_to_fresh_scan(&cold.session, &cold.workspace);
+        assert_equivalent_to_fresh_scan(&ctx);
     }
 
     #[test]
@@ -1206,226 +882,29 @@ mod tests {
             (2..=8).contains(&widest),
             "independent source reads must use the bounded read lane, widest={widest}"
         );
-        assert_equivalent_to_fresh_scan(&cold.session, &cold.workspace);
+        assert_equivalent_to_fresh_scan(&cold);
     }
 
-    #[derive(Default)]
-    struct WriteGateState {
-        active: usize,
-        peak: usize,
-        released: bool,
-    }
-
-    /// Identity writes wait for the test coordinator, exposing actual overlap without sleeps.
-    struct GatedIdentityExecutor {
+    struct RejectMarkdownExecutor {
         inner: FsPlatformActionExecutor,
-        state: Mutex<WriteGateState>,
-        release: Condvar,
-        overlap: mpsc::Sender<()>,
-        gate_history: bool,
-    }
-
-    impl PlatformActionExecutor for GatedIdentityExecutor {
-        fn execute(
-            &self,
-            batch: &PlatformActionBatch,
-        ) -> Result<PlatformBatchResult, lomo_core::LomoError> {
-            let identity_write = batch.actions().iter().any(|action| {
-                matches!(action, PlatformAction::WriteFromExchange { path, .. }
-                    if path.as_str().starts_with(if self.gate_history { ".lomo/history/v2/objects/" } else { ".lomo/identity/v1/" }))
-            });
-            if identity_write {
-                let mut state = self.state.lock().expect("gate lock");
-                state.active += 1;
-                state.peak = state.peak.max(state.active);
-                if state.active == 2 && !state.released {
-                    self.overlap.send(()).expect("notify overlap");
-                }
-                while !state.released {
-                    state = self.release.wait(state).expect("gate wait");
-                }
-                drop(state);
-            }
-            let result = self.inner.execute(batch);
-            if identity_write {
-                self.state.lock().expect("gate lock").active -= 1;
-            }
-            result
-        }
-    }
-
-    struct GatedScanFixture {
-        dirs: Vec<tempfile::TempDir>,
-        config: WorkspaceSessionConfig,
-        gate: Arc<GatedIdentityExecutor>,
-        observed: mpsc::Receiver<()>,
-    }
-
-    fn gated_scan_fixture(docs: usize, memos: usize, gate_history: bool) -> GatedScanFixture {
-        let dirs = (0..6)
-            .map(|_| tempdir().expect("fixture dir"))
-            .collect::<Vec<_>>();
-        let workspace = fixture_dir(&dirs, 0);
-        seed_docs(workspace, docs, memos);
-        let capability = CapabilityToken::parse("notes").expect("cap");
-        let inner = FsPlatformActionExecutor::new(fixture_dir(&dirs, 4)).expect("executor");
-        inner
-            .bind_root(capability.clone(), workspace)
-            .expect("bind");
-        let (overlap, observed) = mpsc::channel();
-        let gate = Arc::new(GatedIdentityExecutor {
-            inner,
-            state: Mutex::new(WriteGateState::default()),
-            release: Condvar::new(),
-            overlap,
-            gate_history,
-        });
-        let config = WorkspaceSessionConfig {
-            capability,
-            root_id: WorkspaceRootId::Notes,
-            workspace_generation: WorkspaceGenerationId::mint().expect("generation"),
-            time_zone: "UTC".to_owned(),
-            date_format: lomo_application::calendar::DateFormat::default(),
-            state_dir: fixture_dir(&dirs, 1).to_path_buf(),
-            cache_dir: fixture_dir(&dirs, 2).to_path_buf(),
-            runtime_dir: fixture_dir(&dirs, 3).to_path_buf(),
-            exchange_dir: fixture_dir(&dirs, 4).to_path_buf(),
-            media_stage_root: fixture_dir(&dirs, 5).to_path_buf(),
-        };
-        GatedScanFixture {
-            dirs,
-            config,
-            gate,
-            observed,
-        }
-    }
-
-    fn release_gate(gate: &GatedIdentityExecutor) {
-        let mut state = gate.state.lock().expect("gate lock");
-        state.released = true;
-        drop(state);
-        gate.release.notify_all();
-    }
-
-    #[test]
-    fn cold_index_overlaps_memo_history_in_one_large_document() {
-        let GatedScanFixture {
-            dirs,
-            config,
-            gate,
-            observed,
-        } = gated_scan_fixture(1, 24, true);
-        let workspace = fixture_dir(&dirs, 0);
-        let executor: Arc<dyn PlatformActionExecutor> = Arc::<GatedIdentityExecutor>::clone(&gate);
-        let worker = std::thread::spawn(move || WorkspaceSession::open(config, executor));
-        let observation = observed.recv_timeout(Duration::from_secs(5));
-        release_gate(&gate);
-        let session = worker.join().expect("scan worker").expect("open");
-        let state = gate.state.lock().expect("gate lock");
-        assert!(
-            observation.is_ok(),
-            "memo histories in one document stayed serial"
-        );
-        assert!((2..=8).contains(&state.peak), "peak={}", state.peak);
-        assert_eq!(state.active, 0);
-        assert_eq!(summaries(&session, false).len(), 24);
-        assert_equivalent_to_fresh_scan(&session, workspace);
-    }
-
-    #[test]
-    fn cold_index_shares_the_history_lane_budget_across_documents() {
-        let GatedScanFixture {
-            dirs,
-            config,
-            gate,
-            observed,
-        } = gated_scan_fixture(3, 24, true);
-        let workspace = fixture_dir(&dirs, 0);
-        let executor: Arc<dyn PlatformActionExecutor> = Arc::<GatedIdentityExecutor>::clone(&gate);
-        let worker = std::thread::spawn(move || WorkspaceSession::open(config, executor));
-        let observation = observed.recv_timeout(Duration::from_secs(5));
-        release_gate(&gate);
-        let session = worker.join().expect("scan worker").expect("open");
-        let state = gate.state.lock().expect("gate lock");
-        assert!(observation.is_ok(), "history chains stayed serial");
-        assert!((2..=8).contains(&state.peak), "global peak={}", state.peak);
-        assert_eq!(state.active, 0);
-        assert_eq!(summaries(&session, false).len(), 72);
-        assert_equivalent_to_fresh_scan(&session, workspace);
-    }
-
-    #[test]
-    fn cold_index_overlaps_independent_document_writes_with_a_bounded_lane() {
-        let GatedScanFixture {
-            dirs,
-            config,
-            gate,
-            observed,
-        } = gated_scan_fixture(12, 2, false);
-        let workspace = fixture_dir(&dirs, 0);
-        let executor: Arc<dyn PlatformActionExecutor> = Arc::<GatedIdentityExecutor>::clone(&gate);
-        let worker = std::thread::spawn(move || WorkspaceSession::open(config, executor));
-        // The timeout only bounds the intentional serial RED failure; the condvar controls
-        // ordering. Release and join even on timeout so no blocked worker leaks out of the test.
-        let observation = observed.recv_timeout(Duration::from_secs(5));
-        release_gate(&gate);
-        let session = worker.join().expect("scan worker").expect("open");
-        let state = gate.state.lock().expect("gate lock");
-        assert!(observation.is_ok(), "independent writes stayed serial");
-        assert!((2..=8).contains(&state.peak), "peak={}", state.peak);
-        assert_eq!(state.active, 0, "all writes must finish before publication");
-        assert_eq!(summaries(&session, false).len(), 24);
-        assert_equivalent_to_fresh_scan(&session, workspace);
-    }
-
-    #[test]
-    fn incremental_scan_overlaps_changed_documents_without_exposing_a_partial_projection() {
-        let GatedScanFixture {
-            dirs,
-            config,
-            gate,
-            observed,
-        } = gated_scan_fixture(12, 2, false);
-        let workspace = fixture_dir(&dirs, 0);
-        release_gate(&gate);
-        let executor: Arc<dyn PlatformActionExecutor> = Arc::<GatedIdentityExecutor>::clone(&gate);
-        let session = WorkspaceSession::open(config, executor).expect("initial projection");
-        seed_docs(workspace, 12, 3);
-        *gate.state.lock().expect("gate lock") = WriteGateState::default();
-        let worker = std::thread::spawn(move || {
-            let result = session.rebuild_projection();
-            (session, result)
-        });
-        let observation = observed.recv_timeout(Duration::from_secs(5));
-        release_gate(&gate);
-        let (session, result) = worker.join().expect("scan worker");
-        result.expect("incremental rebuild");
-        let state = gate.state.lock().expect("gate lock");
-        assert!(observation.is_ok(), "changed documents stayed serial");
-        assert!((2..=8).contains(&state.peak), "peak={}", state.peak);
-        assert_eq!(state.active, 0, "all writers finish before publication");
-        drop(state);
-        assert_eq!(summaries(&session, false).len(), 36);
-        assert_equivalent_to_fresh_scan(&session, workspace);
-    }
-
-    struct RejectIdentityExecutor {
-        inner: Arc<GatedIdentityExecutor>,
         rejected: RelativeWorkspacePath,
     }
 
-    impl PlatformActionExecutor for RejectIdentityExecutor {
+    impl PlatformActionExecutor for RejectMarkdownExecutor {
         fn execute(
             &self,
             batch: &PlatformActionBatch,
         ) -> Result<PlatformBatchResult, lomo_core::LomoError> {
             if batch.actions().iter().any(|action| {
-                matches!(action, PlatformAction::WriteFromExchange { path, .. }
-                    if path == &self.rejected)
+                matches!(
+                    action,
+                    PlatformAction::Read { path, .. } | PlatformAction::ReadToExchange { path, .. }
+                        if path == &self.rejected
+                )
             }) {
                 return Err(lomo_application::error::storage(
-                    "injected_identity_failure",
-                    "fixture rejects one identity write",
+                    "injected_markdown_failure",
+                    "fixture rejects one markdown read",
                 ));
             }
             self.inner.execute(batch)
@@ -1434,33 +913,37 @@ mod tests {
 
     #[test]
     fn failed_document_scan_drains_workers_and_never_publishes_partial_rows() {
-        let GatedScanFixture {
-            dirs,
-            config,
-            gate,
-            observed,
-        } = gated_scan_fixture(12, 2, false);
+        let dirs = (0..6)
+            .map(|_| tempdir().expect("fixture dir"))
+            .collect::<Vec<_>>();
         let workspace = fixture_dir(&dirs, 0);
-        let cache_dir = config.cache_dir.clone();
-        let rejected = lomo_workspace::memo_identity_record_path(
-            WorkspaceRootId::Notes,
-            &lomo_workspace::WorkspaceRelativePath::parse("2026_09_10.md").expect("path"),
-        )
-        .expect("identity path");
-        let executor: Arc<dyn PlatformActionExecutor> = Arc::new(RejectIdentityExecutor {
-            inner: Arc::clone(&gate),
-            rejected: RelativeWorkspacePath::parse(rejected.as_str()).expect("relative path"),
+        seed_docs(workspace, 12, 2);
+        let cache_dir = fixture_dir(&dirs, 2).to_path_buf();
+        let capability = CapabilityToken::parse("notes").expect("cap");
+        let inner = FsPlatformActionExecutor::new(fixture_dir(&dirs, 4)).expect("executor");
+        inner
+            .bind_root(capability.clone(), workspace)
+            .expect("bind");
+        let executor: Arc<dyn PlatformActionExecutor> = Arc::new(RejectMarkdownExecutor {
+            inner,
+            rejected: RelativeWorkspacePath::parse("2026_09_10.md").expect("path"),
         });
-        let worker = std::thread::spawn(move || WorkspaceSession::open(config, executor));
-        let observation = observed.recv_timeout(Duration::from_secs(5));
-        release_gate(&gate);
-        let outcome = worker.join().expect("scan worker");
-        let Err(error) = outcome else {
-            panic!("rejected write must fail the scan");
+        let config = WorkspaceSessionConfig {
+            capability,
+            root_id: WorkspaceRootId::Notes,
+            workspace_generation: WorkspaceGenerationId::mint().expect("generation"),
+            time_zone: "UTC".to_owned(),
+            date_format: lomo_application::calendar::DateFormat::default(),
+            state_dir: fixture_dir(&dirs, 1).to_path_buf(),
+            cache_dir: cache_dir.clone(),
+            runtime_dir: fixture_dir(&dirs, 3).to_path_buf(),
+            exchange_dir: fixture_dir(&dirs, 4).to_path_buf(),
+            media_stage_root: fixture_dir(&dirs, 5).to_path_buf(),
         };
-        assert!(observation.is_ok(), "valid sibling chains must run");
-        assert_eq!(error.code(), "injected_identity_failure");
-        assert_eq!(gate.state.lock().expect("gate lock").active, 0);
+        let Err(error) = WorkspaceSession::open(config, executor) else {
+            panic!("rejected read must fail the scan");
+        };
+        assert_eq!(error.code(), "injected_markdown_failure");
         let store = lomo_store::Store::open_projection(&cache_dir).expect("projection");
         assert_eq!(
             store
@@ -1476,86 +959,21 @@ mod tests {
         drop(store);
         let recovered = open_session(workspace);
         assert_eq!(summaries(&recovered.session, false).len(), 24);
-        assert_equivalent_to_fresh_scan(&recovered.session, workspace);
-    }
-
-    struct RejectFirstHistoryExecutor {
-        inner: Arc<GatedIdentityExecutor>,
-        rejected: AtomicBool,
-    }
-
-    impl PlatformActionExecutor for RejectFirstHistoryExecutor {
-        fn execute(
-            &self,
-            batch: &PlatformActionBatch,
-        ) -> Result<PlatformBatchResult, lomo_core::LomoError> {
-            let history_write = batch.actions().iter().any(|action| {
-                matches!(action, PlatformAction::WriteFromExchange { path, .. }
-                    if path.as_str().starts_with(".lomo/history/v2/objects/"))
-            });
-            if history_write && !self.rejected.swap(true, Ordering::SeqCst) {
-                return Err(lomo_application::error::storage(
-                    "injected_history_failure",
-                    "reject one history write",
-                ));
-            }
-            self.inner.execute(batch)
-        }
-    }
-
-    #[test]
-    fn failed_memo_history_drains_siblings_without_publishing_partial_rows_and_retries() {
-        let GatedScanFixture {
-            dirs,
-            config,
-            gate,
-            observed,
-        } = gated_scan_fixture(1, 24, true);
-        let workspace = fixture_dir(&dirs, 0);
-        let cache_dir = config.cache_dir.clone();
-        let executor: Arc<dyn PlatformActionExecutor> = Arc::new(RejectFirstHistoryExecutor {
-            inner: Arc::clone(&gate),
-            rejected: AtomicBool::new(false),
-        });
-        let retry_config = config.clone();
-        let worker = std::thread::spawn(move || WorkspaceSession::open(config, executor));
-        let observation = observed.recv_timeout(Duration::from_secs(5));
-        release_gate(&gate);
-        let Err(error) = worker.join().expect("scan worker") else {
-            panic!("history failure must surface")
-        };
-        assert!(observation.is_ok(), "sibling histories must run");
-        assert_eq!(error.code(), "injected_history_failure");
-        assert_eq!(gate.state.lock().expect("gate lock").active, 0);
-        let store = lomo_store::Store::open_projection(&cache_dir).expect("projection");
-        assert_eq!(
-            store
-                .query_count(&MemoQuery {
-                    search_text: None,
-                    filters: MemoFilters::default(),
-                    sort: MemoSort::default(),
-                })
-                .expect("count"),
-            0,
-            "failed scans must not publish partial rows"
-        );
-        drop(store);
-        let executor: Arc<dyn PlatformActionExecutor> = gate;
-        let recovered = WorkspaceSession::open(retry_config, executor).expect("retry");
-        assert_eq!(summaries(&recovered, false).len(), 24);
-        assert_equivalent_to_fresh_scan(&recovered, workspace);
+        assert_equivalent_to_fresh_scan(&recovered);
     }
 
     #[test]
     fn workspace_listing_uses_bounded_fanout_batches() {
         let scratch = tempdir().expect("workspace");
         seed_docs(scratch.path(), 6, 4);
+        fs::create_dir_all(scratch.path().join(".trash")).expect("trash dir");
+        fs::create_dir_all(scratch.path().join("archive_a")).expect("archive a dir");
+        fs::create_dir_all(scratch.path().join("archive_b")).expect("archive b dir");
+        fs::write(scratch.path().join("archive_a/note_a.md"), "- 10:00\na\n").expect("note a");
+        fs::write(scratch.path().join("archive_b/note_b.md"), "- 10:00\nb\n").expect("note b");
         let ctx = open_session(scratch.path());
         ctx.session.rebuild_projection().expect("seed rebuild");
 
-        // The recursive walk fans independent directory listings into one platform batch
-        // (bounded by the parallel read lane) instead of issuing one batch per directory:
-        // the `.lomo` tree alone gives the frontier more than one listing task per round.
         ctx.counting.reset();
         ctx.session.rebuild_projection().expect("idle reconcile");
         assert!(

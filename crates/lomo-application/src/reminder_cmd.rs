@@ -86,6 +86,7 @@ impl WorkspaceSession {
         let path = RelativeWorkspacePath::parse(&current.summary.source_path)?;
         let loaded = LoadedDocument::load(
             &self.io(),
+            &self.control,
             path.clone(),
             crate::document_plan::DocumentRead::ActiveMemo,
         )?;

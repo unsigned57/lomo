@@ -80,6 +80,7 @@ mod tests {
         struct Ctx {
             session: WorkspaceSession,
             workspace: PathBuf,
+            state_dir: PathBuf,
             cache_dir: PathBuf,
             _dirs: Vec<tempfile::TempDir>,
         }
@@ -89,11 +90,33 @@ mod tests {
             dirs.get(index).expect("fixture dir slot").path()
         }
 
-        fn try_open_session(workspace: &Path) -> Result<Ctx, lomo_core::LomoError> {
+        fn copy_control_db(src_state: &Path, dst_state: &Path) {
+            let src_path = src_state.join("control.db");
+            if !src_path.exists() {
+                return;
+            }
+            let src = rusqlite::Connection::open(src_path).expect("open src control.db");
+            let mut dst = rusqlite::Connection::open(dst_state.join("control.db"))
+                .expect("open dst control.db");
+            let backup =
+                rusqlite::backup::Backup::new(&src, &mut dst).expect("init control.db backup");
+            backup
+                .run_to_completion(100, std::time::Duration::ZERO, None)
+                .expect("complete control.db backup");
+        }
+
+        fn try_open_session_with_control(
+            workspace: &Path,
+            src_state: Option<&Path>,
+        ) -> Result<Ctx, lomo_core::LomoError> {
             let dirs = (0..6)
                 .map(|_| tempdir().expect("fixture dir"))
                 .collect::<Vec<_>>();
             let workspace_path = workspace.to_path_buf();
+            let state_dir = fixture_dir(&dirs, 1).to_path_buf();
+            if let Some(src) = src_state {
+                copy_control_db(src, &state_dir);
+            }
             let real = Arc::new(FsPlatformActionExecutor::new(fixture_dir(&dirs, 4))?);
             let capability = CapabilityToken::parse("notes")?;
             real.bind_root(capability.clone(), &workspace_path)?;
@@ -106,7 +129,7 @@ mod tests {
                     workspace_generation: WorkspaceGenerationId::mint()?,
                     time_zone: "UTC".to_owned(),
                     date_format: lomo_application::calendar::DateFormat::default(),
-                    state_dir: fixture_dir(&dirs, 1).to_path_buf(),
+                    state_dir: state_dir.clone(),
                     cache_dir: cache_dir.clone(),
                     runtime_dir: fixture_dir(&dirs, 3).to_path_buf(),
                     exchange_dir: fixture_dir(&dirs, 4).to_path_buf(),
@@ -117,19 +140,23 @@ mod tests {
             Ok(Ctx {
                 session,
                 workspace: workspace_path,
+                state_dir,
                 cache_dir,
                 _dirs: dirs,
             })
+        }
+
+        fn try_open_session(workspace: &Path) -> Result<Ctx, lomo_core::LomoError> {
+            try_open_session_with_control(workspace, None)
         }
 
         fn open_session(workspace: &Path) -> Ctx {
             try_open_session(workspace).expect("session")
         }
 
-        /// A second session on the same workspace with fresh private directories: its
-        /// open can only materialize from durable facts — the "全量" oracle.
-        fn fresh_oracle(workspace: &Path) -> Ctx {
-            try_open_session(workspace).expect("oracle session")
+        /// A second session on the same workspace and `control.db` with fresh `cache_dir`.
+        fn fresh_oracle(workspace: &Path, src_state: &Path) -> Ctx {
+            try_open_session_with_control(workspace, Some(src_state)).expect("oracle session")
         }
 
         fn write_doc(workspace: &Path, name: &str, blocks: &[(&str, &str)]) {
@@ -353,7 +380,7 @@ mod tests {
         /// (the live session) must equal a sibling session that could only fully
         /// materialize the durable facts — on both the public surface and the raw rows.
         fn assert_equivalent_to_fresh_scan(ctx: &Ctx) {
-            let oracle = fresh_oracle(&ctx.workspace);
+            let oracle = fresh_oracle(&ctx.workspace, &ctx.state_dir);
             assert_eq!(
                 public_dump(&ctx.session),
                 public_dump(&oracle.session),
@@ -569,7 +596,8 @@ mod tests {
                 .rebuild_projection()
                 .expect("the scoped apply must converge the rewrite, not error");
 
-            let oracle = fresh_oracle(&ctx.workspace);
+            // Notice what changed: two distinct paths, only one error vs ok?
+            let oracle = fresh_oracle(&ctx.workspace, &ctx.state_dir);
             assert_eq!(
                 public_dump(&ctx.session),
                 public_dump(&oracle.session),
@@ -942,6 +970,7 @@ mod tests {
         struct Ctx {
             session: WorkspaceSession,
             workspace: PathBuf,
+            state_dir: PathBuf,
             cache_dir: PathBuf,
             _dirs: Vec<tempfile::TempDir>,
         }
@@ -951,11 +980,33 @@ mod tests {
             dirs.get(index).expect("fixture dir slot").path()
         }
 
-        fn try_open_session(workspace: &Path) -> Result<Ctx, lomo_core::LomoError> {
+        fn copy_control_db(src_state: &Path, dst_state: &Path) {
+            let src_path = src_state.join("control.db");
+            if !src_path.exists() {
+                return;
+            }
+            let src = rusqlite::Connection::open(src_path).expect("open src control.db");
+            let mut dst = rusqlite::Connection::open(dst_state.join("control.db"))
+                .expect("open dst control.db");
+            let backup =
+                rusqlite::backup::Backup::new(&src, &mut dst).expect("init control.db backup");
+            backup
+                .run_to_completion(100, std::time::Duration::ZERO, None)
+                .expect("complete control.db backup");
+        }
+
+        fn try_open_session_with_control(
+            workspace: &Path,
+            src_state: Option<&Path>,
+        ) -> Result<Ctx, lomo_core::LomoError> {
             let dirs = (0..6)
                 .map(|_| tempdir().expect("fixture dir"))
                 .collect::<Vec<_>>();
             let workspace_path = workspace.to_path_buf();
+            let state_dir = fixture_dir(&dirs, 1).to_path_buf();
+            if let Some(src) = src_state {
+                copy_control_db(src, &state_dir);
+            }
             let real = Arc::new(FsPlatformActionExecutor::new(fixture_dir(&dirs, 4))?);
             let capability = CapabilityToken::parse("notes")?;
             real.bind_root(capability.clone(), &workspace_path)?;
@@ -968,7 +1019,7 @@ mod tests {
                     workspace_generation: WorkspaceGenerationId::mint()?,
                     time_zone: "UTC".to_owned(),
                     date_format: lomo_application::calendar::DateFormat::default(),
-                    state_dir: fixture_dir(&dirs, 1).to_path_buf(),
+                    state_dir: state_dir.clone(),
                     cache_dir: cache_dir.clone(),
                     runtime_dir: fixture_dir(&dirs, 3).to_path_buf(),
                     exchange_dir: fixture_dir(&dirs, 4).to_path_buf(),
@@ -979,19 +1030,23 @@ mod tests {
             Ok(Ctx {
                 session,
                 workspace: workspace_path,
+                state_dir,
                 cache_dir,
                 _dirs: dirs,
             })
+        }
+
+        fn try_open_session(workspace: &Path) -> Result<Ctx, lomo_core::LomoError> {
+            try_open_session_with_control(workspace, None)
         }
 
         fn open_session(workspace: &Path) -> Ctx {
             try_open_session(workspace).expect("session")
         }
 
-        /// A second session on the same workspace with fresh private directories: its
-        /// open can only materialize from durable facts — the "全量" oracle.
-        fn fresh_oracle(workspace: &Path) -> Ctx {
-            try_open_session(workspace).expect("oracle session")
+        /// A second session on the same workspace and `control.db` with fresh `cache_dir`.
+        fn fresh_oracle(workspace: &Path, src_state: &Path) -> Ctx {
+            try_open_session_with_control(workspace, Some(src_state)).expect("oracle session")
         }
 
         fn write_doc(workspace: &Path, name: &str, blocks: &[(&str, &str)]) {
@@ -1174,7 +1229,7 @@ mod tests {
         /// (the live session) must equal a sibling session that could only fully
         /// materialize the durable facts — on both the public surface and the raw rows.
         fn assert_equivalent_to_fresh_scan(ctx: &Ctx) {
-            let oracle = fresh_oracle(&ctx.workspace);
+            let oracle = fresh_oracle(&ctx.workspace, &ctx.state_dir);
             assert_eq!(
                 public_dump(&ctx.session),
                 public_dump(&oracle.session),
@@ -1224,20 +1279,11 @@ mod tests {
         }
 
         /// Writes a durable purge tombstone for `memo_id` at its canonical hashed path.
-        fn write_purge_tombstone(workspace: &Path, memo_id: &str, operation_id: &str) {
-            let tombstone = lomo_store::PurgeRecordV1 {
-                memo_id: memo_id.to_owned(),
-                operation_id: operation_id.to_owned(),
-                purged_at_ms: 1_757_600_000_000,
-            };
-            let rel = lomo_store::purge_record_relative_path(memo_id).expect("purge path");
-            let abs = workspace.join(rel.as_str());
-            fs::create_dir_all(abs.parent().expect("purge dir")).expect("purge dir");
-            fs::write(
-                &abs,
-                lomo_store::encode_purge_record(&tombstone).expect("encode"),
-            )
-            .expect("write tombstone");
+        fn write_purge_tombstone(state_dir: &Path, memo_id: &str, operation_id: &str) {
+            lomo_store::ControlStore::open(state_dir)
+                .expect("open control store")
+                .record_purged_memo(memo_id, 1_757_600_000_000, Some(operation_id))
+                .expect("record purge tombstone");
         }
 
         /// One doc-absent ghost record whose only authority is its own bytes.
@@ -1361,7 +1407,7 @@ mod tests {
             // A peer-delivered tombstone lands while the document is untouched.
             // Cold: the record is suppressed, the document row stays — the
             // tombstone retires the trash lane only.
-            write_purge_tombstone(&ctx.workspace, &victim, "r4-purge");
+            write_purge_tombstone(&ctx.state_dir, &victim, "r4-purge");
             ctx.session
                 .rebuild_projection()
                 .expect("the scoped purge converges");
@@ -1465,7 +1511,7 @@ mod tests {
                     ("10:03:00", "restored neighbor"),
                 ],
             );
-            write_purge_tombstone(&ctx.workspace, &victim, "r4-purge-rescan");
+            write_purge_tombstone(&ctx.state_dir, &victim, "r4-purge-rescan");
             ctx.session
                 .rebuild_projection()
                 .expect("same-pass rescan converges the purge");
@@ -1600,6 +1646,7 @@ mod tests {
         struct Ctx {
             session: WorkspaceSession,
             workspace: PathBuf,
+            state_dir: PathBuf,
             cache_dir: PathBuf,
             _dirs: Vec<tempfile::TempDir>,
         }
@@ -1609,11 +1656,33 @@ mod tests {
             dirs.get(index).expect("fixture dir slot").path()
         }
 
-        fn try_open_session(workspace: &Path) -> Result<Ctx, lomo_core::LomoError> {
+        fn copy_control_db(src_state: &Path, dst_state: &Path) {
+            let src_path = src_state.join("control.db");
+            if !src_path.exists() {
+                return;
+            }
+            let src = rusqlite::Connection::open(src_path).expect("open src control.db");
+            let mut dst = rusqlite::Connection::open(dst_state.join("control.db"))
+                .expect("open dst control.db");
+            let backup =
+                rusqlite::backup::Backup::new(&src, &mut dst).expect("init control.db backup");
+            backup
+                .run_to_completion(100, std::time::Duration::ZERO, None)
+                .expect("complete control.db backup");
+        }
+
+        fn try_open_session_with_control(
+            workspace: &Path,
+            src_state: Option<&Path>,
+        ) -> Result<Ctx, lomo_core::LomoError> {
             let dirs = (0..6)
                 .map(|_| tempdir().expect("fixture dir"))
                 .collect::<Vec<_>>();
             let workspace_path = workspace.to_path_buf();
+            let state_dir = fixture_dir(&dirs, 1).to_path_buf();
+            if let Some(src) = src_state {
+                copy_control_db(src, &state_dir);
+            }
             let real = Arc::new(FsPlatformActionExecutor::new(fixture_dir(&dirs, 4))?);
             let capability = CapabilityToken::parse("notes")?;
             real.bind_root(capability.clone(), &workspace_path)?;
@@ -1626,7 +1695,7 @@ mod tests {
                     workspace_generation: WorkspaceGenerationId::mint()?,
                     time_zone: "UTC".to_owned(),
                     date_format: lomo_application::calendar::DateFormat::default(),
-                    state_dir: fixture_dir(&dirs, 1).to_path_buf(),
+                    state_dir: state_dir.clone(),
                     cache_dir: cache_dir.clone(),
                     runtime_dir: fixture_dir(&dirs, 3).to_path_buf(),
                     exchange_dir: fixture_dir(&dirs, 4).to_path_buf(),
@@ -1637,19 +1706,19 @@ mod tests {
             Ok(Ctx {
                 session,
                 workspace: workspace_path,
+                state_dir,
                 cache_dir,
                 _dirs: dirs,
             })
         }
 
         fn open_session(workspace: &Path) -> Ctx {
-            try_open_session(workspace).expect("session")
+            try_open_session_with_control(workspace, None).expect("session")
         }
 
-        /// A second session on the same workspace with fresh private directories: its
-        /// open can only materialize from durable facts — the "全量" oracle.
-        fn fresh_oracle(workspace: &Path) -> Result<Ctx, lomo_core::LomoError> {
-            try_open_session(workspace)
+        /// A second session on the same workspace and `control.db` with fresh `cache_dir`.
+        fn fresh_oracle(workspace: &Path, src_state: &Path) -> Result<Ctx, lomo_core::LomoError> {
+            try_open_session_with_control(workspace, Some(src_state))
         }
 
         fn write_doc(workspace: &Path, name: &str, blocks: &[(&str, &str)]) {
@@ -1832,7 +1901,8 @@ mod tests {
         /// (the live session) must equal a sibling session that could only fully
         /// materialize the durable facts — on both the public surface and the raw rows.
         fn assert_equivalent_to_fresh_scan(ctx: &Ctx) {
-            let oracle = fresh_oracle(&ctx.workspace).expect("fresh oracle session");
+            let oracle =
+                fresh_oracle(&ctx.workspace, &ctx.state_dir).expect("fresh oracle session");
             assert_eq!(
                 public_dump(&ctx.session),
                 public_dump(&oracle.session),
@@ -1882,27 +1952,24 @@ mod tests {
         }
 
         /// Writes a durable purge tombstone for `memo_id` at its canonical hashed path.
-        fn write_purge_tombstone(workspace: &Path, memo_id: &str, operation_id: &str) {
-            let tombstone = lomo_store::PurgeRecordV1 {
-                memo_id: memo_id.to_owned(),
-                operation_id: operation_id.to_owned(),
-                purged_at_ms: 1_757_600_000_000,
-            };
-            let rel = lomo_store::purge_record_relative_path(memo_id).expect("purge path");
-            let abs = workspace.join(rel.as_str());
-            fs::create_dir_all(abs.parent().expect("purge dir")).expect("purge dir");
-            fs::write(
-                &abs,
-                lomo_store::encode_purge_record(&tombstone).expect("encode"),
-            )
-            .expect("write tombstone");
+        fn write_purge_tombstone(state_dir: &Path, memo_id: &str, operation_id: &str) {
+            lomo_store::ControlStore::open(state_dir)
+                .expect("open control store")
+                .record_purged_memo(memo_id, 1_757_600_000_000, Some(operation_id))
+                .expect("record purge tombstone");
         }
 
-        /// Deletes the durable purge tombstone for `memo_id` — the file-level
-        /// suppression lift a peer redelivery can surface on its own.
-        fn remove_purge_tombstone(workspace: &Path, memo_id: &str) {
-            let rel = lomo_store::purge_record_relative_path(memo_id).expect("purge path");
-            fs::remove_file(workspace.join(rel.as_str())).expect("remove tombstone");
+        /// Deletes the durable purge tombstone for `memo_id` from `control.db`.
+        fn remove_purge_tombstone(state_dir: &Path, memo_id: &str) {
+            let conn = rusqlite::Connection::open(state_dir.join("control.db"))
+                .expect("open control.db to remove purge tombstone");
+            let removed = conn
+                .execute(
+                    "DELETE FROM purged_memo WHERE memo_id = ?1",
+                    rusqlite::params![memo_id],
+                )
+                .expect("delete purge tombstone row");
+            assert_eq!(removed, 1, "purge tombstone row must exist");
         }
 
         /// One doc-absent ghost record whose only authority is its own bytes.
@@ -2020,53 +2087,12 @@ mod tests {
             );
         }
 
-        /// Writes a durable pinned state head plus its tip object for `memo_id` — the
-        /// shape a peer's state sync delivers — without any document or record that
-        /// could project a `memo` row for it.
-        fn write_pinned_state_tip(workspace: &Path, memo_id: &str, pinned_at_ms: i64) {
-            let paths = lomo_workspace::WorkspaceLayout::for_workspace_with_layout(
-                Path::new(""),
-                lomo_workspace::LomoLayoutVersion::V2,
-            );
-            let revision =
-                lomo_workspace::StateRevisionV2::create(lomo_workspace::StateRevisionCreate {
-                    memo_id,
-                    parent: None,
-                    pinned: true,
-                    trashed: false,
-                    pinned_at_ms: Some(pinned_at_ms),
-                    trashed_at_ms: None,
-                    pin_operation_id: Some("peer-pin".to_owned()),
-                    trash_operation_id: None,
-                    canonical_metadata: "",
-                    created_at_ms: pinned_at_ms,
-                })
-                .expect("state revision");
-            let head = lomo_workspace::StateHead {
-                memo_id: memo_id.to_owned(),
-                head_revision_id: revision.revision_id.clone(),
-            };
-            let object = lomo_workspace::encode_record(&lomo_workspace::LomoPayload {
-                kind: lomo_workspace::LomoRecordKind::State,
-                record_id: revision.revision_id.as_str().to_owned(),
-                body_json: serde_json::to_string(&revision).expect("revision json"),
-            })
-            .expect("state object record");
-            let head_record = lomo_workspace::encode_record(&lomo_workspace::LomoPayload {
-                kind: lomo_workspace::LomoRecordKind::State,
-                record_id: format!("head:{memo_id}"),
-                body_json: serde_json::to_string(&head).expect("head json"),
-            })
-            .expect("state head record");
-            let object_path = workspace.join(lomo_workspace::state_revision_path(
-                &paths,
-                &revision.revision_id,
-            ));
-            let head_path = workspace.join(lomo_workspace::state_head_path(&paths, memo_id));
-            fs::create_dir_all(object_path.parent().expect("object dir")).expect("object dir");
-            fs::create_dir_all(head_path.parent().expect("head dir")).expect("head dir");
-            fs::write(object_path, object).expect("write state object");
-            fs::write(head_path, head_record).expect("write state head");
+        /// Writes a durable pinned state row into `control.db` without any document or record.
+        fn write_pinned_state_tip(state_dir: &Path, memo_id: &str, pinned_at_ms: i64) {
+            lomo_store::ControlStore::open(state_dir)
+                .expect("open control store")
+                .set_pin_state(memo_id, Some(pinned_at_ms), "peer-pin", pinned_at_ms)
+                .expect("write pin state");
         }
 
         // ---------- pin facts the cascade delete must heal ----------
@@ -2091,7 +2117,7 @@ mod tests {
             pin_active(&ctx, &victim, "pin-victim");
             commit_dual_lane(&ctx, &victim);
 
-            write_purge_tombstone(&ctx.workspace, &victim, "r5-purge");
+            write_purge_tombstone(&ctx.state_dir, &victim, "r5-purge");
             ctx.session
                 .rebuild_projection()
                 .expect("the scoped purge converges and re-pins");
@@ -2200,7 +2226,7 @@ mod tests {
             app_trash(&ctx, &echo, "del-echo");
             assert_equivalent_to_fresh_scan(&ctx);
 
-            write_purge_tombstone(&ctx.workspace, &echo, "r5-purge-echo");
+            write_purge_tombstone(&ctx.state_dir, &echo, "r5-purge-echo");
             ctx.session
                 .rebuild_projection()
                 .expect("a tombstoned pinned echo must not wedge the scoped reconcile");
@@ -2309,7 +2335,7 @@ mod tests {
             let ctx = open_session(scratch.path());
             ctx.session.rebuild_projection().expect("seed");
 
-            write_pinned_state_tip(&ctx.workspace, "ghost-pinned", 1_757_500_000_000);
+            write_pinned_state_tip(&ctx.state_dir, "ghost-pinned", 1_757_500_000_000);
             ctx.session
                 .rebuild_projection()
                 .expect("a rowless pinned tip must not wedge the scoped reconcile");
@@ -2341,7 +2367,7 @@ mod tests {
 
             // A peer-delivered tombstone for an identity that was never trashed:
             // no membership means `apply_purged_id` must leave the row standing.
-            write_purge_tombstone(&ctx.workspace, &victim, "r5-pure-purge");
+            write_purge_tombstone(&ctx.state_dir, &victim, "r5-pure-purge");
             ctx.session
                 .rebuild_projection()
                 .expect("the scoped purge keeps the document row");
@@ -2372,7 +2398,7 @@ mod tests {
 
             // Peer tombstone over the pure document row: it commits `purged_memo`
             // while the row stays active.
-            write_purge_tombstone(&ctx.workspace, &reclaimed, "r5-lift");
+            write_purge_tombstone(&ctx.state_dir, &reclaimed, "r5-lift");
             ctx.session
                 .rebuild_projection()
                 .expect("the tombstone commits");
@@ -2405,7 +2431,7 @@ mod tests {
             );
 
             // Peer lift: the tombstone disappears, the record speaks again.
-            remove_purge_tombstone(&ctx.workspace, &reclaimed);
+            remove_purge_tombstone(&ctx.state_dir, &reclaimed);
             ctx.session
                 .rebuild_projection()
                 .expect("the lifted suppression lets the record claim");
@@ -2434,7 +2460,7 @@ mod tests {
             ctx.session.rebuild_projection().expect("seed");
             let victim = memo_by_body(&ctx, "twice dead");
 
-            write_purge_tombstone(&ctx.workspace, &victim, "r5-lift-dead");
+            write_purge_tombstone(&ctx.state_dir, &victim, "r5-lift-dead");
             ctx.session
                 .rebuild_projection()
                 .expect("the tombstone commits");
@@ -2450,7 +2476,7 @@ mod tests {
             ctx.session
                 .rebuild_projection()
                 .expect("the suppressed record cannot project");
-            remove_purge_tombstone(&ctx.workspace, &victim);
+            remove_purge_tombstone(&ctx.state_dir, &victim);
             remove_trash_record(&ctx.workspace, &victim);
             ctx.session
                 .rebuild_projection()

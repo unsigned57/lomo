@@ -6,6 +6,7 @@
 use std::{collections::BTreeMap, fmt};
 
 use jiff::ToSpan;
+use lomo_store::StatisticsBucket;
 
 use crate::calendar::{CalendarError, CivilDate, CivilTime};
 
@@ -287,6 +288,7 @@ fn compute_period_boundaries(as_of: CivilDate) -> Result<PeriodBoundaries, Stati
 
 #[derive(Default)]
 struct AggregationAccumulator {
+    total_memos: u64,
     total_words: u64,
     total_characters: u64,
     memo_count_by_date: BTreeMap<CivilDate, u64>,
@@ -304,148 +306,113 @@ struct AggregationAccumulator {
 }
 
 impl AggregationAccumulator {
-    fn process_fact(
+    fn process_bucket(
         &mut self,
-        fact: &StatisticsMemoFact,
+        bucket: &StatisticsBucket,
         tz: &jiff::tz::TimeZone,
         bounds: &PeriodBoundaries,
     ) -> Result<(), StatisticsError> {
-        self.total_words = self
-            .total_words
-            .checked_add(fact.word_count)
-            .ok_or_else(|| StatisticsError::Overflow {
-                message: "total_words overflow".to_string(),
-            })?;
-        self.total_characters = self
-            .total_characters
-            .checked_add(fact.char_count)
-            .ok_or_else(|| StatisticsError::Overflow {
-                message: "total_characters overflow".to_string(),
-            })?;
+        let count = bucket.memo_count;
+        checked_add(&mut self.total_memos, count, "total_memos")?;
+        checked_add(&mut self.total_words, bucket.word_count, "total_words")?;
+        checked_add(
+            &mut self.total_characters,
+            bucket.char_count,
+            "total_characters",
+        )?;
 
-        if fact.created_at_ms <= 0 {
-            return Err(CalendarError::InvalidEpochMs(fact.created_at_ms).into());
+        let first = local_datetime(bucket.first_ms, tz)?;
+        let date = jiff_date_to_civil(first.date())?;
+        let first_time = civil_time_from_jiff(first.time())?;
+        let hour = first_time.hour();
+        let day_of_week = DayOfWeek::from_iso_weekday(date.weekday()?)?;
+        checked_add(
+            self.memo_count_by_date.entry(date).or_default(),
+            count,
+            "memo_count_by_date",
+        )?;
+        checked_add(
+            self.hourly_distribution.entry(hour).or_default(),
+            count,
+            "hourly_distribution",
+        )?;
+        checked_add(
+            self.weekly_hour_distribution
+                .entry(day_of_week)
+                .or_default()
+                .entry(hour)
+                .or_default(),
+            count,
+            "weekly_hour_distribution",
+        )?;
+
+        self.update_period_counts(date, count, bounds)?;
+        if date >= bounds.this_year && date < bounds.next_year {
+            let last_time = if bucket.first_ms == bucket.last_ms {
+                first_time
+            } else {
+                civil_time_from_jiff(local_datetime(bucket.last_ms, tz)?.time())?
+            };
+            self.earliest_daily_memo_time = Some(
+                self.earliest_daily_memo_time
+                    .map_or(first_time, |current| current.min(first_time)),
+            );
+            self.latest_daily_memo_time = Some(
+                self.latest_daily_memo_time
+                    .map_or(last_time, |current| current.max(last_time)),
+            );
         }
-
-        let ts = jiff::Timestamp::from_millisecond(fact.created_at_ms).map_err(|err| {
-            CalendarError::Overflow {
-                message: err.to_string(),
-            }
-        })?;
-        let zoned = ts.to_zoned(tz.clone());
-
-        let j_date = zoned.date();
-        let date = jiff_date_to_civil(j_date)?;
-        let j_time = zoned.time();
-        let hour = u8::try_from(j_time.hour()).map_err(|e| StatisticsError::Overflow {
-            message: e.to_string(),
-        })?;
-        let minute = u8::try_from(j_time.minute()).map_err(|e| StatisticsError::Overflow {
-            message: e.to_string(),
-        })?;
-        let second = u8::try_from(j_time.second()).map_err(|e| StatisticsError::Overflow {
-            message: e.to_string(),
-        })?;
-        let civil_time = CivilTime::new(hour, minute, second)?;
-
-        let weekday_num = date.weekday()?;
-        let day_of_week = DayOfWeek::from_iso_weekday(weekday_num)?;
-
-        let date_count = self.memo_count_by_date.entry(date).or_insert(0);
-        *date_count = date_count
-            .checked_add(1)
-            .ok_or_else(|| StatisticsError::Overflow {
-                message: "memo_count_by_date overflow".to_string(),
-            })?;
-
-        let hour_count = self.hourly_distribution.entry(hour).or_insert(0);
-        *hour_count = hour_count
-            .checked_add(1)
-            .ok_or_else(|| StatisticsError::Overflow {
-                message: "hourly_distribution overflow".to_string(),
-            })?;
-
-        let day_map = self
-            .weekly_hour_distribution
-            .entry(day_of_week)
-            .or_default();
-        let day_hour_count = day_map.entry(hour).or_insert(0);
-        *day_hour_count =
-            day_hour_count
-                .checked_add(1)
-                .ok_or_else(|| StatisticsError::Overflow {
-                    message: "weekly_hour_distribution overflow".to_string(),
-                })?;
-
-        self.update_period_counts(date, civil_time, bounds)?;
-        self.record_tags(&fact.tags)?;
         Ok(())
     }
 
     fn update_period_counts(
         &mut self,
         date: CivilDate,
-        civil_time: CivilTime,
+        count: u64,
         bounds: &PeriodBoundaries,
     ) -> Result<(), StatisticsError> {
         if date >= bounds.this_week {
-            self.this_week_count =
-                self.this_week_count
-                    .checked_add(1)
-                    .ok_or_else(|| StatisticsError::Overflow {
-                        message: "this_week_count overflow".to_string(),
-                    })?;
+            self.this_week_count = self.this_week_count.checked_add(count).ok_or_else(|| {
+                StatisticsError::Overflow {
+                    message: "this_week_count overflow".to_string(),
+                }
+            })?;
         } else if date >= bounds.last_week {
-            self.last_week_count =
-                self.last_week_count
-                    .checked_add(1)
-                    .ok_or_else(|| StatisticsError::Overflow {
-                        message: "last_week_count overflow".to_string(),
-                    })?;
+            self.last_week_count = self.last_week_count.checked_add(count).ok_or_else(|| {
+                StatisticsError::Overflow {
+                    message: "last_week_count overflow".to_string(),
+                }
+            })?;
         }
 
         if date >= bounds.this_month {
-            self.this_month_count =
-                self.this_month_count
-                    .checked_add(1)
-                    .ok_or_else(|| StatisticsError::Overflow {
-                        message: "this_month_count overflow".to_string(),
-                    })?;
+            self.this_month_count = self.this_month_count.checked_add(count).ok_or_else(|| {
+                StatisticsError::Overflow {
+                    message: "this_month_count overflow".to_string(),
+                }
+            })?;
         } else if date >= bounds.last_month {
-            self.last_month_count =
-                self.last_month_count
-                    .checked_add(1)
-                    .ok_or_else(|| StatisticsError::Overflow {
-                        message: "last_month_count overflow".to_string(),
-                    })?;
+            self.last_month_count = self.last_month_count.checked_add(count).ok_or_else(|| {
+                StatisticsError::Overflow {
+                    message: "last_month_count overflow".to_string(),
+                }
+            })?;
         }
 
         if date >= bounds.this_year {
-            self.this_year_count =
-                self.this_year_count
-                    .checked_add(1)
-                    .ok_or_else(|| StatisticsError::Overflow {
-                        message: "this_year_count overflow".to_string(),
-                    })?;
+            self.this_year_count = self.this_year_count.checked_add(count).ok_or_else(|| {
+                StatisticsError::Overflow {
+                    message: "this_year_count overflow".to_string(),
+                }
+            })?;
         } else if date >= bounds.last_year {
-            self.last_year_count =
-                self.last_year_count
-                    .checked_add(1)
-                    .ok_or_else(|| StatisticsError::Overflow {
-                        message: "last_year_count overflow".to_string(),
-                    })?;
+            self.last_year_count = self.last_year_count.checked_add(count).ok_or_else(|| {
+                StatisticsError::Overflow {
+                    message: "last_year_count overflow".to_string(),
+                }
+            })?;
         }
 
-        if date >= bounds.this_year && date < bounds.next_year {
-            self.earliest_daily_memo_time = Some(
-                self.earliest_daily_memo_time
-                    .map_or(civil_time, |curr| curr.min(civil_time)),
-            );
-            self.latest_daily_memo_time = Some(
-                self.latest_daily_memo_time
-                    .map_or(civil_time, |curr| curr.max(civil_time)),
-            );
-        }
         Ok(())
     }
 
@@ -463,6 +430,38 @@ impl AggregationAccumulator {
         }
         Ok(())
     }
+}
+
+fn checked_add(counter: &mut u64, count: u64, name: &str) -> Result<(), StatisticsError> {
+    *counter = counter
+        .checked_add(count)
+        .ok_or_else(|| StatisticsError::Overflow {
+            message: format!("{name} overflow"),
+        })?;
+    Ok(())
+}
+
+fn local_datetime(
+    epoch_ms: i64,
+    tz: &jiff::tz::TimeZone,
+) -> Result<jiff::civil::DateTime, StatisticsError> {
+    if epoch_ms <= 0 {
+        return Err(CalendarError::InvalidEpochMs(epoch_ms).into());
+    }
+    let timestamp =
+        jiff::Timestamp::from_millisecond(epoch_ms).map_err(|error| CalendarError::Overflow {
+            message: error.to_string(),
+        })?;
+    Ok(tz.to_datetime(timestamp))
+}
+
+fn civil_time_from_jiff(time: jiff::civil::Time) -> Result<CivilTime, StatisticsError> {
+    let [hour, minute, second] = [time.hour(), time.minute(), time.second()].map(|part| {
+        u8::try_from(part).map_err(|error| StatisticsError::Overflow {
+            message: error.to_string(),
+        })
+    });
+    Ok(CivilTime::new(hour?, minute?, second?)?)
 }
 
 fn compute_streaks(
@@ -573,9 +572,47 @@ pub fn calculate_statistics(
     let mut acc = AggregationAccumulator::default();
 
     for fact in facts {
-        acc.process_fact(fact, &tz, &bounds)?;
+        acc.process_bucket(
+            &StatisticsBucket {
+                first_ms: fact.created_at_ms,
+                last_ms: fact.created_at_ms,
+                memo_count: 1,
+                word_count: fact.word_count,
+                char_count: fact.char_count,
+            },
+            &tz,
+            &bounds,
+        )?;
+        acc.record_tags(&fact.tags)?;
     }
+    finish_statistics(as_of_date, acc)
+}
 
+/// Aggregates the same statistics from a consistent store snapshot.
+pub(crate) fn calculate_projected_statistics(
+    snapshot: &StatisticsSnapshot,
+    reader: &lomo_store::StoreReader,
+) -> Result<MemoStatistics, lomo_core::LomoError> {
+    let zone = crate::calendar::resolve_zone(&snapshot.zone).map_err(StatisticsError::from)?;
+    let bounds = compute_period_boundaries(snapshot.as_of)?;
+    let mut acc = AggregationAccumulator::default();
+    let tags = reader.visit_statistics(&zone, |bucket| {
+        acc.process_bucket(&bucket, &zone, &bounds)
+            .map_err(Into::into)
+    })?;
+    for tag in tags {
+        let count = u64::try_from(tag.count).map_err(|error| StatisticsError::Overflow {
+            message: error.to_string(),
+        })?;
+        acc.tag_map.insert(tag.name, count);
+    }
+    Ok(finish_statistics(snapshot.as_of, acc)?)
+}
+
+fn finish_statistics(
+    as_of_date: CivilDate,
+    acc: AggregationAccumulator,
+) -> Result<MemoStatistics, StatisticsError> {
     let mut tag_counts: Vec<MemoTagCount> = acc
         .tag_map
         .into_iter()
@@ -592,11 +629,8 @@ pub fn calculate_statistics(
             message: e.to_string(),
         })?;
 
-    let total_memos = u64::try_from(facts.len()).map_err(|e| StatisticsError::Overflow {
-        message: e.to_string(),
-    })?;
-
-    let average_words_per_memo = if facts.is_empty() {
+    let total_memos = acc.total_memos;
+    let average_words_per_memo = if total_memos == 0 {
         0.0
     } else {
         u64_to_f64(acc.total_words) / u64_to_f64(total_memos)

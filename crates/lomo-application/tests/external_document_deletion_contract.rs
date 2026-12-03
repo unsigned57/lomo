@@ -23,9 +23,8 @@ mod tests {
     use lomo_application::{CreateMemoRequest, WorkspaceSession, WorkspaceSessionConfig};
     use lomo_core::{CapabilityToken, OperationId, RelativeWorkspacePath};
     use lomo_platform_fs::FsPlatformActionExecutor;
-    use lomo_workspace::{
-        MemoIdentityMap, WorkspaceRelativePath, WorkspaceRootId, memo_identity_record_path,
-    };
+    use lomo_store::ControlStore;
+    use lomo_workspace::WorkspaceRootId;
     use std::{fs, sync::Arc};
     use tempfile::tempdir;
     struct TestContext {
@@ -114,6 +113,7 @@ mod tests {
     fn reopening_after_external_deletion_allows_same_day_creation() {
         for reopen in [true, false] {
             let ctx = setup_test_context();
+            let state_dir = ctx.config.state_dir.clone();
             let first = create(&ctx, "before-external-deletion");
             fs::remove_file(ctx.workspace_path.join("2026_11_04.md")).expect("external removal");
             let session = if reopen {
@@ -156,15 +156,11 @@ mod tests {
                 fs::read_to_string(ctx.workspace_path.join("2026_11_04.md")).expect("document");
             assert!(bytes.contains("after-external-deletion"));
             assert!(!bytes.contains("before-external-deletion"));
-            let record_path = memo_identity_record_path(
-                WorkspaceRootId::Notes,
-                &WorkspaceRelativePath::parse("2026_11_04.md").expect("document path"),
-            )
-            .expect("record path");
-            let map = MemoIdentityMap::decode(
-                &fs::read(ctx.workspace_path.join(record_path.as_str())).expect("identity record"),
-            )
-            .expect("identity map");
+            let control = ControlStore::open(&state_dir).expect("open control store");
+            let map = control
+                .get_identity_map_for_path(WorkspaceRootId::Notes, "2026_11_04.md")
+                .expect("query identity map")
+                .expect("identity map");
             assert!(map.retired_ids().contains(&first.memo_id));
             let failure = session
                 .update_memo(lomo_application::UpdateMemoRequest {

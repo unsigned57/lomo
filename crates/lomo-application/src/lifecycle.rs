@@ -3,9 +3,8 @@
 use lomo_core::{LomoError, OperationId, PageSize, RelativeWorkspacePath};
 use lomo_store::{
     DocumentPublication, MemoFilters, MemoHistoryPage, MemoQuery, MemoSnapshot, MemoSort,
-    PageCursor, PurgeRecordV1, SafPermanentDeleteTarget, SafProjectionCommitResult,
-    SafProjectionMutation, SafProjectionMutationKind, ScannedMemoProjection, encode_purge_record,
-    purge_record_relative_path,
+    PageCursor, SafPermanentDeleteTarget, SafProjectionCommitResult, SafProjectionMutation,
+    SafProjectionMutationKind, ScannedMemoProjection,
 };
 use lomo_workspace::{
     DocumentPatchCommand, MemoId, SourceFingerprint, decode_trash_record,
@@ -16,7 +15,10 @@ use serde::Serialize;
 use crate::{
     document_plan::{LoadedDocument, project_memo},
     error::{conflict, resource_limit, validation},
-    record_plan::{StateChange, state_files},
+    intent::{
+        PendingControlCommit, PendingControlPurge, PendingControlStateChange,
+        PendingStateChangeKind,
+    },
     resource::{MAX_TRANSACTION_BYTES, MAX_TRANSACTION_FILES},
     session::WorkspaceSession,
     transaction::{PlannedFile, TransactionInput, payload_digest},
@@ -426,6 +428,53 @@ impl WorkspaceSession {
         })
     }
 
+    fn plan_delete_target(
+        &self,
+        target: &PermanentDeleteManyTarget,
+    ) -> Result<(PlannedFile, SafPermanentDeleteTarget, u64), LomoError> {
+        let summary = self
+            .with_reader(|store| store.get_memo_projection(target.memo_id.as_str()))?
+            .ok_or_else(|| validation("memo_not_found", "permanent delete target is absent"))?;
+        if !summary.is_trashed {
+            return Err(validation(
+                "memo_not_trashed",
+                "permanent delete requires a memo currently projected in trash",
+            ));
+        }
+        if summary.content_revision != target.expected_revision
+            || summary.file_fingerprint != target.expected_fingerprint
+            || summary.source_path != target.source_path
+        {
+            return Err(conflict(
+                "stale_snapshot",
+                "permanent delete target snapshot is stale",
+            ));
+        }
+        let trash_path = RelativeWorkspacePath::parse(
+            trash_record_relative_path(target.memo_id.as_str(), &summary.source_path)?.as_str(),
+        )?;
+        let trash_file = self.io().require(&trash_path)?;
+        let byte_len = u64::try_from(trash_file.bytes.len())
+            .map_err(|error| resource_limit("transaction_too_large", error.to_string()))?;
+        let saf_target = SafPermanentDeleteTarget {
+            memo_id: target.memo_id.as_str().to_owned(),
+            source_path: target.source_path.clone(),
+            expected_revision: target.expected_revision,
+            expected_fingerprint: target.expected_fingerprint.clone(),
+            result_fingerprint: summary.file_fingerprint,
+            reminder_ids: summary
+                .reminders
+                .iter()
+                .map(|reminder| reminder.opaque_id.clone())
+                .collect(),
+        };
+        Ok((
+            PlannedFile::delete(trash_path, &trash_file),
+            saf_target,
+            byte_len,
+        ))
+    }
+
     /// Plans and commits one bounded permanent-delete chunk as a single durable intent.
     fn commit_delete_chunk(
         &self,
@@ -437,56 +486,20 @@ impl WorkspaceSession {
         let mut files = Vec::with_capacity(chunk.len());
         let mut retained_bytes = 0_u64;
         let mut batch_targets = Vec::with_capacity(chunk.len());
+        let mut purges = Vec::with_capacity(chunk.len());
+        let purged_at_ms = epoch_millis()?;
         for target in chunk {
-            let summary = self
-                .with_reader(|store| store.get_memo_projection(target.memo_id.as_str()))?
-                .ok_or_else(|| validation("memo_not_found", "permanent delete target is absent"))?;
-            if !summary.is_trashed {
-                return Err(validation(
-                    "memo_not_trashed",
-                    "permanent delete requires a memo currently projected in trash",
-                ));
-            }
-            if summary.content_revision != target.expected_revision
-                || summary.file_fingerprint != target.expected_fingerprint
-                || summary.source_path != target.source_path
-            {
-                return Err(conflict(
-                    "stale_snapshot",
-                    "permanent delete target snapshot is stale",
-                ));
-            }
-            let trash_path = RelativeWorkspacePath::parse(
-                trash_record_relative_path(target.memo_id.as_str(), &summary.source_path)?.as_str(),
-            )?;
-            let trash_file = self.io().require(&trash_path)?;
-            retained_bytes =
-                retained_bytes
-                    .checked_add(u64::try_from(trash_file.bytes.len()).map_err(|error| {
-                        resource_limit("transaction_too_large", error.to_string())
-                    })?)
-                    .ok_or_else(|| {
-                        resource_limit("transaction_too_large", "batch byte accounting overflow")
-                    })?;
-            batch_targets.push(SafPermanentDeleteTarget {
-                memo_id: target.memo_id.as_str().to_owned(),
-                source_path: target.source_path.clone(),
-                expected_revision: target.expected_revision,
-                expected_fingerprint: target.expected_fingerprint.clone(),
-                // A direct permanent delete does not rewrite the source document; refreshing
-                // sibling rows to the same fingerprint keeps the batch contract uniform.
-                result_fingerprint: summary.file_fingerprint.clone(),
-                reminder_ids: summary
-                    .reminders
-                    .iter()
-                    .map(|reminder| reminder.opaque_id.clone())
-                    .collect(),
+            let (planned_delete, saf_target, byte_len) = self.plan_delete_target(target)?;
+            retained_bytes = retained_bytes.checked_add(byte_len).ok_or_else(|| {
+                resource_limit("transaction_too_large", "batch byte accounting overflow")
+            })?;
+            batch_targets.push(saf_target);
+            files.push(planned_delete);
+            purges.push(PendingControlPurge {
+                memo_id: target.memo_id.clone(),
+                purged_at_ms,
+                operation_id: child_id.clone(),
             });
-            files.push(PlannedFile::delete(trash_path, &trash_file));
-            // The purge tombstone is the durable fact that survives record resurrection: a
-            // peer-redelivered or filesystem-restored trash record can never re-project this
-            // memo because rebuild suppresses every identity recorded under .lomo/purged/v1/.
-            files.push(self.purge_tombstone_file(&target.memo_id, child_id, epoch_millis()?)?);
         }
         let first = chunk
             .first()
@@ -529,32 +542,12 @@ impl WorkspaceSession {
                 files,
                 mutations: vec![publication],
                 staging: Vec::new(),
+                control: Some(PendingControlCommit {
+                    purges,
+                    ..PendingControlCommit::default()
+                }),
             },
         )
-    }
-
-    /// Plans the durable purge tombstone for one permanently deleted memo.
-    ///
-    /// The record sits at the hash-addressed `.lomo/purged/v1/<sha256(memo_id)>.rec` path and
-    /// joins the same transaction as the trash-record delete, so no crash prefix can remove the
-    /// recoverable snapshot without leaving the suppression fact. A pre-existing tombstone is
-    /// carried as the `before` snapshot and overwritten only with newer purge evidence.
-    fn purge_tombstone_file(
-        &self,
-        memo_id: &MemoId,
-        operation_id: &OperationId,
-        purged_at_ms: i64,
-    ) -> Result<PlannedFile, LomoError> {
-        let relative =
-            RelativeWorkspacePath::parse(purge_record_relative_path(memo_id.as_str())?.as_str())?;
-        let record = PurgeRecordV1 {
-            memo_id: memo_id.as_str().to_owned(),
-            operation_id: operation_id.as_str().to_owned(),
-            purged_at_ms,
-        };
-        let bytes = encode_purge_record(&record)?;
-        let before = self.io().read(&relative)?;
-        Ok(PlannedFile::new(relative, before.as_ref(), bytes))
     }
 }
 
@@ -573,8 +566,10 @@ impl WorkspaceSession {
         let trash_file = self.io().require(&trash_path)?;
         let trash = decode_trash_record(&trash_file.bytes)?;
         let path = RelativeWorkspacePath::parse(&trash.source_path)?;
+        self.ensure_legacy_state_for_memo(&request.memo_id)?;
         let loaded = LoadedDocument::load(
             &self.io(),
+            &self.control,
             path.clone(),
             crate::document_plan::DocumentRead::UncataloguedDestination,
         )?;
@@ -594,15 +589,19 @@ impl WorkspaceSession {
             loaded.changed_memo(&changed, &request.memo_id)?,
             &self.config.time_zone,
         )?;
-        let mut files = loaded.files(&changed)?;
+        let mut files = loaded.files(&changed);
         files.push(PlannedFile::delete(trash_path, &trash_file));
-        files.extend(state_files(
-            &self.io(),
-            &request.memo_id,
-            &request.operation_id,
-            StateChange::Restore,
-            epoch_millis()?,
-        )?);
+        let now = epoch_millis()?;
+        let control_commit = PendingControlCommit {
+            identity: Some(changed.identities),
+            state_changes: vec![PendingControlStateChange {
+                memo_id: request.memo_id.clone(),
+                change: PendingStateChangeKind::Restore,
+                operation_id: request.operation_id.clone(),
+                updated_at_ms: now,
+            }],
+            ..PendingControlCommit::default()
+        };
         let receipt = self.commit_transaction(
             held,
             TransactionInput {
@@ -625,6 +624,7 @@ impl WorkspaceSession {
                     },
                 }],
                 staging: Vec::new(),
+                control: Some(control_commit),
             },
         )?;
         Ok(RestoreMemoResult {
@@ -642,6 +642,7 @@ impl WorkspaceSession {
         let path = RelativeWorkspacePath::parse(&current.summary.source_path)?;
         let loaded = LoadedDocument::load(
             &self.io(),
+            &self.control,
             path.clone(),
             crate::document_plan::DocumentRead::UncataloguedDestination,
         )?;
@@ -651,8 +652,15 @@ impl WorkspaceSession {
         )?;
         let trash_file = self.io().require(&trash_path)?;
         let projection = remaining_projection(&request.memo_id, &current, loaded.fingerprint())?;
-        let tombstone =
-            self.purge_tombstone_file(&request.memo_id, &request.operation_id, epoch_millis()?)?;
+        let now = epoch_millis()?;
+        let control_commit = PendingControlCommit {
+            purges: vec![PendingControlPurge {
+                memo_id: request.memo_id.clone(),
+                purged_at_ms: now,
+                operation_id: request.operation_id.clone(),
+            }],
+            ..PendingControlCommit::default()
+        };
         let receipt = self.commit_transaction(
             held,
             TransactionInput {
@@ -660,7 +668,7 @@ impl WorkspaceSession {
                 memo_id: request.memo_id.clone(),
                 path,
                 payload_digest: digest,
-                files: vec![PlannedFile::delete(trash_path, &trash_file), tombstone],
+                files: vec![PlannedFile::delete(trash_path, &trash_file)],
                 mutations: vec![DocumentPublication {
                     history: None,
                     mutation: SafProjectionMutation {
@@ -675,6 +683,7 @@ impl WorkspaceSession {
                     },
                 }],
                 staging: Vec::new(),
+                control: Some(control_commit),
             },
         )?;
         Ok(RestoreMemoResult {

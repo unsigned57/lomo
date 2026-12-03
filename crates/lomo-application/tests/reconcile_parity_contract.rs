@@ -103,6 +103,7 @@ mod tests {
         struct Ctx {
             session: WorkspaceSession,
             workspace: PathBuf,
+            state_dir: PathBuf,
             cache_dir: PathBuf,
             counting: Arc<CountingExecutor>,
             _dirs: Vec<tempfile::TempDir>,
@@ -113,53 +114,25 @@ mod tests {
             dirs.get(index).expect("fixture dir slot").path()
         }
 
-        fn open_session(workspace: &Path) -> Ctx {
-            let dirs = (0..6)
-                .map(|_| tempdir().expect("fixture dir"))
-                .collect::<Vec<_>>();
-            let workspace_path = if workspace.as_os_str().is_empty() {
-                fixture_dir(&dirs, 0).to_path_buf()
-            } else {
-                workspace.to_path_buf()
-            };
-            let real =
-                Arc::new(FsPlatformActionExecutor::new(fixture_dir(&dirs, 4)).expect("exec"));
-            let capability = CapabilityToken::parse("notes").expect("cap");
-            real.bind_root(capability.clone(), &workspace_path)
-                .expect("bind");
-            let counting = Arc::new(CountingExecutor {
-                inner: real,
-                reads: AtomicUsize::new(0),
-            });
-            let executor: Arc<dyn PlatformActionExecutor> =
-                Arc::<CountingExecutor>::clone(&counting);
-            let cache_dir = fixture_dir(&dirs, 2).to_path_buf();
-            let session = WorkspaceSession::open(
-                WorkspaceSessionConfig {
-                    capability,
-                    root_id: WorkspaceRootId::Notes,
-                    workspace_generation: WorkspaceGenerationId::mint().expect("generation"),
-                    time_zone: "UTC".to_owned(),
-                    date_format: lomo_application::calendar::DateFormat::default(),
-                    state_dir: fixture_dir(&dirs, 1).to_path_buf(),
-                    cache_dir: cache_dir.clone(),
-                    runtime_dir: fixture_dir(&dirs, 3).to_path_buf(),
-                    exchange_dir: fixture_dir(&dirs, 4).to_path_buf(),
-                    media_stage_root: fixture_dir(&dirs, 5).to_path_buf(),
-                },
-                executor,
-            )
-            .expect("open");
-            Ctx {
-                session,
-                workspace: workspace_path,
-                cache_dir,
-                counting,
-                _dirs: dirs,
+        fn copy_control_db(src_state: &Path, dst_state: &Path) {
+            let src_path = src_state.join("control.db");
+            if !src_path.exists() {
+                return;
             }
+            let src = rusqlite::Connection::open(src_path).expect("open src control.db");
+            let mut dst = rusqlite::Connection::open(dst_state.join("control.db"))
+                .expect("open dst control.db");
+            let backup =
+                rusqlite::backup::Backup::new(&src, &mut dst).expect("init control.db backup");
+            backup
+                .run_to_completion(100, std::time::Duration::ZERO, None)
+                .expect("complete control.db backup");
         }
 
-        fn try_open_session(workspace: &Path) -> Result<Ctx, lomo_core::LomoError> {
+        fn try_open_session_with_control(
+            workspace: &Path,
+            src_state: Option<&Path>,
+        ) -> Result<Ctx, lomo_core::LomoError> {
             let dirs = (0..6)
                 .map(|_| tempdir().expect("fixture dir"))
                 .collect::<Vec<_>>();
@@ -168,6 +141,10 @@ mod tests {
             } else {
                 workspace.to_path_buf()
             };
+            let state_dir = fixture_dir(&dirs, 1).to_path_buf();
+            if let Some(src) = src_state {
+                copy_control_db(src, &state_dir);
+            }
             let real = Arc::new(FsPlatformActionExecutor::new(fixture_dir(&dirs, 4))?);
             let capability = CapabilityToken::parse("notes")?;
             real.bind_root(capability.clone(), &workspace_path)?;
@@ -185,7 +162,7 @@ mod tests {
                     workspace_generation: WorkspaceGenerationId::mint()?,
                     time_zone: "UTC".to_owned(),
                     date_format: lomo_application::calendar::DateFormat::default(),
-                    state_dir: fixture_dir(&dirs, 1).to_path_buf(),
+                    state_dir: state_dir.clone(),
                     cache_dir: cache_dir.clone(),
                     runtime_dir: fixture_dir(&dirs, 3).to_path_buf(),
                     exchange_dir: fixture_dir(&dirs, 4).to_path_buf(),
@@ -196,16 +173,21 @@ mod tests {
             Ok(Ctx {
                 session,
                 workspace: workspace_path,
+                state_dir,
                 cache_dir,
                 counting,
                 _dirs: dirs,
             })
         }
 
-        /// A second session on the same workspace with fresh private directories: its open can
-        /// only materialize from durable facts — the "全量" oracle.
-        fn fresh_oracle(workspace: &Path) -> Ctx {
-            try_open_session(workspace).expect("oracle session")
+        fn open_session(workspace: &Path) -> Ctx {
+            try_open_session_with_control(workspace, None).expect("session")
+        }
+
+        /// A second session on the same workspace and `control.db` with fresh `cache_dir`:
+        /// its open can only materialize from durable facts — the "全量" oracle.
+        fn fresh_oracle(workspace: &Path, src_state: &Path) -> Ctx {
+            try_open_session_with_control(workspace, Some(src_state)).expect("oracle session")
         }
 
         fn write_doc(workspace: &Path, name: &str, blocks: &[(&str, &str)]) {
@@ -418,7 +400,7 @@ mod tests {
         /// session) must equal a sibling session that could only fully materialize the durable
         /// facts — on both the public surface and the raw store rows.
         fn assert_equivalent_to_fresh_scan(ctx: &Ctx) {
-            let oracle = fresh_oracle(&ctx.workspace);
+            let oracle = fresh_oracle(&ctx.workspace, &ctx.state_dir);
             assert_eq!(
                 public_dump(&ctx.session),
                 public_dump(&oracle.session),
@@ -520,7 +502,7 @@ mod tests {
                 .expect("scoped reconcile");
 
             let live = projected_ids(&ctx, false);
-            let oracle = fresh_oracle(&ctx.workspace);
+            let oracle = fresh_oracle(&ctx.workspace, &ctx.state_dir);
             let oracle_ids = projected_ids(&oracle, false);
             assert_eq!(
                 live,
@@ -862,6 +844,18 @@ mod tests {
         /// `purged_memo` only learns the identity from a later reconcile reading the file.
         /// Between the commit and that reconcile the live projection disagrees with a cold
         /// scan of the same durable facts.
+        fn lift_purge_tombstone(state_dir: &Path, memo_id: &str) {
+            let conn = rusqlite::Connection::open(state_dir.join("control.db"))
+                .expect("open control.db to lift purge tombstone");
+            let removed = conn
+                .execute(
+                    "DELETE FROM purged_memo WHERE memo_id = ?1",
+                    rusqlite::params![memo_id],
+                )
+                .expect("delete purge tombstone row");
+            assert_eq!(removed, 1, "purge tombstone row must exist before lifting");
+        }
+
         #[test]
         fn permanent_delete_must_project_the_tombstone_immediately() {
             let scratch = tempdir().expect("workspace");
@@ -880,20 +874,15 @@ mod tests {
             ctx.session
                 .settle_workspace()
                 .expect("committed writes converge");
-            let purge_rel =
-                lomo_store::purge_record_relative_path(memo_id.as_str()).expect("purge path");
-            ctx.session
-                .settle_workspace()
-                .expect("committed writes converge");
-            ctx.session
-                .settle_workspace()
-                .expect("committed writes converge");
             assert!(
-                ctx.workspace.join(purge_rel.as_str()).is_file(),
-                "permanent delete writes a durable tombstone"
+                lomo_store::ControlStore::open(&ctx.state_dir)
+                    .expect("control")
+                    .is_purged(memo_id.as_str())
+                    .expect("is_purged"),
+                "permanent delete writes a durable tombstone in control.db"
             );
 
-            let oracle = fresh_oracle(&ctx.workspace);
+            let oracle = fresh_oracle(&ctx.workspace, &ctx.state_dir);
             assert_eq!(
                 purged_ids(&ctx.cache_dir),
                 purged_ids(&oracle.cache_dir),
@@ -931,11 +920,12 @@ mod tests {
             ctx.session
                 .settle_workspace()
                 .expect("committed writes converge");
-            let purge_rel =
-                lomo_store::purge_record_relative_path(memo_id.as_str()).expect("purge path");
             assert!(
-                ctx.workspace.join(purge_rel.as_str()).is_file(),
-                "the suppression fact still exists durably"
+                lomo_store::ControlStore::open(&ctx.state_dir)
+                    .expect("control")
+                    .is_purged(memo_id.as_str())
+                    .expect("is_purged"),
+                "the suppression fact still exists durably in control.db"
             );
 
             // Peer sync replays the pre-purge trash record; the watcher reports exactly that
@@ -951,7 +941,7 @@ mod tests {
                 ])
                 .expect("scoped reconcile");
 
-            let oracle = fresh_oracle(&ctx.workspace);
+            let oracle = fresh_oracle(&ctx.workspace, &ctx.state_dir);
             assert_eq!(
                 projected_ids(&ctx, true),
                 projected_ids(&oracle, true),
@@ -985,10 +975,13 @@ mod tests {
             ctx.session
                 .settle_workspace()
                 .expect("committed writes converge");
-            let purge_rel =
-                lomo_store::purge_record_relative_path(memo_id.as_str()).expect("purge path");
-            let purge_abs = ctx.workspace.join(purge_rel.as_str());
-            assert!(purge_abs.is_file(), "permanent delete writes a tombstone");
+            assert!(
+                lomo_store::ControlStore::open(&ctx.state_dir)
+                    .expect("control")
+                    .is_purged(memo_id.as_str())
+                    .expect("is_purged"),
+                "permanent delete writes a tombstone"
+            );
 
             // A reconcile projects the tombstone the commit left unprojected.
             ctx.session
@@ -1001,13 +994,13 @@ mod tests {
 
             // Peer sync lifts the tombstone while an unclassifiable .lomo change defeats the
             // scoped pass; the inventory gate must still detect the divergence.
-            fs::remove_file(&purge_abs).expect("lift tombstone");
+            lift_purge_tombstone(&ctx.state_dir, memo_id.as_str());
             let blob = ctx.workspace.join(".lomo/unknown-layout/blob.bin");
             fs::create_dir_all(blob.parent().expect("parent")).expect("blob dir");
             fs::write(&blob, b"opaque").expect("blob");
             ctx.session.rebuild_projection().expect("gated reconcile");
 
-            let oracle = fresh_oracle(&ctx.workspace);
+            let oracle = fresh_oracle(&ctx.workspace, &ctx.state_dir);
             assert_eq!(
                 purged_ids(&ctx.cache_dir),
                 purged_ids(&oracle.cache_dir),
@@ -1044,9 +1037,7 @@ mod tests {
             ctx.session
                 .rebuild_projection()
                 .expect("reconcile tombstone");
-            let purge_rel =
-                lomo_store::purge_record_relative_path(memo_id.as_str()).expect("purge path");
-            fs::remove_file(ctx.workspace.join(purge_rel.as_str())).expect("lift tombstone");
+            lift_purge_tombstone(&ctx.state_dir, memo_id.as_str());
             ctx.session
                 .settle_workspace()
                 .expect("committed writes converge");
@@ -1069,7 +1060,7 @@ mod tests {
                 ])
                 .expect("scoped reconcile");
 
-            let oracle = fresh_oracle(&ctx.workspace);
+            let oracle = fresh_oracle(&ctx.workspace, &ctx.state_dir);
             assert_eq!(
                 projected_ids(&ctx, true),
                 projected_ids(&oracle, true),
@@ -1103,9 +1094,7 @@ mod tests {
             ctx.session
                 .settle_workspace()
                 .expect("committed writes converge");
-            let purge_rel =
-                lomo_store::purge_record_relative_path(memo_id.as_str()).expect("purge path");
-            fs::remove_file(ctx.workspace.join(purge_rel.as_str())).expect("lift tombstone");
+            lift_purge_tombstone(&ctx.state_dir, memo_id.as_str());
             ctx.session
                 .settle_workspace()
                 .expect("committed writes converge");
@@ -1125,7 +1114,7 @@ mod tests {
             write_trash_record_atomic(&record_abs, &record).expect("restore record");
             ctx.session.rebuild_projection().expect("reconcile restore");
 
-            let oracle = fresh_oracle(&ctx.workspace);
+            let oracle = fresh_oracle(&ctx.workspace, &ctx.state_dir);
             assert_eq!(
                 projected_ids(&ctx, true),
                 projected_ids(&oracle, true),
@@ -1358,99 +1347,6 @@ mod tests {
 
             assert_equivalent_to_fresh_scan(&ctx);
         }
-
-        /// Removing a durable history head record scopes a single-memo chain re-walk; the
-        /// resulting revision rows must match a cold walk of the same (now headless) chain —
-        /// or surface the same corruption if cold rejects it.
-        #[test]
-        fn removed_history_head_rewalks_the_same_chain_as_cold_scan() {
-            let scratch = tempdir().expect("workspace");
-            let ctx = open_session(scratch.path());
-            let created = ctx
-                .session
-                .create_memo(CreateMemoRequest {
-                    operation_id: OperationId::parse("hist-create").expect("op"),
-                    relative_path: Some(RelativeWorkspacePath::parse("2026_09_10.md").expect("p")),
-                    time_token: Some("12:00:00".to_owned()),
-                    content: "version one".to_owned(),
-                    expected_document_fingerprint: None,
-                    pinned: false,
-                    pending_promotes: Vec::new(),
-                    chronology_epoch_ms: None,
-                    date_format: None,
-                    timestamp_format: None,
-                })
-                .expect("create");
-            ctx.session
-                .settle_workspace()
-                .expect("committed writes converge");
-            ctx.session
-                .settle_workspace()
-                .expect("committed writes converge");
-            ctx.session
-                .update_memo(UpdateMemoRequest {
-                    operation_id: OperationId::parse("hist-update").expect("op"),
-                    memo_id: created.memo_id.clone(),
-                    content: "version two".to_owned(),
-                    expected_document_fingerprint: created.commit_result.file_fingerprint,
-                    pending_promotes: Vec::new(),
-                })
-                .expect("update");
-            ctx.session
-                .settle_workspace()
-                .expect("committed writes converge");
-            ctx.session
-                .settle_workspace()
-                .expect("committed writes converge");
-
-            // Delete one durable history head record: a removal the committed revision_index can
-            // attribute to its owner keeps the reconcile scoped.
-            ctx.session
-                .settle_workspace()
-                .expect("committed writes converge");
-            let mut removed = 0_usize;
-            for entry in fs::read_dir(ctx.workspace.join(".lomo/history/v2/heads"))
-                .expect("history heads dir")
-            {
-                let path = entry.expect("entry").path();
-                if path.extension().is_some_and(|ext| ext == "rec") {
-                    fs::remove_file(path).expect("remove head");
-                    removed += 1;
-                }
-            }
-            assert!(removed >= 1, "fixture must have written history heads");
-
-            let outcome = ctx.session.rebuild_projection();
-            let oracle = try_open_session(&ctx.workspace);
-            match (outcome, oracle) {
-                (Ok(_), Ok(oracle)) => {
-                    assert_eq!(
-                        public_dump(&ctx.session),
-                        public_dump(&oracle.session),
-                        "incremental history re-walk must equal the cold walk"
-                    );
-                    assert_eq!(
-                        store_dump(&ctx.cache_dir),
-                        store_dump(&oracle.cache_dir),
-                        "raw projection rows diverged after the head removal"
-                    );
-                }
-                (Err(error), Err(cold)) => {
-                    assert_eq!(
-                        error.code(),
-                        cold.code(),
-                        "a live reconcile and a cold rebuild must surface the same corruption"
-                    );
-                }
-                (Ok(_), Err(cold)) => {
-                    panic!("live reconcile succeeded where a cold rebuild rejects: {cold:?}")
-                }
-                (Err(error), Ok(oracle)) => panic!(
-                    "live reconcile failed ({error:?}) where a cold rebuild accepts: {}",
-                    public_dump(&oracle.session)
-                ),
-            }
-        }
     }
 
     // adversarial-reaudit round 2: "增量 ≡ 全量" — the second pass probes the edges the
@@ -1575,6 +1471,7 @@ mod tests {
         struct Ctx {
             session: WorkspaceSession,
             workspace: PathBuf,
+            state_dir: PathBuf,
             cache_dir: PathBuf,
             counting: Arc<CountingExecutor>,
             _dirs: Vec<tempfile::TempDir>,
@@ -1585,7 +1482,25 @@ mod tests {
             dirs.get(index).expect("fixture dir slot").path()
         }
 
-        fn try_open_session(workspace: &Path) -> Result<Ctx, lomo_core::LomoError> {
+        fn copy_control_db(src_state: &Path, dst_state: &Path) {
+            let src_path = src_state.join("control.db");
+            if !src_path.exists() {
+                return;
+            }
+            let src = rusqlite::Connection::open(src_path).expect("open src control.db");
+            let mut dst = rusqlite::Connection::open(dst_state.join("control.db"))
+                .expect("open dst control.db");
+            let backup =
+                rusqlite::backup::Backup::new(&src, &mut dst).expect("init control.db backup");
+            backup
+                .run_to_completion(100, std::time::Duration::ZERO, None)
+                .expect("complete control.db backup");
+        }
+
+        fn try_open_session_with_control(
+            workspace: &Path,
+            src_state: Option<&Path>,
+        ) -> Result<Ctx, lomo_core::LomoError> {
             let dirs = (0..6)
                 .map(|_| tempdir().expect("fixture dir"))
                 .collect::<Vec<_>>();
@@ -1594,6 +1509,10 @@ mod tests {
             } else {
                 workspace.to_path_buf()
             };
+            let state_dir = fixture_dir(&dirs, 1).to_path_buf();
+            if let Some(src) = src_state {
+                copy_control_db(src, &state_dir);
+            }
             let real = Arc::new(FsPlatformActionExecutor::new(fixture_dir(&dirs, 4))?);
             let capability = CapabilityToken::parse("notes")?;
             real.bind_root(capability.clone(), &workspace_path)?;
@@ -1612,7 +1531,7 @@ mod tests {
                     workspace_generation: WorkspaceGenerationId::mint()?,
                     time_zone: "UTC".to_owned(),
                     date_format: lomo_application::calendar::DateFormat::default(),
-                    state_dir: fixture_dir(&dirs, 1).to_path_buf(),
+                    state_dir: state_dir.clone(),
                     cache_dir: cache_dir.clone(),
                     runtime_dir: fixture_dir(&dirs, 3).to_path_buf(),
                     exchange_dir: fixture_dir(&dirs, 4).to_path_buf(),
@@ -1623,6 +1542,7 @@ mod tests {
             Ok(Ctx {
                 session,
                 workspace: workspace_path,
+                state_dir,
                 cache_dir,
                 counting,
                 _dirs: dirs,
@@ -1630,13 +1550,13 @@ mod tests {
         }
 
         fn open_session(workspace: &Path) -> Ctx {
-            try_open_session(workspace).expect("session")
+            try_open_session_with_control(workspace, None).expect("session")
         }
 
-        /// A second session on the same workspace with fresh private directories: its open can
-        /// only materialize from durable facts — the "全量" oracle.
-        fn fresh_oracle(workspace: &Path) -> Ctx {
-            try_open_session(workspace).expect("oracle session")
+        /// A second session on the same workspace and `control.db` with fresh `cache_dir`:
+        /// its open can only materialize from durable facts — the "全量" oracle.
+        fn fresh_oracle(workspace: &Path, src_state: &Path) -> Ctx {
+            try_open_session_with_control(workspace, Some(src_state)).expect("oracle session")
         }
 
         fn write_doc(workspace: &Path, name: &str, blocks: &[(&str, &str)]) {
@@ -1841,7 +1761,7 @@ mod tests {
         /// session) must equal a sibling session that could only fully materialize the durable
         /// facts — on both the public surface and the raw store rows.
         fn assert_equivalent_to_fresh_scan(ctx: &Ctx) {
-            let oracle = fresh_oracle(&ctx.workspace);
+            let oracle = fresh_oracle(&ctx.workspace, &ctx.state_dir);
             assert_eq!(
                 public_dump(&ctx.session),
                 public_dump(&oracle.session),
@@ -1878,21 +1798,24 @@ mod tests {
             write_trash_record_atomic(&abs, record).expect("write record");
         }
 
-        /// Writes a durable purge tombstone for `memo_id` at its canonical hashed path.
-        fn write_purge_tombstone(workspace: &Path, memo_id: &str, operation_id: &str) {
-            let tombstone = lomo_store::PurgeRecordV1 {
-                memo_id: memo_id.to_owned(),
-                operation_id: operation_id.to_owned(),
-                purged_at_ms: 1_757_600_000_000,
-            };
-            let rel = lomo_store::purge_record_relative_path(memo_id).expect("purge path");
-            let abs = workspace.join(rel.as_str());
-            fs::create_dir_all(abs.parent().expect("purge dir")).expect("purge dir");
-            fs::write(
-                &abs,
-                lomo_store::encode_purge_record(&tombstone).expect("encode"),
-            )
-            .expect("write tombstone");
+        /// Writes a durable purge tombstone for `memo_id` into `control.db`.
+        fn write_purge_tombstone(state_dir: &Path, memo_id: &str, operation_id: &str) {
+            lomo_store::ControlStore::open(state_dir)
+                .expect("open control store")
+                .record_purged_memo(memo_id, 1_757_600_000_000, Some(operation_id))
+                .expect("record purge tombstone");
+        }
+
+        fn lift_purge_tombstone(state_dir: &Path, memo_id: &str) {
+            let conn = rusqlite::Connection::open(state_dir.join("control.db"))
+                .expect("open control.db to lift purge tombstone");
+            let removed = conn
+                .execute(
+                    "DELETE FROM purged_memo WHERE memo_id = ?1",
+                    rusqlite::params![memo_id],
+                )
+                .expect("delete purge tombstone");
+            assert_eq!(removed, 1, "purge tombstone row must exist");
         }
 
         // ---------- cross-lane durable states through the inventory gate ----------
@@ -1967,7 +1890,7 @@ mod tests {
             // reconcile reaches the same gate before materialize.
             park_unclassifiable(&ctx.workspace);
             let gated = ctx.session.rebuild_projection();
-            let cold = try_open_session(&ctx.workspace);
+            let cold = try_open_session_with_control(&ctx.workspace, Some(&ctx.state_dir));
             assert!(
                 gated.is_ok() && cold.is_ok(),
                 "the inventory gate hard-errors on a state the merge arm converges: \
@@ -2037,7 +1960,7 @@ mod tests {
             ctx.session
                 .rebuild_projection()
                 .expect("the gated reconcile must not error — it must materialize");
-            let oracle = fresh_oracle(&ctx.workspace);
+            let oracle = fresh_oracle(&ctx.workspace, &ctx.state_dir);
             assert_eq!(
                 public_dump(&ctx.session),
                 public_dump(&oracle.session),
@@ -2227,7 +2150,7 @@ mod tests {
             assert_eq!(alive.len(), 1, "fixture sanity");
             let target = alive.iter().next().expect("the memo").clone();
 
-            write_purge_tombstone(&ctx.workspace, &target, "tb-purge");
+            write_purge_tombstone(&ctx.state_dir, &target, "tb-purge");
             ctx.session
                 .rebuild_projection()
                 .expect("reconcile tombstone");
@@ -2261,7 +2184,7 @@ mod tests {
                 })
                 .expect("record"),
             );
-            write_purge_tombstone(&ctx.workspace, ghost, "tb-purge-ghost");
+            write_purge_tombstone(&ctx.state_dir, ghost, "tb-purge-ghost");
             ctx.session
                 .rebuild_projection()
                 .expect("reconcile suppressed record");
@@ -2272,9 +2195,7 @@ mod tests {
             );
             assert_equivalent_to_fresh_scan(&ctx);
 
-            let ghost_tombstone =
-                lomo_store::purge_record_relative_path(ghost).expect("ghost purge path");
-            fs::remove_file(ctx.workspace.join(ghost_tombstone.as_str())).expect("lift tombstone");
+            lift_purge_tombstone(&ctx.state_dir, ghost);
             ctx.session
                 .rebuild_projection()
                 .expect("reconcile lifted tombstone");
