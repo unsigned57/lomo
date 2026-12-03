@@ -9,18 +9,13 @@ class DailyReviewQueryUseCase(private val repository: MemoQueryRepository) {
     suspend fun loadPage(source: DailyReviewCollectionSource): DailyReviewCollectionPage {
         if (source.exhausted) return DailyReviewCollectionPage(emptyList(), source)
         val page = repository.getDailyReviewPage(source.options, source.seed, source.cursor, source.pageSize)
-        val seen = source.excludeIds.toMutableSet()
-        val memos = page.ids.mapNotNull { id ->
-            if (seen.add(id)) {
-                // behavior-contract: loop-io-ok: one bounded candidate page; hydrate at most pageSize memos
-                repository.getMemoById(id)
-            } else {
-                null
-            }
+        val memos = page.ids.distinct().filterNot(source.excludeIds::contains).mapNotNull { id ->
+            // behavior-contract: loop-io-ok: one bounded candidate page; hydrate at most pageSize memos
+            repository.getMemoById(id)
         }
         return DailyReviewCollectionPage(
             memos,
-            source.copy(cursor = page.nextCursor, exhausted = page.nextCursor == null, excludeIds = seen.toSet()),
+            source.copy(cursor = page.nextCursor, exhausted = page.nextCursor == null),
         )
     }
 }

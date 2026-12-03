@@ -18,11 +18,12 @@ class MemoStatisticsUseCase(
         )
     },
 ) {
-    suspend operator fun invoke(): MemoStatistics {
+    suspend operator fun invoke(recentDays: Int? = null): MemoStatistics {
         val dateSnapshot = dateSnapshotProvider()
         return memoStatisticsRepository.getMemoStatistics(
             zone = dateSnapshot.zone,
             today = dateSnapshot.asOfDate,
+            recentDays = recentDays,
         )
     }
 

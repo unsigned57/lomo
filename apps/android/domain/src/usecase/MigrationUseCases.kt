@@ -10,6 +10,7 @@ data class MigrationArchiveSummary(
     val trashCount: Int = 0,
     val imageCount: Int = 0,
     val voiceCount: Int = 0,
+    val fileCount: Long? = null,
 )
 
 data class MigrationSettingsSummary(val settingCount: Int = 0, val sensitiveSettingCount: Int = 0)
@@ -25,11 +26,6 @@ class MigrationPasswordException(
  * distinct from [MigrationPasswordException] so callers can tell "bad file" from "bad password".
  */
 class MigrationEnvelopeException(message: String, cause: Throwable? = null) : Exception(message, cause)
-
-class ExportAllNotesArchiveUseCase(private val repository: MigrationArchiveRepository) {
-    suspend operator fun invoke(output: OutputStream): MigrationArchiveSummary =
-        repository.exportAllNotesArchive(output)
-}
 
 class ImportAllNotesArchiveUseCase(
     private val repository: MigrationArchiveRepository,

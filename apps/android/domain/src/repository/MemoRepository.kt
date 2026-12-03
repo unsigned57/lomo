@@ -109,7 +109,7 @@ interface MemoSearchRepository {
 }
 
 interface MemoStatisticsRepository {
-    suspend fun getMemoStatistics(zone: ZoneId, today: LocalDate): MemoStatistics
+    suspend fun getMemoStatistics(zone: ZoneId, today: LocalDate, recentDays: Int? = null): MemoStatistics
 
     fun observeMemoStatistics(zone: ZoneId, today: LocalDate): Flow<MemoStatistics>
 

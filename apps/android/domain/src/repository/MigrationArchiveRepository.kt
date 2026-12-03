@@ -6,8 +6,6 @@ import java.io.InputStream
 import java.io.OutputStream
 
 interface MigrationArchiveRepository {
-    suspend fun exportAllNotesArchive(output: OutputStream): MigrationArchiveSummary
-
     suspend fun importAllNotesArchive(input: InputStream): MigrationArchiveSummary
 
     suspend fun exportEncryptedSettings(output: OutputStream, password: String): MigrationSettingsSummary

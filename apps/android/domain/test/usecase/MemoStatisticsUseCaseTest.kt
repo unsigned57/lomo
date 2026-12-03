@@ -116,7 +116,7 @@ class MemoStatisticsUseCaseTest : DomainFunSpec() {
     private class RecordingMemoStatisticsRepository(private val result: MemoStatistics) : MemoStatisticsRepository {
         val calls = mutableListOf<Pair<ZoneId, LocalDate>>()
 
-        override suspend fun getMemoStatistics(zone: ZoneId, today: LocalDate): MemoStatistics {
+        override suspend fun getMemoStatistics(zone: ZoneId, today: LocalDate, recentDays: Int?): MemoStatistics {
             calls += zone to today
             return result
         }
