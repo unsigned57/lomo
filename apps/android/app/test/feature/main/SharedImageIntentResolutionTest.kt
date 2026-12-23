@@ -3,33 +3,6 @@ package com.lomo.app.feature.main
 import com.lomo.app.testing.AppFunSpec
 import io.kotest.matchers.shouldBe
 
-/*
- * Behavior Contract:
- * - Unit under test: shared-image launch intent resolution.
- * - Owning layer: app.
- * - Priority tier: P0.
- * - Capability: every accepted shared-image intent reaches a terminal state, so a failed import
- *   cannot strand the intent in the queue with no way to observe or retry it.
- *
- * Scenarios:
- * - Given an import that succeeds, when it reports the workspace destination, then the markdown is
- *   appended, the editor is shown, and the intent is consumed.
- * - Given an import that fails, when it reports failure, then the intent is still consumed and no
- *   markdown is appended.
- * - Given no configured image directory, when the intent runs, then the directory guide is
- *   requested and the intent is consumed instead of being retried forever.
- *
- * Observable outcomes:
- * - Appended markdown paths, editor-visibility requests, guide requests, consumed intent ids.
- *
- * TDD proof:
- * - RED on 2026-08-26 because the intent was consumed only inside the success callback: a failed
- *   or blocked import left the queue head in place, and its LaunchedEffect key never changed, so
- *   nothing ever moved the intent again.
- *
- * Excludes:
- * - Media staging, Rust promote, Compose rendering, and error message wording.
- */
 class SharedImageIntentResolutionTest : AppFunSpec() {
     init {
         test("a successful import appends markdown, shows the editor, and consumes the intent") {

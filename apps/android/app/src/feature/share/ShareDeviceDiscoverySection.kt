@@ -1,10 +1,8 @@
 package com.lomo.app.feature.share
 
 import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -16,7 +14,6 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -30,8 +27,7 @@ import com.lomo.app.CapabilityRecoveryAction
 import com.lomo.app.CapabilityRecoveryDecision
 import com.lomo.app.R
 import com.lomo.domain.model.DiscoveredDevice
-import com.lomo.domain.model.LanShareDiscoveryDiagnostics
-import com.lomo.domain.model.ShareTransferState
+import com.lomo.domain.model.LanShareStartupFailure
 import com.lomo.ui.component.common.ExpressiveLoadingIndicator
 import com.lomo.ui.component.common.LomoButton
 import com.lomo.ui.component.common.LomoTextButton
@@ -40,113 +36,70 @@ import com.lomo.ui.icon.LomoIcons
 import com.lomo.ui.theme.AppSpacing
 import com.lomo.ui.theme.LocalLomoMotion
 import kotlinx.collections.immutable.ImmutableList
-private const val DEVICE_DISCOVERY_OFFSET_DIVISOR = 4
 private val DEVICE_DISCOVERY_ICON_SIZE = 20.dp
 private val DEVICE_DISCOVERY_LOADER_SIZE = 14.dp
 private val SEARCH_PULSE_ICON_SIZE = 64.dp
 private const val SEARCHING_HINT_ALPHA = 0.7f
 
-internal data class DeviceDiscoveryRecoveryAffordance(
-    val showRetry: Boolean,
-    val fallbackAction: CapabilityRecoveryAction?,
-)
-
-internal fun resolveDeviceDiscoveryRecoveryAffordance(
-    fallbackAction: CapabilityRecoveryAction?,
-    canRetryAfterRecovery: Boolean,
-): DeviceDiscoveryRecoveryAffordance = DeviceDiscoveryRecoveryAffordance(
-    showRetry = canRetryAfterRecovery,
-    fallbackAction = fallbackAction,
-)
+private sealed interface DiscoveryContent {
+    data object Searching : DiscoveryContent
+    data object PermissionDenied : DiscoveryContent
+    data class Failed(val error: LanShareStartupFailure) : DiscoveryContent
+    data class Found(val devices: ImmutableList<DiscoveredDevice>) : DiscoveryContent
+}
 
 @Composable
 internal fun DeviceDiscoverySection(
-    showDevicesSection: Boolean,
-    devices: ImmutableList<DiscoveredDevice>,
-    lanShareEnabled: Boolean,
-    permissionState: LanSharePermissionState,
-    discoveryError: String?,
-    diagnostics: LanShareDiscoveryDiagnostics,
-    transferState: ShareTransferState,
+    discovery: LanDiscoveryUiState,
     onRequestLanSharePermissions: () -> Unit,
     onExecuteRecoveryAction: (CapabilityRecoveryAction) -> Unit,
-    onDeviceClick: (DiscoveredDevice) -> Unit,
     modifier: Modifier = Modifier,
+    peers: @Composable (ImmutableList<DiscoveredDevice>) -> Unit,
 ) {
     val motionScheme = LocalLomoMotion.current.layout
-    val contentState =
-        resolveDeviceDiscoveryContentState(
-            discoveredDeviceCount = devices.size,
-            permissionState = permissionState,
-            discoveryError = discoveryError,
-            diagnostics = diagnostics,
-        )
-    val searchHint = resolveDeviceDiscoverySearchHint(diagnostics)
-    AnimatedVisibility(
-        visible = showDevicesSection,
-        enter =
-        fadeIn(motionScheme.defaultEffectsSpec()) +
-            slideInVertically(
-                initialOffsetY = { it / DEVICE_DISCOVERY_OFFSET_DIVISOR },
-                animationSpec = motionScheme.defaultSpatialSpec(),
-            ),
-        exit = fadeOut(motionScheme.defaultEffectsSpec()),
-    ) {
-        DeviceDiscoveryHeader(
-            devices = devices,
-            showSearchingIndicator = lanShareEnabled && contentState == DeviceDiscoveryContentState.Searching,
-        )
+    val content = when {
+        discovery.permission == LanSharePermissionState.Denied -> DiscoveryContent.PermissionDenied
+        discovery.devices.isNotEmpty() -> DiscoveryContent.Found(discovery.devices)
+        discovery.error != null -> DiscoveryContent.Failed(discovery.error)
+        else -> DiscoveryContent.Searching
     }
+    Column(modifier = modifier) {
+        DeviceDiscoveryHeader(
+            devices = discovery.devices,
+            showSearchingIndicator = discovery.enabled && content == DiscoveryContent.Searching,
+        )
+        AnimatedContent(
+            targetState = content,
+            contentKey = { it::class },
+            transitionSpec = {
+                fadeIn(motionScheme.defaultEffectsSpec()) togetherWith fadeOut(motionScheme.defaultEffectsSpec())
+            },
+            label = "device-list",
+            modifier = Modifier.weight(1f),
+        ) { state ->
+            when (state) {
+                DiscoveryContent.Searching -> DeviceSearchingState(Modifier.fillMaxSize())
 
-    val listState = rememberLazyListState()
-    AnimatedContent(
-        targetState = contentState,
-        transitionSpec = {
-            fadeIn(motionScheme.defaultEffectsSpec()) togetherWith
-                fadeOut(motionScheme.defaultEffectsSpec())
-        },
-        label = "device-list",
-        modifier = modifier,
-    ) { state ->
-        when (state) {
-            DeviceDiscoveryContentState.Searching ->
-                DeviceSearchingState(
-                    searchHint = searchHint,
-                    modifier = Modifier.fillMaxSize(),
-                )
-
-            DeviceDiscoveryContentState.PermissionDenied ->
-                DevicePermissionRequiredState(
-                    recoveryAffordance =
-                    resolveDeviceDiscoveryRecoveryAffordance(
-                        fallbackAction = lanSharePermissionRecoveryAction(CapabilityRecoveryDecision.Denied),
-                        canRetryAfterRecovery = canRetryLanSharePermissionRecovery(),
-                    ),
+                DiscoveryContent.PermissionDenied -> DevicePermissionRequiredState(
                     onRequestLanSharePermissions = onRequestLanSharePermissions,
                     onExecuteRecoveryAction = onExecuteRecoveryAction,
                     modifier = Modifier.fillMaxSize(),
                 )
 
-            DeviceDiscoveryContentState.StartupFailed ->
-                DeviceDiscoveryErrorState(
-                    message = discoveryError.orEmpty(),
+                is DiscoveryContent.Failed -> DeviceDiscoveryErrorState(
+                    message = ShareErrorPresenter.message(state.error),
                     onRetry = onRequestLanSharePermissions,
                     modifier = Modifier.fillMaxSize(),
                 )
 
-            DeviceDiscoveryContentState.Devices ->
-                DeviceDiscoveryList(
-                    devices = devices,
-                    transferState = transferState,
-                    onDeviceClick = onDeviceClick,
-                    listState = listState,
-                )
+                is DiscoveryContent.Found -> peers(state.devices)
+            }
         }
     }
 }
 
 @Composable
-private fun DeviceSearchingState(searchHint: DeviceDiscoverySearchHint, modifier: Modifier = Modifier) {
+private fun DeviceSearchingState(modifier: Modifier = Modifier) {
     Column(
         modifier = modifier,
         horizontalAlignment = Alignment.CenterHorizontally,
@@ -161,17 +114,11 @@ private fun DeviceSearchingState(searchHint: DeviceDiscoverySearchHint, modifier
         )
         Spacer(modifier = Modifier.height(AppSpacing.ExtraSmall))
         Text(
-            text = stringResource(searchHint.stringResId()),
+            text = stringResource(R.string.share_searching_hint),
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = SEARCHING_HINT_ALPHA),
         )
     }
-}
-
-private fun DeviceDiscoverySearchHint.stringResId(): Int = when (this) {
-    DeviceDiscoverySearchHint.SameWifi -> R.string.share_searching_hint
-    DeviceDiscoverySearchHint.ProbeBackoff -> R.string.share_searching_probe_backoff_hint
-    DeviceDiscoverySearchHint.DegradedRoute -> R.string.share_searching_degraded_route_hint
 }
 
 @Composable
@@ -213,17 +160,17 @@ private fun DeviceDiscoveryHeader(devices: ImmutableList<DiscoveredDevice>, show
 
 @Composable
 private fun DevicePermissionRequiredState(
-    recoveryAffordance: DeviceDiscoveryRecoveryAffordance,
     onRequestLanSharePermissions: () -> Unit,
     onExecuteRecoveryAction: (CapabilityRecoveryAction) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val fallbackAction = recoveryAffordance.fallbackAction
+    val fallbackAction = lanSharePermissionRecoveryAction(CapabilityRecoveryDecision.Denied)
+    val canRetry = canRetryLanSharePermissionRecovery()
     DeviceDiscoveryPlaceholder(
         title = stringResource(R.string.share_permission_required_title),
         message = stringResource(R.string.share_permission_required_hint),
-        primaryActionLabel = stringResource(R.string.action_retry).takeIf { recoveryAffordance.showRetry },
-        onPrimaryAction = onRequestLanSharePermissions.takeIf { recoveryAffordance.showRetry },
+        primaryActionLabel = stringResource(R.string.action_retry).takeIf { canRetry },
+        onPrimaryAction = onRequestLanSharePermissions.takeIf { canRetry },
         secondaryActionLabel = recoveryActionLabel(fallbackAction),
         onSecondaryAction = fallbackAction?.let { action -> { onExecuteRecoveryAction(action) } },
         modifier = modifier,

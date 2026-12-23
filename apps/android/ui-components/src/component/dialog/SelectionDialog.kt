@@ -42,6 +42,7 @@ fun <T> SelectionDialog(
     onSelect: (T) -> Unit,
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
+    description: String? = null,
     labelProvider: (T) -> String = { it.toString() },
 ) {
     val presentation = rememberModalSheetPresentation()
@@ -62,8 +63,18 @@ fun <T> SelectionDialog(
             Text(
                 text = title,
                 style = MaterialTheme.typography.headlineSmallEmphasized,
-                modifier = Modifier.padding(bottom = AppSpacing.MediumSmall),
+                modifier = Modifier.padding(
+                    bottom = if (description != null) AppSpacing.ExtraSmall else AppSpacing.MediumSmall,
+                ),
             )
+            if (description != null) {
+                Text(
+                    text = description,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(bottom = AppSpacing.MediumSmall),
+                )
+            }
             LazyColumn(
                 modifier =
                 Modifier

@@ -1,0 +1,78 @@
+# A recovered memo is immediately editable, without reopening the workspace.
+appId: com.lomo.app
+---
+- runFlow: setup_workspace.yaml
+- evalScript: ${output.oldText = "rollback" + Date.now()}
+- evalScript: ${output.updated = "edited" + Date.now()}
+- evalScript: ${output.finalText = "recovered" + Date.now()}
+- runFlow: common/new_memo.yaml
+- tapOn:
+    id: "benchmark_input_editor"
+- inputText: "${output.oldText}"
+- hideKeyboard
+- tapOn:
+    id: "benchmark_input_submit"
+- assertNotVisible:
+    id: "benchmark_input_sheet_root"
+- assertVisible: "${output.oldText}"
+- longPressOn: "${output.oldText}"
+- tapOn:
+    id: "benchmark_memo_action_edit"
+- tapOn:
+    id: "benchmark_input_editor"
+    text: "${output.oldText}"
+- eraseText:
+    charactersToErase: 32
+- inputText: "${output.updated}"
+- hideKeyboard
+- tapOn:
+    id: "benchmark_input_submit"
+- assertNotVisible:
+    id: "benchmark_input_sheet_root"
+- assertVisible: "${output.updated}"
+- longPressOn: "${output.updated}"
+- tapOn:
+    id: "benchmark_memo_action_history"
+- assertVisible:
+    id: "benchmark_version_history_root"
+- tapOn:
+    id: "benchmark_version_history_restore_.*"
+- assertNotVisible:
+    id: "benchmark_version_history_root"
+- assertVisible: "${output.oldText}"
+- assertNotVisible: "${output.updated}"
+- takeScreenshot: recovered-revision
+- longPressOn: "${output.oldText}"
+- tapOn:
+    id: "benchmark_memo_action_delete"
+- assertNotVisible: "${output.oldText}"
+- tapOn:
+    id: "benchmark_main_drawer_button"
+- tapOn:
+    id: "benchmark_drawer_trash"
+- longPressOn: "${output.oldText}"
+- tapOn:
+    id: "benchmark_trash_action_restore"
+- assertNotVisible: "${output.oldText}"
+- back
+- assertVisible: "${output.oldText}"
+- longPressOn: "${output.oldText}"
+- tapOn:
+    id: "benchmark_memo_action_edit"
+- tapOn:
+    id: "benchmark_input_editor"
+    text: "${output.oldText}"
+- eraseText:
+    charactersToErase: 32
+- inputText: "${output.finalText}"
+- hideKeyboard
+- tapOn:
+    id: "benchmark_input_submit"
+- assertNotVisible:
+    id: "benchmark_input_sheet_root"
+- assertVisible: "${output.finalText}"
+- launchApp
+- assertVisible: "${output.finalText}"
+- assertNotVisible: "${output.oldText}"
+- assertNotVisible: "${output.updated}"
+- takeScreenshot: saved-after-restore

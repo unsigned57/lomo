@@ -28,46 +28,14 @@ class FakeMediaRepository : MediaRepository {
         draftId: com.lomo.domain.model.DraftId,
     ): StorageLocation = source
 
-    override suspend fun removeImage(entryId: MediaEntryId, draftId: com.lomo.domain.model.DraftId) {
-        val current = _imageLocations.value.toMutableMap()
-        current.remove(entryId)
-        _imageLocations.value = current
-    }
-
     override fun observeImageLocations(): Flow<ImageLocationSnapshot> =
         _imageLocations.map { ImageLocationSnapshot.Ready(it) }
 
-    var refreshImageLocationsCallCount = 0
+    var inventoryScans = 0
         private set
 
     override suspend fun refreshImageLocations() {
-        refreshImageLocationsCallCount++
-        finishRefresh?.await()
-    }
-
-    fun verifyRefreshImageLocationsCalled(exactly: Int = 1) {
-        if (refreshImageLocationsCallCount != exactly) {
-            throw AssertionError(
-                "Expected refreshImageLocations to be called $exactly times, but was called $refreshImageLocationsCallCount times",
-            )
-        }
-    }
-
-    fun verifyRefreshImageLocationsNotCalled() {
-        if (refreshImageLocationsCallCount != 0) {
-            throw AssertionError(
-                "Expected refreshImageLocations not to be called, but was called $refreshImageLocationsCallCount times",
-            )
-        }
-    }
-
-    private var finishRefresh: kotlinx.coroutines.CompletableDeferred<Unit>? = null
-    fun setFinishRefresh(deferred: kotlinx.coroutines.CompletableDeferred<Unit>) {
-        finishRefresh = deferred
-    }
-
-    fun resetRecordedCalls() {
-        refreshImageLocationsCallCount = 0
+        inventoryScans++
     }
 
     override suspend fun allocateVoiceCaptureTarget(entryId: MediaEntryId): StorageLocation = StorageLocation("")
@@ -87,18 +55,13 @@ class FakeMediaRepository : MediaRepository {
     override suspend fun runOrphanSweepAtOperationBoundary() {}
 
     var reconcileResult: com.lomo.domain.model.DraftMediaReconciliation? = null
-    val releasedDraftIds = mutableListOf<com.lomo.domain.model.DraftId>()
-    val reconciledDraftIds = mutableListOf<com.lomo.domain.model.DraftId>()
 
     override suspend fun reconcileDraftMedia(
         draftId: com.lomo.domain.model.DraftId,
-    ): com.lomo.domain.model.DraftMediaReconciliation {
-        reconciledDraftIds += draftId
-        return reconcileResult
-            ?: com.lomo.domain.model.DraftMediaReconciliation(draftId = draftId, records = emptyList())
-    }
+    ): com.lomo.domain.model.DraftMediaReconciliation = reconcileResult
+        ?: com.lomo.domain.model.DraftMediaReconciliation(draftId = draftId, records = emptyList())
 
     override suspend fun releaseDraftLeases(draftId: com.lomo.domain.model.DraftId) {
-        releasedDraftIds += draftId
+        reconcileResult = reconcileResult?.takeUnless { it.draftId == draftId }
     }
 }

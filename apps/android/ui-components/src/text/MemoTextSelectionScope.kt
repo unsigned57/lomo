@@ -3,32 +3,41 @@ package com.lomo.ui.text
 import android.content.ClipboardManager
 import android.content.Context
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.platform.LocalTextToolbar
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntRect
 import androidx.compose.ui.unit.IntSize
@@ -38,10 +47,17 @@ import androidx.compose.ui.window.Popup
 import androidx.compose.ui.window.PopupPositionProvider
 import androidx.compose.ui.window.PopupProperties
 import com.lomo.ui.generated.resources.Res
+import com.lomo.ui.generated.resources.action_copy
 import com.lomo.ui.generated.resources.clipboard_label_memo
+import com.lomo.ui.icon.LomoIcon
+import com.lomo.ui.icon.LomoIcons
+import com.lomo.ui.theme.AppShapes
+import com.lomo.ui.theme.AppSpacing
 import com.lomo.ui.theme.memoPlatformTextHandleColor
+import com.lomo.ui.util.LocalAppHapticFeedback
 import com.lomo.ui.util.copyPlainTextAsync
 import org.jetbrains.compose.resources.stringResource
+import kotlin.math.roundToInt
 
 /**
  * A registered selectable block inside a [MemoTextSelectionScope]. The
@@ -239,11 +255,10 @@ internal fun MemoTextSelectionScope(
 @Composable
 private fun MemoTextSelectionScopeChrome(registrar: MemoTextSelectionRegistrar) {
     val handleColor = memoPlatformTextHandleColor(MaterialTheme.colorScheme)
-    val textToolbar = LocalTextToolbar.current
     val context = LocalContext.current
-    val density = LocalDensity.current
+    val haptic = LocalAppHapticFeedback.current
     val clipboardLabel = stringResource(Res.string.clipboard_label_memo)
-    val toolbarTopOffset = MEMO_TEXT_SELECTION_TOOLBAR_TOP_OFFSET
+    val copyLabel = stringResource(Res.string.action_copy)
     val coroutineScope = rememberCoroutineScope()
 
     val selectionSnapshot = registrar.selection
@@ -263,39 +278,15 @@ private fun MemoTextSelectionScopeChrome(registrar: MemoTextSelectionRegistrar) 
 
     BackHandler(enabled = hasSelection) { registrar.clear() }
 
-    LaunchedEffect(selectionSnapshot, orderSnapshot) {
-        if (!hasSelection) {
-            textToolbar.hide()
-            return@LaunchedEffect
-        }
-        val scopeHandles = registrar.handlePositionsInScope() ?: run {
-            textToolbar.hide()
-            return@LaunchedEffect
-        }
-        val coords = registrar.scopeCoordinates ?: run {
-            textToolbar.hide()
-            return@LaunchedEffect
-        }
-        val anchorWindow = coords.localToRoot(scopeHandles.anchorInScope)
-        val focusWindow = coords.localToRoot(scopeHandles.focusInScope)
-        val toolbarTopOffsetPx = with(density) { toolbarTopOffset.toPx() }
-        val left = minOf(anchorWindow.x, focusWindow.x)
-        val right = maxOf(anchorWindow.x, focusWindow.x)
-        val topY = minOf(anchorWindow.y, focusWindow.y)
-        val bottomY = maxOf(anchorWindow.y, focusWindow.y)
-        textToolbar.showMenu(
-            rect =
-            Rect(
-                left = left,
-                top = (topY - toolbarTopOffsetPx).coerceAtLeast(0f),
-                right = right,
-                bottom = bottomY,
-            ),
-            onCopyRequested = {
+    val actions = LocalMemoTextActions.current
+    if (hasSelection && handleWindowPositions != null) {
+        MemoTextSelectionActionPillPopup(
+            positions = handleWindowPositions,
+            copyLabel = copyLabel,
+            quoteLabel = actions?.quoteLabel,
+            onCopy = {
+                haptic.light()
                 val selectedText = registrar.selectedTextOrNull()
-                // Clear immediately so the highlight, handles, and toolbar vanish in the same frame
-                // as the tap. The clipboard write itself is async (IO dispatcher) so the IPC and
-                // the system clipboard preview animation never block the main thread.
                 registrar.clear()
                 if (selectedText != null) {
                     val clipboard =
@@ -307,14 +298,16 @@ private fun MemoTextSelectionScopeChrome(registrar: MemoTextSelectionRegistrar) 
                     )
                 }
             },
-            onPasteRequested = null,
-            onCutRequested = null,
-            onSelectAllRequested = null,
+            onQuote =
+            actions?.let { textActions ->
+                {
+                    haptic.medium()
+                    val selected = registrar.selectedTextOrNull()
+                    registrar.clear()
+                    if (!selected.isNullOrBlank()) textActions.quote(selected)
+                }
+            },
         )
-    }
-
-    DisposableEffect(textToolbar) {
-        onDispose { textToolbar.hide() }
     }
 
     handleWindowPositions?.let { positions ->
@@ -340,6 +333,135 @@ private fun MemoTextSelectionScopeChrome(registrar: MemoTextSelectionRegistrar) 
 }
 
 private data class HandleWindowPositions(val anchor: Offset, val focus: Offset)
+
+internal fun resolveMemoTextSelectionToolbarTopLeft(
+    anchorPx: Offset,
+    focusPx: Offset,
+    windowSize: IntSize,
+    popupSize: IntSize,
+    topClearancePx: Float,
+    bottomClearancePx: Float,
+    edgeMarginPx: Int,
+): IntOffset {
+    val centerX = ((anchorPx.x + focusPx.x) / 2f).roundToInt()
+    val minY = minOf(anchorPx.y, focusPx.y)
+    val maxY = maxOf(anchorPx.y, focusPx.y)
+    val maxX = (windowSize.width - popupSize.width - edgeMarginPx).coerceAtLeast(edgeMarginPx)
+    val x = (centerX - popupSize.width / 2).coerceIn(edgeMarginPx, maxX)
+    val aboveY = (minY - topClearancePx - popupSize.height).roundToInt()
+    val maxYBound = (windowSize.height - popupSize.height - edgeMarginPx).coerceAtLeast(edgeMarginPx)
+    val y =
+        if (aboveY >= edgeMarginPx) {
+            aboveY.coerceAtMost(maxYBound)
+        } else {
+            (maxY + bottomClearancePx).roundToInt().coerceIn(edgeMarginPx, maxYBound)
+        }
+    return IntOffset(x = x, y = y)
+}
+
+@Composable
+private fun MemoTextSelectionActionPillPopup(
+    positions: HandleWindowPositions,
+    copyLabel: String,
+    quoteLabel: String?,
+    onCopy: () -> Unit,
+    onQuote: (() -> Unit)?,
+) {
+    val density = LocalDensity.current
+    val currentPositions by rememberUpdatedState(positions)
+    val topClearancePx = with(density) { MEMO_TEXT_SELECTION_TOOLBAR_TOP_OFFSET.toPx() }
+    val bottomClearancePx = with(density) { MEMO_TEXT_SELECTION_TOOLBAR_BOTTOM_OFFSET.toPx() }
+    val edgeMarginPx = with(density) { AppSpacing.MediumSmall.roundToPx() }
+    val positionProvider =
+        remember(topClearancePx, bottomClearancePx, edgeMarginPx) {
+            object : PopupPositionProvider {
+                override fun calculatePosition(
+                    anchorBounds: IntRect,
+                    windowSize: IntSize,
+                    layoutDirection: LayoutDirection,
+                    popupContentSize: IntSize,
+                ): IntOffset = resolveMemoTextSelectionToolbarTopLeft(
+                    anchorPx = currentPositions.anchor,
+                    focusPx = currentPositions.focus,
+                    windowSize = windowSize,
+                    popupSize = popupContentSize,
+                    topClearancePx = topClearancePx,
+                    bottomClearancePx = bottomClearancePx,
+                    edgeMarginPx = edgeMarginPx,
+                )
+            }
+        }
+    val colorScheme = MaterialTheme.colorScheme
+    Popup(
+        popupPositionProvider = positionProvider,
+        onDismissRequest = null,
+        properties =
+        PopupProperties(
+            focusable = false,
+            clippingEnabled = false,
+            dismissOnBackPress = false,
+            dismissOnClickOutside = false,
+        ),
+    ) {
+        Surface(
+            shape = AppShapes.Full,
+            color = colorScheme.surfaceContainerHighest,
+            shadowElevation = 6.dp,
+            tonalElevation = 3.dp,
+            border = BorderStroke(0.5.dp, colorScheme.outlineVariant.copy(alpha = 0.5f)),
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                MemoTextSelectionActionItem(
+                    icon = LomoIcons.ContentCopy,
+                    label = copyLabel,
+                    tint = colorScheme.onSurface,
+                    onClick = onCopy,
+                )
+                if (onQuote != null && !quoteLabel.isNullOrBlank()) {
+                    VerticalDivider(
+                        modifier = Modifier.height(18.dp),
+                        color = colorScheme.outlineVariant.copy(alpha = 0.65f),
+                    )
+                    MemoTextSelectionActionItem(
+                        icon = LomoIcons.Link,
+                        label = quoteLabel,
+                        tint = colorScheme.primary,
+                        onClick = onQuote,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun MemoTextSelectionActionItem(icon: LomoIcons, label: String, tint: Color, onClick: () -> Unit) {
+    Row(
+        modifier =
+        Modifier
+            .clip(AppShapes.Full)
+            .clickable(role = Role.Button, onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        LomoIcon(
+            icon = icon,
+            contentDescription = null,
+            tint = tint,
+            modifier = Modifier.size(16.dp),
+        )
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelLarge,
+            fontWeight = FontWeight.Medium,
+            color = tint,
+        )
+    }
+}
 
 @Composable
 private fun MemoTextSelectionScopeHandlePopup(
@@ -450,4 +572,5 @@ private class HandlePopupPositionProvider(
     }
 }
 
-private val MEMO_TEXT_SELECTION_TOOLBAR_TOP_OFFSET = 32.dp
+private val MEMO_TEXT_SELECTION_TOOLBAR_TOP_OFFSET = 36.dp
+private val MEMO_TEXT_SELECTION_TOOLBAR_BOTTOM_OFFSET = 28.dp

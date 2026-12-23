@@ -24,8 +24,6 @@ use crate::text_layout::{anchor_row, plain_lines, wrap_lines, wrap_lines_bounded
 /// Rows materialized beyond the viewport on each side — scrolling, hydration
 /// and hit testing share this bound.
 const LOOKAHEAD_ROWS: usize = 48;
-/// `feed_lines` callers that never measured a viewport see this window.
-const DEFAULT_VIEWPORT_ROWS: u16 = 24;
 
 #[derive(Clone, Debug)]
 pub struct FeedLine {
@@ -133,9 +131,6 @@ pub struct Geometry {
     width: u16,
     searching: bool,
     language: Option<UiLanguage>,
-    /// Viewport height the last consumer asked for — the bare `feed_lines`
-    /// surface materializes exactly this many rows plus lookahead.
-    viewport_rows: u16,
     slots: LruCache<MemoId, CardSlot>,
     /// One-slot index memoization, verified before reuse — `memos` mutations
     /// that move a card fall back to a scan.
@@ -149,7 +144,6 @@ impl Default for Geometry {
             width: 0,
             searching: false,
             language: None,
-            viewport_rows: 0,
             slots: LruCache::new(SLOT_CACHE_CAP),
             index_hint: None,
             needs_body_eviction: true,
@@ -222,14 +216,6 @@ impl CardLines {
             Self::Plain(lines) => lines,
         }
     }
-}
-
-#[must_use]
-pub fn memo_lines(memo: &MemoCard, width: u16, searching: bool) -> Vec<Line<'static>> {
-    card_rows(memo, width, searching)
-        .into_iter()
-        .map(|(_, line)| line)
-        .collect()
 }
 
 fn card_rows(memo: &MemoCard, width: u16, searching: bool) -> Vec<(CardPosition, Line<'static>)> {
@@ -329,7 +315,6 @@ pub fn feed_window(feed: &FeedState, width: u16, height: u16) -> FeedWindow {
     let language = crate::i18n::UiStrings::detect().language;
     let mut geometry = feed.geometry.borrow_mut();
     geometry.sync_epoch(width, searching, language);
-    geometry.viewport_rows = height;
 
     let memos = &feed.memos;
     let anchor_card = feed
@@ -340,7 +325,7 @@ pub fn feed_window(feed: &FeedState, width: u16, height: u16) -> FeedWindow {
     let anchor_card = anchor_card.min(memos.len().saturating_sub(1));
 
     // The anchor row is the last row of its card at or below the semantic
-    // position — the same rule `top_row` encodes over materialized rows.
+    // position.
     let anchor_rows = memos
         .get(anchor_card)
         .map(|memo| geometry.card_rows(memo, language));
@@ -399,7 +384,7 @@ pub fn feed_window(feed: &FeedState, width: u16, height: u16) -> FeedWindow {
     // at or below the anchor the top pulls back — the same `top ≤ len -
     // height` bound the reader applies (09-I6-02/03). Otherwise the anchor
     // stays literal: it is the row the scroll deliberately parked on, even a
-    // `Gap` spacer on a short feed — `top_row` resolves identically.
+    // spacer on a short feed.
     if rows.len() > usize::from(height) {
         let last_page = rows.len() - usize::from(height);
         if top > last_page {
@@ -421,29 +406,6 @@ pub fn feed_window(feed: &FeedState, width: u16, height: u16) -> FeedWindow {
         cards: lo..hi,
         anchor_card,
     }
-}
-
-/// The recorded viewport window — the test and hydration surface. Costs are
-/// bounded by the viewport plus lookahead, never by the loaded feed.
-#[must_use]
-pub fn feed_lines(feed: &FeedState, width: u16) -> Vec<FeedLine> {
-    let height = feed
-        .geometry
-        .borrow()
-        .viewport_rows
-        .max(DEFAULT_VIEWPORT_ROWS);
-    feed_window(feed, width, height).rows
-}
-
-#[must_use]
-pub fn top_row(rows: &[FeedLine], anchor: Option<&MemoAnchor>) -> usize {
-    anchor
-        .and_then(|anchor| {
-            rows.iter()
-                .rposition(|row| row.id == anchor.id && row.position <= anchor.position)
-                .or_else(|| rows.iter().position(|row| row.id == anchor.id))
-        })
-        .unwrap_or(0)
 }
 
 /// Steps `delta` rendered rows from `(card, row)` over card boundaries —
@@ -548,9 +510,7 @@ fn anchor_position(
     (card, row)
 }
 
-/// Scrolls the semantic anchor by `delta` rendered rows — the same unit the
-/// old whole-feed `feed_lines` walk used, so page-up/down and wheel deltas
-/// keep their feel.
+/// Page and wheel movement advance the anchor by rendered rows.
 pub fn scroll_feed(feed: &mut FeedState, width: u16, height: u16, delta: i32) {
     let card_width = width.saturating_sub(2);
     let searching = !feed.query.text.trim().is_empty();
@@ -558,7 +518,6 @@ pub fn scroll_feed(feed: &mut FeedState, width: u16, height: u16, delta: i32) {
     let target = {
         let mut geometry = feed.geometry.borrow_mut();
         geometry.sync_epoch(card_width, searching, language);
-        geometry.viewport_rows = height;
         let memos = &feed.memos;
         if memos.is_empty() {
             None

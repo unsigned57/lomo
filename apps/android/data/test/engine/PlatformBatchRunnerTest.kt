@@ -1,44 +1,5 @@
 package com.lomo.data.engine
 
-/*
- * Behavior Contract:
- * - Unit under test: PlatformBatchRunner.
- * - Owning layer: data Android capability edge.
- * - Priority tier: P0.
- * - Capability: poll a Rust job, execute NeedsPlatformBatch through the Android executor, and submit
- *   the ordered result until a terminal job step is observed.
- *
- * Scenarios:
- * - Given NeedsPlatformBatch then Completed, when driven, then the executor runs once and Completed
- *   is returned.
- * - Given a Failed terminal after submit, when driven, then Failed is returned without further polls.
- * - Given an actor-external native task that needs many polls, when driven, then the driver waits
- *   for it instead of spending a fixed round budget in microseconds and failing the job.
- * - Given a native task that never reports terminal, when the wait deadline passes, then the last
- *   non-terminal step is returned so Rust keeps terminal authority.
- * - Given a RunningNative step at the maximum unsigned attempt and dispatch generation, when it is
- *   converted, then both keep their unsigned values instead of wrapping negative.
- *
- * Observable outcomes:
- * - terminal NativeJobStep, executor invocation count, poll count, and slept durations.
- *
- * TDD proof:
- * - RED when PlatformBatchRunner does not exist.
- * - RED on 2026-07-27: RunningNative was polled with no delay against the same fixed 64-round
- *   guard as Running, so an in-flight worker produced a spurious driver failure, and attempt /
- *   dispatchGeneration were narrowed to Int/Long and could wrap negative.
- *
- * Excludes:
- * - Real SAF I/O and generated BoltFFI handles.
- *
- * Test Change Justification:
- * - Reason category: protocol type expansion.
- * - Old behavior/assertion being replaced: metadata fixtures represented documents without opaque handles.
- * - Why old assertion is no longer correct: every listed document now carries the handle required for a stable read.
- * - Coverage preserved by: terminal polling, timeout, and unsigned-value scenarios remain unchanged.
- * - Why this is not fitting the test to the implementation: assertions continue to constrain public job-step behavior.
- */
-
 import com.lomo.data.testing.DataFunSpec
 import com.lomo.nativebridge.ActionEvidence
 import com.lomo.nativebridge.ActionOutcome

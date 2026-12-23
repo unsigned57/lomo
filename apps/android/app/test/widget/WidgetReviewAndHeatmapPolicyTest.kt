@@ -1,29 +1,3 @@
-/*
- * Behavior Contract:
- * - Unit under test: WidgetReviewCursorStore, selectWidgetReviewItem, buildWidgetHeatmapGrid,
- *   and responsive layout mode selectors for QuickNotes / Insights / Tasks widgets.
- * - Owning layer: app
- * - Priority tier: P1
- * - Capability: maintain deterministic cursor rotation across home-screen review widgets, build
- *   calendar-aligned heatmap cells respecting thresholds and future-day masking, and select
- *   non-overlapping responsive widget layouts across host dimensions.
- *
- * Scenarios:
- * - Given empty or multi-item review list, when selecting active review, then index wraps safely
- *   without throwing and formats badge counts.
- * - Given WidgetReviewCursorStore, when advancing cursors for distinct widget keys, then cursor
- *   persists atomically across reads.
- * - Given WidgetGlanceStats with counts spanning thresholds and future days in the trailing week,
- *   when building the heatmap grid, then cells align to today with future cells marked hidden and
- *   intensities matched to thresholds.
- * - Given compact vs expanded widget sizes, when resolving layouts, then row budgets and heatmap
- *   visibility prevent clipping.
- *
- * Observable outcomes: cursor persistence, grid cell coordinates/intensities, layout modes.
- * TDD proof:
- * - RED before WidgetReviewCursorStore, WidgetHeatmapBitmapRenderer, and widget layout policies exist.
- * Excludes: Android Canvas rasterization pixels and Glance RemoteViews rendering.
- */
 package com.lomo.app.widget
 
 import com.lomo.app.testing.AppFunSpec

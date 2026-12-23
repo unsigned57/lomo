@@ -1,37 +1,50 @@
 package com.lomo.domain.testing.fakes
 
 import com.lomo.domain.model.Memo
+import com.lomo.domain.model.MemoCreateAttempt
 import com.lomo.domain.model.MemoOperationId
 import com.lomo.domain.model.MemoRevision
+import com.lomo.domain.model.MemoUpdateAttempt
 import com.lomo.domain.repository.MemoMutationRepository
+import com.lomo.domain.repository.WorkspaceStateResolver
 
-class FakeMemoMutationRepository(private val store: FakeMemoStore) : MemoMutationRepository {
-    var restoreMemoRevisionCallCount: Int = 0
+class FakeMemoMutationRepository(initial: List<Memo> = emptyList()) :
+    MemoMutationRepository,
+    WorkspaceStateResolver {
+    val memos = initial.toMutableList()
+    var refreshMemosCallCount = 0
         private set
-    var lastRestoredMemo: Memo? = null
-        private set
-    var lastRestoredRevision: MemoRevision? = null
-        private set
 
-    override suspend fun refreshMemos() = store.recordMemoRefresh()
-
-    override suspend fun saveMemo(
-        attempt: com.lomo.domain.model.MemoCreateAttempt,
-        onAccepted: (String) -> Unit,
-    ): Memo = store.addSavedMemo(attempt.content, attempt.timestampMillis).also { onAccepted(it.id) }
-
-    override suspend fun updateMemo(attempt: com.lomo.domain.model.MemoUpdateAttempt) =
-        store.replaceMemoContent(attempt.snapshot.memo, attempt.content)
-
-    override suspend fun deleteMemo(memo: Memo, operationId: MemoOperationId) = store.moveMemoToDeleted(memo)
-
-    override suspend fun restoreMemoRevision(currentMemo: Memo, revision: MemoRevision, operationId: MemoOperationId) {
-        restoreMemoRevisionCallCount += 1
-        lastRestoredMemo = currentMemo
-        lastRestoredRevision = revision
-        store.restoreMemoRevision(currentMemo, revision)
+    override suspend fun refreshMemos() {
+        refreshMemosCallCount++
     }
 
+    override suspend fun saveMemo(attempt: MemoCreateAttempt, onAccepted: (String) -> Unit): Memo {
+        val memo = Memo(
+            id = "saved-${memos.size}",
+            timestamp = attempt.timestampMillis,
+            content = attempt.content,
+            rawContent = attempt.content,
+            dateKey = "2026_03_24",
+        )
+        onAccepted(memo.id)
+        memos += memo
+        return memo
+    }
+
+    override suspend fun updateMemo(attempt: MemoUpdateAttempt) {
+        val index = memos.indexOf(attempt.snapshot.memo)
+        check(index >= 0) { "edited snapshot no longer exists" }
+        memos[index] = memos[index].copy(content = attempt.content, rawContent = attempt.content)
+    }
+
+    override suspend fun deleteMemo(memo: Memo, operationId: MemoOperationId) {
+        check(memos.remove(memo))
+    }
+
+    override suspend fun restoreMemoRevision(currentMemo: Memo, revision: MemoRevision, operationId: MemoOperationId) =
+        error("unexpected history restore")
+
     override suspend fun setMemoPinned(memoId: String, pinned: Boolean, operationId: MemoOperationId) =
-        store.updateMemoPinned(memoId, pinned)
+        error("unexpected pin change")
 }

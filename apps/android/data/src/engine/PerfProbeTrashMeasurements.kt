@@ -3,8 +3,8 @@ package com.lomo.data.engine
 import android.content.Intent
 import com.lomo.nativebridge.EmptyTrashCancellation
 import com.lomo.nativebridge.SessionCreateMemoRequest
-import com.lomo.nativebridge.SessionDeleteMemoRequest
-import com.lomo.nativebridge.SessionRestoreRequest
+import com.lomo.nativebridge.SessionMemoRequest
+import com.lomo.nativebridge.SessionMemoVersion
 import com.lomo.nativebridge.StoreMemoQuery
 import com.lomo.nativebridge.StoreMemoSort
 import com.lomo.nativebridge.StoreMemoSortField
@@ -108,23 +108,22 @@ private fun EnginePerfProbe.seedTrashTarget(
         ReturnedCommitOnly,
     )
     var start = System.nanoTime()
-    session.sessionDeleteMemo(
-        SessionDeleteMemoRequest(invocation.operationId(base + 1), created.memoId, created.fileFingerprint),
+    val trashed = session.sessionDeleteMemo(
+        SessionMemoRequest(invocation.operationId(base + 1), created.asMemoVersion()),
     )
     times.trash.put(elapsedMs(start))
     if (restore) {
         start = System.nanoTime()
         val restored = session.sessionRestoreMemo(
-            SessionRestoreRequest(invocation.operationId(base + 2), created.memoId),
+            SessionMemoRequest(invocation.operationId(base + 2), trashed.asMemoVersion()),
         )
         times.restore.put(elapsedMs(start))
         check(!requireNotNull(session.getMemo(created.memoId)).summary.isTrashed) { "Probe restore left memo in trash" }
         start = System.nanoTime()
         session.sessionDeleteMemo(
-            SessionDeleteMemoRequest(
+            SessionMemoRequest(
                 invocation.operationId(base + TRASH_REDELETE_OFFSET),
-                created.memoId,
-                restored.fileFingerprint,
+                restored.asMemoVersion(),
             ),
         )
         times.trash.put(elapsedMs(start))
@@ -149,3 +148,6 @@ internal object ReturnedCommitOnly : com.lomo.nativebridge.MemoCreateObserver {
 
     override fun withdrawn(publication: com.lomo.nativebridge.StoreMemoCommit) = Unit
 }
+
+internal fun com.lomo.nativebridge.StoreMemoCommit.asMemoVersion(): SessionMemoVersion =
+    SessionMemoVersion(memoId, contentRevision, fileFingerprint)

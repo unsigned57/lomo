@@ -560,16 +560,13 @@ fn load_task_page(
     let rows = page
         .items
         .into_iter()
-        .map(|task| {
-            Ok(TaskRow {
-                memo_id: MemoId::parse(&task.memo_id)?,
-                line: task.line_index,
-                text: task.text,
-                date: day_label_with_format(date_format, &task.source_path),
-                done: task.done,
-            })
+        .map(|task| TaskRow {
+            target: task.target,
+            text: task.text,
+            date: day_label_with_format(date_format, &task.source_path),
+            done: task.done,
         })
-        .collect::<Result<Vec<_>, TuiError>>()?;
+        .collect();
     let mut selection = SelectionList::new(rows);
     selection.previous = page
         .previous

@@ -3,7 +3,6 @@ package com.lomo.domain.repository
 import com.lomo.domain.model.DiscoveredDevice
 import com.lomo.domain.model.LanIncomingBatch
 import com.lomo.domain.model.LanPairingRequest
-import com.lomo.domain.model.LanShareDiscoveryDiagnostics
 import com.lomo.domain.model.LanShareRuntimeState
 import com.lomo.domain.model.LanShareStartupFailure
 import com.lomo.domain.model.LanTrustedPeer
@@ -14,8 +13,9 @@ import kotlinx.coroutines.flow.StateFlow
 /**
  * Domain interface for LAN share operations: device discovery, memo transfer, and configuration.
  */
-interface LanShareStateRepository {
-    val discoveredDevices: StateFlow<List<DiscoveredDevice>>
+interface LanShareService {
+    /** Collect only with permission. The first subscriber starts discovery and the last one releases it. */
+    val discoveredDevices: Flow<List<DiscoveredDevice>>
     val pendingPairing: StateFlow<LanPairingRequest?>
 
     /** Every active inbound batch; nothing hides behind a first-item selection. */
@@ -23,31 +23,15 @@ interface LanShareStateRepository {
     val trustedPeers: StateFlow<List<LanTrustedPeer>>
     val transferState: StateFlow<ShareTransferState>
     val lanShareRuntimeState: StateFlow<LanShareRuntimeState>
-    val lanShareDiscoveryDiagnostics: StateFlow<LanShareDiscoveryDiagnostics>
     val lanShareStartupFailures: Flow<LanShareStartupFailure>
     val lanShareEnabled: Flow<Boolean>
     val lanShareDeviceName: Flow<String>
-}
 
-interface LanShareLifecycleController {
     fun startServices()
 
     fun stopServices()
 
-    fun startDiscovery()
-
-    fun stopDiscovery()
-
-    fun refreshNetworkPermissionState()
-}
-
-interface LanShareTransferController {
-    suspend fun sendMemo(
-        device: DiscoveredDevice,
-        content: String,
-        timestamp: Long,
-        attachmentUris: Map<String, String>,
-    ): Result<Unit>
+    suspend fun sendMemo(device: DiscoveredDevice, content: String, timestamp: Long): Result<Unit>
 
     fun confirmPairing(pairingId: String)
 
@@ -60,16 +44,8 @@ interface LanShareTransferController {
     fun revokePeer(deviceId: String)
 
     fun resetTransferState()
-}
 
-interface LanShareConfigurationController {
     suspend fun setLanShareEnabled(enabled: Boolean)
 
     suspend fun setLanShareDeviceName(deviceName: String)
 }
-
-interface LanShareService :
-    LanShareStateRepository,
-    LanShareLifecycleController,
-    LanShareTransferController,
-    LanShareConfigurationController

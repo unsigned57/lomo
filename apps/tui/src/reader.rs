@@ -86,7 +86,15 @@ fn emit_image_block(
     evicted: &str,
 ) {
     rows.push(VisualLine {
-        line: Line::raw(entry.request.path.as_str().to_owned()),
+        line: Line::raw(
+            if let ImageState::Ready(image) = &entry.state
+                && let Some(label) = &image.video_label
+            {
+                format!("▶ {label}  {}", entry.request.path.as_str())
+            } else {
+                entry.request.path.as_str().to_owned()
+            },
+        ),
         anchor: TextAnchor {
             line: site_line,
             grapheme: IMAGE_ANCHOR_GRAPHEME,

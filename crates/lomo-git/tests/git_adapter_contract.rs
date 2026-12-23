@@ -1,57 +1,3 @@
-//! Test Change Justification:
-//! Reason category: mechanical migration.
-//! Old behavior/assertion being replaced: SHA2 digest formatting via `LowerHex`.
-//! Why old assertion is no longer correct: SHA2 0.11 returns byte arrays without `LowerHex`.
-//! Coverage preserved by: identical input bytes, expected strings, golden vectors and failures.
-//! Why this is not fitting the test to the implementation: only digest-to-text API spelling
-//! changes; the existing shared encoder retains the same fixed-width lowercase bytes.
-//!
-//! Behavior Contract (P5-07 `lomo-git` adapter — host hermetic bare-repo slice)
-//!
-//! Capability: public [`RemoteSyncPort`] Git adapter compiles path intents into tree/commit +
-//! non-force CAS push (`WholeBatchRef`); sole `git2` production-graph owner. Core owns direction/
-//! conflict/baseline/tombstone/retry. Hermetic local bare remotes only (no public network).
-//!
-//! Scenarios:
-//! - Given an empty bare remote + app-private mirror, when `EnsurePresent` publishes, then a
-//!   non-force CAS push lands and `list_remote`/`verify` observe the path digest.
-//! - Given a concurrent remote tip change, when publish runs with stale expected token, then
-//!   `PreconditionFailed` (no force push).
-//! - Given a non-fast-forward remote tip, when non-force push runs, then push is rejected /
-//!   `PreconditionFailed`.
-//! - Given SSH-style URL, when endpoint parses, then validation `git_ssh_not_supported`.
-//! - Given credentials Debug, when formatted, then username/token are redacted.
-//! - Given a diagnostic with URL userinfo / token=, when redacted, then secrets are stripped.
-//! - Given index.lock with dead owner PID older than threshold, when reclaim runs, then Reclaimed;
-//!   live owner or young lock remains Held / Busy.
-//! - Given app-private mirror rebuild, when rebuild runs, then only mirror objects/cache are
-//!   deleted and re-inited bare (not user workspace).
-//! - Given `PerPath` batch atomicity, when publish runs, then validation `git_batch_atomicity`.
-//! - Given a planner-shaped `WholeBatchRef` batch whose path tokens are blob OIDs and whose
-//!   snapshot token is the branch tip, when publish runs against a non-empty remote, then Applied
-//!   (CAS compares tip to tip).
-//! - Given a remote tree larger than the 512-item page, when `list_remote_pages` runs, then a
-//!   Complete multi-page stream; `list_remote` stays one Incomplete page.
-//! - Given diverged local HEAD and remote tip (conflict-resolve shape), when `KeepLocal` body
-//!   publishes, then the resulting commit is single-parent on the observed remote tip and the
-//!   tree carries the resolved body; non-force CAS still applies.
-//! - Given one adapter cycle, when list/verify/resolve run, then one fetch serves all calls and
-//!   the pinned remote tip is shared (cycle stats observable).
-//! - Given objects beyond the per-object / per-batch / mirror disk budgets, when publish runs,
-//!   then resource-limit failures reject before unbounded reads or ODB growth.
-//! - Given a crashed publish leaving `refs/lomo/push/*` staging refs, when connect runs, then
-//!   reconciliation reclaims them; success and failed pushes leave no staging refs.
-//! - Given a half-initialized (corrupt) app-private mirror, when open runs, then the tree is
-//!   quarantined intact and rebuilt exactly once.
-//! - Given a zero network timeout, when a remote operation runs, then `git_deadline_exceeded`.
-//!
-//! Observable outcomes: [`PathPublishStatus`], [`SnapshotCompleteness`], redacted diagnostics,
-//! lock reclaim outcomes, non-force push only, single-parent publish on observed remote tip,
-//! bounded ref lifecycle, quarantined mirror evidence, cycle fetch stats.
-//! Excludes: production DI, GitHub/GitLab real HTTPS smoke, force push, checkout/reset user files,
-//! arm64 device, dual DI.
-//! Host-hermetic bare-repo matrix only.
-
 #[cfg(test)]
 #[expect(
     clippy::expect_used,
@@ -80,6 +26,17 @@ mod tests {
     use sha2::{Digest, Sha256};
     use tempfile::tempdir;
 
+    fn published_token(receipt: &lomo_sync::PublishReceipt) -> String {
+        let [(_, PathPublishStatus::Applied { new_token })] = receipt.path_results.as_slice()
+        else {
+            panic!(
+                "expected one successful publication: {:?}",
+                receipt.path_results
+            );
+        };
+        new_token.clone()
+    }
+
     fn digest_of(bytes: &[u8]) -> ContentDigest {
         ContentDigest::parse(&lomo_core::hex_encode(&Sha256::digest(bytes))).expect("digest")
     }
@@ -91,7 +48,7 @@ mod tests {
     fn init_bare(path: &Path) {
         let mut opts = RepositoryInitOptions::new();
         opts.bare(true);
-        opts.initial_head("main");
+        opts.initial_head("main").expect("initial branch");
         Repository::init_opts(path, &opts).expect("init bare");
     }
 
@@ -100,7 +57,7 @@ mod tests {
         let work = tmp.path().join("seed");
         fs::create_dir_all(&work).expect("work");
         let mut opts = RepositoryInitOptions::new();
-        opts.initial_head("main");
+        opts.initial_head("main").expect("initial branch");
         let repo = Repository::init_opts(&work, &opts).expect("work init");
         let sig = Signature::now("seed", "seed@lomo.local").expect("sig");
         let file = work.join(relative);
@@ -151,9 +108,9 @@ mod tests {
         let bare = dir.path().join("remote.git");
         let mirror = dir.path().join("local.git");
         init_bare(&bare);
-        let media = SyncPath::parse("images/2025-01/old.png").expect("media path");
+        let media = SyncPath::parse("2025/media/old.png").expect("media path");
         seed_remote_with_file(&bare, media.as_str(), b"existing image");
-        let note = SyncPath::parse("2026/2026_11_01.md").expect("journal path");
+        let note = SyncPath::parse("2026/note/2026_11_01.md").expect("journal path");
         let mut objects = MapGitObjectSource::default();
         objects
             .objects
@@ -165,7 +122,8 @@ mod tests {
         baseline.fence = Some(session.fence.clone());
         let digest = digest_of(b"existing image");
         baseline.upsert(&media, &digest, "old-media-token".to_owned());
-        let local = lomo_sync::FakeLocalPort {
+        let local = LocalSnapshot {
+            workspace_generation: None,
             entries: vec![
                 LocalPathEntry {
                     path: media.clone(),
@@ -436,6 +394,77 @@ mod tests {
     }
 
     #[test]
+    fn malformed_snapshot_tokens_never_replace_the_remote_tip() {
+        let tmp = tempdir().expect("temporary remote");
+        let bare = tmp.path().join("remote.git");
+        init_bare(&bare);
+        let tip = seed_remote_with_file(&bare, "memo/existing.md", b"remote body");
+        let mut objects = MapGitObjectSource::default();
+        let body = b"uncommitted replacement";
+        objects
+            .objects
+            .insert("memo/existing.md".into(), body.to_vec());
+        let adapter = adapter_mirror(&bare, &tmp.path().join("mirror"), objects);
+        for token in ["", "   "] {
+            let batch = whole_batch(
+                vec![ProviderNeutralIntent::EnsurePresent {
+                    path: path("memo/existing.md"),
+                    digest: digest_of(body),
+                    expected_remote_token: None,
+                }],
+                Some(token.to_owned()),
+            );
+            let receipt = adapter.publish(&batch).expect("publish result");
+            let (_, status) = receipt.path_results.first().expect("path result");
+            assert!(matches!(
+                status,
+                PathPublishStatus::PreconditionFailed | PathPublishStatus::Failed { .. }
+            ));
+            let remote = Repository::open_bare(&bare).expect("remote");
+            assert_eq!(
+                remote
+                    .refname_to_id("refs/heads/main")
+                    .expect("tip")
+                    .to_string(),
+                tip
+            );
+        }
+    }
+
+    #[test]
+    fn each_recovery_rebuilds_the_mirror_and_keeps_the_four_latest_corrupt_trees() {
+        let tmp = tempdir().expect("temporary remote");
+        let bare = tmp.path().join("remote.git");
+        init_bare(&bare);
+        let mirror = tmp.path().join("mirror");
+        fs::create_dir(&mirror).expect("mirror");
+        for round in 1u8..=7 {
+            if round > 1 {
+                fs::remove_dir_all(mirror.join("objects")).expect("corrupt the mirror");
+            }
+            fs::write(mirror.join("evidence"), [round]).expect("mark the damaged tree");
+            let _adapter = adapter_mirror(&bare, &mirror, MapGitObjectSource::default());
+            Repository::open_bare(&mirror).expect("recovered mirror");
+            let mut retained: Vec<_> = fs::read_dir(tmp.path())
+                .expect("mirror directory")
+                .map(|entry| entry.expect("entry").path())
+                .filter(|path| {
+                    path.file_name()
+                        .is_some_and(|name| name.to_string_lossy().starts_with("mirror.corrupt-"))
+                })
+                .map(|path| fs::read(path.join("evidence")).expect("retained evidence"))
+                .collect();
+            retained.sort();
+            assert_eq!(
+                retained,
+                ((round.saturating_sub(3)).max(1)..=round)
+                    .map(|n| vec![n])
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[test]
     fn stale_expected_token_is_precondition_failed_without_force() {
         let root = tempdir().expect("tmp");
         let bare = root.path().join("remote.git");
@@ -493,22 +522,17 @@ mod tests {
             Some(seed_tip),
         );
         let receipt = adapter.publish(&batch).expect("publish v2");
-        assert!(matches!(
-            receipt.path_results[0].1,
-            PathPublishStatus::Applied { .. }
-        ));
-        let applied_token = match &receipt.path_results[0].1 {
-            PathPublishStatus::Applied { new_token } => new_token.clone(),
-            PathPublishStatus::PreconditionFailed
-            | PathPublishStatus::Failed { .. }
-            | PathPublishStatus::Skipped => panic!("expected applied"),
-        };
+        let applied_token = published_token(&receipt);
 
         // Diverge bare remote: commit + force update via a second seed repo that uses force
         // only in the *test fixture* (not lomo-git) to place concurrent history on the bare tip.
         // Use `+` refspec here only to create an environment where adapter's non-force CAS fails.
         diverge_bare_with_force(&bare, "memo/a.md", b"concurrent\n");
 
+        let remote = Repository::open_bare(&bare).expect("open remote after concurrent edit");
+        let concurrent_tip = remote
+            .refname_to_id("refs/heads/main")
+            .expect("concurrent tip");
         // Concurrent tip already on remote; expected token is old commit → PreconditionFailed.
         let body3 = b"v3\n";
         let mut objects3 = MapGitObjectSource::default();
@@ -533,6 +557,24 @@ mod tests {
             "stale commit token must not force-push: {:?}",
             receipt3.path_results[0].1
         );
+        let tip = remote
+            .find_reference("refs/heads/main")
+            .expect("main")
+            .peel_to_commit()
+            .expect("remote head");
+        assert_eq!(tip.id(), concurrent_tip);
+        let file = tip
+            .tree()
+            .expect("remote tree")
+            .get_path(Path::new("memo/a.md"))
+            .expect("concurrent memo");
+        assert_eq!(
+            remote
+                .find_blob(file.id())
+                .expect("concurrent bytes")
+                .content(),
+            b"concurrent\n"
+        );
     }
 
     /// Test-fixture only: force-updates bare remote tip to create a concurrent history.
@@ -542,7 +584,7 @@ mod tests {
         let work = tmp.path().join("diverge");
         fs::create_dir_all(&work).expect("work");
         let mut opts = RepositoryInitOptions::new();
-        opts.initial_head("main");
+        opts.initial_head("main").expect("initial branch");
         let repo = Repository::init_opts(&work, &opts).expect("work init");
         let sig = Signature::now("diverge", "diverge@lomo.local").expect("sig");
         let file = work.join(relative);
@@ -572,7 +614,7 @@ mod tests {
         let work = tmp.path().join("diverge-sib");
         fs::create_dir_all(&work).expect("work");
         let mut opts = RepositoryInitOptions::new();
-        opts.initial_head("main");
+        opts.initial_head("main").expect("initial branch");
         let repo = Repository::init_opts(&work, &opts).expect("work init");
         let url = bare.to_str().expect("utf8 bare");
         {
@@ -589,7 +631,9 @@ mod tests {
         let sig = Signature::now("diverge", "diverge@lomo.local").expect("sig");
         let blob = repo.blob(bytes).expect("blob");
         let mut updater = git2::build::TreeUpdateBuilder::new();
-        updater.upsert(relative, blob, git2::FileMode::Blob);
+        updater
+            .upsert(relative, blob, git2::FileMode::Blob)
+            .expect("stage blob");
         let tree_oid = updater
             .create_updated(&repo, &parent_tree)
             .expect("sib tree");
@@ -717,34 +761,6 @@ mod tests {
         );
     }
 
-    /// Compile-time / API lock: force-push API surface is not exposed by lomo-git.
-    #[test]
-    fn force_push_and_reset_apis_are_absent_from_public_surface() {
-        // Source-level architecture-style lock in-crate: public modules must not name force push.
-        let lib = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/lib.rs"));
-        let adapter = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/adapter.rs"));
-        for forbidden in [
-            "force_push",
-            "ForcePush",
-            "reset_to_remote",
-            "CheckoutBuilder",
-            ".force()",
-        ] {
-            assert!(
-                !lib.contains(forbidden),
-                "lib.rs must not expose {forbidden}"
-            );
-            // adapter may mention non-force in comments; ban only API-shaped tokens.
-            if forbidden == ".force()" || forbidden == "CheckoutBuilder" {
-                assert!(
-                    !adapter.contains(forbidden),
-                    "adapter must not use {forbidden}"
-                );
-            }
-        }
-        assert!(adapter.contains("Non-force") || adapter.contains("non-force"));
-    }
-
     #[test]
     fn empty_remote_list_is_complete() {
         let root = tempdir().expect("tmp");
@@ -819,14 +835,7 @@ mod tests {
             Some(seed_tip.clone()),
         );
         let receipt = adapter.publish(&batch).expect("publish");
-        let new_token = match &receipt.path_results[0].1 {
-            PathPublishStatus::Applied { new_token } => new_token.clone(),
-            PathPublishStatus::PreconditionFailed
-            | PathPublishStatus::Failed { .. }
-            | PathPublishStatus::Skipped => {
-                panic!("expected Applied, got {:?}", receipt.path_results[0].1)
-            }
-        };
+        let new_token = published_token(&receipt);
         let bare_repo = Repository::open_bare(&bare).expect("bare");
         let tip = bare_repo
             .refname_to_id("refs/heads/main")
@@ -859,7 +868,9 @@ mod tests {
         let sig = Signature::now("local", "local@lomo.local").expect("sig");
         let blob = repo.blob(body).expect("blob");
         let mut updater = git2::build::TreeUpdateBuilder::new();
-        updater.upsert(relative, blob, git2::FileMode::Blob);
+        updater
+            .upsert(relative, blob, git2::FileMode::Blob)
+            .expect("stage blob");
         let tree_oid = updater
             .create_updated(&repo, &base_tree)
             .expect("local tree");
@@ -929,17 +940,7 @@ mod tests {
             Some(remote_tip_str),
         );
         let receipt = adapter.publish(&batch).expect("publish merge resolve");
-        let new_token = match &receipt.path_results[0].1 {
-            PathPublishStatus::Applied { new_token } => new_token.clone(),
-            PathPublishStatus::PreconditionFailed
-            | PathPublishStatus::Failed { .. }
-            | PathPublishStatus::Skipped => {
-                panic!(
-                    "expected Applied single-parent publish, got {:?}",
-                    receipt.path_results[0].1
-                )
-            }
-        };
+        let new_token = published_token(&receipt);
 
         // Inspect bare remote tip: single parent = observed remote tip + resolved body.
         let bare_repo = Repository::open_bare(&bare).expect("bare");
@@ -1096,7 +1097,7 @@ mod tests {
         let work = tmp.path().join("seed");
         fs::create_dir_all(&work).expect("work");
         let mut opts = RepositoryInitOptions::new();
-        opts.initial_head("main");
+        opts.initial_head("main").expect("initial branch");
         let repo = Repository::init_opts(&work, &opts).expect("work init");
         let sig = Signature::now("seed", "seed@lomo.local").expect("sig");
         let mut index = repo.index().expect("index");

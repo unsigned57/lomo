@@ -8,19 +8,26 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import com.lomo.app.R
+import com.lomo.app.feature.preferences.AppPreferencesState
 import com.lomo.app.util.ShareUtils
 import com.lomo.app.util.rememberShareUtils
 import com.lomo.domain.model.Memo
 import com.lomo.domain.repository.MemoQueryRepository
 import com.lomo.domain.usecase.DispatcherProvider
 import kotlinx.coroutines.launch
+import org.koin.compose.currentKoinScope
 import org.koin.compose.koinInject
 
 data class MemoMenuPresentationState(
     val shareCardShowTime: Boolean,
     val shareCardShowSignature: Boolean,
     val shareCardSignatureText: String,
-    val customFontPath: String?,
+)
+
+internal fun AppPreferencesState.memoMenuPreferences() = MemoMenuPresentationState(
+    shareCardShowTime = shareCardShowTime,
+    shareCardShowSignature = shareCardShowBrand,
+    shareCardSignatureText = shareCardSignatureText,
 )
 
 data class MemoMenuShareCardRequest(
@@ -34,10 +41,6 @@ data class MemoMenuShareCardRequest(
     val resolvedImagePaths: List<String> = emptyList(),
 )
 
-data class MemoMenuShareTextRequest(val content: String)
-
-data class MemoMenuLanShareRequest(val content: String, val timestamp: Long)
-
 /**
  * The screen-specific action occupying the third menu tile. Exactly one exists per screen:
  * the main list pins in place, every other memo surface jumps back to the main list.
@@ -45,18 +48,19 @@ data class MemoMenuLanShareRequest(val content: String, val timestamp: Long)
 sealed interface MemoMenuContextAction {
     data class TogglePin(val setPinned: (Memo, Boolean) -> Unit) : MemoMenuContextAction
 
-    data class Jump(val jump: (MemoMenuSelection) -> Unit) : MemoMenuContextAction
+    data class Jump(val focus: (String) -> Unit, val navigate: () -> Unit) : MemoMenuContextAction
 }
 
 class MemoMenuCommandHandler(
-    val presentationState: MemoMenuPresentationState,
+    private val presentationState: MemoMenuPresentationState,
     private val onEditMemo: (String) -> Unit,
     private val onDeleteMemo: (Memo, String?) -> Unit,
     private val onShareCard: (MemoMenuShareCardRequest) -> Unit,
-    private val onShareText: (MemoMenuShareTextRequest) -> Unit,
+    private val onShareText: (String) -> Unit,
     private val onCopyMemo: (MemoMenuSelection, String) -> Unit,
     val contextAction: MemoMenuContextAction,
-    private val onLanShare: ((MemoMenuLanShareRequest) -> Unit)? = null,
+    val onQuote: ((String, String?) -> Unit)? = null,
+    private val onLanShare: ((String, Long) -> Unit)? = null,
     private val onVersionHistory: ((MemoMenuSelection) -> Unit)? = null,
 ) {
     val hasLanShare: Boolean
@@ -94,24 +98,21 @@ class MemoMenuCommandHandler(
     }
 
     fun shareText(selection: MemoMenuSelection) {
-        onShareText(MemoMenuShareTextRequest(content = selection.memo.content))
+        onShareText(selection.memo.content)
     }
 
     fun lanShare(selection: MemoMenuSelection) {
-        val handler = onLanShare ?: return
-        val memo = selection.memo
-        handler(
-            MemoMenuLanShareRequest(
-                content = memo.content,
-                timestamp = memo.timestamp,
-            ),
-        )
+        onLanShare?.invoke(selection.memo.content, selection.memo.timestamp)
     }
 
     fun runContextAction(selection: MemoMenuSelection) {
         when (contextAction) {
             is MemoMenuContextAction.TogglePin -> contextAction.setPinned(selection.memo, !selection.memo.isPinned)
-            is MemoMenuContextAction.Jump -> contextAction.jump(selection)
+
+            is MemoMenuContextAction.Jump -> {
+                contextAction.focus(selection.memo.id)
+                contextAction.navigate()
+            }
         }
     }
 
@@ -126,10 +127,11 @@ fun rememberMemoMenuCommandHandler(
     onEditMemo: (String) -> Unit,
     onDeleteMemo: (Memo, String?) -> Unit,
     contextAction: MemoMenuContextAction,
-    onLanShare: ((MemoMenuLanShareRequest) -> Unit)? = null,
+    onLanShare: ((String, Long) -> Unit)? = null,
     onVersionHistory: ((MemoMenuSelection) -> Unit)? = null,
 ): MemoMenuCommandHandler {
     val context = LocalContext.current
+    val quote = currentKoinScope().getSource<MemoReferenceActions>()?.quote
     val shareUtils = rememberShareUtils()
     val memoQueryRepository = koinInject<MemoQueryRepository>()
     val dispatcherProvider = koinInject<DispatcherProvider>()
@@ -151,11 +153,13 @@ fun rememberMemoMenuCommandHandler(
         copyFailedMessage,
         scope,
         contextAction,
+        quote,
         hasLanShare,
         hasVersionHistory,
     ) {
         MemoMenuCommandHandler(
             presentationState = presentationState,
+            onQuote = quote,
             onEditMemo = { memoId -> editMemoState.value(memoId) },
             onDeleteMemo = { memo, anchoredAfterKey ->
                 deleteMemoState.value(memo, anchoredAfterKey)
@@ -169,12 +173,7 @@ fun rememberMemoMenuCommandHandler(
                     )
                 }
             },
-            onShareText = { request ->
-                shareUtils.shareMemoText(
-                    context = context,
-                    content = request.content,
-                )
-            },
+            onShareText = { content -> shareUtils.shareMemoText(context, content) },
             contextAction = contextAction,
             onCopyMemo = { selection, label ->
                 scope.launch {
@@ -190,7 +189,7 @@ fun rememberMemoMenuCommandHandler(
             },
             onLanShare =
             if (hasLanShare) {
-                { request -> lanShareState.value?.invoke(request) }
+                { content, timestamp -> lanShareState.value?.invoke(content, timestamp) }
             } else {
                 null
             },

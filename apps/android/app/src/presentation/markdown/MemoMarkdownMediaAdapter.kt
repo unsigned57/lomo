@@ -8,17 +8,15 @@ import com.lomo.ui.component.markdown.MarkdownMediaPresentationResolver
 import com.lomo.ui.component.media.AudioPlayerCard
 
 private const val MEMO_MARKDOWN_AUDIO_KIND = "audio"
+private const val MEMO_MARKDOWN_VIDEO_KIND = "video"
 
 val MemoMarkdownMediaPresentationResolver: MarkdownMediaPresentationResolver = { image ->
-    if (image.mediaClass == MediaClass.AUDIO) {
-        MarkdownMediaPresentation(
-            source = image.destination,
-            description = image.description,
-            kind = MEMO_MARKDOWN_AUDIO_KIND,
-        )
-    } else {
-        null
+    val kind = when (image.mediaClass) {
+        MediaClass.AUDIO -> MEMO_MARKDOWN_AUDIO_KIND
+        MediaClass.VIDEO -> MEMO_MARKDOWN_VIDEO_KIND
+        MediaClass.IMAGE, MediaClass.FILE -> null
     }
+    kind?.let { MarkdownMediaPresentation(image.destination, image.description, it) }
 }
 
 val MemoMarkdownMediaAdapter =
@@ -31,5 +29,6 @@ val MemoMarkdownMediaAdapter =
 fun MemoMarkdownMediaContent(presentation: MarkdownMediaPresentation) {
     when (presentation.kind) {
         MEMO_MARKDOWN_AUDIO_KIND -> AudioPlayerCard(relativeFilePath = presentation.source)
+        MEMO_MARKDOWN_VIDEO_KIND -> MemoVideo(source = presentation.source)
     }
 }

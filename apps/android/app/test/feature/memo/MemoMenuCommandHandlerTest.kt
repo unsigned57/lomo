@@ -6,166 +6,109 @@ import io.kotest.matchers.shouldBe
 import kotlinx.collections.immutable.persistentListOf
 import java.time.LocalDate
 
-/*
- * Behavior Contract:
- * - Unit under test: MemoMenuCommandHandler.
- * - Owning layer: app/feature/memo.
- * - Priority tier: P1.
- * - Capability: convert memo menu presentation state into one canonical command-dispatch surface.
- *
- * Scenarios:
- * - Given an app-owned memo selection, when every menu command is invoked, then the matching command
- *   leaves through the handler with the memo-derived payload.
- * - Given the main-list pin context or the jump context, when the context action runs, then the pin
- *   toggle (inverting the memo's pinned state) or the jump leaves through the handler.
- *
- * Observable outcomes:
- * - Ordered command events recorded by a fake sink, including share-card payload fields.
- *
- * TDD proof:
- * - Fails before the fix because app/feature/memo has no MemoMenuCommandHandler owner; command
- *   dispatch is spread across MemoMenuBinder and screen-level callback parameters.
- *
- * Excludes:
- * - Compose sheet rendering, clipboard implementation, Android share intents, and InputSheet behavior.
- *
- * Production scope: apps/android/app/src/feature/memo/MemoMenuCommandHandler.kt
- *
- * Test Change Justification:
- * - Reason category: memo menu redesign replaced optional pin/jump callbacks with one required
- *   context action and removed usage-based action reorder.
- * - Old behavior/assertion being replaced: togglePin and jump were separate optional commands on
- *   one handler; usage and order changes were dispatched as ActionUsage/ActionOrder events.
- * - Why old assertion is no longer correct: a screen now supplies exactly one context action, so a
- *   single handler cannot expose both; the reorder feature and its commands were deleted.
- * - Coverage preserved by: every remaining command event is still asserted in order, and both context
- *   actions are asserted with the same payloads as before (pin inversion and jump selection).
- * - Why this is not fitting the test to the implementation: the assertions check the user-visible
- *   command each context produces, not how the handler stores callbacks.
- *
- * Test Change Justification:
- * - Reason category: App layer restructuring replaced page-based memo retention and viewport delete animations with LomoList system, extracted provider settings dialogs, and added conflict/startup orchestration.
- * - Old behavior/assertion being replaced: previous app-layer tests relied on monolithic settings dialogs, DeleteViewportEntry animation system, and pre-LomoList memo retention.
- * - Why old assertion is no longer correct: the app layer was restructured: settings dialogs are now provider-specific, DeleteViewportEntry files are removed in favor of LomoList components, and paged memo content uses new pagination source.
- * - Coverage preserved by: all existing scenarios retained; assertions updated to use new LomoList animation contracts, provider settings surfaces, and paging source APIs.
- * - Why this is not fitting the test to the implementation: tests verify observable ViewModel state, UI coordinator behavior, and screen rendering outcomes, not internal animation or dialog mechanics.
- *
- * Test Change Justification:
- * - Reason category: copy command moved to the app-owned complete-content boundary.
- * - Old behavior/assertion being replaced: the command sequence did not include clipboard copy.
- * - Why old assertion is no longer correct: copy now resolves the selected memo through this handler.
- * - Coverage preserved by: all original command events remain asserted, with copy added in order.
- * - Why this is not fitting the test to the implementation: the new event checks the selected memo
- *   identity and label delivered to the copy boundary.
- */
 class MemoMenuCommandHandlerTest : AppFunSpec() {
+    private val shares = mutableListOf<MemoMenuShareCardRequest>()
+    private val sent = mutableListOf<Pair<String, Long>>()
+    private val pinned = mutableMapOf<String, Boolean>()
+    private val edited = mutableListOf<String>()
+    private val deleted = mutableListOf<Pair<String, String?>>()
+    private val copied = mutableListOf<Pair<String, String>>()
+    private val texts = mutableListOf<String>()
+    private val history = mutableListOf<String>()
+
     init {
-        test("given memo state when commands are invoked then dispatches memo menu commands through one handler") {
-            val events = mutableListOf<MenuEvent>()
-            val handler = recordingHandler(events)
-            val memo = memo(isPinned = false)
-            val selection =
-                memoMenuSelection(
-                    memo = memo,
-                    imageUrls = listOf("images/a.png"),
-                )
-
-            handler.edit(selection)
-            handler.delete(selection)
-            handler.copy(selection, "Memo")
-            handler.shareCard(selection)
-            handler.shareText(selection)
-            handler.lanShare(selection)
-            handler.runContextAction(selection)
-            handler.versionHistory(selection)
-
-            events shouldBe
-                listOf(
-                    MenuEvent.Edit("memo-1"),
-                    MenuEvent.Delete("memo-1"),
-                    MenuEvent.Copy("memo-1", "Memo"),
-                    MenuEvent.ShareCard(
-                        content = "body",
-                        createdAtText = "2026_05_25 09:30:00",
-                        timestamp = 1234L,
-                        tags = listOf("daily"),
-                        resolvedImagePaths = listOf("images/a.png"),
-                        showTime = true,
-                        showSignature = false,
-                        signatureText = "sig",
-                    ),
-                    MenuEvent.ShareText("body"),
-                    MenuEvent.LanShare(content = "body", timestamp = 1234L),
-                    MenuEvent.TogglePin(memoId = "memo-1", pinned = true),
-                    MenuEvent.VersionHistory("memo-1"),
-                )
+        test("the share card honors preferences, original metadata and the resolved image location") {
+            val selection = memoMenuSelection(memo(false), listOf("content://selected/a.png"))
+            menu().shareCard(selection)
+            shares.single() shouldBe MemoMenuShareCardRequest(
+                content = "body",
+                createdAtText = "2026_05_25 09:30:00",
+                timestamp = 1234L,
+                tags = listOf("daily"),
+                resolvedImagePaths = listOf("content://selected/a.png"),
+                showTime = true,
+                showSignature = false,
+                signatureText = "sig",
+            )
         }
 
-        test("given the jump context when the context action runs then the selection jumps") {
-            val events = mutableListOf<MenuEvent>()
-            val handler =
-                recordingHandler(
-                    events = events,
-                    contextAction = MemoMenuContextAction.Jump { selection ->
-                        events += MenuEvent.Jump(
-                            selection.memo.id,
-                        )
-                    },
-                )
-            val selection = memoMenuSelection(
-                memo = memo(isPinned = true),
-            )
-
-            handler.runContextAction(selection)
-
-            events shouldBe listOf(MenuEvent.Jump("memo-1"))
+        test("sharing as text and sending over LAN carry the selected note") {
+            val selection = memoMenuSelection(memo(false))
+            val menu = menu()
+            menu.shareText(selection)
+            menu.lanShare(selection)
+            texts shouldBe listOf("body")
+            sent shouldBe listOf("body" to 1234L)
         }
 
-        test("given a pinned memo in the pin context when the context action runs then it is unpinned") {
-            val events = mutableListOf<MenuEvent>()
-            val handler = recordingHandler(events)
-            val selection = memoMenuSelection(
-                memo = memo(isPinned = true),
+        test("edit, delete, copy and history operate on the selected note and preserve its list anchor") {
+            val selection = memoMenuSelection(memo(false), anchoredAfterKey = "previous-row")
+            val menu = menu()
+            menu.edit(selection)
+            menu.delete(selection)
+            menu.copy(selection, "Memo")
+            menu.versionHistory(selection)
+            edited shouldBe listOf("memo-1")
+            deleted shouldBe listOf("memo-1" to "previous-row")
+            copied shouldBe listOf("memo-1" to "Memo")
+            history shouldBe listOf("memo-1")
+        }
+
+        test("main list offers pin, quote and history and can both pin and unpin") {
+            val menu = menu()
+            val actions = memoMenuActionLayout(menu)
+            actions.map { it.id } shouldBe listOf(
+                MemoActionId.EDIT,
+                MemoActionId.COPY,
+                MemoActionId.PIN,
+                MemoActionId.SHARE_MENU,
+                MemoActionId.QUOTE,
+                MemoActionId.HISTORY,
+                MemoActionId.DELETE,
             )
+            actions.single { it.id == MemoActionId.SHARE_MENU }.subSlots shouldBe
+                listOf(MemoActionId.SHARE_IMAGE, MemoActionId.SHARE_TEXT, MemoActionId.LAN_SHARE)
+            menu.runContextAction(memoMenuSelection(memo(false)))
+            pinned["memo-1"] shouldBe true
+            menu.runContextAction(memoMenuSelection(memo(true)))
+            pinned["memo-1"] shouldBe false
+        }
 
-            handler.runContextAction(selection)
-
-            events shouldBe listOf(MenuEvent.TogglePin(memoId = "memo-1", pinned = false))
+        test("a collection can jump back to the selected note without pinning or exposing unavailable actions") {
+            var target: String? = null
+            var visibleOnMain: String? = null
+            val jump = MemoMenuContextAction.Jump({ target = it }, { visibleOnMain = target })
+            val menu = menu(jump, extras = false)
+            val actions = memoMenuActionLayout(menu)
+            actions.map { it.id } shouldBe listOf(
+                MemoActionId.EDIT,
+                MemoActionId.COPY,
+                MemoActionId.JUMP,
+                MemoActionId.SHARE_MENU,
+                MemoActionId.DELETE,
+            )
+            actions.single { it.id == MemoActionId.SHARE_MENU }.subSlots shouldBe
+                listOf(MemoActionId.SHARE_IMAGE, MemoActionId.SHARE_TEXT)
+            menu.runContextAction(memoMenuSelection(memo(true)))
+            visibleOnMain shouldBe "memo-1"
+            pinned shouldBe emptyMap()
         }
     }
 
-    private fun recordingHandler(
-        events: MutableList<MenuEvent>,
-        contextAction: MemoMenuContextAction =
-            MemoMenuContextAction.TogglePin { memo, pinned -> events += MenuEvent.TogglePin(memo.id, pinned) },
-    ): MemoMenuCommandHandler = MemoMenuCommandHandler(
-        presentationState =
-        MemoMenuPresentationState(
-            shareCardShowTime = true,
-            shareCardShowSignature = false,
-            shareCardSignatureText = "sig",
-            customFontPath = null,
-        ),
-        onEditMemo = { memoId -> events += MenuEvent.Edit(memoId) },
-        onDeleteMemo = { memo, _ -> events += MenuEvent.Delete(memo.id) },
-        onShareCard = { request ->
-            events +=
-                MenuEvent.ShareCard(
-                    content = request.content,
-                    createdAtText = request.createdAtText,
-                    timestamp = request.timestamp,
-                    tags = request.tags,
-                    resolvedImagePaths = request.resolvedImagePaths,
-                    showTime = request.showTime,
-                    showSignature = request.showSignature,
-                    signatureText = request.signatureText,
-                )
-        },
-        onShareText = { request -> events += MenuEvent.ShareText(request.content) },
-        onCopyMemo = { selection, label -> events += MenuEvent.Copy(selection.memo.id, label) },
-        onLanShare = { request -> events += MenuEvent.LanShare(request.content, request.timestamp) },
-        contextAction = contextAction,
-        onVersionHistory = { selection -> events += MenuEvent.VersionHistory(selection.memo.id) },
+    private fun menu(
+        context: MemoMenuContextAction = MemoMenuContextAction.TogglePin { memo, value -> pinned[memo.id] = value },
+        extras: Boolean = true,
+    ) = MemoMenuCommandHandler(
+        presentationState = MemoMenuPresentationState(true, false, "sig"),
+        onEditMemo = edited::add,
+        onDeleteMemo = { memo, anchor -> deleted += memo.id to anchor },
+        onCopyMemo = { selection, label -> copied += selection.memo.id to label },
+        onShareCard = shares::add,
+        onShareText = texts::add,
+        onLanShare = if (extras) ({ content, timestamp -> sent += content to timestamp }) else null,
+        onVersionHistory = if (extras) ({ selection -> history += selection.memo.id }) else null,
+        onQuote = if (extras) ({ _, _ -> }) else null,
+        contextAction = context,
     )
 
     private fun memo(isPinned: Boolean): Memo = Memo(
@@ -180,33 +123,4 @@ class MemoMenuCommandHandlerTest : AppFunSpec() {
         imageUrls = listOf("images/a.png"),
         isPinned = isPinned,
     )
-
-    private sealed interface MenuEvent {
-        data class Edit(val memoId: String) : MenuEvent
-
-        data class Delete(val memoId: String) : MenuEvent
-
-        data class Copy(val memoId: String, val label: String) : MenuEvent
-
-        data class ShareCard(
-            val content: String,
-            val createdAtText: String,
-            val timestamp: Long?,
-            val tags: List<String>,
-            val resolvedImagePaths: List<String>,
-            val showTime: Boolean,
-            val showSignature: Boolean,
-            val signatureText: String,
-        ) : MenuEvent
-
-        data class ShareText(val content: String) : MenuEvent
-
-        data class LanShare(val content: String, val timestamp: Long) : MenuEvent
-
-        data class TogglePin(val memoId: String, val pinned: Boolean) : MenuEvent
-
-        data class Jump(val memoId: String) : MenuEvent
-
-        data class VersionHistory(val memoId: String) : MenuEvent
-    }
 }

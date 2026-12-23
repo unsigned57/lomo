@@ -61,20 +61,12 @@ impl LegacyRecordSource for WorkspaceLegacyRecords<'_, '_> {
                 "legacy record exceeds the codec limit",
             ));
         }
-        let verified = self.0.stat(&path)?.ok_or_else(|| {
-            corruption(
-                "legacy_record_missing",
-                format!("missing legacy record {}", path.as_str()),
-            )
-        })?;
-        if verified.evidence().length() > limit {
-            return Err(resource_limit(
-                "legacy_record_too_large",
-                "legacy record exceeds the codec limit",
-            ));
-        }
-        self.0
-            .with_observed_artifact(&path, &verified, |artifact, _| {
+        // Only the exchange read reaches external legacy records. It hashes the
+        // actual stream; decoding checks the envelope before any row is admitted.
+        self.0.with_source_artifact(
+            &path,
+            lomo_core::ExpectedFingerprint::absent(),
+            |artifact, _| {
                 let staged = self.0.config.exchange_dir.join(artifact.token().as_str());
                 let mut bytes = Vec::new();
                 File::open(staged)
@@ -87,7 +79,8 @@ impl LegacyRecordSource for WorkspaceLegacyRecords<'_, '_> {
                     ));
                 }
                 Ok(bytes)
-            })
+            },
+        )
     }
 
     fn visit_files(
@@ -97,6 +90,7 @@ impl LegacyRecordSource for WorkspaceLegacyRecords<'_, '_> {
     ) -> Result<(), LomoError> {
         let target = WorkspaceTarget::Relative(workspace_record_path(directory)?);
         let _state = self.0.visit_workspace_directory(
+            lomo_core::ListingView::Workspace,
             &target,
             (),
             &mut |_, _| {

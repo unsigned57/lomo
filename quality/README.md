@@ -61,7 +61,24 @@ Classify the actual change before running checks:
 | Workflow-only path/cache edits | Workflow syntax, targeted selection/cache regression tests, and affected architecture contract |
 | Shared-branch merge / delivery | Green GitHub `quality` aggregation for the commit, or local `just ci` when remote CI is unavailable |
 
-Focused commands:
+### Feedback during development
+
+Start with the affected behavior. Use `just dev --scope <owner> --tests-only` for a module suite.
+For a user-facing change, run the affected [Android](android-uitest.md) or [TUI](tui-uitest.md)
+journey against the updated application before delivery. The matrix above determines which broader
+checks accompany that run.
+
+In `just dev`, Kotlin formatting checks the changed files in scope. Changes to shared formatting
+inputs require the full scan. A worktree containing only Kotlin product test changes keeps the
+test style check and affected tests while skipping product analysis. Domain and UI component
+tests can run independently of native binding generation. `just check` retains the full scans.
+
+The `data` suite opens temporary workspaces through the production JNI bindings. The Kotlin
+wrapper prepares the host library with `bindings --jvm-test` and reuses it while the inputs
+and output match. Linux and macOS hosts need the project JDK, Rust toolchain, a C compiler
+and Git. The Git scenarios use local bare repositories and require no account or emulator.
+
+### Focused commands
 - Rust scenario: `cargo test -p <crate> --locked --test <target> <case-filter>`
 - Rust package lint: `cargo clippy -p <crate> --all-targets --locked -- -D warnings`
 - Kotlin spec/module: `./kotlin test --include-module=<module> --include-classes=<fqcn>` (see [Kotlin focused runs](testing/kotlin-test-style.md#focused-local-runs))
@@ -144,13 +161,13 @@ No production dual stack, compatibility alias, or UniFFI fallback is permitted.
 and gitignored:
 
 - `verification/` retains the newest 10 runs; `android-uisnap/` retains the newest 20 timestamped
-  snapshots; `detekt/symbols/` keeps only active indexed directories; `jacoco/` holds Kotlin
-  coverage; `device-perf-engine-baseline.v2.json` persists engine baselines.
+  snapshots. `detekt/symbols/` publishes one complete analysis file per module. `jacoco/`
+  holds Kotlin coverage. `device-perf-engine-baseline.v2.json` persists engine baselines.
 - Never write manual logs, `reports/manual/`, or AI handoff markdown files into `reports/`.
 
 Before APK builds, xtask clears only the selected variant's stale Java resource merger state (Amper
 rewrites module archives in place). `just build android|tui` runs `just cache prune` before compiling
-using cargo-lock-guarded `cargo-sweep --time 7` and 7-day scratch expiry.
+using cargo-lock-guarded built-in 7-day + size-cap pruning and 7-day scratch expiry.
 
 On failure, inspect the structured JSON `error` and the first failed task log under `logs`.
 Distinguish task regressions from unrelated worktree state, fix failures at their owner, and preserve

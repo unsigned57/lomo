@@ -5,12 +5,13 @@ import com.lomo.data.source.AttachmentNameClassifier
 import com.lomo.data.source.ImageEntrySelector
 import com.lomo.data.source.NativeAttachmentNameClassifier
 import com.lomo.data.source.isContentStorageUri
-import com.lomo.data.source.isImageAttachmentFileName
 import com.lomo.nativebridge.ActionOutcome
 import com.lomo.nativebridge.ListingView
+import com.lomo.nativebridge.MediaClass
 import com.lomo.nativebridge.PlatformAction
 import com.lomo.nativebridge.PlatformActionOutput
 import com.lomo.nativebridge.WorkspaceTarget
+import com.lomo.nativebridge.attachmentMediaClass
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -39,7 +40,7 @@ internal suspend fun EnginePerfProbe.mediaClassify(intent: Intent, run: String):
         // The single-name owner entry over the same names, in the same process: the reference
         // for both the selection and the cost of one call per file.
         val t1 = System.nanoTime()
-        val reference = names.filter(::isImageAttachmentFileName)
+        val reference = names.filter { name -> attachmentMediaClass(name) == MediaClass.IMAGE }
         singleTimes.put(elapsedMs(t1))
         check(images == reference) { "media_classify batch selection disagrees with the single-name classifier" }
         check(expectedImages == null || expectedImages == images) { "media_classify output drifted across samples" }

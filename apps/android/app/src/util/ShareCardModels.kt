@@ -16,6 +16,16 @@ import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 
+private const val MAX_TAG_LENGTH = 18
+private const val MAX_TAG_COUNT = 6
+
+internal fun formatShareCardTags(tags: List<String>): List<String> =
+    tags.asSequence().map { it.trim().trimStart('#').take(MAX_TAG_LENGTH) }
+        .filter { it.isNotBlank() }
+        .distinct()
+        .take(MAX_TAG_COUNT)
+        .toList()
+
 internal const val SHARE_CARD_TIME_PATTERN = "yyyy-MM-dd HH:mm"
 internal const val MAX_SHARE_BITMAP_HEIGHT_PX = 12288
 internal val SHARE_CARD_PRESENTATION_POLICY = MarkdownPresentationPolicy.MEMO_CARD
@@ -106,7 +116,7 @@ internal fun formatShareCardTime(createdAtMillis: Long, formatter: DateTimeForma
 
 internal fun collectShareCardImageDestinations(document: MarkdownRenderDocument): List<String> = document.attachments
     .asSequence()
-    .filter { it.mediaClass != MediaClass.AUDIO }
+    .filter { it.mediaClass != MediaClass.AUDIO && it.mediaClass != MediaClass.VIDEO }
     .map { it.destination }
     .toList()
 

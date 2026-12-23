@@ -27,8 +27,8 @@ license = "GPL-3.0-only"
 [workspace.dependencies]
 anyhow = "=1.0.104"
 camino = "=1.2.6"
-serde = { version = "=1.0.229", default-features = false, features = ["derive", "std"] }
-serde_json = { version = "=1.0.154", default-features = false, features = ["std"] }
+serde = { version = "=1.0.230", default-features = false, features = ["derive", "std"] }
+serde_json = { version = "=1.0.157", default-features = false, features = ["std"] }
 sha2 = "=0.11.1"
 blake3 = "=1.8.8"
 image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
@@ -68,7 +68,7 @@ rcgen = { version = "=0.14.10", default-features = false, features = ["crypto", 
 # Approved non-pure-Rust exception for Git sync (vendored libgit2 + openssl + zlib-ng).
 # Android BoltFFI links a Rust staticlib into JNI and has no custom system-library hook; vendoring
 # zlib keeps the official pack path self-contained instead of intercepting the NDK linker.
-git2 = { version = "=0.21.0", default-features = false, features = ["vendored-libgit2", "https", "vendored-openssl", "zlib-ng-compat"] }
+git2 = { version = "=0.22.0", default-features = false, features = ["vendored-libgit2", "https", "vendored-openssl", "zlib-ng-compat"] }
 # Production depends on the repository-owned `boltffi` facade (macros expand to
 # `::boltffi::__private`). The facade pins official `boltffi_core` with default
 # features disabled so unused url/uuid codecs stay out of the Android .so.

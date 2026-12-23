@@ -1,55 +1,5 @@
 package com.lomo.data.reminder
 
-/*
- * Behavior Contract:
- * - Unit under test: com.lomo.data.reminder.ReminderRequestCodePolicy
- * - Owning layer: data
- * - Priority tier: P1
- * - Capability: derive stable reminder alarm, notification, and notification-action identities from
- *   explicit occurrence/memo/token/action inputs without relying on Java String.hashCode()
- *   persistence. Alarm identity is keyed on the durable Rust occurrence id; the 32-bit request
- *   code is never the sole PendingIntent discriminator (the intent data URI carries the same id).
- *
- * Scenarios:
- * - Given the same occurrence id, when the alarm request code is requested more than once, then
- *   the returned code is stable.
- * - Given the same memo id and reminder token, when notification and action ids are requested more
- *   than once, then the returned ids are stable.
- * - Given the same memo id, reminder token, and action, when an action request code is requested
- *   more than once, then the returned request code is stable.
- * - Given the same memo id and reminder token with different notification actions, when action
- *   request codes are requested, then the returned request codes differ.
- * - Given two occurrences of the same reminder, when alarm request codes and notification tags are
- *   derived, then they differ — occurrence identity is explicit, not memo+reminder aliased.
- * - Given representative inputs, when ids are derived, then the SHA-256 namespace, UTF-8,
- *   first-four-byte big-endian, positive-Int contract is pinned by golden values.
- * - Given legacy Java String.hashCode() request-code formulas, when policy ids are requested, then
- *   alarm, notification, and action request codes do not reuse the legacy persisted identities.
- *
- * Observable outcomes:
- * - Returned Int alarm request codes, notification ids/tags, and action request codes.
- *
- * TDD proof:
- * - Target command: ./kotlin test
- *   :data:testDebugUnitTest --tests 'com.lomo.data.reminder.ReminderRequestCodePolicyTest'
- * - Observed RED: test compilation failed with unresolved reference errors for ReminderRequestCodePolicy.
- * - Why RED proves the behavior was missing: reminder request-code identity was still embedded in
- *   callers instead of being exposed as a stable, explicit, testable data-layer policy.
- *
- * Excludes:
- * - Android PendingIntent delivery, NotificationManager rendering, SHA-256 collision
- *   exhaustiveness, and receiver business behavior after an action is delivered.
- * Test Change Justification:
- * - Reason category: domain contract change (occurrence-keyed alarm identity).
- * - Old behavior/assertion being replaced: request codes derived from memo id/reminder token and
- *   legacy String.hashCode formulas.
- * - Why old assertion is no longer correct: the durable occurrence id is the alarm identity; the
- *   32-bit code is never the sole discriminator (the intent data URI carries the id).
- * - Coverage preserved by: stability/determinism scenarios rewritten around occurrence ids.
- * - Why this is not fitting the test to the implementation: the golden namespace/encoding
- *   contract is still pinned.
- */
-
 import io.kotest.assertions.assertSoftly
 import io.kotest.core.spec.style.FunSpec
 import io.kotest.matchers.shouldBe

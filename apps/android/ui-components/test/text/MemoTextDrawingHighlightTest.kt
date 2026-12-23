@@ -4,28 +4,6 @@ import androidx.compose.ui.graphics.Color
 import com.lomo.ui.testing.UiComponentsFunSpec
 import io.kotest.matchers.shouldBe
 
-/*
- * Behavior Contract:
- * - Unit under test: mergeGlyphBackgroundRuns in the ui-components text drawing layer.
- * - Owning layer: ui-components.
- * - Priority tier: P2.
- * - Capability: collapse consecutive same-color highlighted glyphs into one contiguous background
- *   run per line so the renderer draws a single rounded rectangle per run.
- *
- * Scenarios:
- * - Given consecutive glyphs sharing one background color, when runs merge, then one run spans
- *   from the first glyph's leading edge to the last glyph's trailing edge.
- * - Given two same-color glyph groups separated by an unhighlighted offset gap, when runs merge,
- *   then two runs preserve the visual gap.
- * - Given adjacent glyphs with different background colors, when runs merge, then each color
- *   produces its own run.
- *
- * Observable outcomes: run count, horizontal extents, colors, and source offsets of merged runs.
- * TDD proof: the per-glyph drawRect path could not express a merged run; this function is the
- *   production seam between glyph iteration and drawRoundRect.
- * Excludes: Canvas rasterization, Compose composition, and span resolution (covered by the
- *   annotation pipeline tests).
- */
 class MemoTextDrawingHighlightTest : UiComponentsFunSpec() {
     init {
         test("consecutive same-color glyphs merge into one run covering the full extent") {

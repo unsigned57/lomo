@@ -1209,9 +1209,17 @@ pub fn adb_install(adb: &Path, serial: &str, apk: &Path) -> Result<()> {
         .arg(apk.as_os_str());
     run(&mut command)
         .with_context(|| format!("failed to install {} on {serial}", apk.display()))?;
+    // An ordinary adb shell cannot stat private app directories on Android. For
+    // a debuggable app run the same CE/DE checks as the installed application.
+    let root = adb_shell_text(adb, serial, &["id", "-u"])?.trim() == "0";
     for storage in ["user", "user_de"] {
         let directory = format!("/data/{storage}/0/{BENCHMARK_TARGET_PACKAGE}");
-        adb_shell_text(adb, serial, &["test", "-d", &directory]).with_context(|| {
+        let probe: &[&str] = if root {
+            &["test", "-d", &directory]
+        } else {
+            &["run-as", BENCHMARK_TARGET_PACKAGE, "test", "-d", &directory]
+        };
+        adb_shell_text(adb, serial, probe).with_context(|| {
             format!("install reported success but app data directory is unavailable: {directory} on {serial}")
         })?;
     }
@@ -1908,17 +1916,18 @@ impl DeviceBoot {
 /// unique attached device without `ANDROID_SERIAL` fails closed: picking by `adb
 /// devices` row order would make the target a coin toss.
 pub fn resolve_serial(adb: &Path, boot: Option<DeviceBoot>, what: &str) -> Result<String> {
-    let serials = attached_device_serials(adb)?;
     if let Ok(selected) = std::env::var("ANDROID_SERIAL")
         && !selected.is_empty()
     {
+        let serials = adb_device_serials(adb)?;
         ensure!(
-            adb_device_serials(adb)?.contains(&selected),
+            serials.contains(&selected),
             "ANDROID_SERIAL={selected} is not an attached device (attached: {})",
             serials.join(", ")
         );
         return Ok(selected);
     }
+    let serials = attached_device_serials(adb)?;
     match serials.as_slice() {
         [serial] => return Ok(serial.clone()),
         [] => {}

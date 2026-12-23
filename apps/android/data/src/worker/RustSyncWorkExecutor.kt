@@ -1,24 +1,10 @@
 package com.lomo.data.worker
 
 import com.lomo.data.engine.sync.RemoteSyncRetryDisposition
-import com.lomo.data.engine.sync.RemoteSyncRetryHint
 
-/**
- * Production Stage-5 work unit port (post P5-13).
- *
- * Production impl: [RemoteSyncRustWorkExecutor] over [com.lomo.data.engine.sync.RemoteSyncRepository]
- * (opaque lease probe + Rust-owned `runCycle` composed owner cycle). Full plan/apply stays in Rust.
- * The [RustSyncWorker] body owns lease issue/revoke lifecycle + disposition→WM mapping around this
- * unit.
- */
+/** The native session owns the plan and the terminal disposition. The worker owns its credential lease. */
 fun interface RustSyncWorkExecutor {
-    /**
-     * Runs one remote-sync work unit under an optional process-local secret lease id.
-     *
-     * Implementations must not journal plaintext secrets. Failures that are still disposition-bearing
-     * should return a [RemoteSyncRetryHint] rather than inventing fixed three-retry budgets.
-     */
-    suspend fun run(request: RustSyncWorkRequest): RemoteSyncRetryHint
+    suspend fun run(request: RustSyncWorkRequest): RemoteSyncRetryDisposition
 }
 
 /**

@@ -2,7 +2,7 @@ package com.lomo.ui.component.input
 
 import androidx.compose.ui.text.input.TextFieldValue
 import com.lomo.ui.component.markdown.MarkdownRenderState
-import com.lomo.ui.icon.LomoIconSpec
+import com.lomo.ui.icon.LomoIcons
 import kotlinx.collections.immutable.ImmutableList
 import kotlinx.collections.immutable.persistentListOf
 import kotlinx.collections.immutable.toImmutableList
@@ -56,7 +56,7 @@ enum class InputToolbarToolPlacement {
 
 data class InputToolbarTool(
     val id: InputToolbarActionId,
-    val icon: LomoIconSpec,
+    val icon: LomoIcons,
     val contentDescriptionRes: Int,
     val command: InputEditorCommand,
     val enabled: Boolean,
@@ -86,8 +86,10 @@ data class InputEditorSurfaceState(
     val toolbarOrder: ImmutableList<InputToolbarActionId> = persistentListOf(),
     val capabilities: InputEditorCapabilities,
     val actionBadges: ImmutableList<InputEditorActionBadge> = persistentListOf(),
+    val links: ImmutableList<InputEditorLink> = persistentListOf(),
     val hiddenTextRanges: ImmutableList<androidx.compose.ui.text.TextRange> = persistentListOf(),
     val inputTransformation: androidx.compose.foundation.text.input.InputTransformation? = null,
+    val canSubmitWhenTextBlank: Boolean = false,
 ) {
     val inputValue: TextFieldValue
         get() = TextFieldValue(inputState.text.toString(), inputState.selection, inputState.composition)
@@ -144,7 +146,7 @@ class InputToolbarRegistry private constructor(private val state: InputToolbarRe
 
 data class InputEditorActionBadge(
     val text: String,
-    val icon: LomoIconSpec,
+    val icon: LomoIcons,
     val command: InputEditorCommand,
     val benchmarkTag: String? = null,
 )

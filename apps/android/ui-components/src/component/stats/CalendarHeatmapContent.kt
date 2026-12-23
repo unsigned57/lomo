@@ -9,7 +9,6 @@ import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -17,12 +16,11 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.itemsIndexed
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -32,7 +30,6 @@ import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -51,7 +48,6 @@ import com.lomo.ui.generated.resources.calendar_heatmap_memo_count
 import com.lomo.ui.generated.resources.calendar_heatmap_year_format
 import com.lomo.ui.theme.LocalLomoMotion
 import kotlinx.collections.immutable.ImmutableMap
-import kotlinx.coroutines.launch
 import org.jetbrains.compose.resources.pluralStringResource
 import org.jetbrains.compose.resources.stringResource
 import java.time.LocalDate
@@ -79,10 +75,10 @@ internal fun HeatmapInteractiveContent(
     yearBackgroundColor: Color = MaterialTheme.colorScheme.surfaceContainerLow,
 ) {
     val visibleYear by remember(window.years, listState) {
-        derivedStateOf { window.years[listState.firstVisibleItemIndex.coerceAtMost(window.years.lastIndex)].year }
+        derivedStateOf {
+            window.years[listState.firstVisibleItemIndex.coerceAtMost(window.years.lastIndex)].year
+        }
     }
-    val scope = rememberCoroutineScope()
-    var showYears by remember { mutableStateOf(false) }
     Box(modifier = modifier.fillMaxWidth()) {
         LazyRow(state = listState, modifier = Modifier.fillMaxWidth()) {
             itemsIndexed(window.years, key = { _, year -> year.year }) { index, year ->
@@ -105,36 +101,36 @@ internal fun HeatmapInteractiveContent(
                 )
             }
         }
+        // Misty Fade Gradient covering the Year label and fading out the month labels
+        Box(
+            modifier = Modifier
+                .align(Alignment.TopStart)
+                .width(56.dp)
+                .height(StatsChartTokens.CalendarMonthLabelHeight)
+                .background(
+                    brush = Brush.horizontalGradient(
+                        0.0f to yearBackgroundColor,
+                        YEAR_GRADIENT_SOLID_STOP to yearBackgroundColor,
+                        1.0f to Color.Transparent,
+                    ),
+                ),
+        )
         val yearText = stringResource(Res.string.calendar_heatmap_year_format, visibleYear)
-        Box(modifier = Modifier.align(Alignment.TopStart)) {
-            Text(
-                text = yearText,
-                style = MaterialTheme.typography.labelSmall,
-                modifier = Modifier
-                    .width(56.dp)
-                    .height(StatsChartTokens.CalendarMonthLabelHeight)
-                    .background(
-                        brush = Brush.horizontalGradient(
-                            0.0f to yearBackgroundColor,
-                            YEAR_GRADIENT_SOLID_STOP to yearBackgroundColor,
-                            1.0f to Color.Transparent,
-                        ),
-                    )
-                    .clickable { showYears = true },
+        Canvas(
+            modifier = Modifier
+                .align(Alignment.TopStart)
+                .width(56.dp)
+                .height(StatsChartTokens.CalendarMonthLabelHeight),
+        ) {
+            val wasFakeBold = textPaint.isFakeBoldText
+            textPaint.isFakeBoldText = true
+            drawContext.canvas.nativeCanvas.drawText(
+                yearText,
+                0f,
+                size.height - StatsChartTokens.MonthLabelBaselineInset.toPx(),
+                textPaint,
             )
-            DropdownMenu(expanded = showYears, onDismissRequest = { showYears = false }) {
-                for (index in window.years.indices.reversed()) {
-                    val year = window.years[index].year
-                    DropdownMenuItem(
-                        text = { Text(stringResource(Res.string.calendar_heatmap_year_format, year)) },
-                        onClick = {
-                            showYears = false
-                            onClearSelection()
-                            scope.launch { listState.scrollToItem(index) }
-                        },
-                    )
-                }
-            }
+            textPaint.isFakeBoldText = wasFakeBold
         }
         HeatmapSelectionPopup(
             selectedDate = selectedDate,

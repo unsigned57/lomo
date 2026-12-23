@@ -3,12 +3,10 @@
 # as the smoke tour proving each surface stays reachable through real navigation.
 appId: com.lomo.app
 ---
-- launchApp
 - runFlow: setup_workspace.yaml
 
 # Input sheet + a tagged probe memo; the tag feeds the drawer/tag-filter legs.
-- tapOn:
-    id: "benchmark_main_create_fab"
+- runFlow: common/new_memo.yaml
 - assertVisible:
     id: "benchmark_input_sheet_root"
 - takeScreenshot: input-sheet

@@ -6,7 +6,7 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -257,26 +257,6 @@ pub fn read_record(path: &Path) -> Result<LomoRecord, lomo_core::LomoError> {
         )
     })?;
     decode_record(&bytes)
-}
-
-/// Isolates a bad record by renaming it to `*.corrupt` beside the original path.
-///
-/// # Errors
-///
-/// Storage errors if rename fails. Never deletes the durable tree.
-pub fn isolate_corrupt_record(path: &Path) -> Result<PathBuf, lomo_core::LomoError> {
-    let isolated = path.with_extension("corrupt");
-    fs::rename(path, &isolated).map_err(|err| {
-        storage(
-            "lomo_isolate_failed",
-            &format!(
-                "cannot isolate corrupt record {} -> {}: {err}",
-                path.display(),
-                isolated.display()
-            ),
-        )
-    })?;
-    Ok(isolated)
 }
 
 /// Durable filename for one history record id.

@@ -5,14 +5,12 @@ import com.lomo.data.sync.SyncConflictSuggestionPort
 import com.lomo.domain.model.RemoteSyncBackendLabel
 import com.lomo.domain.model.RemoteSyncBinaryConflictFacts
 import com.lomo.domain.model.RemoteSyncCenterFailure
-import com.lomo.domain.model.RemoteSyncConfigSummary
 import com.lomo.domain.model.RemoteSyncConflictPage
 import com.lomo.domain.model.RemoteSyncConflictPath
-import com.lomo.domain.model.RemoteSyncConflictPathStatus
 import com.lomo.domain.model.RemoteSyncConflictResolution
 import com.lomo.domain.model.RemoteSyncConflictResolveResult
-import com.lomo.domain.model.RemoteSyncConflictSessionState
 import com.lomo.domain.model.RemoteSyncMarkdownConflictFacts
+import com.lomo.domain.model.RemoteSyncOverview
 import com.lomo.domain.model.RemoteSyncSessionProgress
 import com.lomo.domain.model.SyncBackendType
 import com.lomo.domain.repository.RemoteSyncCenterRepository
@@ -20,32 +18,17 @@ import kotlinx.coroutines.flow.first
 import java.nio.charset.CharacterCodingException
 import java.nio.charset.CodingErrorAction
 import java.nio.charset.StandardCharsets
-import com.lomo.data.engine.sync.RemoteSyncConflictPage as DataConflictPage
-import com.lomo.data.engine.sync.RemoteSyncConflictPath as DataConflictPath
-import com.lomo.data.engine.sync.RemoteSyncConflictPathStatus as DataPathStatus
-import com.lomo.data.engine.sync.RemoteSyncConflictResolution as DataConflictResolution
-import com.lomo.data.engine.sync.RemoteSyncConflictResolveResult as DataConflictResolveResult
-import com.lomo.data.engine.sync.RemoteSyncConflictSessionState as DataConflictSession
 
-/**
- * Production adapter: [RemoteSyncRepository] / BoltFFI facts → domain
- * [RemoteSyncCenterRepository].
- *
- * `configSummary`/`sessionProgress`/`requestCancel` project the durable Rust cycle record
- * (`cycle_state.rec`/`cancel_request.rec`) — the sole status authority. Config label fields
- * come from persisted settings via [LomoDataStore]. Mapping + optional durable artifact body
- * load for markdown detail.
- */
 class RemoteSyncCenterRepositoryAdapter(
-    private val remoteSync: RemoteSyncRepository,
-    private val artifactSource: ConflictArtifactSource,
+    private val remoteSync: SyncControl,
     private val suggestionPort: SyncConflictSuggestionPort,
     private val configSource: RemoteSyncConfigSource,
 ) : RemoteSyncCenterRepository {
-    override suspend fun configSummary(workspaceRoot: String): RemoteSyncConfigSummary {
+    override suspend fun overview(workspaceRoot: String): RemoteSyncOverview {
         val status = mapBoundary { remoteSync.cycleStatus(workspaceRoot) }
         val backend = configSource.backendType()
-        return RemoteSyncConfigSummary(
+        return RemoteSyncOverview(
+            session = status.toSessionProgress(),
             backend = backend.toRemoteSyncBackendLabel(),
             attentionCount = status.openConflictCount,
             lastVerifiedAtEpochMillis = status.lastSuccessfulAtMs?.takeIf { it > 0L },
@@ -53,14 +36,11 @@ class RemoteSyncCenterRepositoryAdapter(
         )
     }
 
-    override suspend fun sessionProgress(workspaceRoot: String): RemoteSyncSessionProgress =
-        mapBoundary { remoteSync.cycleStatus(workspaceRoot).toSessionProgress() }
-
     override suspend fun requestCancel(workspaceRoot: String): RemoteSyncSessionProgress =
         mapBoundary { remoteSync.requestCancel(workspaceRoot).toSessionProgress() }
 
     override fun listConflicts(workspaceRoot: String, cursor: Int, limit: Int): RemoteSyncConflictPage = mapBoundary {
-        remoteSync.listConflicts(workspaceRoot, cursor, limit).toDomain()
+        remoteSync.listConflicts(workspaceRoot, cursor, limit)
     }
 
     override fun resolveConflicts(
@@ -72,8 +52,8 @@ class RemoteSyncCenterRepositoryAdapter(
             .resolveConflicts(
                 workspaceRoot = workspaceRoot,
                 expectedRevision = expectedRevision,
-                resolutions = resolutions.map { it.toData() },
-            ).toDomain()
+                resolutions = resolutions,
+            )
     }
 
     override fun markdownConflictFacts(
@@ -128,42 +108,8 @@ class RemoteSyncCenterRepositoryAdapter(
         if (artifactRef.isNullOrBlank()) {
             return null
         }
-        val bytes = artifactSource.readArtifact(workspaceRoot, artifactRef)
+        val bytes = remoteSync.readArtifact(workspaceRoot, artifactRef)
         return decodeStrictUtf8(bytes)
-    }
-}
-
-/**
- * Durable conflict artifact body source (relative refs under `.lomo/sync/v1/artifacts`).
- *
- * Production-shaped path uses [SyncNativeBridge.readConflictArtifact]; host tests inject fakes.
- */
-interface ConflictArtifactSource {
-    fun readArtifact(workspaceRoot: String, artifactRef: String): ByteArray
-}
-
-/**
- * [ConflictArtifactSource] over [SyncNativeBridge] free-function conversion.
- *
- * Maps [RemoteSyncBoundaryFailure] from the bridge edge.
- */
-class BridgeConflictArtifactSource(private val bridge: SyncNativeBridge) : ConflictArtifactSource {
-    override fun readArtifact(workspaceRoot: String, artifactRef: String): ByteArray {
-        require(workspaceRoot.isNotBlank()) { "workspace root must be non-blank" }
-        require(artifactRef.isNotBlank()) { "artifact ref must be non-blank" }
-        return try {
-            bridge.readConflictArtifact(workspaceRoot, artifactRef)
-        } catch (error: com.lomo.nativebridge.EngineError.Failure) {
-            val failure = error.failure
-            throw RemoteSyncBoundaryFailure(
-                category = failure.category,
-                code = failure.code,
-                retryDisposition = failure.retryDisposition,
-                diagnostic = failure.diagnostic,
-                operationId = failure.operationId,
-                jobId = failure.jobId,
-            ).also { mapped -> mapped.initCause(error) }
-        }
     }
 }
 
@@ -203,52 +149,6 @@ private fun RemoteSyncBoundaryFailure.toCenterFailure(): RemoteSyncCenterFailure
     diagnostic = diagnostic,
     operationId = operationId,
     jobId = jobId,
-)
-
-private fun DataConflictPage.toDomain(): RemoteSyncConflictPage = RemoteSyncConflictPage(
-    session = session.toDomain(),
-    sessionId = sessionId,
-    conflictRevision = conflictRevision,
-    items = items.map { it.toDomain() },
-    nextCursor = nextCursor,
-)
-
-private fun DataConflictSession.toDomain(): RemoteSyncConflictSessionState = when (this) {
-    DataConflictSession.Absent -> RemoteSyncConflictSessionState.Absent
-    DataConflictSession.Present -> RemoteSyncConflictSessionState.Present
-}
-
-private fun DataConflictPath.toDomain(): RemoteSyncConflictPath = RemoteSyncConflictPath(
-    path = path,
-    kind = kind,
-    localDigest = localDigest,
-    remoteDigest = remoteDigest,
-    baselineDigest = baselineDigest,
-    remoteTokenPresent = remoteTokenPresent,
-    localArtifactRef = localArtifactRef,
-    remoteArtifactRef = remoteArtifactRef,
-    baselineArtifactRef = baselineArtifactRef,
-    status = status.toDomain(),
-)
-
-private fun DataPathStatus.toDomain(): RemoteSyncConflictPathStatus = when (this) {
-    DataPathStatus.Open -> RemoteSyncConflictPathStatus.Open
-    DataPathStatus.ResolvedKeepLocal -> RemoteSyncConflictPathStatus.ResolvedKeepLocal
-    DataPathStatus.ResolvedKeepRemote -> RemoteSyncConflictPathStatus.ResolvedKeepRemote
-    DataPathStatus.ResolvedMerged -> RemoteSyncConflictPathStatus.ResolvedMerged
-    DataPathStatus.SkippedForNow -> RemoteSyncConflictPathStatus.SkippedForNow
-}
-
-private fun RemoteSyncConflictResolution.toData(): DataConflictResolution = DataConflictResolution(
-    path = path,
-    kind = kind,
-    mergedBody = mergedBody,
-)
-
-private fun DataConflictResolveResult.toDomain(): RemoteSyncConflictResolveResult = RemoteSyncConflictResolveResult(
-    sessionId = sessionId,
-    conflictRevision = conflictRevision,
-    appliedPaths = appliedPaths,
 )
 
 private fun SyncBackendType.toRemoteSyncBackendLabel(): RemoteSyncBackendLabel = when (this) {

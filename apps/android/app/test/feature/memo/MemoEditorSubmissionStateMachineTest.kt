@@ -13,28 +13,6 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.runTest
 
-/*
- * Behavior Contract:
- * - Unit under test: MemoEditorSubmissionStateMachine.
- * - Owning layer: app.
- * - Priority tier: P1.
- * - Capability: convert recoverable submission exceptions into acknowledged failure without
- *   disguising fatal JVM errors as retryable product state.
- *
- * Scenarios:
- * - Given a submission throws an Error, when its coroutine runs, then the Error reaches the
- *   coroutine failure boundary and is not published as MemoEditorSubmissionState.Failed.
- *
- * Observable outcomes:
- * - Coroutine failure, failure callback value, and submission state.
- *
- * TDD proof:
- * - RED on 2026-08-09 because the state machine caught Throwable and converted AssertionError into
- *   a normal Failed state.
- *
- * Excludes:
- * - Repository persistence, Compose rendering, and recoverable Exception message mapping.
- */
 @OptIn(ExperimentalCoroutinesApi::class)
 class MemoEditorSubmissionStateMachineTest : AppFunSpec() {
     init {

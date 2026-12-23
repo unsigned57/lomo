@@ -1,36 +1,3 @@
-/*
- * Behavior Contract:
- * - Unit under test: NSD resolved-device mapping for LAN share discovery.
- * - Owning layer: data.
- * - Priority tier: P0.
- * - Capability: map protocol-v2 NSD records to device-key-identified peers independently of names.
- *
- * Scenarios:
- * - Given a peer with a valid device ID and reachable IPv4 or IPv6 endpoint at the active protocol
- *   version, when it resolves, then its identity and numeric endpoint are retained.
- * - Given a peer with the same display name but another device ID, it remains discoverable.
- * - Given self, a foreign protocol version, malformed identity, or an incomplete endpoint, it is
- *   rejected at the edge.
- *
- * Observable outcomes:
- * - Mapped device ID, display name, host, port, and null results at invalid/self boundaries.
- *
- * TDD proof:
- * - RED: before the fix, the mapper dropped the UUID from DiscoveredDevice and accepted records without a valid UUID.
- *
- * Excludes:
- * - Live mDNS traffic, Android NsdManager callback delivery, and Ktor transfer calls.
- *
- * Test Change Justification:
- * - Reason category: protocol owner moved to `lomo-lan` (T25).
- * - Old behavior/assertion being replaced: mapper accepted only hardcoded protocol_version "2".
- * - Why old assertion is no longer correct: the active LAN protocol is v3 AEAD control; Kotlin
- *   echoes the engine-owned version instead of choosing it.
- * - Coverage preserved by: valid records at the active version still map; foreign version "1" is
- *   still rejected.
- * - Why this is not fitting the test to the implementation: the product contract is "only the
- *   current protocol version is discoverable", not a frozen v2 string.
- */
 package com.lomo.data.share
 
 import com.lomo.data.testing.DataFunSpec

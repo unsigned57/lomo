@@ -120,8 +120,7 @@ impl PageIntent {
 pub enum EditTarget {
     Capture,
     Memo {
-        id: MemoId,
-        fingerprint: String,
+        version: MemoVersion,
         body: String,
     },
     /// The live `config.toml` — the draft is validated against the strict
@@ -131,8 +130,7 @@ pub enum EditTarget {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct EditedMemo {
     pub operation_id: lomo_core::OperationId,
-    pub id: MemoId,
-    pub fingerprint: String,
+    pub version: MemoVersion,
     pub content: String,
     pub draft_path: std::path::PathBuf,
 }
@@ -199,12 +197,12 @@ pub enum Effect {
     },
     Delete {
         req: Req,
-        id: MemoId,
-        fingerprint: String,
+        version: MemoVersion,
     },
-    DeleteForever {
+    ChangeTrash {
         req: Req,
-        id: MemoId,
+        version: MemoVersion,
+        action: lomo_application::TrashAction,
     },
     EmptyTrash {
         req: Req,
@@ -217,14 +215,11 @@ pub enum Effect {
         req: Req,
         drafts: Vec<lomo_application::GuardedDraftBody>,
     },
-    Restore {
-        req: Req,
-        id: MemoId,
-    },
     RestoreRevision {
         req: Req,
-        id: MemoId,
+        version: MemoVersion,
         revision: u64,
+        record_id: String,
     },
     History {
         req: Req,
@@ -442,6 +437,12 @@ pub enum RuntimeMessage {
     WatcherUnavailable {
         diagnostic: String,
     },
+    /// A worker has finished preparing the private video snapshot for the host.
+    VideoReady {
+        req: Req,
+        path: RelativeWorkspacePath,
+        staged: std::path::PathBuf,
+    },
     /// A spawned external player exited; success/failure is carried, not logged.
     /// Producer-initiated observation — not a pending receipt.
     PlayerFinished {
@@ -566,10 +567,9 @@ impl Effect {
             | Self::ToggleTask { req, .. }
             | Self::Pin { req, .. }
             | Self::Delete { req, .. }
-            | Self::DeleteForever { req, .. }
+            | Self::ChangeTrash { req, .. }
             | Self::EmptyTrash { req }
             | Self::MediaSweep { req, .. }
-            | Self::Restore { req, .. }
             | Self::RestoreRevision { req, .. }
             | Self::History { req, .. }
             | Self::ImportClipboard { req }
@@ -611,8 +611,7 @@ impl Effect {
             | Self::ToggleTask { .. }
             | Self::Pin { .. }
             | Self::Delete { .. }
-            | Self::DeleteForever { .. }
-            | Self::Restore { .. }
+            | Self::ChangeTrash { .. }
             | Self::RestoreRevision { .. }
             | Self::SaveSetting { .. }
             | Self::Quit { .. } => Lane::Mutate,
@@ -661,8 +660,7 @@ impl Effect {
             | Self::ToggleTask { .. }
             | Self::Pin { .. }
             | Self::Delete { .. }
-            | Self::DeleteForever { .. }
-            | Self::Restore { .. }
+            | Self::ChangeTrash { .. }
             | Self::RestoreRevision { .. }
             | Self::ImportClipboard { .. }
             | Self::OpenAttachment { .. }
@@ -693,6 +691,7 @@ impl RuntimeMessage {
             | Self::DraftStored { req, .. }
             | Self::Saved { req, .. }
             | Self::Tags { req, .. }
+            | Self::VideoReady { req, .. }
             | Self::Message { req, .. }
             | Self::History { req, .. }
             | Self::Date { req, .. }

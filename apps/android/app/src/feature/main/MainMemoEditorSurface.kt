@@ -32,13 +32,14 @@ internal fun rememberMainMemoEditorSurface(
     isRecording: Boolean,
     onImageDirectoryMissing: () -> Unit,
 ): MemoEditorSurface {
+    val editor by editorBindings.state.collectAsStateWithLifecycle()
     val recordingDuration by recordingBindings.flows.recordingDuration.collectAsStateWithLifecycle()
     val recordingAmplitude by recordingBindings.flows.recordingAmplitude.collectAsStateWithLifecycle()
     return MemoEditorSurface(
         session =
         MemoEditorSessionState(
             imageDirectory = imageDirectory,
-            ownerDraftId = editorBindings.flows.getOwnerDraftId(),
+            ownerDraftId = editor.draftId,
             rootPath = rootDirectory,
             imageMap = imageMap,
             availableTags = availableTags,
@@ -85,7 +86,7 @@ internal fun rememberMainMemoEditorSurface(
                     }
                 }
             },
-            submissionState = editorBindings.flows.submissionState,
+            submissionState = editorBindings.submissions.state,
             onDismiss = editorBindings.actions.onDiscardInputs,
             onToolbarOrderChanged = { tools ->
                 onUpdateInputToolbarToolOrder(tools.map { tool -> tool.persistedId })

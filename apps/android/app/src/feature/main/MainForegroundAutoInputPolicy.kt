@@ -7,7 +7,6 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
-import kotlinx.coroutines.flow.StateFlow
 
 internal enum class MainForegroundAutoInputPolicy {
     Ignore,
@@ -61,12 +60,7 @@ internal fun MainForegroundAutoInputEffect(
     editorVisible: Boolean,
     isRecording: Boolean,
     hasPendingNewMemoCreation: Boolean,
-    /**
-     * The draft body, read from the flow only when an entry actually opens the editor. Keeping it
-     * out of the effect keys means typing never retriggers the foreground-entry decision.
-     */
-    draftText: StateFlow<String>,
-    onOpenDraftEditor: (String) -> Unit,
+    onOpenDraftEditor: () -> Unit,
     onRefocusEditor: () -> Unit,
 ) {
     var handledForegroundEntryId by remember { mutableLongStateOf(0L) }
@@ -110,7 +104,7 @@ internal fun MainForegroundAutoInputEffect(
             }
 
             MainForegroundAutoInputPolicy.OpenDraftEditor -> {
-                latestOpenDraftEditor(draftText.value)
+                latestOpenDraftEditor()
                 handledForegroundEntryId = foregroundEntryId
             }
         }

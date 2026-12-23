@@ -51,9 +51,9 @@ _preflight remote="origin":
 check:
     {{xtask}} check
 
-# Regenerate Kotlin bindings only.
-bindings:
-    {{xtask}} bindings
+# Generate Kotlin bindings, optionally with the JVM test engine.
+bindings *args:
+    {{xtask}} bindings {{args}}
 
 # Generate release native libraries and canonical Kotlin bindings.
 native abi="arm64":

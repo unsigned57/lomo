@@ -1,37 +1,38 @@
 package com.lomo.data.engine.sync
 
-import com.lomo.data.engine.ManagedEngineSession
 import com.lomo.data.engine.SessionNativeBridge
+import com.lomo.domain.model.RemoteSyncConflictPage
+import com.lomo.domain.model.RemoteSyncConflictPath
+import com.lomo.domain.model.RemoteSyncConflictPathStatus
+import com.lomo.domain.model.RemoteSyncConflictResolution
+import com.lomo.domain.model.RemoteSyncConflictResolveResult
+import com.lomo.domain.model.RemoteSyncConflictSessionState
 import com.lomo.nativebridge.EngineError
-import com.lomo.nativebridge.SyncBackendConfigDto as BridgeBackendConfig
-import com.lomo.nativebridge.SyncBackendProbeDto as BridgeBackendProbe
+import com.lomo.nativebridge.syncCycleStatus
+import com.lomo.nativebridge.syncIssueSecretLease
+import com.lomo.nativebridge.syncListConflicts
+import com.lomo.nativebridge.syncProbeBackend
+import com.lomo.nativebridge.syncProbeSecretLease
+import com.lomo.nativebridge.syncReadConflictArtifact
+import com.lomo.nativebridge.syncRequestCancel
+import com.lomo.nativebridge.syncResetControlTree
+import com.lomo.nativebridge.syncResolveConflicts
+import com.lomo.nativebridge.syncRevokeSecretLease
+import com.lomo.nativebridge.syncWorkspaceGeneration
 import com.lomo.nativebridge.SyncConflictPageDto as BridgeConflictPage
 import com.lomo.nativebridge.SyncConflictPathDto as BridgeConflictPath
 import com.lomo.nativebridge.SyncConflictPathStatusDto as BridgePathStatus
 import com.lomo.nativebridge.SyncConflictResolutionDto as BridgeResolution
 import com.lomo.nativebridge.SyncConflictResolveResultDto as BridgeResolveResult
 import com.lomo.nativebridge.SyncConflictSessionStateDto as BridgeConflictSession
-import com.lomo.nativebridge.SyncCyclePlanSummaryDto as BridgeCyclePlan
-import com.lomo.nativebridge.SyncCycleStatusDto as BridgeCycleStatus
-import com.lomo.nativebridge.SyncSecretLeaseDto as BridgeSecretLease
 
-/**
- * Production [RemoteSyncRepository] over [SyncNativeBridge].
- *
- * Mapping only — conflict revision fences, path budgets, composed owner cycle, session local pull,
- * and secret vault rules stay in Rust. Production-wired at P5-13.
- */
-class BoltFfiRemoteSyncRepository(private val bridge: SyncNativeBridge) : RemoteSyncRepository {
+/** The installed engine owns the workspace session and its private control directory. */
+internal class BoltFfiRemoteSyncRepository(private val engine: SessionNativeBridge) : RemoteSyncRepository {
     override fun listConflicts(workspaceRoot: String, cursor: Int, limit: Int): RemoteSyncConflictPage {
         require(cursor >= 0) { "conflict list cursor must be non-negative" }
         require(limit > 0) { "conflict list limit must be positive" }
-        return mapNativeSyncFailure {
-            bridge
-                .listConflicts(
-                    workspaceRoot = workspaceRoot,
-                    cursor = cursor.toUInt(),
-                    limit = limit.toUInt(),
-                ).toFacts()
+        return withState(workspaceRoot) { root, state ->
+            syncListConflicts(root, state, cursor.toUInt(), limit.toUInt()).toFacts()
         }
     }
 
@@ -42,203 +43,74 @@ class BoltFfiRemoteSyncRepository(private val bridge: SyncNativeBridge) : Remote
     ): RemoteSyncConflictResolveResult {
         require(expectedRevision >= 0) { "expected conflict revision must be non-negative" }
         require(resolutions.isNotEmpty()) { "resolution batch must be non-empty" }
-        return mapNativeSyncFailure {
-            bridge
-                .resolveConflicts(
-                    workspaceRoot = workspaceRoot,
-                    expectedRevision = expectedRevision.toULong(),
-                    resolutions = resolutions.map { it.toBridge() },
-                ).toFacts()
+        return withState(workspaceRoot) { root, state ->
+            syncResolveConflicts(root, state, expectedRevision.toULong(), resolutions.map { it.toBridge() }).toFacts()
         }
+    }
+
+    override fun readArtifact(workspaceRoot: String, artifactRef: String): ByteArray {
+        require(artifactRef.isNotBlank()) { "artifact ref must be non-blank" }
+        return withState(workspaceRoot) { root, state -> syncReadConflictArtifact(root, state, artifactRef) }
     }
 
     override fun issueSecretLease(secretBytes: ByteArray, ttlMillis: Long): RemoteSyncSecretLease {
         require(secretBytes.isNotEmpty()) { "secret material must be non-empty" }
         require(ttlMillis > 0) { "secret lease TTL must be positive" }
         return mapNativeSyncFailure {
-            bridge
-                .issueSecretLease(
-                    secretBytes = secretBytes,
-                    ttlMillis = ttlMillis.toULong(),
-                ).toFacts()
+            RemoteSyncSecretLease(syncIssueSecretLease(secretBytes, ttlMillis.toULong()).leaseId)
         }
     }
 
     override fun probeSecretLease(leaseId: String): Int {
         require(leaseId.isNotBlank()) { "lease id must be non-blank" }
-        return mapNativeSyncFailure {
-            bridge.probeSecretLease(leaseId).toInt()
-        }
+        return mapNativeSyncFailure { syncProbeSecretLease(leaseId).toInt() }
     }
 
     override fun revokeSecretLease(leaseId: String) {
         require(leaseId.isNotBlank()) { "lease id must be non-blank" }
-        mapNativeSyncFailure {
-            bridge.revokeSecretLease(leaseId)
-        }
+        mapNativeSyncFailure { syncRevokeSecretLease(leaseId) }
     }
 
     override fun runCycle(request: RemoteSyncCycleRequest): RemoteSyncCyclePlanSummary {
-        require(request.workspaceRoot.isNotBlank()) { "workspace root must be non-blank" }
+        val root = request.workspaceRoot.trim()
+        require(root.isNotEmpty()) { "workspace root must be non-blank" }
         require(request.backendKind.isNotBlank()) { "backend kind must be non-blank" }
+        val config = request.toBridgeConfig()
+        val lease = request.secretLeaseId.orEmpty()
         return mapNativeSyncFailure {
-            if (request.coldAudit) {
-                (bridge as EngineOwnedSyncNativeBridge).runColdAudit(
-                    workspaceRoot = request.workspaceRoot.trim(),
-                    config = request.toBridgeConfig(),
-                    secretLeaseId = request.secretLeaseId.orEmpty(),
-                ).toFacts()
+            val plan = if (request.coldAudit) {
+                engine.runColdSyncAudit(root, config, lease)
             } else {
-                bridge.runCycle(
-                    workspaceRoot = request.workspaceRoot.trim(),
-                    config = request.toBridgeConfig(),
-                    secretLeaseId = request.secretLeaseId.orEmpty(),
-                    applyRemote = request.applyRemote,
-                ).toFacts()
+                engine.syncRunCycle(root, config, lease, request.applyRemote)
             }
+            plan.toFacts()
         }
     }
-
-    override fun loadWorkspaceGeneration(workspaceRoot: String): String {
-        require(workspaceRoot.isNotBlank()) { "workspace root must be non-blank" }
-        return mapNativeSyncFailure {
-            bridge.loadWorkspaceGeneration(workspaceRoot = workspaceRoot.trim())
-        }
-    }
-
-    override fun resetControlTree(workspaceRoot: String) {
-        require(workspaceRoot.isNotBlank()) { "workspace root must be non-blank" }
-        mapNativeSyncFailure {
-            bridge.resetControlTree(workspaceRoot = workspaceRoot.trim())
-        }
-    }
-
-    override fun cycleStatus(workspaceRoot: String): RemoteSyncCycleStatus {
-        require(workspaceRoot.isNotBlank()) { "workspace root must be non-blank" }
-        return mapNativeSyncFailure {
-            bridge.cycleStatus(workspaceRoot = workspaceRoot.trim()).toFacts()
-        }
-    }
-
-    override fun requestCancel(workspaceRoot: String): RemoteSyncCycleStatus {
-        require(workspaceRoot.isNotBlank()) { "workspace root must be non-blank" }
-        return mapNativeSyncFailure {
-            bridge.requestCancel(workspaceRoot = workspaceRoot.trim()).toFacts()
-        }
-    }
-
-    override fun probeBackend(request: RemoteSyncCycleRequest): RemoteSyncBackendProbe {
-        require(request.workspaceRoot.isNotBlank()) { "workspace root must be non-blank" }
-        require(request.backendKind.isNotBlank()) { "backend kind must be non-blank" }
-        return mapNativeSyncFailure {
-            bridge
-                .probeBackend(
-                    workspaceRoot = request.workspaceRoot.trim(),
-                    config = request.toBridgeConfig(),
-                    secretLeaseId = request.secretLeaseId.orEmpty(),
-                ).toFacts()
-        }
-    }
-}
-
-/**
- * Production free-function bridge for inspect/list/secret (no session writes).
- *
- * Apply cycles are not this type: [EngineOwnedSyncNativeBridge] routes `runCycle` through the
- * open workspace session. Host tests still inject fakes for mapping without JNI.
- */
-class FreeFunctionSyncNativeBridge(private val privateStateRoot: (String) -> String) : SyncNativeBridge {
-    override fun listConflicts(workspaceRoot: String, cursor: UInt, limit: UInt): BridgeConflictPage =
-        com.lomo.nativebridge.syncListConflicts(
-            workspaceRoot,
-            privateStateRoot(workspaceRoot),
-            cursor,
-            limit,
-        )
-
-    override fun resolveConflicts(
-        workspaceRoot: String,
-        expectedRevision: ULong,
-        resolutions: List<BridgeResolution>,
-    ): BridgeResolveResult = com.lomo.nativebridge.syncResolveConflicts(
-        workspaceRoot,
-        privateStateRoot(workspaceRoot),
-        expectedRevision,
-        resolutions,
-    )
-
-    override fun issueSecretLease(secretBytes: ByteArray, ttlMillis: ULong): BridgeSecretLease =
-        com.lomo.nativebridge.syncIssueSecretLease(secretBytes, ttlMillis)
-
-    override fun probeSecretLease(leaseId: String): UInt = com.lomo.nativebridge.syncProbeSecretLease(leaseId)
-
-    override fun revokeSecretLease(leaseId: String) {
-        com.lomo.nativebridge.syncRevokeSecretLease(leaseId)
-    }
-
-    override fun readConflictArtifact(workspaceRoot: String, artifactRef: String): ByteArray =
-        com.lomo.nativebridge.syncReadConflictArtifact(
-            workspaceRoot,
-            privateStateRoot(workspaceRoot),
-            artifactRef,
-        )
-
-    override fun runCycle(
-        workspaceRoot: String,
-        config: BridgeBackendConfig,
-        secretLeaseId: String,
-        applyRemote: Boolean,
-    ): BridgeCyclePlan = com.lomo.nativebridge.syncRunCycle(
-        workspaceRoot,
-        privateStateRoot(workspaceRoot),
-        config,
-        secretLeaseId,
-        applyRemote,
-    )
 
     override fun loadWorkspaceGeneration(workspaceRoot: String): String =
-        com.lomo.nativebridge.syncWorkspaceGeneration(workspaceRoot, privateStateRoot(workspaceRoot))
+        withState(workspaceRoot.trim(), ::syncWorkspaceGeneration)
 
     override fun resetControlTree(workspaceRoot: String) {
-        com.lomo.nativebridge.syncResetControlTree(workspaceRoot, privateStateRoot(workspaceRoot))
+        withState(workspaceRoot.trim(), ::syncResetControlTree)
     }
 
-    override fun cycleStatus(workspaceRoot: String): BridgeCycleStatus =
-        com.lomo.nativebridge.syncCycleStatus(workspaceRoot, privateStateRoot(workspaceRoot))
+    override fun cycleStatus(workspaceRoot: String): RemoteSyncCycleStatus =
+        withState(workspaceRoot.trim(), ::syncCycleStatus).toFacts()
 
-    override fun requestCancel(workspaceRoot: String): BridgeCycleStatus =
-        com.lomo.nativebridge.syncRequestCancel(workspaceRoot, privateStateRoot(workspaceRoot))
+    override fun requestCancel(workspaceRoot: String): RemoteSyncCycleStatus =
+        withState(workspaceRoot.trim(), ::syncRequestCancel).toFacts()
 
-    override fun probeBackend(
-        workspaceRoot: String,
-        config: BridgeBackendConfig,
-        secretLeaseId: String,
-    ): BridgeBackendProbe =
-        com.lomo.nativebridge.syncProbeBackend(workspaceRoot, privateStateRoot(workspaceRoot), config, secretLeaseId)
-}
+    override fun probeBackend(request: RemoteSyncCycleRequest): RemoteSyncBackendProbe {
+        require(request.backendKind.isNotBlank()) { "backend kind must be non-blank" }
+        return withState(request.workspaceRoot.trim()) { root, state ->
+            syncProbeBackend(root, state, request.toBridgeConfig(), request.secretLeaseId.orEmpty()).toFacts()
+        }
+    }
 
-/**
- * Production [SyncNativeBridge]: listing/secret/inspect stay free-functions; apply cycles use the
- * open [SessionNativeBridge] so KeepRemote/Merged local pulls go through `WorkspaceSession`.
- */
-internal class EngineOwnedSyncNativeBridge(
-    private val engine: SessionNativeBridge,
-    private val freeFunctions: SyncNativeBridge,
-) : SyncNativeBridge by freeFunctions {
-    fun runColdAudit(workspaceRoot: String, config: BridgeBackendConfig, secretLeaseId: String): BridgeCyclePlan =
-        (engine as ManagedEngineSession).runColdSyncAudit(workspaceRoot, config, secretLeaseId)
-
-    override fun runCycle(
-        workspaceRoot: String,
-        config: BridgeBackendConfig,
-        secretLeaseId: String,
-        applyRemote: Boolean,
-    ): BridgeCyclePlan = engine.syncRunCycle(
-        workspaceRoot = workspaceRoot,
-        config = config,
-        secretLeaseId = secretLeaseId,
-        applyRemote = applyRemote,
-    )
+    private inline fun <T> withState(root: String, action: (String, String) -> T): T {
+        require(root.isNotBlank()) { "workspace root must be non-blank" }
+        return mapNativeSyncFailure { action(root, engine.syncPrivateStateRoot(root)) }
+    }
 }
 
 internal inline fun <T> mapNativeSyncFailure(block: () -> T): T = try {
@@ -300,5 +172,3 @@ private fun BridgeResolveResult.toFacts(): RemoteSyncConflictResolveResult = Rem
     conflictRevision = conflictRevision.toLong(),
     appliedPaths = appliedPaths,
 )
-
-private fun BridgeSecretLease.toFacts(): RemoteSyncSecretLease = RemoteSyncSecretLease(leaseId = leaseId)

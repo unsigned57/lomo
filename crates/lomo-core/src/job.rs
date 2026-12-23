@@ -188,7 +188,8 @@ pub trait JobDriver: Send + Sync + 'static {
         request_json: &str,
     ) -> Result<DriverStart, LomoError>;
 
-    /// Advances after a fully applied platform batch (no failed actions).
+    /// Advances after a complete platform batch. For a single relative `Stat`, the
+    /// `document_not_found` result is an observation of absence. Other failures are terminal.
     ///
     /// Drivers must treat replay as idempotent: when postconditions are already satisfied the next
     /// plan must not request a second mutating write for the same logical effect.

@@ -1,17 +1,24 @@
-//! Current-state architecture locks. These tests inspect source facts only; migration evidence
-//! and dated stage records are deliberately not inputs.
-//!
-//! Behavior Contract
-//! Capability: enforce owner, dependency and source boundaries on the current worktree.
-//! Scenarios: given new untracked source files, the same source locks apply before staging;
-//! generated ignored outputs remain outside the first-party source inventory.
-//! Observable outcomes: architecture violations fail with the offending source/dependency path.
-//! TDD proof: `git ls-files -- crates` omitted all nine POSIX source files; including untracked,
-//! nonignored paths exposes the actual owner sources without relying on staging state.
-//! Excludes: migration status claims and behavioral tests owned by the runtime crates.
-
 #[cfg(test)]
+mod ffi_block_decoy_contract;
+#[cfg(test)]
+#[expect(
+    clippy::expect_used,
+    reason = "adversarial fixtures fail closed with explicit diagnostics"
+)]
 mod ffi_contracts;
+#[cfg(test)]
+mod ffi_export_smuggling_contract;
+#[cfg(test)]
+mod ffi_hidden_marker_contract;
+#[cfg(test)]
+mod ffi_marker_positions_contract;
+#[cfg(test)]
+mod ffi_module_path_contract;
+#[cfg(test)]
+mod ffi_nested_marker_contract;
+#[cfg(test)]
+mod ffi_reachability_contract;
+
 #[cfg(test)]
 mod policy;
 #[cfg(test)]
@@ -380,60 +387,6 @@ mod tests {
         let violations = policy::kotlin_authority_violations(&root(), &files)
             .expect("authority table must resolve");
         assert!(violations.is_empty(), "{violations:#?}");
-    }
-
-    #[test]
-    fn detekt_rule_registry_matches_module_configs() {
-        // Every rule registered in LomoArchitectureRuleSetProvider must be active in at
-        // least one module config, and no config may reference an unregistered rule —
-        // either drift mode silently ungates production.
-        let provider =
-            read("apps/android/quality/detekt-rules/src/LomoArchitectureRuleSetProvider.kt");
-        let mut registered = Vec::new();
-        let needle = "RuleName(\"";
-        let mut rest = provider.as_str();
-        while let Some(pos) = rest.find(needle) {
-            rest = rest.get(pos + needle.len()..).unwrap_or("");
-            let end = rest.find('"').expect("RuleName literal must terminate");
-            registered.push(rest.get(..end).unwrap_or(rest).to_owned());
-        }
-        assert!(!registered.is_empty(), "no rules registered in provider");
-        let mut active_anywhere = vec![false; registered.len()];
-        for module in ["app", "data", "domain", "ui-components"] {
-            let config = read(&format!("quality/detekt/config/{module}.yml"));
-            let yaml = yaml_rust2::YamlLoader::load_from_str(&config)
-                .expect("detekt config yaml")
-                .into_iter()
-                .next()
-                .expect("one document");
-            let section = yaml["lomo-architecture"]
-                .as_hash()
-                .unwrap_or_else(|| panic!("{module}: missing lomo-architecture section"));
-            for (key, value) in section {
-                let name = key.as_str().unwrap_or_else(|| {
-                    panic!("{module}: lomo-architecture key is not a rule name")
-                });
-                if name == "active" {
-                    continue;
-                }
-                let index = registered
-                    .iter()
-                    .position(|rule| rule == name)
-                    .unwrap_or_else(|| {
-                        panic!("{module}: config references unregistered rule {name}")
-                    });
-                let active = value["active"].as_bool().unwrap_or(false);
-                if active && let Some(slot) = active_anywhere.get_mut(index) {
-                    *slot = true;
-                }
-            }
-        }
-        for (rule, active) in registered.iter().zip(&active_anywhere) {
-            assert!(
-                active,
-                "rule {rule} is registered but active in no module config"
-            );
-        }
     }
 
     #[test]

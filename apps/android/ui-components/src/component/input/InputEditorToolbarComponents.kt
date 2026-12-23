@@ -44,7 +44,6 @@ import com.lomo.ui.generated.resources.cd_collapse
 import com.lomo.ui.generated.resources.cd_expand
 import com.lomo.ui.generated.resources.cd_send
 import com.lomo.ui.icon.LomoIcon
-import com.lomo.ui.icon.LomoIconSpec
 import com.lomo.ui.icon.LomoIcons
 import com.lomo.ui.theme.AppSpacing
 import com.lomo.ui.theme.LocalLomoMotion
@@ -288,7 +287,7 @@ internal fun InputToolbarToolButton(
 
 @Composable
 private fun InputToolbarToolIconButton(
-    icon: LomoIconSpec,
+    icon: LomoIcons,
     contentDescriptionRes: Int,
     enabled: Boolean,
     onClick: () -> Unit,
@@ -333,7 +332,7 @@ internal fun InputHeaderToolButton(
 
 @Composable
 internal fun InputHeaderIconButton(
-    icon: LomoIconSpec,
+    icon: LomoIcons,
     contentDescription: String,
     enabled: Boolean,
     onClick: () -> Unit,
@@ -366,7 +365,7 @@ internal fun InputHeaderIconButton(
 
 @Composable
 internal fun InputToolbarIconButton(
-    icon: LomoIconSpec,
+    icon: LomoIcons,
     contentDescription: String,
     enabled: Boolean,
     onClick: () -> Unit,

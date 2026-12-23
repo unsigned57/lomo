@@ -8,23 +8,6 @@ import com.lomo.app.ExternalAppCommandTerminalResult
 import com.lomo.app.testing.AppFunSpec
 import io.kotest.matchers.shouldBe
 
-/*
- * Behavior Contract:
- * Capability: route gesture-ball recording through the existing permission/directory state machine;
- * owning layer: app; priority: P1.
- * Scenarios:
- * - Given no audio permission or voice directory, when recording is requested, then only the
- *   prerequisite steps run and the recording is not started prematurely.
- * - Given an existing editor, when prerequisites are satisfied, then it is reused without reseeding.
- * - Given a recording already in progress, when requested again, then no second capture starts.
- * Observable outcomes: ordered execution steps, waiting statuses and terminal result.
- * TDD proof: quick-ball feature RED is recorded in QuickBallConfigTest; these scenarios exercise
- * the existing recording planner with the newly introduced QuickBall command source under GREEN.
- * GREEN: ./kotlin test --include-module=app --include-module=data --include-module=domain
- * --include-module=ui-components; all 2598 discovered tests passed (including both domain targets),
- * evidence: /tmp/lomo-quick-ball-final-tests.stdout.
- * Excludes: OS permission dialogs, capture hardware and the caller's command-id minting.
- */
 class QuickBallRecordingCommandTest : AppFunSpec() {
     init {
         test(

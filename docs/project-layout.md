@@ -69,7 +69,7 @@ just build android debug|release
 just build tui debug|release
 just cache paths      # 返回解析后的绝对路径
 just cache audit      # 审计各目录实际字节占用（含偏移本地构建目录）
-just cache prune      # 按 cargo-sweep --time 7 清理 Cargo 缓存、7 天前 tmp/ 及超限 reports
+just cache prune      # 内置按 7 天过期 + 体积上限清理 Cargo 缓存、7 天前 tmp/ 及超限 reports
 just cache clean      # 删除编译输出及成品，保留 reports/ 与用户全局缓存
 ```
 

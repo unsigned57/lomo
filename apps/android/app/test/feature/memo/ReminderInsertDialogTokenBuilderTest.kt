@@ -7,39 +7,6 @@ import io.kotest.matchers.shouldBe
 import java.time.LocalDate
 import java.time.LocalDateTime
 
-/*
- * Behavior Contract:
- * - Unit under test: buildReminderToken
- * - Owning layer: app
- * - Priority tier: P2
- * - Capability: convert reminder dialog date, time, repeat, interval, and recurrence selections into the
- *   owner-issued reminder token inserted into memo content (via ReminderTokenFactory).
- *
- * Scenarios:
- * - Given repeat count, custom interval, and daily recurrence selections, when building the token, then the
- *   factory is asked with the dialog-derived LocalDateTime and fields.
- * - Given a one-shot weekly recurrence selection, when building the token, then the factory receives
- *   weekly recurrence without inventing a second Kotlin grammar.
- *
- * Observable outcomes:
- * - returned token string from the owner factory.
- *
- * TDD proof:
- * - Red phase fails before the dialog routes construction through ReminderTokenFactory.
- *
- * Excludes:
- * - DatePicker rendering, TimePicker rendering, localized labels, and domain parser internals.
- *
- * Test Change Justification:
- * - Reason category: reminder token construction ownership moved to ReminderTokenFactory.
- * - Old behavior/assertion being replaced: dialog-local token string assembly / ad-hoc grammar.
- * - Why old assertion is no longer correct: production inserts only owner-issued tokens so app and
- *   data share one grammar with workspace construction contracts.
- * - Coverage preserved by: dialog field mapping into factory inputs and returned token string
- *   remain asserted for one-shot and recurring selections.
- * - Why this is not fitting the test to the implementation: outcomes stay the inserted token
- *   string, not AlarmManager delivery.
- */
 class ReminderInsertDialogTokenBuilderTest : AppFunSpec() {
     init {
         test("given repeat interval and daily recurrence when building token then owner factory is used") {
@@ -110,8 +77,4 @@ private class RecordingReminderTokenFactory(private val result: String) : Remind
     }
 
     override fun dueAt(token: String): LocalDateTime = error("due-date projection is not used by token construction")
-
-    override fun planMarkDone(currentToken: String): String = error("not used")
-
-    override fun planRecordFired(currentToken: String): String = error("not used")
 }

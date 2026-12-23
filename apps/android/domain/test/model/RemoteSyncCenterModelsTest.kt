@@ -3,22 +3,6 @@ package com.lomo.domain.model
 import com.lomo.domain.testing.DomainFunSpec
 import io.kotest.matchers.shouldBe
 
-/*
- * Behavior Contract:
- * - Unit under test: RemoteSyncCenterModels (P5-10 presentation facts)
- * - Owning layer: domain
- * - Priority tier: P1
- * - Capability: Sync Center host models for conflict list/detail shells.
- *
- * Scenarios:
- * - Given kind=binary, when isBinary is read, then true and isMarkdown false.
- * - Given kind=markdown (case-insensitive), when isMarkdown is read, then true.
- * - Given resolution kind constants, when compared, then keep_local / keep_remote /
- *   merged_body / skip_for_now wire names hold.
- *
- * Observable outcomes: kind helpers and resolution kind constants.
- * Excludes: repository IO, Compose, production DI.
- */
 class RemoteSyncCenterModelsTest : DomainFunSpec() {
     init {
         test("binary kind marks isBinary and rejects markdown helper") {

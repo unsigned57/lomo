@@ -1,34 +1,3 @@
-//! Test Change Justification:
-//! Reason category: mechanical migration.
-//! Old behavior/assertion being replaced: SHA2 digest formatting via `LowerHex`.
-//! Why old assertion is no longer correct: SHA2 0.11 returns byte arrays without `LowerHex`.
-//! Coverage preserved by: identical input bytes, expected strings, golden vectors and failures.
-//! Why this is not fitting the test to the implementation: only digest-to-text API spelling
-//! changes; the existing shared encoder retains the same fixed-width lowercase bytes.
-//!
-//! Behavior Contract
-//!
-//! Capability: restore legacy v2 ZIPs and reject invalid archives.
-//!
-//! Scenarios:
-//! - Given a legacy ZIP with Markdown and media, when inspected, then both are staged.
-//! - Given zip-slip path, when inspect runs, then validation rejects without mutating live root.
-//! - Given archive without `ArchiveManifestV2`, when inspect runs, then `unsupported_archive_version`.
-//! - Given green staging, when activate runs, then live root becomes staging contents.
-//! - Given duplicate entry / compression bomb / checksum mismatch / unlisted entry, when inspect
-//!   runs, then fail closed and the live workspace marker is untouched.
-//! - Given mid-activate failure after live→backup rename, when swap fails, then backup is restored
-//!   to live (previous generation intact).
-//! - Given mid-activate where restore also fails, when activate runs, then exact
-//!   `archive_activate_restore_failed` is observed (fail-closed, no silent empty live claim).
-//! - Given a verified import staging generation, when activate + `run_rebuild` run, then live
-//!   holds archive contents and rebuild yields a non-zero store projection generation.
-//!
-//! Observable outcomes: manifest schema, error codes, activate swap, live-root immutability,
-//! import→activate→rebuild projection facts.
-//! Excludes: annual backup production and encrypted settings.
-//! The checked-in legacy ZIP allows this suite to cover restore after producer retirement.
-
 #[cfg(test)]
 #[expect(
     clippy::expect_used,
@@ -43,7 +12,7 @@ mod tests {
     use lomo_store::{
         ARCHIVE_MANIFEST_ENTRY, ARCHIVE_MANIFEST_SCHEMA_V2, ArchiveManifestEntry,
         ArchiveManifestV2, MemoFilters, MemoQuery, Store, archive_activate,
-        archive_activate_with_rename, archive_import, archive_inspect, run_rebuild,
+        archive_activate_with_rename, archive_inspect, run_rebuild,
     };
     use sha2::{Digest, Sha256};
     use tempfile::tempdir;
@@ -125,8 +94,30 @@ mod tests {
         fs::write(&live_marker, b"live").expect("live");
         let error = archive_inspect(&archive, &staging).expect_err("slip");
         assert_eq!(error.code(), "archive_zip_slip");
-        assert!(live_marker.is_file());
         assert_eq!(fs::read(&live_marker).expect("read live"), b"live");
+        assert!(!staging.exists());
+        write_legacy_archive(&archive);
+        archive_inspect(&archive, &staging).expect("retry cleanly at the same location");
+    }
+
+    #[test]
+    fn manifest_paths_are_checked_before_looking_for_the_file() {
+        let tmp = tempdir().expect("tmp");
+        let archive = tmp.path().join("invalid-manifest.zip");
+        let staging = tmp.path().join("staging");
+        let manifest = ArchiveManifestV2 {
+            schema_version: ARCHIVE_MANIFEST_SCHEMA_V2,
+            entries: vec![ArchiveManifestEntry {
+                path: "../missing.md".into(),
+                kind: lomo_store::ArchiveEntryKind::Markdown,
+                size: 0,
+                digest: hex_sha256(b""),
+            }],
+        };
+        write_manifest_zip(&archive, &[], &manifest);
+        let error = archive_inspect(&archive, &staging).expect_err("path outside the backup");
+        assert_eq!(error.code(), "archive_zip_slip");
+        assert!(!staging.exists());
     }
 
     #[test]
@@ -527,7 +518,7 @@ mod tests {
         fs::create_dir_all(&live).expect("live");
         fs::write(live.join("stale.md"), b"stale-generation").expect("stale");
 
-        archive_import(&archive, &staging).expect("import");
+        archive_inspect(&archive, &staging).expect("import");
         archive_activate(&staging, &live, &backup).expect("activate");
         let rebuild = run_rebuild(&live, 32).expect("rebuild");
         assert!(
@@ -576,28 +567,19 @@ mod tests {
     }
 
     #[test]
-    fn archive_import_is_alias_of_inspect() {
-        let root = tempdir().expect("tmp");
-        let archive = root.path().join("legacy.zip");
-        write_legacy_archive(&archive);
-        let staging = root.path().join("staging");
-        let imported = archive_import(&archive, &staging).expect("import");
-        assert_eq!(imported.manifest.schema_version, ARCHIVE_MANIFEST_SCHEMA_V2);
-        assert!(staging.is_dir());
-        assert!(
-            staging.join("media/shot.png").is_file() || staging.join("2026_07_21.md").is_file()
-        );
-    }
-
-    #[test]
     fn inspect_fails_when_staging_already_exists() {
         let root = tempdir().expect("tmp");
         let archive = root.path().join("legacy.zip");
         write_legacy_archive(&archive);
         let staging = root.path().join("staging");
         fs::create_dir_all(&staging).expect("pre-existing staging");
+        fs::write(staging.join("owner"), b"reserved").expect("reserve");
         let err = archive_inspect(&archive, &staging).expect_err("staging exists");
         assert_eq!(err.code(), "archive_staging_exists");
+        assert_eq!(
+            fs::read(staging.join("owner")).expect("previous owner's file"),
+            b"reserved"
+        );
     }
 
     #[test]

@@ -10,46 +10,6 @@ import io.mockk.mockk
 import kotlinx.collections.immutable.persistentListOf
 import kotlinx.collections.immutable.toImmutableList
 
-/*
- * Behavior Contract:
- * - Unit under test: PagedMemoListContentSupport, LomoListExitSupport
- * - Owning layer: app
- * - Priority tier: P1
- * - Capability: Map absolute index spaces to placeholder keys and items, resolve exit transition layout keys, and filter deletion snapshots.
- *
- * Scenarios:
- * - Given index is within loaded window, when resolving item or key, then the loaded item or its memo ID is returned.
- * - Given index is outside loaded window but within itemCount, when resolving item, then it peeks from paging items.
- * - Given index is outside loaded window, when resolving key, then a placeholder key "paging-placeholder-<index>" is returned.
- * - Given a loaded window at a deep placeholder rank, when render keys are computed, then only the window is unique-ified and unloaded ranks stay formulaic.
- * - Given placeholders before a loaded page, when materialized count is computed, then it is placeholdersBefore plus loaded size.
- * - Given an exiting item with a stale predecessor, when its exit anchor is refreshed, then the entry is dynamically re-anchored after the active predecessor.
- *
- * Observable outcomes:
- * - resolved memo item or null.
- * - resolved render key string.
- * - updated ExitAnimationRegistry entries.
- *
- * TDD proof:
- * - Fails if an unloaded index returns a duplicate key instead of a placeholder key, causing LazyColumn layout crashes.
- *
- * Excludes:
- * - compose layouts, image loaders, databases.
- *
- * Test Change Justification:
- * - Reason category: product contract corrected.
- * - Old behavior/assertion being replaced: retained rows accessed the nearest source index.
- * - Why old assertion is no longer correct: rendered ranks differ from source ranks after exits.
- * - Coverage preserved by: LomoListRenderWindowTest covers retained rows, tails and placeholders.
- * - Why this is not fitting the test to the implementation: each source access must identify the
- *   actual source row; a retained deleted row has no source index.
- *
- * Earlier key-window justification:
- * - Old behavior/assertion being replaced: O(itemCount) render-key lists and scrollbar drag across the full placeholder space.
- * - Why old assertion is no longer correct: placeholder-backed itemCount is the query total; keys and drag targets must stay on the materialized window.
- * - Coverage preserved by: tests cover placeholder keys, loaded-window alignment, paging peeks, duplicate keys, and retained-exit placement.
- * - Why this is not fitting the test to the implementation: the assertions target list keys and materialized counts that LazyColumn and the scrollbar consume.
- */
 class PagedMemoListMotionTddTest :
     FunSpec({
         test("render keys for a loaded window stay O(loaded) and placeholders stay formulaic") {

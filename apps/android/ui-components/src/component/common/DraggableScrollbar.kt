@@ -6,13 +6,13 @@ import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
 import kotlinx.coroutines.launch
@@ -54,45 +54,6 @@ internal fun mapDraggedThumbOffsetToFraction(
     return (draggedThumbOffsetPx / draggableExtent).coerceIn(0f, 1f)
 }
 
-/** Forward mapping: thumb fraction = scrolledPx / maxScrollPx, so 1.0 means the list is at its real bottom. */
-internal fun resolveLazyListThumbFractionByPixels(
-    firstVisibleItemIndex: Int,
-    firstVisibleItemScrollOffsetPx: Int,
-    avgItemSizePx: Float,
-    viewportSizePx: Int,
-    totalItemsCount: Int,
-): Float {
-    if (avgItemSizePx <= 0f || viewportSizePx <= 0 || totalItemsCount <= 0) return 0f
-    val totalContentPx = avgItemSizePx * totalItemsCount
-    val maxScrollPx = (totalContentPx - viewportSizePx).coerceAtLeast(0f)
-    if (maxScrollPx <= 0f) return 0f
-    val safeFirst = firstVisibleItemIndex.coerceAtLeast(0)
-    val safeOffset = firstVisibleItemScrollOffsetPx.coerceAtLeast(0)
-    val scrolledPx = safeFirst * avgItemSizePx + safeOffset.toFloat()
-    return (scrolledPx / maxScrollPx).coerceIn(0f, 1f)
-}
-
-/** Inverse of [resolveLazyListThumbFractionByPixels]; round-trips exactly so drag-to-bottom hits the real bottom. */
-internal fun mapThumbFractionToLazyListPositionByPixels(
-    fraction: Float,
-    avgItemSizePx: Float,
-    viewportSizePx: Int,
-    totalItemsCount: Int,
-): LazyListScrollTarget {
-    if (avgItemSizePx <= 0f || totalItemsCount <= 0) {
-        return LazyListScrollTarget(index = 0, scrollOffsetPx = 0)
-    }
-    val totalContentPx = avgItemSizePx * totalItemsCount
-    val maxScrollPx =
-        (totalContentPx - viewportSizePx.coerceAtLeast(0).toFloat()).coerceAtLeast(0f)
-    val targetScrollPx = fraction.coerceIn(0f, 1f) * maxScrollPx
-    val targetIndex =
-        (targetScrollPx / avgItemSizePx).toInt()
-            .coerceIn(0, (totalItemsCount - 1).coerceAtLeast(0))
-    val intraOffsetPx = (targetScrollPx - targetIndex * avgItemSizePx).toInt().coerceAtLeast(0)
-    return LazyListScrollTarget(index = targetIndex, scrollOffsetPx = intraOffsetPx)
-}
-
 /** Pins the thumb to the rail extremes when the list cannot scroll any further in that direction. */
 internal fun resolveLazyListThumbFractionAtBoundaries(
     rawFraction: Float,
@@ -132,105 +93,22 @@ private fun BoxScope.ScrollStateScrollbar(state: ScrollState) {
     val canScroll by remember(state) {
         derivedStateOf { state.maxValue > 0 && state.viewportSize > 0 }
     }
-    val thumbFraction by remember(state) {
-        derivedStateOf {
-            if (!canScroll) {
-                0f
-            } else {
-                state.value.toFloat() / state.maxValue.toFloat()
+    val thumbFractionState =
+        remember(state) {
+            derivedStateOf {
+                if (state.maxValue <= 0 || state.viewportSize <= 0) {
+                    0f
+                } else {
+                    (state.value.toFloat() / state.maxValue.toFloat()).coerceIn(0f, 1f)
+                }
             }
         }
-    }
-    val interaction =
-        rememberDraggableScrollbarInteractionState(
-            canScroll = canScroll,
-            isScrollInProgress = state.isScrollInProgress,
-        )
-
-    DraggableScrollbarOverlay(
-        visible = shouldShowDraggableScrollbar(canScroll = canScroll),
-        isThumbDragged = interaction.isThumbDragged,
-        isScrollInProgress = state.isScrollInProgress,
-        recentlyScrolled = interaction.recentlyScrolled,
-        thumbFraction = { thumbFraction },
-        thumbExtentPx = thumbExtentPx,
-        onThumbFractionChanged = { fraction ->
-            dragScope.launch {
-                state.scrollTo(
-                    mapThumbFractionToScrollOffset(
-                        thumbFraction = fraction,
-                        maxScrollOffset = state.maxValue,
-                    ),
-                )
-            }
-        },
-        onDragStateChanged = { interaction.isThumbDragged = it },
-    )
-}
-
-@Composable
-fun WithDraggableScrollbar(
-    state: LazyListState,
-    modifier: Modifier = Modifier,
-    enabled: Boolean = true,
-    contentGeneration: Any? = null,
-    totalItemsCountOverride: Int? = null,
-    scrollTargetItemsCountOverride: Int? = null,
-    content: @Composable BoxScope.() -> Unit,
-) {
-    if (!enabled) {
-        Box(modifier = Modifier.then(modifier), content = content)
-        return
-    }
-    Box(modifier = modifier) {
-        content()
-        LazyListScrollbar(
-            state = state,
-            contentGeneration = contentGeneration,
-            totalItemsCountOverride = totalItemsCountOverride,
-            scrollTargetItemsCountOverride = scrollTargetItemsCountOverride,
-        )
-    }
-}
-
-@Composable
-private fun BoxScope.LazyListScrollbar(
-    state: LazyListState,
-    contentGeneration: Any?,
-    totalItemsCountOverride: Int?,
-    scrollTargetItemsCountOverride: Int?,
-) {
-    val thumbExtentPx = with(LocalDensity.current) { DraggableScrollbarTokens.ThumbHeight.toPx() }
-    val dragScope = rememberCoroutineScope()
-    val lazyMetrics = produceState<LazyListScrollbarMetrics?>(
-        initialValue = null,
-        state,
-        contentGeneration,
-        totalItemsCountOverride,
-        scrollTargetItemsCountOverride,
-    ) {
-        val estimator = LazyListScrollbarEstimator()
-        snapshotFlow {
-            state.layoutInfo.toLazyListScrollbarSnapshot(
-                canScrollBackward = state.canScrollBackward,
-                canScrollForward = state.canScrollForward,
-            )
-        }.collect { snapshot ->
-            value =
-                estimator.update(
-                    snapshot = snapshot,
-                    totalItemsCountOverride = totalItemsCountOverride,
-                    scrollTargetItemsCountOverride = scrollTargetItemsCountOverride,
-                )
-        }
-    }
-    val canScroll by remember(lazyMetrics) { derivedStateOf { lazyMetrics.value != null } }
     val scrollRequestDispatcher =
         remember(state) {
-            LazyListScrollRequestDispatcher { target ->
-                CoroutineLazyListScrollRequest(
+            ScrollRequestDispatcher<Int> { targetOffset ->
+                CoroutineScrollRequest(
                     dragScope.launch {
-                        state.scrollToItem(target.index, target.scrollOffsetPx)
+                        state.scrollTo(targetOffset)
                     },
                 )
             }
@@ -249,12 +127,136 @@ private fun BoxScope.LazyListScrollbar(
         isThumbDragged = interaction.isThumbDragged,
         isScrollInProgress = state.isScrollInProgress,
         recentlyScrolled = interaction.recentlyScrolled,
-        thumbFraction = { lazyMetrics.value?.scrollFraction ?: 0f },
+        thumbFraction = { thumbFractionState.value },
         thumbExtentPx = thumbExtentPx,
         onThumbFractionChanged = { fraction ->
-            val metrics = lazyMetrics.value ?: return@DraggableScrollbarOverlay
-            scrollRequestDispatcher.dispatch(metrics.targetForFraction(fraction))
+            scrollRequestDispatcher.dispatch(
+                mapThumbFractionToScrollOffset(
+                    thumbFraction = fraction,
+                    maxScrollOffset = state.maxValue,
+                ),
+            )
         },
-        onDragStateChanged = { interaction.isThumbDragged = it },
+        onDragStateChanged = { dragging ->
+            if (!dragging) {
+                scrollRequestDispatcher.cancelActiveRequest()
+            }
+            interaction.isThumbDragged = dragging
+        },
+    )
+}
+
+@Composable
+fun WithDraggableScrollbar(
+    state: LazyListState,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    totalItemsCountOverride: Int? = null,
+    scrollTargetItemsCountOverride: Int? = null,
+    content: @Composable BoxScope.() -> Unit,
+) {
+    if (!enabled) {
+        Box(modifier = Modifier.then(modifier), content = content)
+        return
+    }
+    Box(modifier = modifier) {
+        content()
+        LazyListScrollbar(
+            state = state,
+            totalItemsCountOverride = totalItemsCountOverride,
+            scrollTargetItemsCountOverride = scrollTargetItemsCountOverride,
+        )
+    }
+}
+
+private class LazyListScrollbarDragSession {
+    var anchor: LazyListScrollbarDragAnchor? = null
+    var lastFraction: Float? = null
+
+    fun begin(anchor: LazyListScrollbarDragAnchor?) {
+        this.anchor = anchor
+        this.lastFraction = null
+    }
+
+    fun end() {
+        anchor = null
+        lastFraction = null
+    }
+}
+
+@Composable
+private fun BoxScope.LazyListScrollbar(
+    state: LazyListState,
+    totalItemsCountOverride: Int?,
+    scrollTargetItemsCountOverride: Int?,
+) {
+    val thumbExtentPx = with(LocalDensity.current) { DraggableScrollbarTokens.ThumbHeight.toPx() }
+    val estimator = remember { LazyListScrollbarEstimator() }
+    val totalItemsOverrideState = rememberUpdatedState(totalItemsCountOverride)
+    val scrollTargetItemsOverrideState = rememberUpdatedState(scrollTargetItemsCountOverride)
+    val lazyMetricsState =
+        remember(state, estimator) {
+            derivedStateOf {
+                estimator.update(
+                    snapshot =
+                    state.layoutInfo.toLazyListScrollbarSnapshot(
+                        canScrollBackward = state.canScrollBackward,
+                        canScrollForward = state.canScrollForward,
+                    ),
+                    totalItemsCountOverride = totalItemsOverrideState.value,
+                    scrollTargetItemsCountOverride = scrollTargetItemsOverrideState.value,
+                )
+            }
+        }
+    val canScroll by remember(lazyMetricsState) { derivedStateOf { lazyMetricsState.value != null } }
+    val dragSession = remember(state) { LazyListScrollbarDragSession() }
+    val interaction =
+        rememberDraggableScrollbarInteractionState(
+            canScroll = canScroll,
+            isScrollInProgress = state.isScrollInProgress,
+        )
+
+    // While holding a drag at the materialized Paging boundary, advance the list as new pages load.
+    LaunchedEffect(state, scrollTargetItemsCountOverride, interaction.isThumbDragged) {
+        if (!interaction.isThumbDragged) return@LaunchedEffect
+        val anchor = dragSession.anchor ?: return@LaunchedEffect
+        val heldFraction = dragSession.lastFraction ?: return@LaunchedEffect
+        val metrics = lazyMetricsState.value ?: return@LaunchedEffect
+        val target =
+            anchor.targetForFraction(
+                fraction = heldFraction,
+                scrollTargetItemsCount = metrics.scrollTargetItemsCount,
+                currentMetrics = metrics,
+            )
+        state.requestScrollToItem(target.index, target.scrollOffsetPx)
+    }
+
+    DraggableScrollbarOverlay(
+        visible = shouldShowDraggableScrollbar(canScroll = canScroll),
+        isThumbDragged = interaction.isThumbDragged,
+        isScrollInProgress = state.isScrollInProgress,
+        recentlyScrolled = interaction.recentlyScrolled,
+        thumbFraction = { lazyMetricsState.value?.scrollFraction ?: 0f },
+        thumbExtentPx = thumbExtentPx,
+        onThumbFractionChanged = { fraction ->
+            val metrics = lazyMetricsState.value ?: return@DraggableScrollbarOverlay
+            val anchor = dragSession.anchor ?: metrics.createDragAnchor().also { dragSession.anchor = it }
+            dragSession.lastFraction = fraction
+            val target =
+                anchor.targetForFraction(
+                    fraction = fraction,
+                    scrollTargetItemsCount = metrics.scrollTargetItemsCount,
+                    currentMetrics = metrics,
+                )
+            state.requestScrollToItem(target.index, target.scrollOffsetPx)
+        },
+        onDragStateChanged = { dragging ->
+            if (dragging) {
+                dragSession.begin(lazyMetricsState.value?.createDragAnchor())
+            } else {
+                dragSession.end()
+            }
+            interaction.isThumbDragged = dragging
+        },
     )
 }

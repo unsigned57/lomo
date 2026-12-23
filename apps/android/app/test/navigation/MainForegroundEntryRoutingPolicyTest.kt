@@ -3,41 +3,6 @@ package com.lomo.app.navigation
 import com.lomo.app.testing.AppFunSpec
 import io.kotest.matchers.shouldBe
 
-/*
- * Behavior Contract:
- * - Unit under test: MainForegroundEntryRoutingPolicy.
- * - Owning layer: app
- * - Priority tier: P1
- * - Capability: converts process foreground entries into one-shot Main-screen auto-input entries
- *   only when Main is visible at the foreground boundary.
- *
- * Scenarios:
- * - Given Main is visible, when a new foreground entry arrives, then that entry is delivered to
- *   Main and marked evaluated.
- * - Given the same foreground entry was delivered to Main, when the user navigates to another
- *   route and later returns to Main, then the entry is cleared and not replayed.
- * - Given another route is visible when a new foreground entry arrives, when the user later
- *   returns to Main, then the entry stays evaluated but undelivered.
- * - Given explicit launch work suppresses auto-input, when a foreground entry arrives on Main,
- *   then the entry is evaluated without being delivered.
- *
- * Observable outcomes:
- * - evaluatedForegroundEntryId and mainForegroundEntryId state transitions.
- *
- * TDD proof:
- * - RED: before routing state cleared delivered Main entries on non-Main routes, returning from
- *   Settings to Main replayed the old foreground entry and reopened the editor.
- *
- * Excludes:
- * - Navigation Compose runtime, keyboard rendering, and editor controller side effects.
- *
- * Test Change Justification:
- * - Reason category: Refactoring / Contract update
- * - Old behavior/assertion being replaced: We passed currentRoute and mainRouteName to resolve the visibility.
- * - Why old assertion is no longer correct: We decoupled visibility checks from route names to make the routing policy robust and avoid class name coupling.
- * - Coverage preserved by: Decoupled visibility parameters in the same tests.
- * - Why this is not fitting the test to the implementation: Decoupling parameters is a mechanical signature change and does not leak production internals.
- */
 class MainForegroundEntryRoutingPolicyTest : AppFunSpec() {
     init {
         test("given main is visible when foreground entry is new then entry is delivered to main") {

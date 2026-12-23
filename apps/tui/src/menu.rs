@@ -75,7 +75,7 @@ pub fn entries(model: &AppModel, picker: &Picker) -> std::sync::Arc<[MenuEntry]>
         }
         PickerKind::Dates => std::sync::Arc::from(dates(model, strings)),
         PickerKind::Attachments(memo) => std::sync::Arc::from(attachments(memo)),
-        PickerKind::History { revisions, .. } => std::sync::Arc::from(history(revisions, strings)),
+        PickerKind::History(page) => std::sync::Arc::from(history(&page.revisions, strings)),
     };
     let query = picker.text.text().to_lowercase();
     // An open picker with an empty filter keeps every row — no per-label
@@ -464,9 +464,9 @@ fn task_actions(model: &AppModel, task: &crate::model::TaskRow, s: &UiStrings) -
         .with_key("Enter"),
         keyed(
             s.text("Open memo", "打开所在记录"),
-            Command::OpenMemo(task.memo_id.clone()),
+            Command::OpenMemo(task.target.version.id.clone()),
             g,
-            Command::OpenMemo(task.memo_id.clone()).availability(model),
+            Command::OpenMemo(task.target.version.id.clone()).availability(model),
         ),
     ]
 }
@@ -693,7 +693,7 @@ fn history(revisions: &[crate::model::RevisionRow], s: &UiStrings) -> Vec<MenuEn
             } else {
                 format!("r{}  {}  {}", item.revision, item.stamp, item.preview)
             };
-            row(&label, Command::RestoreRevision(item.revision))
+            row(&label, Command::RestoreRevision(item.record_id.clone()))
         })
         .collect();
     if !revisions.is_empty() {

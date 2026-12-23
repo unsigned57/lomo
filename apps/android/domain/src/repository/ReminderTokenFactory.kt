@@ -25,8 +25,4 @@ interface ReminderTokenFactory {
 
     /** Due date decoded by the owner grammar; malformed tokens are rejected. */
     fun dueAt(token: String): LocalDateTime
-
-    fun planMarkDone(currentToken: String): String
-
-    fun planRecordFired(currentToken: String): String
 }

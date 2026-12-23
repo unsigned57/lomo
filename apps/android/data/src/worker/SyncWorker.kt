@@ -7,13 +7,13 @@ import com.lomo.data.util.runNonFatalCatching
 import com.lomo.domain.model.EngineReadiness
 import com.lomo.domain.model.EngineRetryDisposition
 import com.lomo.domain.repository.EngineReadinessRepository
-import com.lomo.domain.repository.MemoMutationRepository
+import com.lomo.domain.repository.WorkspaceStateResolver
 import timber.log.Timber
 
 class SyncWorker(
     appContext: Context,
     workerParams: WorkerParameters,
-    private val memoMutationRepository: MemoMutationRepository,
+    private val workspace: WorkspaceStateResolver,
     private val engineReadiness: EngineReadinessRepository,
 ) : CoroutineWorker(appContext, workerParams) {
     override suspend fun doWork(): Result {
@@ -36,7 +36,7 @@ class SyncWorker(
             -> return skipWorkResult(WORKER_NAME, readiness::class.simpleName)
         }
         return runNonFatalCatching<Result> {
-            memoMutationRepository.refreshMemos()
+            workspace.refreshMemos()
             successWorkResult(WORKER_NAME)
         }.getOrElse { error ->
             errorWorkResult(

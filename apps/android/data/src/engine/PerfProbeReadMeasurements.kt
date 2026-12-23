@@ -7,8 +7,8 @@ import com.lomo.nativebridge.ListingView
 import com.lomo.nativebridge.PlatformAction
 import com.lomo.nativebridge.PlatformActionOutput
 import com.lomo.nativebridge.SessionCreateMemoRequest
-import com.lomo.nativebridge.SessionDeleteMemoRequest
-import com.lomo.nativebridge.SessionRestoreRequest
+import com.lomo.nativebridge.SessionMemoRequest
+import com.lomo.nativebridge.SessionMemoVersion
 import com.lomo.nativebridge.SessionSearchMode
 import com.lomo.nativebridge.SessionSearchOutcome
 import com.lomo.nativebridge.SessionSearchRequest
@@ -132,12 +132,15 @@ internal suspend fun EnginePerfProbe.history(intent: Intent, run: String): JSONO
     return Closeable {
         val snapshot = checkNotNull(session.getMemo(memoId)) { "history probe memo vanished: $memoId" }
         val cleanup = ProbeWriteInvocation.newInvocation(run)
-        session.sessionDeleteMemo(
-            SessionDeleteMemoRequest(cleanup.operationId(0), memoId, snapshot.summary.fileFingerprint),
+        val trashed = session.sessionDeleteMemo(
+            SessionMemoRequest(
+                cleanup.operationId(0),
+                SessionMemoVersion(memoId, snapshot.summary.contentRevision, snapshot.summary.fileFingerprint),
+            ),
         )
-        session.sessionPermanentlyDeleteMemo(SessionRestoreRequest(cleanup.operationId(1), memoId))
+        session.sessionPermanentlyDeleteMemo(SessionMemoRequest(cleanup.operationId(1), trashed.asMemoVersion()))
     }.use {
-        val seedTimes = seedHistory(invocation, memoId, body, created.fileFingerprint, n)
+        val seedTimes = seedHistory(invocation, created.asMemoVersion(), body, n)
         measureHistory(run, memoId, n, pageLimit, samples).apply {
             getJSONObject("metrics").put("seed_ms", seedTimes)
             getJSONObject("facts").put("revisionsSeeded", seedTimes.length())
@@ -198,12 +201,11 @@ private fun EnginePerfProbe.measureHistory(
 
 private fun EnginePerfProbe.seedHistory(
     invocation: ProbeWriteInvocation,
-    memoId: String,
+    initial: SessionMemoVersion,
     body: String,
-    initialFingerprint: String,
     n: Int,
 ): JSONArray {
-    var fingerprint = initialFingerprint
+    var version = initial
     val times = JSONArray()
     repeat(n) { index ->
         val t0 = System.nanoTime()
@@ -211,14 +213,13 @@ private fun EnginePerfProbe.seedHistory(
             session.sessionUpdateMemo(
                 SessionUpdateMemoRequest(
                     operationId = invocation.operationId(index + 1),
-                    memoId = memoId,
+                    version = version,
                     content = "$body\nseed-revision-$index",
-                    expectedDocumentFingerprint = fingerprint,
                     pendingPromotes = emptyList(),
                 ),
             )
         times.put(elapsedMs(t0))
-        fingerprint = commit.fileFingerprint
+        version = commit.asMemoVersion()
     }
     return times
 }

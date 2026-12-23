@@ -5,39 +5,6 @@ import io.kotest.core.spec.style.FunSpec
 import io.kotest.matchers.shouldBe
 import io.kotest.matchers.shouldNotBe
 
-/*
- * Behavior Contract:
- * - Unit under test: resolveMainListFocusRetryKey
- * - Owning layer: app
- * - Priority tier: P1
- * - Capability: produce an equality-keyed retry discriminator for queued focus requests from the
- *   query epoch, the visible window bounds, and target visibility, without enumerating window rows.
- *
- * Scenarios:
- * - Given identical epoch, window bounds, and target visibility, when keys resolve, then they are
- *   equal.
- * - Given two windows that differ only in middle rows, when keys resolve, then they are equal
- *   because the key is bound to window bounds rather than row enumeration.
- * - Given the focus target enters the visible window, when keys resolve, then the key changes.
- * - Given the search query or structural filter changes, when keys resolve, then the epoch changes
- *   the key.
- *
- * Observable outcomes:
- * - MainListFocusRetryKey equality / inequality.
- *
- * TDD proof:
- * - Fails while the focus retry key enumerates every visible memo id, rebuilding an O(loaded) list
- *   on every composition pass.
- *
- * Excludes:
- * - Compose effect wiring and LazyListState scrolling.
- * Test Change Justification:
- * Reason category: contract clarification.
- * Old behavior/assertion being replaced: All equality/inequality assertions remain unchanged.
- * Why old assertion is no longer correct: existing outcome assertions remain valid and retained.
- * Coverage preserved by: Query epoch, window bounds and target visibility still determine focus retries.
- * Why this is not fitting the test to the implementation: no expected product outcome is weakened.
- */
 class MainListFocusRetryKeyTest :
     FunSpec({
         fun uiMemo(id: String): MemoUiModel = MemoUiModel(

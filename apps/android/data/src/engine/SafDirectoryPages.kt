@@ -149,18 +149,16 @@ internal class SafDirectoryPages(spoolDir: File? = null) {
 
     companion object {
         internal const val IN_MEMORY_ROW_LIMIT = 2_048
-        internal const val SPOOL_CHUNK_ROWS = SAF_SPOOL_CHUNK_ROWS
         private const val INITIAL_LIST_CAPACITY = 64
         private const val MAX_SORT_MEMORY_BYTES = 4 * 1024 * 1024L
-        private const val MAX_PAGE_SIZE = 512u
         private const val MAX_PENDING_SNAPSHOTS = 16
 
         fun requirePageSize(pageSize: UInt) {
-            if (pageSize == 0u || pageSize > MAX_PAGE_SIZE) {
+            if (pageSize == 0u || pageSize > MAX_METADATA_PAGE_SIZE) {
                 throw PlatformActionAccessException(
                     category = "validation",
                     code = "invalid_page_size",
-                    diagnostic = "List page size $pageSize must be in 1..$MAX_PAGE_SIZE",
+                    diagnostic = "List page size $pageSize must be in 1..$MAX_METADATA_PAGE_SIZE",
                 )
             }
         }

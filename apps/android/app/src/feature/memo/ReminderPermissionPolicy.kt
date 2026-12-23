@@ -6,13 +6,10 @@ import android.os.Build
 import androidx.core.content.ContextCompat
 import com.lomo.app.CapabilityGateId
 import com.lomo.app.CapabilityGatePolicies
-import com.lomo.app.CapabilityPermissionNames
 import com.lomo.app.CapabilityRecoveryAction
 import com.lomo.app.CapabilityRecoveryDecision
 import com.lomo.app.CapabilityRuntimePermissionPlan
 import com.lomo.app.CapabilitySettingsEntry
-
-internal const val REMINDER_POST_NOTIFICATIONS_PERMISSION = CapabilityPermissionNames.PostNotifications
 
 internal fun requiredReminderNotificationPermissions(sdkInt: Int = Build.VERSION.SDK_INT): List<String> =
     reminderNotificationPermissionPlan()
@@ -42,20 +39,10 @@ internal fun reminderNotificationRecoveryAction(decision: CapabilityRecoveryDeci
         .recoveryPlan
         .fallbackAction(decision)
 
-internal fun canRetryReminderNotificationRecovery(): Boolean =
-    CapabilityGatePolicies.requirePolicy(CapabilityGateId.Notifications)
-        .recoveryPlan
-        .canRetryAfterRecovery
-
 internal fun reminderExactAlarmRecoveryAction(): CapabilityRecoveryAction =
     CapabilityGatePolicies.requirePolicy(CapabilityGateId.ExactAlarm)
         .recoveryPlan
         .primaryRequestAction
-
-internal fun canRetryReminderExactAlarmRecovery(): Boolean =
-    CapabilityGatePolicies.requirePolicy(CapabilityGateId.ExactAlarm)
-        .recoveryPlan
-        .canRetryAfterRecovery
 
 internal class ReminderCapabilityRecoveryExecutor(
     private val onOpenAppSettings: () -> Unit,

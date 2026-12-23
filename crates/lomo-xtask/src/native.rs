@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     tools,
     util::{remove_if_exists, repository_command, run, text_output},
+    verification::ImpactGraph,
     workspace::Workspace,
 };
 
@@ -125,6 +126,7 @@ pub fn generate_bindings(workspace: &Workspace) -> Result<()> {
     ensure_generated_not_tracked(workspace)?;
     let input_digest = binding_inputs_digest(workspace)?;
     let target = workspace.generated_bindings().join(GENERATED_OWNER);
+    let glue = workspace.build_state_dir().join("jni");
     let stamp_path = workspace.build_state_dir().join("bindings.json");
     if stamp_path.is_file() && target.is_file() {
         let stamp: serde_json::Value = serde_json::from_slice(&fs::read(&stamp_path)?)?;
@@ -136,7 +138,12 @@ pub fn generate_bindings(workspace: &Workspace) -> Result<()> {
             .get("output")
             .and_then(serde_json::Value::as_str)
             .context("binding stamp has no output digest")?;
-        if previous_input == input_digest && previous_output == binding_digest(&fs::read(&target)?)
+        if previous_input == input_digest
+            && previous_output == binding_digest(&fs::read(&target)?)
+            && glue.join("jni_glue.c").is_file()
+            && glue.join("lomo-native.h").is_file()
+            && stamp.get("jni").and_then(serde_json::Value::as_str)
+                == Some(glue_digest(&glue)?.as_str())
         {
             crate::util::emit_stderr(format_args!(
                 "xtask: bindings reused; inputs={input_digest}"
@@ -160,11 +167,15 @@ pub fn generate_bindings(workspace: &Workspace) -> Result<()> {
             .with_context(|| format!("failed to write {}", target.display()))?;
     }
     fs::create_dir_all(workspace.build_state_dir())?;
+    fs::create_dir_all(&glue)?;
+    for name in ["jni_glue.c", "lomo-native.h"] {
+        fs::copy(kotlin_out.join("jni").join(name), glue.join(name))?;
+    }
     let temporary_stamp = stamp_path.with_extension("partial");
     fs::write(
         &temporary_stamp,
         serde_json::to_vec(
-            &serde_json::json!({"schema_version": 1, "inputs": input_digest, "output": binding_digest(canonical.as_bytes())}),
+            &serde_json::json!({"schema_version": 1, "inputs": input_digest, "output": binding_digest(canonical.as_bytes()), "jni": glue_digest(&glue)?}),
         )?,
     )?;
     fs::rename(temporary_stamp, stamp_path)?;
@@ -181,6 +192,108 @@ pub fn generate_bindings(workspace: &Workspace) -> Result<()> {
 fn binding_digest(bytes: &[u8]) -> String {
     use sha2::Digest as _;
     lomo_core::hex_encode(&sha2::Sha256::digest(bytes))
+}
+
+fn glue_digest(directory: &Path) -> Result<String> {
+    let source = crate::util::file_sha256(&directory.join("jni_glue.c"))?;
+    let header = crate::util::file_sha256(&directory.join("lomo-native.h"))?;
+    Ok(format!("{source}:{header}"))
+}
+
+/// Link the same generated JNI entry points to the host build of the workspace engine.
+/// Only JVM tests use this library. Android packaging always selects its NDK-built ABIs.
+///
+/// # Errors
+/// Reports missing toolchains, generation failures and invalid cache entries.
+pub fn jvm_test_library(workspace: &Workspace) -> Result<PathBuf> {
+    use std::env::{self, consts};
+    let jdk = PathBuf::from(env::var_os("JAVA_HOME").context("JVM tests need JAVA_HOME")?);
+    let include = jdk.join("include");
+    let platform = match consts::OS {
+        "linux" => "linux",
+        "macos" => "darwin",
+        other => bail!("unsupported JNI test host: {other}"),
+    };
+    let directory = workspace.build_state_dir().join("jni");
+    let library = directory.join(format!("liblomo_test.{}", consts::DLL_EXTENSION));
+    let stamp = directory.join("host.json");
+    let inputs = serde_json::json!({
+        "native": native_library_inputs_digest(workspace)?,
+        "jni": glue_digest(&directory)?,
+        "arch": consts::ARCH,
+        "os": consts::OS,
+        "jdk": jdk,
+        "rustflags": env::var_os("RUSTFLAGS"),
+    });
+    if library.is_file() && stamp.is_file() {
+        let previous: serde_json::Value = serde_json::from_slice(&fs::read(&stamp)?)?;
+        if previous.get("inputs") == Some(&inputs)
+            && previous.get("output").and_then(serde_json::Value::as_str)
+                == Some(crate::util::file_sha256(&library)?.as_str())
+        {
+            return Ok(library);
+        }
+    }
+    let links = host_static_libs(workspace)?;
+    let temporary = directory.join(format!("host-{}.partial", std::process::id()));
+    let mut cc = repository_command(workspace, "cc");
+    cc.arg("-fPIC")
+        .arg("-I")
+        .arg(&include)
+        .arg("-I")
+        .arg(include.join(platform));
+    if platform == "linux" {
+        cc.args([
+            "-shared",
+            "-Wl,--exclude-libs,ALL",
+            "-Wl,--gc-sections",
+            "-Wl,-z,defs",
+            "-s",
+        ]);
+    } else {
+        cc.args(["-dynamiclib", "-Wl,-dead_strip"]);
+    }
+    cc.arg(directory.join("jni_glue.c"))
+        .arg(workspace.rust_target().join("debug/liblomo_native.a"))
+        .args(links.split_whitespace())
+        .arg("-o")
+        .arg(&temporary);
+    run(&mut cc)?;
+    let output = crate::util::file_sha256(&temporary)?;
+    fs::rename(temporary, &library)?;
+    let pending = stamp.with_extension("partial");
+    fs::write(
+        &pending,
+        serde_json::to_vec(&serde_json::json!({"inputs": inputs, "output": output}))?,
+    )?;
+    fs::rename(pending, stamp)?;
+    Ok(library)
+}
+
+// Ask rustc for this target's actual system libraries (including Apple frameworks).
+fn host_static_libs(workspace: &Workspace) -> Result<String> {
+    let messages = text_output(crate::util::cargo(workspace).args([
+        "rustc",
+        "--locked",
+        "-p",
+        "lomo-native",
+        "--lib",
+        "--message-format=json",
+        "--",
+        "--print",
+        "native-static-libs",
+    ]))?;
+    for line in messages.lines().rev() {
+        let event: serde_json::Value = serde_json::from_str(line)?;
+        if let Some(flags) = event
+            .pointer("/message/message")
+            .and_then(serde_json::Value::as_str)
+            .and_then(|message| message.strip_prefix("native-static-libs: "))
+        {
+            return Ok(flags.to_owned());
+        }
+    }
+    bail!("rustc did not report the native libraries for the JVM test engine")
 }
 
 fn binding_inputs_digest(workspace: &Workspace) -> Result<String> {
@@ -273,18 +386,13 @@ fn read_android_libraries_stamp(workspace: &Workspace) -> Result<Option<AndroidL
     }
 }
 
-/// Content inputs conservatively cover every first-party crate's production Rust sources
-/// and manifests, including untracked/new/deleted files, plus canonical tool/pack config.
-/// Tests and audit files cannot invalidate a native pack. Hashing this superset avoids a
-/// second Cargo dependency resolver and includes workspace/target/optional dependency edits.
-fn android_library_inputs_digest(workspace: &Workspace) -> Result<String> {
+/// Include every local dependency (also optional, target and build dependencies),
+/// the packaging logic and its configuration. A change to an unrelated command
+/// or to an integration test does not change the engine used by Android or JVM.
+fn native_library_inputs_digest(workspace: &Workspace) -> Result<String> {
     use sha2::Digest as _;
     let mut paths = Vec::new();
-    for entry in fs::read_dir(workspace.root.join("crates"))? {
-        let directory = entry?.path();
-        if !directory.is_dir() {
-            continue;
-        }
+    for directory in ImpactGraph::cargo_package_directories(&workspace.root, "lomo-native")? {
         paths.extend(crate::util::find_files(&directory.join("src"), "rs")?);
         for file in ["Cargo.toml", "build.rs"] {
             let path = directory.join(file);
@@ -300,10 +408,17 @@ fn android_library_inputs_digest(workspace: &Workspace) -> Result<String> {
             "quality/tools.toml",
             "rust-toolchain.toml",
             "crates/lomo-native/boltffi.toml",
+            "crates/lomo-xtask/src/native.rs",
         ]
         .map(|path| workspace.root.join(path)),
     );
-    for relative in [".cargo/config.toml", ".cargo/local.toml"] {
+    for relative in [
+        ".cargo/config.toml",
+        ".cargo/local.toml",
+        "crates/lomo-xtask/src/tools.rs",
+        "crates/lomo-xtask/src/util.rs",
+        "crates/lomo-xtask/src/workspace.rs",
+    ] {
         let config = workspace.root.join(relative);
         if config.is_file() {
             paths.push(config);
@@ -349,7 +464,7 @@ pub fn android_libraries_reusable(
     let Some(stamp) = read_android_libraries_stamp(workspace)? else {
         return Ok(false);
     };
-    let inputs = android_library_inputs_digest(workspace)?;
+    let inputs = native_library_inputs_digest(workspace)?;
     for &abi in abis {
         let Some(previous) = stamp.libraries.get(abi.android_name()) else {
             return Ok(false);
@@ -378,7 +493,7 @@ pub fn write_android_libraries_stamp(
     abis: &[Abi],
 ) -> Result<()> {
     ensure!(!abis.is_empty(), "native stamp requires at least one ABI");
-    let inputs = android_library_inputs_digest(workspace)?;
+    let inputs = native_library_inputs_digest(workspace)?;
     publish_android_libraries_stamp(workspace, profile, abis, &inputs)
 }
 
@@ -423,7 +538,7 @@ pub struct ReleaseNativeArtifacts<'a> {
 
 impl<'a> ReleaseNativeArtifacts<'a> {
     pub fn read(workspace: &Workspace, directory: &'a Path) -> Result<Self> {
-        let inputs = android_library_inputs_digest(workspace)?;
+        let inputs = native_library_inputs_digest(workspace)?;
         let mut libraries = BTreeMap::new();
         for abi in Abi::ALL {
             let name = abi.android_name();
@@ -479,7 +594,7 @@ fn has_debug_sections(readelf: &Path, path: &Path) -> Result<bool> {
 pub fn generate_android(workspace: &Workspace, profile: NativeProfile, abis: &[Abi]) -> Result<()> {
     ensure_ndk(workspace)?;
     tools::ensure_boltffi(workspace)?;
-    let inputs = android_library_inputs_digest(workspace)?;
+    let inputs = native_library_inputs_digest(workspace)?;
     remove_selected_abis(workspace, abis)?;
 
     let temporary = workspace.temp_dir("boltffi-android")?;
@@ -493,7 +608,7 @@ pub fn generate_android(workspace: &Workspace, profile: NativeProfile, abis: &[A
     publish_selected_abis(&jni_source, &production_jni, abis)?;
     verify_native_tree(workspace, abis, profile)?;
     ensure!(
-        inputs == android_library_inputs_digest(workspace)?,
+        inputs == native_library_inputs_digest(workspace)?,
         "native inputs changed during pack; refusing to certify artifact"
     );
     publish_android_libraries_stamp(workspace, profile, abis, &inputs)?;

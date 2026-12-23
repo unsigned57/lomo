@@ -7,14 +7,11 @@ import androidx.documentfile.provider.DocumentFile
 import com.lomo.data.engine.CapabilityRegistry
 import com.lomo.data.engine.ManagedEngineSession
 import com.lomo.data.engine.RootCapabilityGrant
-import com.lomo.data.source.StorageRootType
-import com.lomo.data.source.WorkspaceConfigSource
 import com.lomo.domain.model.SealedBackup
 import com.lomo.domain.repository.WorkspaceVolumeArchiveRepository
 import com.lomo.domain.usecase.DispatcherProvider
 import com.lomo.domain.usecase.MigrationArchiveSummary
 import com.lomo.nativebridge.ArchiveFolderHost
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.IOException
@@ -25,7 +22,6 @@ internal class WorkspaceVolumeArchiveRepositoryImpl(
     private val context: Context,
     private val engine: ManagedEngineSession,
     private val capabilities: CapabilityRegistry,
-    private val roots: WorkspaceConfigSource,
     private val dispatchers: DispatcherProvider,
 ) : WorkspaceVolumeArchiveRepository {
     override suspend fun backupToFolder(
@@ -41,10 +37,10 @@ internal class WorkspaceVolumeArchiveRepositoryImpl(
             ?: throw IOException("Unable to create a backup folder")
         val grants = mutableListOf<RootCapabilityGrant>()
         try {
-            val mediaRoots = listOfNotNull(
-                roots.getRootFlow(StorageRootType.IMAGE).first(),
-                roots.getRootFlow(StorageRootType.VOICE).first(),
-            )
+            val mount = engine.mount.value
+            val mediaRoots = listOfNotNull(mount.attachments.images, mount.attachments.recordings)
+                .filter { it != mount.location }
+                .map { it.raw }
             for (root in mediaRoots.distinct()) {
                 grants += if (root.startsWith("content:")) {
                     capabilities.register(treeUri = root)

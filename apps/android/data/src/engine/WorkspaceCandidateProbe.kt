@@ -24,36 +24,21 @@ import java.io.File
  * grant, resolve the selected document and provide a complete directory observation. Blank-only validation is
  * intentionally insufficient here.
  */
-class WorkspaceCandidateProbe private constructor(
+internal class WorkspaceCandidateProbe(
     private val context: Context,
     private val dispatcherProvider: DispatcherProvider,
-    private val isContentUri: (String) -> Boolean,
-    documentsProvider: () -> PlatformDocumentsGateway,
+    documentsProvider: () -> PlatformDocumentsGateway = {
+        ContentResolverPlatformDocumentsGateway(
+            context.contentResolver,
+        )
+    },
 ) : WorkspaceCandidateValidator {
-    constructor(
-        context: Context,
-        dispatcherProvider: DispatcherProvider,
-        isContentUri: (String) -> Boolean = ::isContentStorageUri,
-    ) : this(
-        context,
-        dispatcherProvider,
-        isContentUri,
-        documentsProvider = { ContentResolverPlatformDocumentsGateway(context.contentResolver) },
-    )
-
-    internal constructor(
-        context: Context,
-        dispatcherProvider: DispatcherProvider,
-        documents: PlatformDocumentsGateway,
-        isContentUri: (String) -> Boolean = ::isContentStorageUri,
-    ) : this(context, dispatcherProvider, isContentUri, documentsProvider = { documents })
-
     private val documents: PlatformDocumentsGateway by lazy(documentsProvider)
     override suspend fun validate(location: StorageLocation) = withContext(dispatcherProvider.io) {
         val raw = location.raw.trim()
         require(raw.isNotEmpty()) { "Candidate workspace location must be non-blank" }
         try {
-            if (isContentUri(raw)) {
+            if (isContentStorageUri(raw)) {
                 validateSaf(raw)
             } else {
                 validateDirect(raw)

@@ -10,57 +10,6 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 
-/*
- * Behavior Contract:
- * Capability: serialize creation presentation through committed identity, exact query rank and
- * viewport acknowledgement; owning layer: app; priority: P1.
- * Scenarios:
- * - Given a deep viewport and slow write, when submitted, then scrolling starts before the commit;
- *   enter waits for scrolling and committed identity acknowledgement.
- * - Given an empty baseline, when creation commits, then the exact target still reveals.
- * - Given pinned rows, when the committed memo has a nonzero rank, then that rank is revealed.
- * - Given a filtered-out creation, when its rank is absent, then no unrelated row is revealed.
- * - Given timeout, failure or cancellation, when submission ends, then holds and the slot release.
- * - Given overlapping requests, when another submit arrives, then it cannot steal the viewport.
- * Observable outcomes: ordered presentation events, active/held identities, retry acceptance.
- * TDD proof: pinned regression RED: ui-bugs/app-red.log expected [created], got [].
- * GREEN: ui-bugs/app-green.log. Prior RED ./kotlin test --include-module=app
- * --include-classes=com.lomo.app.feature.main.NewMemoCreationCoordinatorTest failed two scenarios:
- * slow writes left atTop=false, and scroll started at event index 4 instead of 1.
- * Evidence: target/lomo/reports/manual/ui-interactions/creation-red.stdout.log.
- * GREEN: same spec plus NewMemoCreationOracleContractTest in creation-green.stdout.log.
- * Production scope: apps/android/app/src/feature/main/NewMemoCreationCoordinator.kt
- * Excludes: engine write correctness and actual Compose frame timing.
- * Test Change Justification:
- * Reason category: presentation resumes on the owning scope instead of an Unconfined continuation.
- * Old behavior/assertion being replaced: advanceUntilIdle was used to drain backgroundScope continuations.
- * Why old assertion is no longer correct: that scheduler operation stops when only background work remains;
- * the old tests passed because Unconfined bypassed the owner dispatcher after each deferred completion.
- * Coverage preserved by: every existing assertion and controlled commit/scroll/cancellation sequence;
- * runCurrent explicitly drains ready owner-scope work without advancing unrelated future timers.
- * Why this is not fitting the test to the implementation: CreationScopeAffinityTest independently rejects worker-thread UI access.
-
- * Reason category: requested pinned-row interaction correction.
- * Old behavior/assertion being replaced: commit and rank lookup had to precede return-to-top;
- * filtered-out commits never scrolled.
- * Why old assertion is no longer correct: pinned rows give valid creations nonzero ranks; waiting for storage produces the reported
- * pause after submitting a new memo below the top. Submission now initiates return-to-top.
- * Coverage preserved by: independent slow-write and slow-scroll scenarios, exact identity,
- * filtered-out exclusion from enter, failed submission, overlap, timeout and cancellation cases.
- * Why this is not fitting the test to the implementation: tests require immediate viewport work
- * while the write is suspended and forbid revealing before scroll/identity acknowledgement.
- * Paging overlap justification:
- * Reason category: requested creation latency correction.
- * Old behavior/assertion being replaced: a failed scroll prevented even the committed row's paging request.
- * Why old assertion is no longer correct: paging now starts while scrolling is in flight, so the
- * request can already have started when a scroll failure is observed.
- * Coverage preserved by: failure still cancels the hold, never starts entry, and allows retry;
- * NewMemoPagingOverlapTest proves paging overlaps a suspended scroll without revealing early.
- * Why this is not fitting the test to the implementation: independent paging is the required
- * latency improvement; durable success and viewport acknowledgement still govern entry.
- * TDD proof: paging-red.log records no paging while scroll waits; app-green.log verifies overlap,
- * under target/lomo/reports/manual/interaction-latency/.
- */
 @OptIn(ExperimentalCoroutinesApi::class)
 class NewMemoCreationCoordinatorTest :
     FunSpec({

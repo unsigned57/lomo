@@ -87,7 +87,7 @@ internal fun SyncCenterListDetailPane(ready: SyncCenterLoadState.Ready, onIntent
                 .fillMaxHeight()
                 .padding(start = AppSpacing.Medium),
         ) {
-            val selected = ready.items.firstOrNull { it.path == ready.selectedPath }
+            val selected = ready.selected
             if (selected == null) {
                 Text(
                     text = stringResource(R.string.sync_center_select_conflict_prompt),
@@ -120,7 +120,7 @@ internal fun SyncCenterConflictListPane(ready: SyncCenterLoadState.Ready, onInte
                     modifier = Modifier.weight(1f).fillMaxWidth(),
                     verticalArrangement = Arrangement.spacedBy(AppSpacing.Small),
                 ) {
-                    items(ready.items, key = { it.path }) { item ->
+                    items(ready.conflictPage.items, key = { it.path }) { item ->
                         SyncCenterConflictRow(
                             item = item,
                             selected = item.path == ready.selectedPath,
@@ -297,7 +297,6 @@ internal fun SyncCenterConflictDetailPane(
             )
         }
         if (path.isBinary) {
-            // Prefer repository-loaded facts (live path); digest-only helper is fallback only.
             BinaryConflictDetail(facts = binaryFactsFromState(ready, path))
         } else if (path.isMarkdown) {
             MarkdownConflictDetailShell(
@@ -424,7 +423,7 @@ private fun ConflictSessionSummary(ready: SyncCenterLoadState.Ready) {
             }
             Spacer(Modifier.height(AppSpacing.Small))
         }
-        if (ready.items.isEmpty()) {
+        if (ready.conflictPage.items.isEmpty()) {
             Surface(
                 shape = AppShapes.ExtraLarge,
                 color = MaterialTheme.colorScheme.surfaceContainerLow,

@@ -1,69 +1,13 @@
-//! Test Change Justification:
-//! Reason category: mechanical migration.
-//! Old behavior/assertion being replaced: SHA2 digest formatting via `LowerHex`.
-//! Why old assertion is no longer correct: SHA2 0.11 returns byte arrays without `LowerHex`.
-//! Coverage preserved by: identical input bytes, expected strings, golden vectors and failures.
-//! Why this is not fitting the test to the implementation: only digest-to-text API spelling
-//! changes; the existing shared encoder retains the same fixed-width lowercase bytes.
-//!
-//! Behavior Contract (P5-06 S3 backend adapter — host hermetic slice)
-//!
-//! Capability: public [`RemoteSyncPort`] S3 adapter compiles/executes intents only; core owns
-//! direction/conflict/baseline/tombstone/retry. Hermetic path-style S3 fault server (repo-owned,
-//! no public network) exercises the host matrix. rclone crypt vectors from
-//! `fixtures/remote/rclone-crypt-vectors.json` are verified bidirectionally for data decrypt and
-//! filename encrypt where the fixture provides ciphertext.
-//!
-//! Scenarios:
-//! - Given a path-style endpoint, when list/HEAD/GET/PUT/DELETE run, then objects round-trip with
-//!   `ETag` revision tokens (not content SHA-256).
-//! - Given `ListObjectsV2` pagination + truncated pages, when `list_remote` runs, then all keys
-//!   under prefix are collected or incompleteness is marked.
-//! - Given `EnsurePresent` If-None-Match / stale If-Match, when publish hits 412, then
-//!   `PreconditionFailed`.
-//! - Given `EnsureAbsent` with matching If-Match, when publish runs, then Applied.
-//! - Given HTTP 401/403/404/409/412/429/5xx/3xx, when status maps, then stable codes + category +
-//!   `RetryDisposition` on full `LomoError`.
-//! - Given redirect `Policy::none` (302), when signed GET runs, then non-success
-//!   `s3_redirect_not_followed` without credential follow.
-//! - Given DOCTYPE/entity list body or list failure, when listed, then Incomplete (no delete
-//!   authority).
-//! - Given Incomplete S3 listing + established baseline, when `plan_intents` runs, then no
-//!   `EnsureAbsent`.
-//! - Given body above multipart threshold, when publish runs, then multipart create/part/complete
-//!   applies (happy path).
-//! - Given mid-upload part failure inject, when a second publish runs with the same digest, then the
-//!   adapter reuses the multipart session and does not re-POST/PUT already confirmed parts;
-//!   digest mismatch aborts the stale session before a new create.
-//! - Given rclone fixture password/password2 + ciphertext, when `decrypt_payload` runs, then plain
-//!   UTF-8 matches; filename encrypt of fixture plain segments matches ciphertext names when
-//!   standard/base32/dir-encryption.
-//! - Given AWS published `SigV4` example inputs, when signer runs, then golden signature matches.
-//!
-//! Observable outcomes: [`SnapshotCompleteness`], [`PathPublishStatus`], `LomoError` category/retry,
-//! endpoint normalization, redacted credentials Debug.
-//! Wave-12 residual: `list_remote_pages` override streams multi-page listings (each page ≤512)
-//! without raising single-shot `RemoteSnapshot` past 512; Incomplete listing never authorizes
-//! delete under `run_sync_cycle_streaming`; residual cycle can consume S3 paged listings host-only.
-//!
-//! Wave-14 residual: durable on-disk multipart sessions under `.lomo/sync/v1/multipart/` allow a
-//! second adapter process to resume confirmed parts after process death without re-upload; corrupt
-//! durable multipart records fail closed (`CorruptState`) without clean-slating other sync state.
-//!
-//! Wave-15 product-law freezes (absolute host residual dry):
-//! - `PathStyle` + `Auto` share path-style URL construction (virtual-hosted is not Stage-5 host residual).
-//! - rclone host-proven surface is fixture standard/base32/dir + data seal; other modes are typed
-//!   code paths only (not residual OPEN for full CLI goldens).
-//!
-//! Excludes: production DI, AWS four-ABI production link, real R2/S3 smoke, full rclone CLI goldens
-//! for non-fixture modes (product-bound, not residual OPEN), 10k-path scale matrix, Git adapter,
-//! arm64 device. Host-hermetic matrix only.
+#[path = "support/s3_fixture.rs"]
+mod s3_fixture;
+
+#[path = "support/object_verification.rs"]
+mod object_verification;
 
 #[cfg(test)]
 #[expect(
     clippy::expect_used,
     clippy::indexing_slicing,
-    clippy::panic,
     clippy::format_push_string,
     clippy::too_many_lines,
     clippy::too_many_arguments,
@@ -82,16 +26,15 @@ mod tests {
 
     use lomo_core::{ErrorCategory, RetryDisposition};
     use lomo_sync::{
-        BaselineHead, BatchAtomicity, ContentDigest, FakeLocalPort, MAX_ACTION_PAGE_ITEMS,
-        MAX_S3_SNAPSHOT_ENTRIES, MapS3ObjectSource, PathPublishStatus, PreparedRemoteBatch,
-        ProviderNeutralIntent, RcloneCryptConfig, RcloneFilenameEncoding, RcloneFilenameEncryption,
-        RcloneKeyMaterial, RemoteDigestFact, RemoteSyncPort, S3AddressingStyle, S3Credentials,
-        S3Endpoint, S3ObjectSource, S3Transport, S3WorkspaceFileObjectSource, SessionKind,
+        BaselineHead, BatchAtomicity, ContentDigest, LocalSnapshot, MAX_ACTION_PAGE_ITEMS,
+        MAX_S3_SNAPSHOT_ENTRIES, MapRemoteObjectSource, PathPublishStatus, PreparedRemoteBatch,
+        ProviderNeutralIntent, PublishObjectSource, RcloneCryptConfig, RcloneFilenameEncoding,
+        RcloneFilenameEncryption, RcloneKeyMaterial, RemoteDigestFact, RemoteSyncPort,
+        S3AddressingStyle, S3Credentials, S3Endpoint, S3Transport, SessionKind,
         SnapshotCompleteness, SyncIdentityFence, SyncPath, SyncSession, TombstoneSet,
-        VerifyExpectation, aws_published_sigv4_example_matches, connect_map_s3_source,
-        connect_workspace_s3, decrypt_filename_path, decrypt_payload, encrypt_filename_path,
-        encrypt_payload, error_category, map_s3_http_status, plan_intents,
-        run_sync_cycle_streaming,
+        WorkspaceFileObjectSource, aws_published_sigv4_example_matches, connect_workspace_s3,
+        decrypt_filename_path, decrypt_payload, encrypt_filename_path, encrypt_payload,
+        error_category, map_s3_http_status, plan_intents, run_sync_cycle_streaming,
     };
     use lomo_workspace::{RemoteDatasetId, RemoteIdentityDigest, WorkspaceGenerationId};
     use sha2::{Digest, Sha256};
@@ -907,21 +850,14 @@ mod tests {
 
     fn adapter_with(
         server: &FaultServer,
-        objects: MapS3ObjectSource,
-    ) -> (tempfile::TempDir, lomo_sync::S3Adapter<MapS3ObjectSource>) {
+        objects: MapRemoteObjectSource,
+    ) -> (
+        tempfile::TempDir,
+        lomo_sync::S3Adapter<MapRemoteObjectSource>,
+    ) {
         let dir = tempdir().expect("temp");
-        let adapter = connect_map_s3_source(lomo_sync::MapS3ConnectParams {
-            endpoint_url: &server.base_url(),
-            bucket: "bucket",
-            prefix: "lomo/",
-            region: "us-east-1",
-            access_key_id: "test-access",
-            secret_access_key: "test-secret",
-            temp_dir: dir.path(),
-            objects,
-            timeout: Duration::from_secs(5),
-        })
-        .expect("adapter");
+        let adapter =
+            crate::s3_fixture::connect(&server.base_url(), dir.path(), objects).expect("adapter");
         (dir, adapter)
     }
 
@@ -1127,7 +1063,7 @@ mod tests {
             "ETag must not equal content SHA-256 (revision token only)"
         );
 
-        let (_dir, adapter) = adapter_with(&server, MapS3ObjectSource::default());
+        let (_dir, adapter) = adapter_with(&server, MapRemoteObjectSource::default());
         let snap = adapter.list_remote().expect("list");
         assert_eq!(snap.completeness, SnapshotCompleteness::Complete);
         let entry = snap
@@ -1151,7 +1087,7 @@ mod tests {
             list_page_size: 1,
             ..FaultConfig::default()
         });
-        let (_dir, adapter) = adapter_with(&server, MapS3ObjectSource::default());
+        let (_dir, adapter) = adapter_with(&server, MapRemoteObjectSource::default());
         let partition = lomo_sync::SyncPartition::parse("images/2026-11").expect("partition");
         let listing = adapter
             .list_remote_partition_pages(&partition)
@@ -1176,7 +1112,7 @@ mod tests {
         for name in ["a.md", "b.md", "c.md", "d.md", "e.md"] {
             server.put_object(&format!("lomo/memo/{name}"), name.as_bytes());
         }
-        let (_dir, adapter) = adapter_with(&server, MapS3ObjectSource::default());
+        let (_dir, adapter) = adapter_with(&server, MapRemoteObjectSource::default());
         let snap = adapter.list_remote().expect("list");
         assert_eq!(snap.completeness, SnapshotCompleteness::Complete);
         assert_eq!(snap.entries.len(), 5);
@@ -1196,7 +1132,7 @@ mod tests {
             let name = format!("p{index}.md");
             server.put_object(&format!("lomo/memo/{name}"), name.as_bytes());
         }
-        let (_dir, adapter) = adapter_with(&server, MapS3ObjectSource::default());
+        let (_dir, adapter) = adapter_with(&server, MapRemoteObjectSource::default());
 
         let stream = adapter.list_remote_pages().expect("list pages");
         assert_eq!(stream.overall_completeness, SnapshotCompleteness::Complete);
@@ -1230,7 +1166,7 @@ mod tests {
             let name = format!("scale-{index:04}.md");
             server.put_object(&format!("lomo/memo/{name}"), name.as_bytes());
         }
-        let (_dir, adapter) = adapter_with(&server, MapS3ObjectSource::default());
+        let (_dir, adapter) = adapter_with(&server, MapRemoteObjectSource::default());
 
         let snap = adapter.list_remote().expect("single-shot list");
         assert_eq!(snap.completeness, SnapshotCompleteness::Incomplete);
@@ -1252,7 +1188,8 @@ mod tests {
         assert_eq!(stream.overall_completeness, SnapshotCompleteness::Complete);
 
         // Wire residual cycle consumption: multi-page stream → plan without single-shot materialize.
-        let local = FakeLocalPort {
+        let local = LocalSnapshot {
+            workspace_generation: None,
             entries: Vec::new(),
         };
         let session = SyncSession::new(fence(), SessionKind::Incremental, "s3-stream-pages")
@@ -1284,7 +1221,7 @@ mod tests {
             ..FaultConfig::default()
         });
         server.put_object("lomo/memo/a.md", b"a");
-        let (_dir, adapter) = adapter_with(&server, MapS3ObjectSource::default());
+        let (_dir, adapter) = adapter_with(&server, MapRemoteObjectSource::default());
         let stream = adapter.list_remote_pages().expect("pages");
         assert_eq!(
             stream.overall_completeness,
@@ -1298,7 +1235,8 @@ mod tests {
             &ContentDigest::parse(&"ab".repeat(32)).expect("d"),
             "tok-miss".to_owned(),
         );
-        let local = FakeLocalPort {
+        let local = LocalSnapshot {
+            workspace_generation: None,
             entries: Vec::new(),
         };
         let session =
@@ -1318,7 +1256,7 @@ mod tests {
             list_fail: true,
             ..FaultConfig::default()
         });
-        let (_dir, adapter) = adapter_with(&server, MapS3ObjectSource::default());
+        let (_dir, adapter) = adapter_with(&server, MapRemoteObjectSource::default());
         let snap = adapter.list_remote().expect("list");
         assert_eq!(snap.completeness, SnapshotCompleteness::Incomplete);
     }
@@ -1330,7 +1268,7 @@ mod tests {
             inject_doctype_list: true,
             ..FaultConfig::default()
         });
-        let (_dir, adapter) = adapter_with(&server, MapS3ObjectSource::default());
+        let (_dir, adapter) = adapter_with(&server, MapRemoteObjectSource::default());
         let snap = adapter.list_remote().expect("list");
         assert_eq!(snap.completeness, SnapshotCompleteness::Incomplete);
     }
@@ -1339,7 +1277,7 @@ mod tests {
     fn conditional_put_if_none_match_and_412_on_conflict() {
         let server = FaultServer::start();
         let body = b"new-object";
-        let mut objects = MapS3ObjectSource::default();
+        let mut objects = MapRemoteObjectSource::default();
         objects
             .objects
             .insert("memo/new.md".to_owned(), body.to_vec());
@@ -1373,7 +1311,7 @@ mod tests {
         let server = FaultServer::start();
         server.put_object("lomo/memo/x.md", b"remote");
         let body = b"local";
-        let mut objects = MapS3ObjectSource::default();
+        let mut objects = MapRemoteObjectSource::default();
         objects
             .objects
             .insert("memo/x.md".to_owned(), body.to_vec());
@@ -1399,7 +1337,7 @@ mod tests {
         let server = FaultServer::start();
         server.put_object("lomo/memo/del.md", b"bye");
         let etag = server.etag_of("lomo/memo/del.md");
-        let (_dir, adapter) = adapter_with(&server, MapS3ObjectSource::default());
+        let (_dir, adapter) = adapter_with(&server, MapRemoteObjectSource::default());
         let batch = PreparedRemoteBatch::new(
             BatchAtomicity::PerPath,
             vec![ProviderNeutralIntent::EnsureAbsent {
@@ -1425,7 +1363,7 @@ mod tests {
         server.put_object("lomo/memo/keep.md", b"remote");
         let etag_before = server.etag_of("lomo/memo/keep.md");
         let body = b"local-bytes";
-        let mut objects = MapS3ObjectSource::default();
+        let mut objects = MapRemoteObjectSource::default();
         objects
             .objects
             .insert("memo/keep.md".to_owned(), body.to_vec());
@@ -1509,24 +1447,14 @@ mod tests {
         server.put_object("lomo/memo/big.md", b"remote");
         let etag_before = server.etag_of("lomo/memo/big.md");
         let body = b"0123456789abcdef0123456789abcdef";
-        let mut objects = MapS3ObjectSource::default();
+        let mut objects = MapRemoteObjectSource::default();
         objects
             .objects
             .insert("memo/big.md".to_owned(), body.to_vec());
         let dir = tempdir().expect("temp");
-        let adapter = connect_map_s3_source(lomo_sync::MapS3ConnectParams {
-            endpoint_url: &server.base_url(),
-            bucket: "bucket",
-            prefix: "lomo/",
-            region: "us-east-1",
-            access_key_id: "test-access",
-            secret_access_key: "test-secret",
-            temp_dir: dir.path(),
-            objects,
-            timeout: Duration::from_secs(5),
-        })
-        .expect("adapter")
-        .with_multipart_threshold(8);
+        let adapter = crate::s3_fixture::connect(&server.base_url(), dir.path(), objects)
+            .expect("adapter")
+            .with_multipart_threshold(8);
 
         let batch = PreparedRemoteBatch::new(
             BatchAtomicity::PerPath,
@@ -1621,7 +1549,7 @@ mod tests {
             ..FaultConfig::default()
         });
         let body = b"auth";
-        let mut objects = MapS3ObjectSource::default();
+        let mut objects = MapRemoteObjectSource::default();
         objects
             .objects
             .insert("memo/a.md".to_owned(), body.to_vec());
@@ -1649,7 +1577,7 @@ mod tests {
             redirect_off_origin: true,
             ..FaultConfig::default()
         });
-        let (_dir, adapter) = adapter_with(&server, MapS3ObjectSource::default());
+        let (_dir, adapter) = adapter_with(&server, MapRemoteObjectSource::default());
         let snap = adapter.list_remote().expect("list incomplete on redirect");
         assert_eq!(snap.completeness, SnapshotCompleteness::Incomplete);
     }
@@ -1662,7 +1590,7 @@ mod tests {
             list_fail: true,
             ..FaultConfig::default()
         });
-        let (_dir, adapter) = adapter_with(&server, MapS3ObjectSource::default());
+        let (_dir, adapter) = adapter_with(&server, MapRemoteObjectSource::default());
         let snap = adapter.list_remote().expect("list");
         assert_eq!(snap.completeness, SnapshotCompleteness::Incomplete);
 
@@ -1673,7 +1601,7 @@ mod tests {
             &digest_of(b"gone"),
             "tok-ghost".to_owned(),
         );
-        let local = lomo_sync::LocalSnapshot {
+        let local = LocalSnapshot {
             entries: Vec::new(),
             workspace_generation: None,
         };
@@ -1698,24 +1626,14 @@ mod tests {
         let server = FaultServer::start();
         // Body larger than threshold 8 bytes → multipart
         let body = b"0123456789abcdef0123456789abcdef"; // 32 bytes
-        let mut objects = MapS3ObjectSource::default();
+        let mut objects = MapRemoteObjectSource::default();
         objects
             .objects
             .insert("memo/big.bin".to_owned(), body.to_vec());
         let dir = tempdir().expect("temp");
-        let adapter = connect_map_s3_source(lomo_sync::MapS3ConnectParams {
-            endpoint_url: &server.base_url(),
-            bucket: "bucket",
-            prefix: "lomo/",
-            region: "us-east-1",
-            access_key_id: "test-access",
-            secret_access_key: "test-secret",
-            temp_dir: dir.path(),
-            objects,
-            timeout: Duration::from_secs(5),
-        })
-        .expect("adapter")
-        .with_multipart_threshold(8);
+        let adapter = crate::s3_fixture::connect(&server.base_url(), dir.path(), objects)
+            .expect("adapter")
+            .with_multipart_threshold(8);
 
         let batch = PreparedRemoteBatch::new(
             BatchAtomicity::PerPath,
@@ -1761,24 +1679,14 @@ mod tests {
     fn multipart_resume_skips_confirmed_parts_after_mid_upload_fail() {
         let server = FaultServer::start();
         let body = b"0123456789abcdef0123456789abcdef"; // 32 bytes → 4 parts @ 8
-        let mut objects = MapS3ObjectSource::default();
+        let mut objects = MapRemoteObjectSource::default();
         objects
             .objects
             .insert("memo/resume.bin".to_owned(), body.to_vec());
         let dir = tempdir().expect("temp");
-        let adapter = connect_map_s3_source(lomo_sync::MapS3ConnectParams {
-            endpoint_url: &server.base_url(),
-            bucket: "bucket",
-            prefix: "lomo/",
-            region: "us-east-1",
-            access_key_id: "test-access",
-            secret_access_key: "test-secret",
-            temp_dir: dir.path(),
-            objects,
-            timeout: Duration::from_secs(5),
-        })
-        .expect("adapter")
-        .with_multipart_threshold(8);
+        let adapter = crate::s3_fixture::connect(&server.base_url(), dir.path(), objects)
+            .expect("adapter")
+            .with_multipart_threshold(8);
 
         server.set_faults(FaultConfig {
             list_page_size: 1000,
@@ -1912,7 +1820,7 @@ mod tests {
         struct SharedMapSource {
             objects: StdArc<Mutex<HashMap<String, Vec<u8>>>>,
         }
-        impl S3ObjectSource for SharedMapSource {
+        impl PublishObjectSource for SharedMapSource {
             fn load_bytes(
                 &self,
                 path: &SyncPath,
@@ -2045,47 +1953,44 @@ mod tests {
     #[test]
     fn verify_reads_digest_and_absent_paths() {
         let server = FaultServer::start();
-        let body = b"verify-me";
-        server.put_object("lomo/memo/v.md", body);
-        let (_dir, adapter) = adapter_with(&server, MapS3ObjectSource::default());
-        let verified = adapter
-            .verify(&[
-                VerifyExpectation {
-                    path: path("memo/v.md"),
-                    expected_digest: Some(digest_of(body)),
-                    expected_token: None,
-                },
-                VerifyExpectation {
-                    path: path("memo/missing.md"),
-                    expected_digest: None,
-                    expected_token: None,
-                },
-            ])
-            .expect("verify");
-        assert_eq!(verified.results.len(), 2);
-        match &verified.results[0] {
-            lomo_sync::VerifyStatus::Verified { digest, .. } => {
-                assert_eq!(digest.as_str(), digest_of(body).as_str());
-            }
-            lomo_sync::VerifyStatus::AbsentVerified { .. }
-            | lomo_sync::VerifyStatus::Failed { .. } => {
-                panic!("expected verified present, got {:?}", verified.results[0])
-            }
-        }
-        assert!(matches!(
-            verified.results[1],
-            lomo_sync::VerifyStatus::AbsentVerified { .. }
-        ));
+        server.put_object("lomo/memo/v.md", b"verify-me");
+        let (dir, adapter) = adapter_with(&server, MapRemoteObjectSource::default());
+        crate::object_verification::verify_objects(
+            &adapter,
+            &digest_of(b"verify-me"),
+            &digest_of(b"changed"),
+            &server.etag_of("lomo/memo/v.md"),
+            || {
+                server.set_faults(FaultConfig {
+                    force_status: Some(("GET".to_owned(), 500)),
+                    ..FaultConfig::default()
+                });
+            },
+        )
+        .expect("verify remote evidence");
+        assert_eq!(dir.path().read_dir().expect("staging").count(), 0);
     }
 
     #[test]
-    fn object_source_digest_mismatch_fails_closed() {
-        let mut objects = MapS3ObjectSource::default();
-        objects.objects.insert("a.md".to_owned(), b"bytes".to_vec());
-        let err = objects
-            .load_bytes(&path("a.md"), &digest_of(b"other"))
-            .expect_err("mismatch");
-        assert_eq!(err.code(), "s3_object_source_digest_mismatch");
+    fn a_changed_local_file_is_never_uploaded_under_the_planned_digest() {
+        let server = FaultServer::start();
+        let objects = MapRemoteObjectSource::from_entries([("a.md", b"changed".to_vec())]);
+        let (_dir, adapter) = adapter_with(&server, objects);
+        let batch = PreparedRemoteBatch::new(
+            BatchAtomicity::PerPath,
+            vec![ProviderNeutralIntent::EnsurePresent {
+                path: path("a.md"),
+                digest: digest_of(b"planned"),
+                expected_remote_token: None,
+            }],
+        )
+        .expect("publish batch");
+        let receipt = adapter.publish(&batch).expect("publish result");
+        assert!(matches!(
+            receipt.path_results.as_slice(),
+            [(_, PathPublishStatus::Failed { .. })]
+        ));
+        assert!(!server.has("lomo/a.md"));
     }
 
     #[test]
@@ -2219,27 +2124,18 @@ mod tests {
     fn durable_multipart_session_survives_process_death_and_skips_confirmed_parts() {
         let server = FaultServer::start();
         let body = b"0123456789abcdef0123456789abcdef"; // 32 bytes → 4 parts @ 8
-        let mut objects = MapS3ObjectSource::default();
+        let mut objects = MapRemoteObjectSource::default();
         objects
             .objects
             .insert("memo/durable.bin".to_owned(), body.to_vec());
         let workspace = tempdir().expect("workspace");
         let temp = tempdir().expect("temp");
 
-        let first_adapter = connect_map_s3_source(lomo_sync::MapS3ConnectParams {
-            endpoint_url: &server.base_url(),
-            bucket: "bucket",
-            prefix: "lomo/",
-            region: "us-east-1",
-            access_key_id: "test-access",
-            secret_access_key: "test-secret",
-            temp_dir: temp.path(),
-            objects: objects.clone(),
-            timeout: Duration::from_secs(5),
-        })
-        .expect("first adapter")
-        .with_multipart_threshold(8)
-        .with_durable_multipart_root(workspace.path(), "gen-a|ds|identity");
+        let first_adapter =
+            crate::s3_fixture::connect(&server.base_url(), temp.path(), objects.clone())
+                .expect("first adapter")
+                .with_multipart_threshold(8)
+                .with_durable_multipart_root(workspace.path(), "gen-a|ds|identity");
 
         server.set_faults(FaultConfig {
             list_page_size: 1000,
@@ -2299,20 +2195,10 @@ mod tests {
             ..FaultConfig::default()
         });
 
-        let second_adapter = connect_map_s3_source(lomo_sync::MapS3ConnectParams {
-            endpoint_url: &server.base_url(),
-            bucket: "bucket",
-            prefix: "lomo/",
-            region: "us-east-1",
-            access_key_id: "test-access",
-            secret_access_key: "test-secret",
-            temp_dir: temp.path(),
-            objects,
-            timeout: Duration::from_secs(5),
-        })
-        .expect("second adapter")
-        .with_multipart_threshold(8)
-        .with_durable_multipart_root(workspace.path(), "gen-a|ds|identity");
+        let second_adapter = crate::s3_fixture::connect(&server.base_url(), temp.path(), objects)
+            .expect("second adapter")
+            .with_multipart_threshold(8)
+            .with_durable_multipart_root(workspace.path(), "gen-a|ds|identity");
 
         let revived = second_adapter.multipart_sessions_snapshot();
         assert_eq!(
@@ -2414,22 +2300,12 @@ mod tests {
         .expect("path-keyed corrupt");
 
         let body = b"0123456789abcdef0123456789abcdef";
-        let mut objects = MapS3ObjectSource::default();
+        let mut objects = MapRemoteObjectSource::default();
         objects.objects.insert(path_key.to_owned(), body.to_vec());
-        let adapter = connect_map_s3_source(lomo_sync::MapS3ConnectParams {
-            endpoint_url: &server.base_url(),
-            bucket: "bucket",
-            prefix: "lomo/",
-            region: "us-east-1",
-            access_key_id: "test-access",
-            secret_access_key: "test-secret",
-            temp_dir: temp.path(),
-            objects,
-            timeout: Duration::from_secs(5),
-        })
-        .expect("adapter")
-        .with_multipart_threshold(8)
-        .with_durable_multipart_root(workspace.path(), "gen-a|ds|identity");
+        let adapter = crate::s3_fixture::connect(&server.base_url(), temp.path(), objects)
+            .expect("adapter")
+            .with_multipart_threshold(8)
+            .with_durable_multipart_root(workspace.path(), "gen-a|ds|identity");
 
         let batch = PreparedRemoteBatch::new(
             BatchAtomicity::PerPath,
@@ -2473,7 +2349,7 @@ mod tests {
         fs::create_dir_all(&memo_dir).expect("memo dir");
         fs::write(memo_dir.join("prod.bin"), body).expect("workspace object");
 
-        let objects = S3WorkspaceFileObjectSource::new(workspace.path().to_path_buf());
+        let objects = WorkspaceFileObjectSource::new(workspace.path().to_path_buf());
         let adapter = connect_workspace_s3(
             &server.base_url(),
             "bucket",
@@ -2534,27 +2410,17 @@ mod tests {
     fn multipart_stale_fence_aborts_and_restarts() {
         let server = FaultServer::start();
         let body = b"0123456789abcdef0123456789abcdef";
-        let mut objects = MapS3ObjectSource::default();
+        let mut objects = MapRemoteObjectSource::default();
         objects
             .objects
             .insert("memo/fence.bin".to_owned(), body.to_vec());
         let workspace = tempdir().expect("workspace");
         let temp = tempdir().expect("temp");
 
-        let first = connect_map_s3_source(lomo_sync::MapS3ConnectParams {
-            endpoint_url: &server.base_url(),
-            bucket: "bucket",
-            prefix: "lomo/",
-            region: "us-east-1",
-            access_key_id: "test-access",
-            secret_access_key: "test-secret",
-            temp_dir: temp.path(),
-            objects: objects.clone(),
-            timeout: Duration::from_secs(5),
-        })
-        .expect("first adapter")
-        .with_multipart_threshold(8)
-        .with_durable_multipart_root(workspace.path(), "gen-a|ds|identity");
+        let first = crate::s3_fixture::connect(&server.base_url(), temp.path(), objects.clone())
+            .expect("first adapter")
+            .with_multipart_threshold(8)
+            .with_durable_multipart_root(workspace.path(), "gen-a|ds|identity");
 
         server.set_faults(FaultConfig {
             list_page_size: 1000,
@@ -2587,20 +2453,10 @@ mod tests {
         });
 
         // New workspace-generation fence: the stale durable record must not resume.
-        let second = connect_map_s3_source(lomo_sync::MapS3ConnectParams {
-            endpoint_url: &server.base_url(),
-            bucket: "bucket",
-            prefix: "lomo/",
-            region: "us-east-1",
-            access_key_id: "test-access",
-            secret_access_key: "test-secret",
-            temp_dir: temp.path(),
-            objects,
-            timeout: Duration::from_secs(5),
-        })
-        .expect("second adapter")
-        .with_multipart_threshold(8)
-        .with_durable_multipart_root(workspace.path(), "gen-b|ds|identity");
+        let second = crate::s3_fixture::connect(&server.base_url(), temp.path(), objects)
+            .expect("second adapter")
+            .with_multipart_threshold(8)
+            .with_durable_multipart_root(workspace.path(), "gen-b|ds|identity");
 
         let revived = second.publish(&batch).expect("second publish");
         assert!(
@@ -2651,27 +2507,17 @@ mod tests {
     fn multipart_expired_session_aborts_and_restarts() {
         let server = FaultServer::start();
         let body = b"0123456789abcdef0123456789abcdef";
-        let mut objects = MapS3ObjectSource::default();
+        let mut objects = MapRemoteObjectSource::default();
         objects
             .objects
             .insert("memo/expired.bin".to_owned(), body.to_vec());
         let workspace = tempdir().expect("workspace");
         let temp = tempdir().expect("temp");
 
-        let first = connect_map_s3_source(lomo_sync::MapS3ConnectParams {
-            endpoint_url: &server.base_url(),
-            bucket: "bucket",
-            prefix: "lomo/",
-            region: "us-east-1",
-            access_key_id: "test-access",
-            secret_access_key: "test-secret",
-            temp_dir: temp.path(),
-            objects: objects.clone(),
-            timeout: Duration::from_secs(5),
-        })
-        .expect("first adapter")
-        .with_multipart_threshold(8)
-        .with_durable_multipart_root(workspace.path(), "gen-a|ds|identity");
+        let first = crate::s3_fixture::connect(&server.base_url(), temp.path(), objects.clone())
+            .expect("first adapter")
+            .with_multipart_threshold(8)
+            .with_durable_multipart_root(workspace.path(), "gen-a|ds|identity");
 
         server.set_faults(FaultConfig {
             list_page_size: 1000,
@@ -2704,21 +2550,11 @@ mod tests {
         });
 
         // Same fence, zero TTL: the durable record is already expired.
-        let second = connect_map_s3_source(lomo_sync::MapS3ConnectParams {
-            endpoint_url: &server.base_url(),
-            bucket: "bucket",
-            prefix: "lomo/",
-            region: "us-east-1",
-            access_key_id: "test-access",
-            secret_access_key: "test-secret",
-            temp_dir: temp.path(),
-            objects,
-            timeout: Duration::from_secs(5),
-        })
-        .expect("second adapter")
-        .with_multipart_threshold(8)
-        .with_durable_multipart_root(workspace.path(), "gen-a|ds|identity")
-        .with_multipart_session_ttl_ms(0);
+        let second = crate::s3_fixture::connect(&server.base_url(), temp.path(), objects)
+            .expect("second adapter")
+            .with_multipart_threshold(8)
+            .with_durable_multipart_root(workspace.path(), "gen-a|ds|identity")
+            .with_multipart_session_ttl_ms(0);
 
         let revived = second.publish(&batch).expect("second publish");
         assert!(
@@ -2753,27 +2589,17 @@ mod tests {
     fn multipart_remote_token_change_aborts_and_restarts() {
         let server = FaultServer::start();
         let body = b"0123456789abcdef0123456789abcdef";
-        let mut objects = MapS3ObjectSource::default();
+        let mut objects = MapRemoteObjectSource::default();
         objects
             .objects
             .insert("memo/token.bin".to_owned(), body.to_vec());
         let workspace = tempdir().expect("workspace");
         let temp = tempdir().expect("temp");
 
-        let first = connect_map_s3_source(lomo_sync::MapS3ConnectParams {
-            endpoint_url: &server.base_url(),
-            bucket: "bucket",
-            prefix: "lomo/",
-            region: "us-east-1",
-            access_key_id: "test-access",
-            secret_access_key: "test-secret",
-            temp_dir: temp.path(),
-            objects: objects.clone(),
-            timeout: Duration::from_secs(5),
-        })
-        .expect("first adapter")
-        .with_multipart_threshold(8)
-        .with_durable_multipart_root(workspace.path(), "gen-a|ds|identity");
+        let first = crate::s3_fixture::connect(&server.base_url(), temp.path(), objects.clone())
+            .expect("first adapter")
+            .with_multipart_threshold(8)
+            .with_durable_multipart_root(workspace.path(), "gen-a|ds|identity");
 
         server.set_faults(FaultConfig {
             list_page_size: 1000,
@@ -2807,20 +2633,10 @@ mod tests {
             ..FaultConfig::default()
         });
 
-        let second = connect_map_s3_source(lomo_sync::MapS3ConnectParams {
-            endpoint_url: &server.base_url(),
-            bucket: "bucket",
-            prefix: "lomo/",
-            region: "us-east-1",
-            access_key_id: "test-access",
-            secret_access_key: "test-secret",
-            temp_dir: temp.path(),
-            objects,
-            timeout: Duration::from_secs(5),
-        })
-        .expect("second adapter")
-        .with_multipart_threshold(8)
-        .with_durable_multipart_root(workspace.path(), "gen-a|ds|identity");
+        let second = crate::s3_fixture::connect(&server.base_url(), temp.path(), objects)
+            .expect("second adapter")
+            .with_multipart_threshold(8)
+            .with_durable_multipart_root(workspace.path(), "gen-a|ds|identity");
 
         let update_batch = PreparedRemoteBatch::new(
             BatchAtomicity::PerPath,
@@ -3019,10 +2835,44 @@ mod tests {
         assert_eq!(upload_id, "u&1");
     }
 
+    #[test]
+    fn incomplete_or_oversized_objects_leave_no_download_or_partial_body() {
+        let over = lomo_sync::MAX_REMOTE_OBJECT_BYTES as u64 + 1;
+        for (length, sent, expected) in [
+            (Some(over), 0, "s3_object_too_large"),
+            (None, over, "s3_object_too_large"),
+            (Some(256), 3, "s3_get_read_failed"),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("listen");
+            let url = format!("http://{}", listener.local_addr().expect("address"));
+            let server = thread::spawn(move || -> std::io::Result<()> {
+                let (mut stream, _) = listener.accept()?;
+                read_request(&mut stream)?;
+                stream.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n")?;
+                if let Some(size) = length {
+                    write!(stream, "Content-Length: {size}\r\n")?;
+                }
+                stream.write_all(b"\r\n")?;
+                std::io::copy(&mut std::io::repeat(0).take(sent), &mut stream)?;
+                Ok(())
+            });
+            let dir = tempdir().expect("staging");
+            let remote =
+                crate::s3_fixture::connect(&url, dir.path(), MapRemoteObjectSource::default())
+                    .expect("remote");
+            let error = remote
+                .resolve_remote_object(&path("memo/invalid.md"))
+                .expect_err("incomplete object");
+            server.join().expect("join server").expect("send response");
+            assert_eq!(error.code(), expected);
+            assert_eq!(dir.path().read_dir().expect("staging").count(), 0);
+        }
+    }
+
     /// Temp staging filenames must be unique per call — a shared path would let concurrent GET
     /// bodies overwrite each other silently.
     #[test]
-    fn get_to_temp_paths_are_unique_per_call() {
+    fn simultaneous_downloads_keep_their_own_contents_and_release_their_staging_files() {
         let server = FaultServer::start();
         server.put_object("lomo/memo/one.md", b"one");
         server.put_object("lomo/memo/two.md", b"two");
@@ -3045,10 +2895,12 @@ mod tests {
         .expect("transport");
         let first = transport.get_to_temp("lomo/memo/one.md").expect("get one");
         let second = transport.get_to_temp("lomo/memo/two.md").expect("get two");
-        assert_ne!(
-            first.0, second.0,
-            "temp staging paths must be unique per call"
-        );
+        assert_eq!(fs::read(&first.0).expect("first file"), b"one");
+        assert_eq!(fs::read(&second.0).expect("second file"), b"two");
+        drop(first);
+        assert_eq!(fs::read(&second.0).expect("remaining download"), b"two");
+        drop(second);
+        assert_eq!(temp.path().read_dir().expect("staging").count(), 0);
     }
 
     // ------------------------------------------------------------------

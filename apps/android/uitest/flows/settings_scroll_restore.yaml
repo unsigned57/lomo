@@ -1,12 +1,6 @@
-# Behavior Contract:
-# Capability: settings pages retain position and OLED belongs with theme; owner: app; P1.
-# Given a scrolled settings home, when About opens and returns, then its entry remains visible.
-# Given theme preferences, when palette opens, then OLED stays on home and home position restores.
-# RED: ui-followup/settings-red.log; GREEN: this same return assertion on device.
-# Excludes: physical-device frame timing and Activity process restoration.
+# Returning from About and the color palette keeps the previous part of the settings list visible.
 appId: com.lomo.app
 ---
-- launchApp
 - runFlow: setup_workspace.yaml
 - tapOn:
     id: "benchmark_main_drawer_button"
@@ -22,15 +16,20 @@ appId: com.lomo.app
 - takeScreenshot: settings-restored-position
 - scrollUntilVisible:
     element:
-      text: "Pure black in dark mode"
+      text: "Color palette"
     direction: UP
     centerElement: true
 - assertVisible: "Theme Mode"
 - tapOn: "Color palette"
+- assertVisible: "Preview"
 - assertNotVisible: "Pure black in dark mode"
 - back
 - waitForAnimationToEnd
+- assertVisible: "Color palette"
+- assertVisible: "Theme Mode"
+- tapOn: "Theme Mode"
 - assertVisible: "Pure black in dark mode"
+- back
 - back
 - assertVisible:
     id: "benchmark_main_root"

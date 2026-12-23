@@ -1,43 +1,5 @@
-// Dependency upgrade — Test Change Justification:
-// Reason category: dependency upgrade (ratatui-image 8.0.1 -> 11.1.0 / icy-sixel 0.5.1).
-// Old behavior/assertion being replaced: checked literal parameterless `"\x1bPq"` substring.
-// Why old assertion is no longer correct: `icy_sixel::sixel_encode` emits parameterized DEC VT340
-// DCS headers (`\x1bP<p1>;<p2>;0q`) instead of `\x1bPq`.
-// Coverage preserved by: checking `elapsed < FRAME_BUDGET` and valid Sixel DCS (`\x1bP[0-9;]*q`) +
-// ST (`\x1b\\`) terminator.
-// Why this is not fitting the test to the implementation: draw-path timing budget and Sixel framing
-// contract remain unchanged.
-// Production scope: apps/tui/src/graphics.rs
-//
-// adversarial-audit: per-keypress and per-open work must stay inside the visible
-// window; nothing below may scale with the number of LOADED cards, the total
-// library size, or the byte volume of attachments.
-//
-// Claims under test (each maps to a 60fps / interactive budget):
-//  * `feed_lines` must only lay out cards the viewport can show — it currently
-//    rebuilds a `FeedLine` row for EVERY loaded memo on every keypress.
-//  * `hydrate_visible` + `move_selection` + `draw_feed` each take a full
-//    `feed_lines` pass, so one `j` costs ~3 O(loaded) rebuilds.
-//  * `reader::page` re-wraps the entire body every frame.
-//  * Fuzzy search re-collects every summary and re-scores every body on EACH
-//    page/keystroke — paging through results is O(N) per page → O(N²).
-//  * The Attachments screen re-parses up to 20 history revision bodies per memo.
-//  * Session open / watcher reconcile re-read and SHA-256 every workspace byte.
-//  * Sixel encode is O(w × h/6 × 216) with per-pixel re-quantization per color.
-//  * The stats heatmap performs ~O(weeks × 7) jiff timezone resolutions per frame.
-//  * Off-screen bodies are demoted to Pending, so scrolling back re-parses them.
-//
-// Budgets: a frame is ~16ms; an interactive keypress must stay well under it.
-// Structural assertions (row counts, rescan evidence) are flaky-proof; the
-// timing numbers embedded in the assertion messages document magnitude.
-//
-// Three contracts use deterministic observables instead of wall-clock proxies:
-// warm reopen and delta reconcile bound actual content reads; the tag picker
-// checks identical memoized `Arc`s. The remaining
-// wall-clock gates keep every threshold unchanged but take the median of nine
-// samples, so a transient parallel-suite scheduling spike cannot falsify a
-// sustained-budget contract — noise filtering, not relaxation; see each test's
-// `Test Change Justification` / measurement comment.
+//! TUI rendering budgets and repository I/O under large workloads.
+//! Repeated timing samples limit scheduler noise. The I/O tests observe file reads.
 
 #[cfg(test)]
 pub mod support;
@@ -63,17 +25,10 @@ mod tests {
     };
     use ratatui::{Terminal, backend::TestBackend, buffer::Buffer, layout::Rect};
     use ratatui_image::{Resize, ResizeEncodeRender};
-    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{Duration, Instant};
 
     const FRAME_BUDGET: Duration = Duration::from_millis(16);
 
-    /// Median of nine samples for every wall-clock gate below: thresholds are
-    /// unchanged, but a single sample measures the sibling-test CPU contention
-    /// a `cargo test` run can inject instead of the code under test. The median
-    /// answers "the usual cost of this operation" — a sustained regression
-    /// still fails because it moves every sample, while a one-off scheduler
-    /// stall no longer does. (去噪非放宽)
     const SAMPLES: usize = 9;
 
     fn median(mut samples: Vec<Duration>) -> Duration {
@@ -84,67 +39,37 @@ mod tests {
             .expect("callers push exactly SAMPLES entries")
     }
 
-    /// Counts `PlatformAction`s by traffic class while delegating to the real
-    /// executor — the deterministic probe behind the warm-open contract:
-    /// "does not re-read" means zero `Read`/`ReadToExchange` actions issued,
-    /// which no millisecond bound can express (a fast disk hides a re-read; a
-    /// contended runner fails a clean pass).
-    struct ActionTally {
+    struct ReadLog {
         inner: std::sync::Arc<dyn PlatformActionExecutor>,
-        reads: AtomicU64,
-        metadata: AtomicU64,
-        writes: AtomicU64,
-        read_paths: std::sync::Mutex<Vec<String>>,
+        paths: std::sync::Mutex<Vec<String>>,
     }
 
-    impl ActionTally {
+    impl ReadLog {
         fn wrap(inner: std::sync::Arc<dyn PlatformActionExecutor>) -> Self {
             Self {
                 inner,
-                reads: AtomicU64::new(0),
-                metadata: AtomicU64::new(0),
-                writes: AtomicU64::new(0),
-                read_paths: std::sync::Mutex::new(Vec::new()),
+                paths: std::sync::Mutex::default(),
             }
         }
 
-        /// (content reads, metadata ops, writes) observed so far.
-        fn counts(&self) -> (u64, u64, u64) {
-            (
-                self.reads.load(Ordering::Relaxed),
-                self.metadata.load(Ordering::Relaxed),
-                self.writes.load(Ordering::Relaxed),
-            )
+        fn take(&self) -> Vec<String> {
+            std::mem::take(&mut *self.paths.lock().expect("read paths"))
         }
     }
 
-    impl PlatformActionExecutor for ActionTally {
+    impl PlatformActionExecutor for ReadLog {
         fn execute(
             &self,
             batch: &PlatformActionBatch,
         ) -> Result<PlatformBatchResult, lomo_core::LomoError> {
             for action in batch.actions() {
-                match action {
-                    PlatformAction::Read { path, .. }
-                    | PlatformAction::ReadToExchange { path, .. } => {
-                        self.reads.fetch_add(1, Ordering::Relaxed);
-                        self.read_paths
-                            .lock()
-                            .expect("tally paths")
-                            .push(path.as_str().to_owned());
-                    }
-                    PlatformAction::Stat { .. }
-                    | PlatformAction::Inspect { .. }
-                    | PlatformAction::ListChildren { .. }
-                    | PlatformAction::EnsureDirectory { .. } => {
-                        self.metadata.fetch_add(1, Ordering::Relaxed);
-                    }
-                    PlatformAction::WriteFromExchange { .. }
-                    | PlatformAction::ArtifactWrite { .. }
-                    | PlatformAction::Move { .. }
-                    | PlatformAction::Delete { .. } => {
-                        self.writes.fetch_add(1, Ordering::Relaxed);
-                    }
+                if let PlatformAction::Read { path, .. }
+                | PlatformAction::ReadToExchange { path, .. } = action
+                {
+                    self.paths
+                        .lock()
+                        .expect("read paths")
+                        .push(path.as_str().to_owned());
                 }
             }
             self.inner.execute(batch)
@@ -160,20 +85,17 @@ mod tests {
         start.elapsed()
     }
 
-    /// One `j` keypress = `apply_command(Move)` (`ensure_selected_visible` →
-    /// `feed_lines` #1) + `hydrate_visible` (`feed_lines` #2) + `draw_feed`
-    /// (`feed_lines` #3). Every pass materializes ~8 `FeedLine`s per loaded card.
     #[test]
-    fn feed_geometry_is_rebuilt_for_the_whole_feed_on_every_keypress() {
+    fn a_feed_window_stays_bounded_with_thousands_of_memos() {
         for count in [200_usize, 2_000, 8_000] {
             let model = model_with_memos(count, 120, 30).expect("fixture");
             let feed = super::support::feed(&model).expect("feed");
             let start = Instant::now();
-            let rows = lomo_tui::feed_layout::feed_lines(feed, 94);
+            let rows = lomo_tui::feed_layout::feed_window(feed, 94, model.height).rows;
             let pass = start.elapsed();
             assert!(
                 rows.len() <= usize::from(model.height) * 8,
-                "feed_lines materializes {} rows in {pass:?} for {count} loaded memos \
+                "the feed materializes {} rows in {pass:?} for {count} loaded memos \
                  on a {}-row viewport; a windowed layout must not touch cards \
                  outside the viewport",
                 rows.len(),
@@ -182,16 +104,13 @@ mod tests {
         }
     }
 
-    /// The complete per-keypress cost at 8k loaded cards: three full feed passes.
     #[test]
-    fn one_keypress_costs_three_full_feed_rebuilds() {
+    fn moving_one_card_fits_a_frame_with_eight_thousand_memos() {
         let count = 8_000_usize;
         let mut model = model_with_memos(count, 120, 30).expect("fixture");
-        // Median-of-9 against the unchanged 16ms budget: one sample inherits
-        // sibling-test CPU contention, the median does not (去噪非放宽).
         let mut totals = Vec::with_capacity(SAMPLES);
         let mut breakdown = Vec::with_capacity(SAMPLES);
-        for _ in 0..totals.capacity() {
+        for _ in 0..SAMPLES {
             let start = Instant::now();
             let effect = apply_command(&mut model, Command::Move(1));
             let apply = start.elapsed();
@@ -207,6 +126,7 @@ mod tests {
             totals.push(apply + hydrate_t + draw);
             breakdown.push((apply, hydrate_t, draw));
         }
+        assert_eq!(model.selected_id(), Some("memo-9"));
         let elapsed = median(totals.clone());
         assert!(
             elapsed < FRAME_BUDGET,
@@ -216,11 +136,8 @@ mod tests {
         );
     }
 
-    /// Scrolling demotes off-screen bodies to Pending; scrolling back re-issues
-    /// the same versions — every revisit re-runs `projected_memo` +
-    /// `MemoBody::parse`.
     #[test]
-    fn offscreen_body_demotion_reloads_the_same_memos_on_every_revisit() {
+    fn revisiting_recent_cards_does_not_fetch_unchanged_bodies_again() {
         let mut model = model_with_memos(400, 120, 30).expect("fixture");
         let mut requests: std::collections::BTreeMap<String, u32> =
             std::collections::BTreeMap::new();
@@ -355,10 +272,8 @@ mod tests {
         );
     }
 
-    /// `reader::page` wraps the whole body every frame; a long memo makes every
-    /// scroll step O(body lines).
     #[test]
-    fn reader_rewraps_the_entire_body_per_frame() {
+    fn a_long_note_exposes_only_a_bounded_reader_window() {
         let body = (0..4_000)
             .map(|line| format!("line {line} 内容 wrapping benchmark"))
             .collect::<Vec<_>>()
@@ -381,10 +296,8 @@ mod tests {
         );
     }
 
-    /// Fuzzy paging re-collects every summary and re-scores every body for
-    /// EVERY page — the second page costs a full library scan again.
     #[test]
-    fn fuzzy_search_rescans_the_library_for_every_page() {
+    fn fuzzy_search_continues_without_a_repeat_of_the_initial_scan() {
         let fixture = RuntimeFixture::new().expect("fixture");
         fixture.seed(600).expect("seeded workspace");
         let request = |cursor| lomo_application::SearchRequest {
@@ -419,6 +332,19 @@ mod tests {
             panic!("fuzzy page 2 must be ready");
         };
         assert_eq!(page1.total, 600);
+        assert_eq!(page2.items_before, 48);
+        assert_eq!(page2.items.len(), 48);
+        let distinct: std::collections::BTreeSet<_> = page1
+            .items
+            .iter()
+            .chain(&page2.items)
+            .map(|hit| &hit.memo_id)
+            .collect();
+        assert_eq!(
+            distinct.len(),
+            96,
+            "both pages must contain different notes"
+        );
         assert!(
             second_t < first_t / 4,
             "a cursor page must resume, not rescan; 600 memos: page1={first_t:?} \
@@ -429,18 +355,13 @@ mod tests {
         );
     }
 
-    /// The Attachments screen folds in up to 20 history revision bodies per memo,
-    /// each run through the full Markdown render (`project_content_facts`).
     #[test]
-    fn attachments_screen_reparses_the_history_window() {
+    fn attachment_queries_stay_responsive_after_edits() {
         let fixture = RuntimeFixture::new().expect("fixture");
         fixture.seed(400).expect("seeded workspace");
-        // Median-of-9 against the unchanged 20ms budget (去噪非放宽). The index
-        // is stamp-memoized, so each sample first lands a real commit — an
-        // unchanged stamp would measure the cache-hit path, not a build.
         let mut samples = Vec::with_capacity(SAMPLES);
         let mut last_count = 0_usize;
-        for round in 0..samples.capacity() {
+        for round in 0..SAMPLES {
             fixture
                 .runtime
                 .session
@@ -478,23 +399,8 @@ mod tests {
         );
     }
 
-    /// Test Change Justification:
-    /// Reason category: replace a machine-speed proxy with the claimed I/O resource contract.
-    /// Old behavior/assertion being replaced: a one-file-delta reconcile must finish under 50ms.
-    /// Why old assertion is no longer correct: CI run 43712494734 measured 108ms under shared
-    /// runner load; elapsed time cannot establish whether unchanged document bytes were read.
-    /// Coverage preserved by: every real add/delete of the same 16MiB file must leave the
-    /// document projection unchanged, read no unaffected document, and perform only bounded
-    /// control/changed-file reads. Durations remain diagnostic; other frame budgets stay intact.
-    /// Why this is not fitting the test to the implementation: this test has always claimed
-    /// absence of whole-workspace streaming. Fast hardware could satisfy the old time bound
-    /// while violating that property; the action/path assertions reject that regression directly.
-    /// Backend metadata-only listings are separately locked by the platform-fs contracts.
-    /// TDD proof: the named CI run is the observed timing RED; the real counted-executor
-    /// scenarios below provide deterministic GREEN without changing production code.
-    /// Excludes: an absolute latency guarantee across different host hardware and CPU load.
     #[test]
-    fn session_open_and_reconcile_rehash_the_whole_workspace() {
+    fn a_media_change_does_not_read_unchanged_notes() {
         let (_root, config, executor, workspace) = {
             let fixture = RuntimeFixture::new().expect("fixture");
             fixture.seed(300).expect("seeded workspace");
@@ -505,9 +411,9 @@ mod tests {
                 fixture.runtime.workspace.clone(),
             )
         };
-        let tally = std::sync::Arc::new(ActionTally::wrap(executor));
+        let tally = std::sync::Arc::new(ReadLog::wrap(executor));
         let counted: std::sync::Arc<dyn PlatformActionExecutor> =
-            std::sync::Arc::<ActionTally>::clone(&tally);
+            std::sync::Arc::<ReadLog>::clone(&tally);
         let session = lomo_application::WorkspaceSession::open(config, counted).expect("warm open");
         let media = workspace.join("media");
         std::fs::create_dir_all(&media).expect("media dir");
@@ -519,11 +425,11 @@ mod tests {
             } else {
                 std::fs::remove_file(&blob).expect("remove blob");
             }
-            tally.read_paths.lock().expect("tally paths").clear();
+            drop(tally.take());
             let start = Instant::now();
             let changed = session.rebuild_projection().expect("reconcile");
             samples.push(start.elapsed());
-            let paths = tally.read_paths.lock().expect("tally paths").clone();
+            let paths = tally.take();
             assert!(
                 !changed.rewritten,
                 "a binary-file delta must not rewrite memo documents"
@@ -548,41 +454,8 @@ mod tests {
         }
     }
 
-    /// A second open on an already-indexed workspace must issue zero reads of
-    /// workspace *document/content* paths — the projection's stored
-    /// fingerprints already attest every corpus file, so open is
-    /// `Stat`/`ListChildren` metadata plus the O(1) `.lomo` mount anchor
-    /// (`.lomo/layout_head.rec`, identity handshake, not corpus). Three
-    /// consecutive warm opens run through an `ActionTally` executor; any
-    /// `Read`/`ReadToExchange` outside `.lomo/` is a re-scan by construction.
-    ///
-    /// Test Change Justification:
-    ///   Reason category: wall-clock proxy falsified by suite-contention noise;
-    ///       a deterministic action-count contract exists for the same claim.
-    ///   Old behavior/assertion being replaced: `elapsed < 100ms` around
-    ///       `runtime_at`. The P-62 investigation traced its CI misses to
-    ///       stale-`.lomo` baseline eviction (a real regression, fixed upstream
-    ///       in `internal_record_writes_never_materialize_baselines`) *and* to
-    ///       scheduler noise — the ms figure could not separate the two, and it
-    ///       never measured the re-read property the test name claims anyway.
-    ///   Why old assertion is no longer correct: duration is not the contract;
-    ///       a fast disk hides a genuine re-read regression while a contended
-    ///       runner fails a clean pass — the number is evidence of neither.
-    ///   Coverage preserved by: zero content-path `Read`/`ReadToExchange`
-    ///       actions across three warm opens, plus a hard bound on total reads
-    ///       so even an internal `.lomo` mass-read regression fails — strictly
-    ///       stronger than any duration bound. Observed durations and the read
-    ///       paths are still reported in the failure message as diagnostics;
-    ///       the upstream eviction stall is covered by the baselines contract
-    ///       in `session_transaction_contract.rs`.
-    ///   Why this is not fitting the test to the implementation: the `.lomo`
-    ///       baseline regression was found and removed upstream as a real
-    ///       defect; the probe locks the contract the title has always stated.
-    ///       Exempting `.lomo/` reads is not a concession — the mount anchor
-    ///       is an identity record outside the corpus the scan claim covers,
-    ///       and it is bounded, not uncounted.
     #[test]
-    fn warm_reopen_still_scans_and_hashes_every_file() {
+    fn a_warm_reopen_reads_only_bounded_internal_metadata() {
         let root = tempfile::tempdir().expect("tempdir");
         // The cold open materializes the projection AND the `.lomo` record
         // cohort for 1500 memos; the warm re-open must not re-read any of them.
@@ -606,37 +479,19 @@ mod tests {
                 std::sync::Arc::clone(&cold.executor),
             )
         };
-        let files = std::fs::read_dir(root.path().join("notes"))
-            .expect("list seeded workspace")
-            .count();
-        let mut elapsed = Vec::with_capacity(3);
-        let mut evidence = Vec::with_capacity(3);
-        for _ in 0..elapsed.capacity() {
-            let tally = std::sync::Arc::new(ActionTally::wrap(std::sync::Arc::clone(&executor)));
+        for _ in 0..3 {
+            let reads = std::sync::Arc::new(ReadLog::wrap(std::sync::Arc::clone(&executor)));
             let counted: std::sync::Arc<dyn PlatformActionExecutor> =
-                std::sync::Arc::<ActionTally>::clone(&tally);
-            let start = Instant::now();
+                std::sync::Arc::<ReadLog>::clone(&reads);
             let reopened = lomo_application::WorkspaceSession::open(config.clone(), counted)
                 .expect("warm open");
-            elapsed.push(start.elapsed());
             drop(reopened);
-            let paths = tally.read_paths.lock().expect("tally paths").clone();
-            evidence.push((tally.counts(), paths));
+            let paths = reads.take();
+            assert!(
+                paths.len() <= 4 && paths.iter().all(|path| path.starts_with(".lomo/")),
+                "reopening 1500 indexed memos read unexpected files: {paths:?}"
+            );
         }
-        let median_elapsed = median(elapsed.clone());
-        // Contract: no workspace content path is ever re-read (the corpus the
-        // projection attests), and total reads stay O(1) — the observed mount
-        // handshake is exactly `.lomo/layout_head.rec`; the bound fails a mass
-        // `.lomo` re-scan while leaving headroom for anchor evolution.
-        assert!(
-            evidence.iter().all(|((reads, ..), paths)| {
-                *reads <= 4 && paths.iter().all(|path| path.starts_with(".lomo/"))
-            }),
-            "a warm open must be a metadata stat, not a re-read+hash; ~{files} \
-             top-level entries + .lomo records (1500 memos): per-open \
-             ((reads, metadata, writes), read paths) = {evidence:?}, opens \
-             {elapsed:?} (median {median_elapsed:?})"
-        );
     }
 
     /// Protocol encode is O(pixels) work — it must live in `prepare_image` on a
@@ -670,10 +525,8 @@ mod tests {
             "a prepared image must not re-encode when the draw path renders it"
         );
         let mut buffer = Buffer::empty(Rect::new(0, 0, 80, 24));
-        // Median-of-9 against the unchanged frame budget (去噪非放宽): each
-        // sample repeats the same prepared-cell write.
         let mut samples = Vec::with_capacity(SAMPLES);
-        for _ in 0..samples.capacity() {
+        for _ in 0..SAMPLES {
             let start = Instant::now();
             ratatui::widgets::StatefulWidget::render(
                 ratatui_image::StatefulImage::<ratatui_image::protocol::StatefulProtocol>::default(
@@ -701,10 +554,8 @@ mod tests {
         );
     }
 
-    /// The heatmap does a jiff timezone resolution per displayed day — every
-    /// frame while the statistics screen is open.
     #[test]
-    fn stats_heatmap_reruns_calendar_arithmetic_every_frame() {
+    fn a_year_of_statistics_draws_within_a_quarter_frame() {
         let stats = StatsView {
             zone: "Asia/Shanghai".to_owned(),
             as_of_year: 2026,
@@ -734,7 +585,7 @@ mod tests {
         // probe measures the heatmap's own arithmetic, so the median of a
         // handful of draws is the honest figure; the budget is unchanged.
         let mut samples = Vec::with_capacity(SAMPLES);
-        for _ in 0..samples.capacity() {
+        for _ in 0..SAMPLES {
             let start = Instant::now();
             terminal
                 .draw(|frame| {
@@ -751,33 +602,8 @@ mod tests {
         );
     }
 
-    /// Two `menu::rows` calls on unchanged `(tags_version, scope, language)`
-    /// must return the SAME `Arc` allocation — the model's memoization slot —
-    /// not an equal-but-rebuilt list. `Arc::ptr_eq` is the identity contract
-    /// the test name claims; a rebuild-per-frame regression breaks it
-    /// deterministically, at any clock speed.
-    ///
-    /// Test Change Justification:
-    ///   Reason category: wall-clock proxy falsified by suite-contention noise;
-    ///       a deterministic memoization-identity contract exists.
-    ///   Old behavior/assertion being replaced: `< 2ms` around ONE `menu::rows`
-    ///       call — which can only ever prove a single-call lower bound and
-    ///       flakes upward under load (observed 8.34ms on a contended run),
-    ///       while a rebuilt-every-frame regression that still fits 2ms passes.
-    ///   Why old assertion is no longer correct: the contract is reuse, not
-    ///       speed; duration measures the machine, not whether the second
-    ///       frame pays the dictionary walk again.
-    ///   Coverage preserved by: `Arc::ptr_eq` between two calls (the exact
-    ///       memoization slot keyed on version+scope+language) plus the
-    ///       unchanged row-shape count — identity IS the named contract, and
-    ///       the count still pins the dictionary contents.
-    ///   Why this is not fitting the test to the implementation: the
-    ///       implementation's memoization is the behavior under contract; the
-    ///       assertion now checks that contract directly instead of inferring
-    ///       it from a timing side-channel. A non-memoizing implementation —
-    ///       including any future regression — fails this assertion.
     #[test]
-    fn tag_picker_rebuilds_the_dictionary_per_frame() {
+    fn a_large_tag_picker_stays_responsive_and_tracks_dictionary_changes() {
         let mut model = model_with_memos(1, 120, 30).expect("fixture");
         model.set_tags(
             (0..600)
@@ -793,34 +619,50 @@ mod tests {
         let InputMode::Picker(picker) = &model.input else {
             panic!("picker");
         };
-        let first = lomo_tui::menu::rows(&model, picker);
-        let second = lomo_tui::menu::rows(&model, picker);
-        assert!(
-            std::sync::Arc::ptr_eq(&first, &second),
-            "picker rows are built once per (tags_version, scope, language); \
-             two calls on unchanged state returned distinct allocations — the \
-             dictionary walk re-ran per frame"
-        );
+        let rows = lomo_tui::menu::rows(&model, picker);
         assert_eq!(
-            first.len(),
+            rows.len(),
             1802,
-            "600 tags × 3 levels plus 2 picker chrome rows — the cached rows \
-             still carry the full dictionary"
+            "two controls and 600 three-level tag paths"
         );
+        let mut lookups = Vec::with_capacity(SAMPLES);
+        let mut draws = Vec::with_capacity(SAMPLES);
+        for _ in 0..SAMPLES {
+            let start = Instant::now();
+            let current = lomo_tui::menu::rows(&model, picker);
+            lookups.push(start.elapsed());
+            assert_eq!(current.len(), rows.len());
+            draws.push(draw_feed_frame(&model, 120, 30));
+        }
+        assert!(
+            median(lookups) < Duration::from_millis(2),
+            "slow picker lookup"
+        );
+        assert!(
+            median(draws) < FRAME_BUDGET,
+            "the open picker must draw within a frame"
+        );
+
+        model.set_tags(vec!["new/area".into()]);
+        let InputMode::Picker(picker) = &model.input else {
+            panic!("picker closed")
+        };
+        let updated = lomo_tui::menu::entries(&model, picker);
+        let labels: Vec<_> = updated
+            .iter()
+            .filter(|e| e.label.starts_with('#'))
+            .map(|e| e.label.as_str())
+            .collect();
+        assert_eq!(labels, ["#new", "#new/area"]);
     }
 
-    /// `bootstrap_model` runs the reminder plan over EVERY memo summary on the
-    /// main thread before the first frame is ever drawn.
     #[test]
-    fn bootstrap_reads_the_whole_summary_table_before_first_paint() {
+    fn first_paint_stays_bounded_after_commits() {
         let fixture = RuntimeFixture::new().expect("fixture");
         fixture.seed(500).expect("seeded workspace");
-        // Median-of-9 against the unchanged 50ms budget (去噪非放宽): each
-        // sample first lands a real commit, so bootstrap always re-queries a
-        // moved revision — never a projection memoized on the previous run.
         let mut samples = Vec::with_capacity(SAMPLES);
         let mut last_shape = (0_usize, 0_usize);
-        for round in 0..samples.capacity() {
+        for round in 0..SAMPLES {
             fixture
                 .runtime
                 .session
@@ -862,15 +704,6 @@ mod tests {
             last_shape.1
         );
     }
-
-    // ——— B-05: effect lanes — the UI never blocks on execution ———
-    //
-    // A single FIFO worker + blocking `send` let reconcile/empty-trash/player
-    // work starve every interactive request and freeze the UI on a full
-    // channel. These probes lock the lane contract: fast work never queues
-    // behind slow work, saturated lanes refuse instead of blocking, and
-    // superseded jobs are dropped BEFORE they run — not executed then
-    // discarded.
 
     /// Queue two body hydrations of the same class behind a latched worker,
     /// then cancel a third request mid-queue: the displaced and cancelled

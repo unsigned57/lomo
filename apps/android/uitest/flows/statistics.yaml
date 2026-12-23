@@ -1,0 +1,29 @@
+appId: com.lomo.app
+---
+- runFlow: setup_workspace.yaml
+- tapOn:
+    id: "benchmark_main_drawer_button"
+- tapOn:
+    id: "benchmark_drawer_statistics"
+- assertVisible:
+    id: "benchmark_statistics_root"
+- scrollUntilVisible:
+    element:
+      text: "This Week|本周"
+    direction: DOWN
+    timeout: 25000
+    centerElement: true
+- runFlow:
+    when:
+      visible: "This Week"
+    commands:
+      - assertVisible: "[0-9]+[.][0-9] / day"
+- runFlow:
+    when:
+      visible: "本周"
+    commands:
+      - assertVisible: "平均每天 [0-9]+[.][0-9] 条"
+- takeScreenshot: statistics-periods
+- back
+- assertVisible:
+    id: "benchmark_main_root"

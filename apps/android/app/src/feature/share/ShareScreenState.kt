@@ -1,55 +1,33 @@
 package com.lomo.app.feature.share
 
-import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
-import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import com.lomo.domain.model.DiscoveredDevice
-import com.lomo.domain.model.LanIncomingBatch
-import com.lomo.domain.model.LanPairingRequest
-import com.lomo.domain.model.LanShareDiscoveryDiagnostics
 import com.lomo.domain.model.ShareTransferState
-import kotlinx.collections.immutable.ImmutableList
 
 sealed interface LanSharePermissionState {
     data object Unrequested : LanSharePermissionState
-
     data object Denied : LanSharePermissionState
-
     data object Granted : LanSharePermissionState
 }
 
+enum class ShareProblem { ContentUnavailable, Disabled, Send, Rename, Reset }
+
+data class ShareFeedback(val problem: ShareProblem, val detail: String? = null)
+
 data class ShareScreenUiState(
-    val discoveredDevices: ImmutableList<DiscoveredDevice>,
-    val transferState: ShareTransferState,
-    val lanShareEnabled: Boolean,
-    val lanSharePermissionState: LanSharePermissionState,
-    val lanShareDiscoveryError: String?,
-    val lanShareDiscoveryDiagnostics: LanShareDiscoveryDiagnostics,
-    val pendingPairing: LanPairingRequest?,
-    val incomingBatches: ImmutableList<LanIncomingBatch>,
-    val deviceName: String,
     val memoContent: String,
+    val discovery: LanDiscoveryUiState = LanDiscoveryUiState(),
+    val transferState: ShareTransferState = ShareTransferState.Idle,
+    val deviceName: String = "",
+    val operationError: ShareFeedback? = null,
 )
 
 @Stable
 class ShareScreenLocalState {
     var deviceNameInput by mutableStateOf("")
-
-    var showSettingsSection by mutableStateOf(false)
-    var showPreviewSection by mutableStateOf(false)
-    var showDevicesSection by mutableStateOf(false)
     var isDeviceNameFieldFocused by mutableStateOf(false)
 
     fun canSaveDeviceName(currentDeviceName: String): Boolean = deviceNameInput.trim() != currentDeviceName.trim()
 }
-
-@Composable
-fun rememberShareScreenLocalState(): ShareScreenLocalState = remember { ShareScreenLocalState() }
-
-@Composable
-fun collectShareScreenUiState(viewModel: ShareViewModel): ShareScreenUiState =
-    viewModel.uiState.collectAsStateWithLifecycle().value

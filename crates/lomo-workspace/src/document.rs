@@ -113,22 +113,6 @@ pub struct WorkspaceDocument {
     format: DocumentFormat,
     memos: Vec<WorkspaceMemo>,
     render: RenderDocumentV1,
-    offset_events: u32,
-    heading_events: u32,
-    image_events: u32,
-    link_events: u32,
-}
-
-/// Bundle used only by the parser module to construct a document without arg-count pedantry.
-pub struct DocumentBuild {
-    pub source: SourceBytes,
-    pub format: DocumentFormat,
-    pub memos: Vec<WorkspaceMemo>,
-    pub render: RenderDocumentV1,
-    pub offset_events: u32,
-    pub heading_events: u32,
-    pub image_events: u32,
-    pub link_events: u32,
 }
 
 /// Bundle used only by the parser module to construct one memo.
@@ -174,37 +158,17 @@ impl WorkspaceDocument {
         self.source.as_bytes()
     }
 
-    #[must_use]
-    pub const fn offset_event_count(&self) -> u32 {
-        self.offset_events
-    }
-
-    #[must_use]
-    pub const fn heading_event_count(&self) -> u32 {
-        self.heading_events
-    }
-
-    #[must_use]
-    pub const fn image_event_count(&self) -> u32 {
-        self.image_events
-    }
-
-    #[must_use]
-    pub const fn link_event_count(&self) -> u32 {
-        self.link_events
-    }
-
-    #[must_use]
-    pub fn from_build(build: DocumentBuild) -> Self {
+    pub(crate) const fn new(
+        source: SourceBytes,
+        format: DocumentFormat,
+        memos: Vec<WorkspaceMemo>,
+        render: RenderDocumentV1,
+    ) -> Self {
         Self {
-            source: build.source,
-            format: build.format,
-            memos: build.memos,
-            render: build.render,
-            offset_events: build.offset_events,
-            heading_events: build.heading_events,
-            image_events: build.image_events,
-            link_events: build.link_events,
+            source,
+            format,
+            memos,
+            render,
         }
     }
 }

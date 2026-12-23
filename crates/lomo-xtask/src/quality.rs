@@ -25,21 +25,61 @@ pub enum CoverageMode {
     On,
 }
 
+/// Format staged source paths, or format/check both complete language trees.
+///
+/// # Errors
+/// Returns Git inventory errors, invalid staged paths and formatter diagnostics.
 pub fn format(workspace: &Workspace, mode: FormatMode) -> Result<()> {
+    let mut kotlin_format = policy_script(workspace, "quality/scripts/kotlin_detekt_format.sh");
+    if mode == FormatMode::Staged {
+        let paths = crate::verification::git_paths(
+            &workspace.root,
+            &[
+                "diff",
+                "--cached",
+                "--name-only",
+                "--diff-filter=ACMR",
+                "-z",
+                "--",
+                "*.rs",
+                "*.kt",
+                "*.kts",
+            ],
+        )?;
+        for path in &paths {
+            let source = workspace.root.join(path);
+            anyhow::ensure!(
+                source.is_file()
+                    && !source.is_symlink()
+                    && source.canonicalize()?.starts_with(&workspace.root),
+                "invalid staged source: {}",
+                path.display()
+            );
+        }
+        let (rust, kotlin): (Vec<_>, Vec<_>) = paths
+            .into_iter()
+            .partition(|path| path.extension().is_some_and(|ext| ext == "rs"));
+        if !rust.is_empty() {
+            // Formatting a module root must not follow mod declarations into unstaged siblings.
+            run(repository_command(workspace, "rustfmt")
+                .args(["--config", "skip_children=true", "--"])
+                .args(rust))?;
+        }
+        if !kotlin.is_empty() {
+            run(kotlin_format.arg("files").args(kotlin))?;
+        }
+        return Ok(());
+    }
+
     let mut rust = cargo(workspace);
     rust.args(["fmt", "--all"]);
     if mode == FormatMode::Check {
         rust.args(["--", "--check"]);
+        kotlin_format.arg("check");
+    } else {
+        kotlin_format.arg("all");
     }
     run(&mut rust)?;
-
-    let kotlin_mode = match mode {
-        FormatMode::Staged => "staged",
-        FormatMode::All => "all",
-        FormatMode::Check => "check",
-    };
-    let mut kotlin_format = policy_script(workspace, "quality/scripts/kotlin_detekt_format.sh");
-    kotlin_format.arg(kotlin_mode);
     run(&mut kotlin_format)
 }
 

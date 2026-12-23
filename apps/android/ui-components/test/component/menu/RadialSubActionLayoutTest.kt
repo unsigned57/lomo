@@ -9,32 +9,6 @@ import io.kotest.matchers.floats.shouldBeLessThan
 import io.kotest.matchers.floats.shouldBeWithinPercentageOf
 import io.kotest.matchers.shouldBe
 
-/*
- * Behavior Contract:
- * - Unit under test: computeRadialArcLayout pure polar geometry helper for sub-action fan-out.
- * - Owning layer: ui-components presentation.
- * - Priority tier: P1.
- * - Capability: place 1..N sub-actions on a symmetric upward arc centered over the bottom anchor
- *   pill, clamped cleanly inside viewport bounds on both narrow portrait and short landscape windows.
- *
- * Scenarios:
- * - Given zero items or empty viewport bounds, when computed, then an empty item list is returned.
- * - Given 2 sub-actions on a phone-width viewport, when computed, then they sit symmetrically on
- *   left and right above the anchor pill.
- * - Given 3 sub-actions on a phone-width viewport, when computed, then left and right items mirror
- *   across X=0 and the middle item sits highest at X=0 with clear vertical separation above the pill.
- * - Given a narrow portrait or short landscape viewport, when computed, then every item's bounding
- *   extent remains inside the viewport margins without clipping.
- *
- * Observable outcomes: computed center anchor coordinates and relative (offsetXPx, offsetYPx) items.
- *
- * TDD proof:
- * - RED: fails to compile until computeRadialArcLayout, RadialArcViewport, RadialArcSpec, and
- *   RadialArcLayout exist in ActionSheetUi.kt.
- * - GREEN: passes after ActionSheetUi.kt implements computeRadialArcLayout.
- *
- * Excludes: Compose Popup rendering, blur effects, and spring animation timing.
- */
 class RadialSubActionLayoutTest : UiComponentsFunSpec() {
     init {
         test("given zero items or invalid viewport when computed then returns empty items") {

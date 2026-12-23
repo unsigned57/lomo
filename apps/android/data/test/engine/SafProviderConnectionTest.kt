@@ -3,31 +3,17 @@ package com.lomo.data.engine
 import android.content.ContentProviderClient
 import android.content.ContentResolver
 import android.net.Uri
-import com.lomo.data.testing.DataFunSpec
+import com.lomo.data.testing.documentProviderApi
 import io.kotest.assertions.throwables.shouldThrow
+import io.kotest.core.spec.style.FunSpec
 import io.kotest.matchers.shouldBe
 import io.mockk.every
 import io.mockk.mockk
-import io.mockk.mockkStatic
-import io.mockk.unmockkStatic
 import java.io.IOException
 
-/*
- * Behavior Contract:
- * Capability: one SAF operation owns one provider lease through its final verification; data; P0.
- * Scenarios:
- * Given a provider connection, when two reads run, then both use the leased resolver and finish
- * before it closes; a failed operation also closes the client and preserves the original error.
- * Given an unavailable provider, when acquisition runs, then an explicit IOException surfaces.
- * Observable outcomes: bytes read while the connection is live, release state and errors.
- * TDD proof: RED with the original unleased resolver path: reads succeed but the provider lease
- * is not owned/released and an unavailable provider reaches domain work instead of IOException;
- * GREEN: ./kotlin test --include-module=data --include-classes='com.lomo.data.engine.SafProviderConnectionTest'.
- * Excludes: Binder latency and Android 26-28, which use the original resolver operations.
- */
-class SafProviderConnectionTest : DataFunSpec() {
+class SafProviderConnectionTest : FunSpec() {
     init {
-        afterTest { unmockkStatic(ContentResolver::class) }
+        documentProviderApi(ContentResolver::class)
 
         test("given a leased provider when reads complete then release follows the last read") {
             val fixture = ProviderConnectionFixture()
@@ -72,7 +58,6 @@ private class ProviderConnectionFixture {
     init {
         val client = mockk<ContentProviderClient>()
         val connected = mockk<ContentResolver>()
-        mockkStatic(ContentResolver::class)
         every { tree.authority } returns "documents.test"
         every { resolver.acquireContentProviderClient(tree) } returns client
         every { ContentResolver.wrap(client) } returns connected

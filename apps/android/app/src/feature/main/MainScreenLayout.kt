@@ -393,7 +393,7 @@ internal fun MainScreenBody(
     // Readiness publishes available content immediately; navigation and rows own their motion.
     when {
         uiState is MainViewModel.MainScreenState.Loading -> {
-            com.lomo.ui.component.common.MemoListSkeleton(modifier = Modifier.fillMaxSize())
+            MainInitialImportingState(stringResource(R.string.workspace_opening))
         }
 
         uiState is MainViewModel.MainScreenState.NoDirectory -> {
@@ -405,7 +405,7 @@ internal fun MainScreenBody(
         }
 
         uiState is MainViewModel.MainScreenState.OpeningEngine -> {
-            MainInitialImportingState(modifier = Modifier.fillMaxSize())
+            MainInitialImportingState(stringResource(R.string.settings_storage_scanning_workspace))
         }
 
         uiState is MainViewModel.MainScreenState.ReadOnlyRecovery && !uiState.retainedProjection -> {
@@ -452,8 +452,15 @@ internal fun MainScreenBody(
 }
 
 @Composable
-private fun MainInitialImportingState(modifier: Modifier = Modifier) {
-    com.lomo.ui.component.common.MemoListSkeleton(modifier = modifier)
+private fun MainInitialImportingState(message: String) {
+    Column(
+        modifier = Modifier.fillMaxSize(),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(AppSpacing.Medium, Alignment.CenterVertically),
+    ) {
+        com.lomo.ui.component.common.ExpressiveLoadingIndicator()
+        Text(message)
+    }
 }
 
 @Composable

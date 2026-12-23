@@ -10,8 +10,7 @@ internal class ForbiddenTestStackImportsRule(config: Config) :
     ) {
     override fun visitKtFile(file: KtFile) {
         super.visitKtFile(file)
-        val path = file.getViewProvider().getVirtualFile().getPath().replace('\\', '/')
-        if (!path.contains("/test/") && !path.contains("/test@android/")) return
+        if (!file.isTestFile()) return
 
         val offending =
             file.importPaths().firstOrNull { import ->

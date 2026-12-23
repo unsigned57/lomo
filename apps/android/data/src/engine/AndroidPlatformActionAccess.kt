@@ -73,10 +73,12 @@ internal class AndroidPlatformActionAccess(
 
     override fun execute(action: PlatformAction): ActionOutcome = try {
         when (action) {
-            is PlatformAction.Stat -> observe(action.capabilityToken, action.target, SnapshotDigestMode.CONTENT)
+            is PlatformAction.Stat -> boundTree(
+                action.capabilityToken,
+            ).observe(action.target, SnapshotDigestMode.CONTENT)
 
             is PlatformAction.Inspect ->
-                observe(action.capabilityToken, action.target, SnapshotDigestMode.METADATA_ONLY)
+                boundTree(action.capabilityToken).observe(action.target, SnapshotDigestMode.METADATA_ONLY)
 
             is PlatformAction.ListChildren -> executeList(action)
 
@@ -138,17 +140,20 @@ internal class AndroidPlatformActionAccess(
         )
     }
 
-    private fun observe(capability: String, target: WorkspaceTarget, digest: SnapshotDigestMode): ActionOutcome {
-        val snapshot = boundTree(capability).stat(target, digest)
-            ?: throw notFound("Target document is absent")
-        return ActionOutcome.Applied(PlatformActionOutput.Stat(metadata = snapshot.toMetadata()))
+    private fun listingTree(action: PlatformAction.ListChildren): BoundDocumentTree = when (action.view) {
+        ListingView.WORKSPACE -> boundTree(action.capabilityToken)
+
+        ListingView.NOTES -> {
+            val target = action.target as? WorkspaceTarget.Relative
+            if (target != null && !registry.permitsPath(action.capabilityToken, target.path)) {
+                throw notFound("Attachment directory not selected")
+            }
+            treeFor(registry.resolve(action.capabilityToken))
+        }
     }
 
     private fun executeList(action: PlatformAction.ListChildren): ActionOutcome {
-        val tree = when (action.view) {
-            ListingView.WORKSPACE -> boundTree(action.capabilityToken)
-            ListingView.NOTES -> treeFor(registry.resolve(action.capabilityToken))
-        }
+        val tree = listingTree(action)
         if (action.pageSize !in 1u..MAX_METADATA_PAGE_SIZE) {
             throw PlatformActionAccessException(
                 category = "resource_limit",
@@ -180,11 +185,19 @@ internal class AndroidPlatformActionAccess(
         if (violation != null) {
             throw violation
         }
+        // A shadowed physical directory cannot be opened by its logical name:
+        // later reads would address the external grant. Keep it out of notes walks.
+        val mounted = registry.mediaRoots(action.capabilityToken)
+        val items = page.items.filterNot { item ->
+            val path = (item.target as? WorkspaceTarget.Relative)?.path ?: return@filterNot false
+            (action.view == ListingView.NOTES && path in mounted) ||
+                !registry.permitsPath(action.capabilityToken, path)
+        }
         return ActionOutcome.Applied(
             PlatformActionOutput.Listed(
                 page =
                 MetadataPage(
-                    items = page.items.map { it.toMetadata() },
+                    items = items.map { it.toMetadata() },
                     nextCursor = page.nextCursor,
                 ),
             ),
@@ -267,85 +280,24 @@ internal class AndroidPlatformActionAccess(
     private fun executeWriteFromExchange(action: PlatformAction.WriteFromExchange): ActionOutcome {
         val tree = boundTree(action.capabilityToken)
         validateWorkspacePath(action.path)
-        val exchangeFile = exchange.resolveFile(action.artifact.token)
-        if (!exchangeFile.isFile) {
-            throw PlatformActionAccessException(
-                category = "storage",
-                code = "exchange_artifact_missing",
-                diagnostic = "Exchange artifact is missing",
-            )
-        }
-        val local = exchange.digestArtifact(action.artifact.token)
-        if (local.length != action.artifact.length || local.digest != action.artifact.digest) {
-            throw PlatformActionAccessException(
-                category = "validation",
-                code = "exchange_artifact_mismatch",
-                diagnostic = "Exchange artifact length/digest does not match the action",
-            )
-        }
-        // Postcondition arbitration rides on the write's own live observation — the tree
-        // resolves the chain once, checks satisfied/conflict there, and writes in the same pass.
-        val outcome =
-            tree.writeFromExchange(
-                path = action.path,
-                // behavior-contract: full-load-ok: complete payload required for parse/hash
-                bytes = exchangeFile.readBytes(),
-                mode = action.mode,
-                mimeType = "application/octet-stream",
-            ) { existing ->
-                PlatformActionPostconditions.alreadySatisfiedWrite(action, existing)
-                    ?: run {
-                        PlatformActionPostconditions.assertWritePostcondition(action, existing)
-                        null
-                    }
-            }
-        return when (outcome) {
-            is WriteOutcome.Satisfied -> outcome.outcome
-
-            is WriteOutcome.Written ->
-                ActionOutcome.Applied(
-                    PlatformActionOutput.WriteComplete(metadata = outcome.snapshot.toMetadata()),
-                )
+        return tree.publish(action.path, exchange.exchangeSource(action.artifact), action.mode) { existing ->
+            PlatformActionPostconditions.alreadySatisfiedWrite(action, existing)
+                ?: run {
+                    PlatformActionPostconditions.assertWritePostcondition(action, existing)
+                    null
+                }
         }
     }
 
     private fun executeArtifactWrite(action: PlatformAction.ArtifactWrite): ActionOutcome {
         val tree = boundTree(action.capabilityToken)
         validateWorkspacePath(action.path)
-        // The staged source lives outside the capability root by contract; its declared
-        // length and digest are re-verified at the write receipt, never trusted.
-        val sourceFile = java.io.File(action.source.path)
-        if (!sourceFile.isFile || sourceFile.length().toULong() != action.source.length) {
-            throw PlatformActionAccessException(
-                category = "storage",
-                code = "artifact_source_missing",
-                diagnostic = "staged artifact source is missing or disagrees with the frozen length",
-            )
+        val mode = when (action.expectedTarget) {
+            ExpectedFingerprint.Absent -> WriteMode.CREATE
+            is ExpectedFingerprint.Match -> WriteMode.REPLACE
         }
-        val outcome =
-            tree.writeFromFile(
-                path = action.path,
-                source = sourceFile,
-                mimeType = "application/octet-stream",
-            ) { existing ->
-                PlatformActionPostconditions.classifyArtifactWrite(action, existing)
-            }
-        return when (outcome) {
-            is WriteOutcome.Satisfied -> outcome.outcome
-
-            is WriteOutcome.Written -> {
-                val written = outcome.snapshot
-                if (written.digest != action.source.digest || written.length != action.source.length) {
-                    throw PlatformActionAccessException(
-                        category = "conflict",
-                        code = "write_postcondition_mismatch",
-                        diagnostic = "artifact write receipt differs from the declared source",
-                    )
-                }
-                ActionOutcome.Applied(
-                    PlatformActionOutput.WriteComplete(metadata = written.toMetadata()),
-                )
-            }
+        return tree.publish(action.path, exchange.stagedSource(action.source), mode) { existing ->
+            PlatformActionPostconditions.classifyArtifactWrite(action, existing)
         }
     }
 
@@ -413,139 +365,41 @@ internal class AndroidPlatformActionAccess(
     private fun boundTree(token: String): BoundDocumentTree {
         val root = treeFor(registry.resolve(token))
         val media = registry.mediaRoots(token).mapValues { (_, grant) -> treeFor(grant) }
-        return if (media.isEmpty()) root else MediaRootDocumentTree(root, media, token, mountedPages)
-    }
-
-    private fun treeFor(grant: RootCapabilityGrant): BoundDocumentTree = when (grant) {
-        is SafCapabilityGrant -> SafBoundDocumentTree(documents, grant.treeUri)
-        is DirectCapabilityGrant -> DirectBoundDocumentTree(directDocuments, grant)
-    }
-}
-
-internal interface BoundDocumentTree {
-    fun stat(target: WorkspaceTarget, digest: SnapshotDigestMode): PlatformDocumentSnapshot?
-
-    fun listChildren(target: WorkspaceTarget, cursor: String?, pageSize: UInt): PlatformMetadataPage
-
-    fun ensureDirectory(path: String): PlatformDocumentSnapshot
-
-    fun openRead(path: String): PlatformReadHandle
-
-    fun <T> readStream(path: String, documentHandle: String?, consume: DocumentStreamReader<T>): T
-
-    fun writeFromExchange(
-        path: String,
-        bytes: ByteArray,
-        mode: WriteMode,
-        mimeType: String?,
-        arbitrate: WriteArbitration,
-    ): WriteOutcome
-
-    fun writeFromFile(path: String, source: java.io.File, mimeType: String?, arbitrate: WriteArbitration): WriteOutcome
-
-    fun move(source: String, target: String): PlatformDocumentSnapshot
-
-    fun moveTo(source: String, targetTree: BoundDocumentTree, target: String): PlatformDocumentSnapshot
-
-    fun delete(path: String)
-}
-
-private class SafBoundDocumentTree(private val documents: PlatformDocumentsGateway, private val treeUri: String) :
-    BoundDocumentTree {
-    override fun stat(target: WorkspaceTarget, digest: SnapshotDigestMode): PlatformDocumentSnapshot? =
-        documents.stat(treeUri, target, digest)
-
-    override fun listChildren(target: WorkspaceTarget, cursor: String?, pageSize: UInt): PlatformMetadataPage =
-        documents.listChildren(treeUri, target, cursor, pageSize)
-
-    override fun ensureDirectory(path: String): PlatformDocumentSnapshot = documents.ensureDirectory(treeUri, path)
-
-    override fun openRead(path: String): PlatformReadHandle = documents.openRead(treeUri, path)
-
-    override fun <T> readStream(path: String, documentHandle: String?, consume: DocumentStreamReader<T>): T =
-        documents.readStream(treeUri, path, documentHandle, consume)
-
-    override fun writeFromExchange(
-        path: String,
-        bytes: ByteArray,
-        mode: WriteMode,
-        mimeType: String?,
-        arbitrate: WriteArbitration,
-    ): WriteOutcome = documents.writeFromExchange(treeUri, path, bytes, mode, mimeType, arbitrate)
-
-    override fun writeFromFile(
-        path: String,
-        source: java.io.File,
-        mimeType: String?,
-        arbitrate: WriteArbitration,
-    ): WriteOutcome = documents.writeFromFile(treeUri, path, source, mimeType, arbitrate)
-
-    override fun move(source: String, target: String): PlatformDocumentSnapshot =
-        documents.move(treeUri, source, target)
-
-    override fun moveTo(source: String, targetTree: BoundDocumentTree, target: String): PlatformDocumentSnapshot {
-        if (targetTree !is SafBoundDocumentTree ||
-            java.net.URI(treeUri).rawAuthority != java.net.URI(targetTree.treeUri).rawAuthority
-        ) {
-            throw incompatibleMoveRoots()
+        return if (!registry.hasMediaPolicy(token)) {
+            root
+        } else {
+            MediaRootDocumentTree(root, media, token, mountedPages) { registry.permitsPath(token, it) }
         }
-        return documents.move(treeUri, source, target, targetTree.treeUri)
     }
 
-    override fun delete(path: String) = documents.delete(treeUri, path)
+    private fun treeFor(grant: RootCapabilityGrant): BoundDocumentTree = grant.openTree(documents, directDocuments)
 }
 
-private class DirectBoundDocumentTree(
-    private val documents: DirectRootDocumentsGateway,
-    private val binding: DirectCapabilityGrant,
-) : BoundDocumentTree {
-    private val grant: DirectCapabilityGrant
-        get() {
-            if (binding.directoryAtBind) return binding
+private fun BoundDocumentTree.publish(
+    path: String,
+    source: DocumentPayload,
+    mode: WriteMode,
+    arbitrate: WriteArbitration,
+): ActionOutcome = when (val result = write(path, source, mode, "application/octet-stream", arbitrate)) {
+    is WriteOutcome.Satisfied -> result.outcome
+
+    is WriteOutcome.Written -> {
+        val written = result.snapshot
+        if (written.digest != source.expected.digest || written.length != source.expected.length) {
             throw PlatformActionAccessException(
-                category = "storage",
-                code = "media_root_unavailable",
-                diagnostic = "The selected attachment directory was unavailable at mount",
-                retryDisposition = "after_user_action",
+                "conflict",
+                "write_postcondition_mismatch",
+                "Write receipt differs from the declared source",
             )
         }
-
-    override fun stat(target: WorkspaceTarget, digest: SnapshotDigestMode): PlatformDocumentSnapshot? =
-        documents.stat(grant, target, digest)
-
-    override fun listChildren(target: WorkspaceTarget, cursor: String?, pageSize: UInt): PlatformMetadataPage =
-        documents.listChildren(grant, target, cursor, pageSize)
-
-    override fun ensureDirectory(path: String): PlatformDocumentSnapshot = documents.ensureDirectory(grant, path)
-
-    override fun openRead(path: String): PlatformReadHandle = documents.openRead(grant, path)
-
-    override fun <T> readStream(path: String, documentHandle: String?, consume: DocumentStreamReader<T>): T =
-        documents.readStream(grant, path, documentHandle, consume)
-
-    override fun writeFromExchange(
-        path: String,
-        bytes: ByteArray,
-        mode: WriteMode,
-        mimeType: String?,
-        arbitrate: WriteArbitration,
-    ): WriteOutcome = documents.writeFromExchange(grant, path, bytes, mode, mimeType, arbitrate)
-
-    override fun writeFromFile(
-        path: String,
-        source: java.io.File,
-        mimeType: String?,
-        arbitrate: WriteArbitration,
-    ): WriteOutcome = documents.writeFromFile(grant, path, source, mimeType, arbitrate)
-
-    override fun move(source: String, target: String): PlatformDocumentSnapshot = documents.move(grant, source, target)
-
-    override fun moveTo(source: String, targetTree: BoundDocumentTree, target: String): PlatformDocumentSnapshot {
-        if (targetTree !is DirectBoundDocumentTree) throw incompatibleMoveRoots()
-        return documents.move(grant, source, target, targetTree.grant)
+        ActionOutcome.Applied(PlatformActionOutput.WriteComplete(metadata = written.toMetadata()))
     }
+}
 
-    override fun delete(path: String) = documents.delete(grant, path)
+private fun BoundDocumentTree.observe(target: WorkspaceTarget, digest: SnapshotDigestMode): ActionOutcome {
+    val snapshot = stat(target, digest)
+        ?: throw notFound("Target document is absent")
+    return ActionOutcome.Applied(PlatformActionOutput.Stat(metadata = snapshot.toMetadata()))
 }
 
 internal fun PlatformDocumentSnapshot.toMetadata(): DocumentMetadata = DocumentMetadata(
@@ -605,7 +459,6 @@ private fun absenceFingerprint(path: String): String = "absent.${path.sha256Hex(
 
 private fun deletedFingerprint(path: String): String = "deleted.${path.sha256Hex().take(FINGERPRINT_SHORT_HEX_LENGTH)}"
 
-private const val MAX_METADATA_PAGE_SIZE = 512u
 private const val MAX_WORKSPACE_PATH_BYTES = 4096
 private const val MAX_PATH_SEGMENT_BYTES = 255
 private const val FINGERPRINT_SHORT_HEX_LENGTH = 40
@@ -635,11 +488,3 @@ internal fun WorkspaceTarget.listingLabel(): String = when (this) {
     WorkspaceTarget.Root -> "root"
     is WorkspaceTarget.Relative -> path.take(MAX_LISTING_DIAGNOSTIC_CHARS)
 }
-
-private fun String.sha256Hex(): String = toByteArray(Charsets.UTF_8).sha256Hex()
-
-private fun incompatibleMoveRoots() = PlatformActionAccessException(
-    category = "validation",
-    code = "incompatible_move_roots",
-    diagnostic = "Atomic moves require roots served by the same storage backend",
-)

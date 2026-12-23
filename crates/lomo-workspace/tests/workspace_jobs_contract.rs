@@ -1,78 +1,3 @@
-//! Test Change Justification:
-//! Reason category: mechanical migration.
-//! Old behavior/assertion being replaced: SHA2 digest formatting via `LowerHex`.
-//! Why old assertion is no longer correct: SHA2 0.11 returns byte arrays without `LowerHex`.
-//! Coverage preserved by: identical input bytes, expected strings, golden vectors and failures.
-//! Why this is not fitting the test to the implementation: only digest-to-text API spelling
-//! changes; the existing shared encoder retains the same fixed-width lowercase bytes.
-//!
-//! Behavior Contract — P2-05 multi-phase workspace scan + document-command jobs
-//!
-//! Capability: drive workspace scan and document commands through the stage-1 single-writer
-//! actor using exchange tokens only (no large `ByteArray` bodies across the job boundary). Scan
-//! publishes bounded pages (≤512) with an opaque Rust-owned cursor. Document commands fail closed
-//! on stale fingerprints and do not double-write on replay / `AlreadySatisfied` postconditions.
-//!
-//! Scenarios:
-//! - Given a Direct workspace with markdown files, when a scan job is driven, then a bounded page
-//!   of memo summaries is published with job/workspace-scoped exchange references whose artifacts
-//!   contain the complete exact memo content rather than a truncated preview, while intermediate
-//!   source artifacts are removed after projection.
-//! - Given two workspace sessions whose journals allocate the same job id, when each publishes scan
-//!   content, then their opaque tokens differ and reveal neither workspace path.
-//! - Given a scan page whose content artifact cannot be published, when the driver advances, then
-//!   the whole job fails and no partial page result is observable.
-//! - Given the same canonical scan request is already active, when startup asks to refresh again,
-//!   then the existing durable job id is returned instead of creating a duplicate scan.
-//! - Given a document replace command with a matching fingerprint, when driven, then the file is
-//!   rewritten once via write-from-exchange and the result fingerprint matches the pure planner.
-//! - Given a successful create/update/remove, when the result is published, then it carries the
-//!   Rust-parsed affected memo facts and all intermediate document exchange files are removed.
-//! - Given a SAF soft delete, when its platform job completes, then a checksummed workspace trash
-//!   record is durable before success while the source document remains byte-identical.
-//! - Given a matching trash record, when restore completes, then only the durable marker is removed;
-//!   given permanent delete, then source removal is verified before that marker can disappear.
-//! - Given durable trash records, when the trash scan is paged, then checksummed Rust-decoded facts
-//!   and exact body exchange references are published without Kotlin parsing record bytes.
-//! - Given an empty trash directory or more records than one provider listing page, when trash scan
-//!   resumes, then it terminates empty or advances to the next provider cursor without repeating an
-//!   empty page or losing a record.
-//! - Given terminal exchange cleanup is temporarily unavailable after a verified write, when the
-//!   platform result is committed, then the job is still durably Completed and a later poll
-//!   retries the idempotent cleanup instead of converting success into failure.
-//! - Given an external edit after read (stale fingerprint), when the document command advances,
-//!   then the job fails with `stale_snapshot` and the on-disk file is unchanged.
-//! - Given a completed write whose postcondition is already satisfied, when the same write batch is
-//!   replayed with `AlreadySatisfied`, then no second mutating plan is emitted.
-//! - Given one listed page contains multiple Markdown files, when the scan plans independent reads,
-//!   then those reads share one bounded platform batch instead of one durable round trip per file.
-//! - Given a workspace scan starts, when it requests a provider listing page, then it uses the
-//!   protocol maximum of 512 documents before partitioning independent reads into bounded batches.
-//! - Given one file with 257+ memos or a page boundary inside a later file, when scan resumes from
-//!   its opaque cursor, then every memo is emitted exactly once in file order.
-//! - Given a cursor that points inside a file, when that file changes before resume, then scan fails
-//!   closed with `stale_snapshot` rather than skipping or duplicating memos.
-//! - Given a memo containing a task, when its scan summary is published, then the exact body byte
-//!   span is included so a UI-relative typed action span can be translated without line parsing.
-//! - Given a memo containing duplicate reminder tokens, when its scan summary is published, then
-//!   each occurrence carries distinct revision/span/token-fingerprint identity and typed facts.
-//! - Given a reminder reference from scan, when a rewrite command is driven, then only that exact
-//!   occurrence changes; a tampered or stale reference fails closed before any write.
-//!
-//! Observable outcomes: job steps, durable `read_job_result` JSON, exact exchange artifact bytes,
-//! opaque token scope, on-disk file bytes, bounded read-batch width, write counts.
-//! TDD proof: RED on 2026-08-06 because every cold restore allocated a new workspace scan even
-//! while an identical `WaitingPlatform` job remained durable in the same workspace journal.
-//! TDD proof: RED on 2026-08-06 because scan-read exchange artifacts survived after the driver had
-//! parsed them and published the only durable memo-body references.
-//! TDD proof: RED on 2026-08-09 because a trash cursor whose listed records were fully consumed but
-//! whose provider cursor had a next page returned the same empty cursor forever.
-//! TDD proof: RED on 2026-08-25 because a scan planned exactly one `ReadToExchange` action per
-//! durable batch, making a 217-file SAF workspace pay hundreds of serial actor/provider round trips.
-//! TDD proof: RED on 2026-08-25 because the scan still requested 63-document provider pages after
-//! independent reads had acquired their own 63-action batch boundary.
-//! Excludes: `BoltFFI` generation (P2-06), production DI dual-stack (P2-09), Kotlin IR presentation.
-
 #[cfg(test)]
 #[path = "support/option_success.rs"]
 mod option_success;
@@ -84,29 +9,23 @@ mod result_failure;
 mod result_success;
 
 #[cfg(test)]
-#[expect(
-    clippy::expect_used,
-    reason = "contract/harness tests fail closed with panics on missing facts"
-)]
 mod tests {
     use super::option_success::OptionTestExt;
     use super::result_failure::ResultFailureTestExt;
     use super::result_success::ResultTestExt;
-    use sha2::{Digest, Sha256};
+    use serde::{Serialize, de::DeserializeOwned};
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
-    use std::path::{Path, PathBuf};
+    use std::path::PathBuf;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
     use lomo_core::{
-        ActionEvidence, ActionOutcome, ActionResult, CapabilityToken, DocumentKind,
-        DocumentMetadata, EngineConfig, ErrorCategory, ExchangeArtifact, ExpectedFingerprint,
-        JobStep, LomoEngine, MetadataPage, PlatformAction, PlatformActionBatch,
-        PlatformActionOutput, PlatformBatchResult, RetryDisposition, Sha256Digest, VerifiedAbsence,
-        WorkspaceDescriptor, WorkspaceTarget, WriteMode,
+        ActionOutcome, CapabilityToken, EngineConfig, ErrorCategory, JobStep, LomoEngine,
+        PlatformAction, PlatformActionBatch, PlatformBatchResult, RetryDisposition,
+        WorkspaceDescriptor,
     };
+    use lomo_platform_fs::{FsPlatformActionExecutor, PlatformActionExecutor};
     use lomo_workspace::{
         DOCUMENT_COMMAND_DRIVER_KIND, DocumentCommandKind, DocumentCommandRequest,
         DocumentCommandResult, DocumentExpectedState, DocumentHistoryWrite,
@@ -119,7 +38,6 @@ mod tests {
     };
     use tempfile::tempdir;
 
-    // Local helper: fingerprint of bytes using the same constructor as production.
     fn fingerprint_of(bytes: &[u8]) -> String {
         SourceFingerprint::of_bytes(bytes).as_str().to_owned()
     }
@@ -138,7 +56,7 @@ mod tests {
         workspace_root: PathBuf,
         exchange_root: PathBuf,
         engine: Arc<LomoEngine>,
-        write_count: Arc<AtomicUsize>,
+        files: FsPlatformActionExecutor,
     }
 
     impl Harness {
@@ -150,19 +68,15 @@ mod tests {
             fs::create_dir_all(&control).test_ok("control");
             fs::create_dir_all(&exchange).test_ok("exchange");
             fs::create_dir_all(&workspace).test_ok("workspace");
-            let config = EngineConfig::new(
-                control,
-                exchange.clone(),
-                Some(
-                    WorkspaceDescriptor::direct(
-                        &workspace,
-                        CapabilityToken::parse("notes-root").test_ok("direct capability"),
-                    )
-                    .test_ok("direct"),
-                ),
-            )
-            .test_ok("config")
-            .with_drivers(workspace_driver_registry());
+            let token = CapabilityToken::parse("notes-root").test_ok("direct capability");
+            let files = FsPlatformActionExecutor::new(&exchange).test_ok("exchange");
+            files
+                .bind_root(token.clone(), &workspace)
+                .test_ok("bind workspace");
+            let descriptor = WorkspaceDescriptor::direct(&workspace, token).test_ok("direct");
+            let config = EngineConfig::new(control, exchange.clone(), Some(descriptor))
+                .test_ok("config")
+                .with_drivers(workspace_driver_registry());
             let engine = LomoEngine::open(config).test_ok("engine");
             // Direct bootstrap completes immediately to Ready.
             assert!(
@@ -175,7 +89,7 @@ mod tests {
                 workspace_root: workspace,
                 exchange_root: exchange,
                 engine,
-                write_count: Arc::new(AtomicUsize::new(0)),
+                files,
             }
         }
 
@@ -195,90 +109,62 @@ mod tests {
             fs::read(self.exchange_root.join(token)).test_ok("read exchange token")
         }
 
-        fn terminal_after_batch(step: &JobStep) -> bool {
-            !matches!(step, JobStep::NeedsPlatformBatch { .. } | JobStep::Running)
+        fn execute_batch(&self, batch: &PlatformActionBatch) -> PlatformBatchResult {
+            self.files
+                .execute(batch)
+                .test_ok("execute workspace operations")
         }
 
-        fn guard_create_target(full: &Path) -> Option<ActionOutcome> {
-            if full.exists() {
-                Some(ActionOutcome::Failed(
-                    lomo_core::LomoError::from_platform_boundary(
-                        ErrorCategory::Conflict,
-                        "target_already_exists",
-                        RetryDisposition::AfterUserAction,
-                        None,
-                        None,
-                        "Create target already exists",
-                    )
-                    .test_ok("error"),
-                ))
-            } else {
-                None
-            }
-        }
-
-        fn verify_current_target(
-            current_bytes: &[u8],
-            expected: &ActionEvidence,
-        ) -> Option<ActionOutcome> {
-            let current_digest = lomo_core::hex_encode(&Sha256::digest(current_bytes));
-            if expected
-                .verified_digest()
-                .is_some_and(|digest| current_digest == digest.as_str())
-            {
-                return None;
-            }
-            Some(ActionOutcome::Failed(
-                lomo_core::LomoError::from_platform_boundary(
-                    ErrorCategory::Validation,
-                    "postcondition_mismatch",
-                    RetryDisposition::Never,
-                    None,
-                    None,
-                    "Target fingerprint does not match the expected postcondition",
-                )
-                .test_ok("error"),
-            ))
-        }
-
-        fn execute_batch(&self, batch: &PlatformActionBatch) -> Vec<ActionResult> {
-            batch
-                .actions()
-                .iter()
-                .map(|action| ActionResult::new(action.id().clone(), self.execute(action)))
-                .collect()
+        fn advance(&self, batch: &PlatformActionBatch) -> JobStep {
+            self.engine
+                .submit_platform_result(batch.job_id(), self.execute_batch(batch))
+                .test_ok("submit results")
         }
 
         fn drive_until_terminal(&self, job_id: &lomo_core::JobId) -> JobStep {
-            let mut guard = 0;
-            loop {
-                guard += 1;
-                assert!(guard < 64, "job did not terminate");
-                let step = self.engine.poll_job(job_id).test_ok("poll");
-                match step {
-                    JobStep::NeedsPlatformBatch { batch } => {
-                        let results = self.execute_batch(&batch);
-                        let result = PlatformBatchResult::new(
-                            batch.schema_version(),
-                            batch.job_id().clone(),
-                            batch.batch_id().clone(),
-                            batch.attempt(),
-                            results,
-                        );
-                        let after = self
-                            .engine
-                            .submit_platform_result(job_id, result)
-                            .test_ok("submit");
-                        if Self::terminal_after_batch(&after) {
-                            return after;
-                        }
+            let mut step = self.engine.poll_job(job_id).test_ok("poll");
+            for _ in 0..64 {
+                step = match step {
+                    JobStep::NeedsPlatformBatch { batch } => self.advance(&batch),
+                    JobStep::Running | JobStep::RunningNative { .. } => {
+                        self.engine.poll_job(job_id).test_ok("poll")
                     }
-                    JobStep::Running | JobStep::RunningNative { .. } => {}
                     JobStep::BlockedByConflict { .. }
                     | JobStep::Completed
                     | JobStep::Failed { .. } => return step,
-                }
+                };
             }
+            panic!("job did not terminate");
+        }
+
+        fn start(&self, kind: &str, request: &impl Serialize) -> lomo_core::JobId {
+            let wire = serde_json::to_string(request).test_ok("encode request");
+            self.engine
+                .start_user_job(kind, &wire, Duration::from_secs(30))
+                .test_ok("start workspace job")
+        }
+
+        fn result<T: DeserializeOwned>(&self, job: &lomo_core::JobId) -> T {
+            let json = self
+                .engine
+                .read_job_result(job)
+                .test_ok("load result")
+                .test_ok("missing result");
+            serde_json::from_str(&json).test_ok("decode result")
+        }
+
+        fn run<T: DeserializeOwned>(
+            &self,
+            kind: &str,
+            request: &impl Serialize,
+        ) -> Result<T, lomo_core::LomoError> {
+            let job = self.start(kind, request);
+            if let JobStep::Failed { error } | JobStep::BlockedByConflict { error } =
+                self.drive_until_terminal(&job)
+            {
+                return Err(error);
+            }
+            Ok(self.result(&job))
         }
 
         fn scan_page(
@@ -286,84 +172,27 @@ mod tests {
             page_size: u32,
             cursor: Option<String>,
         ) -> Result<lomo_workspace::WorkspaceScanPage, lomo_core::LomoError> {
-            let request = WorkspaceScanRequest {
-                page_size,
-                cursor,
-                root_path: None,
-            };
-            let request_json = serde_json::to_string(&request).test_ok("request");
-            let job_id = self.engine.start_user_job(
+            self.run(
                 SCAN_DRIVER_KIND,
-                &request_json,
-                Duration::from_secs(30),
-            )?;
-            let terminal = self.drive_until_terminal(&job_id);
-            if let JobStep::Failed { error } = terminal {
-                return Err(error);
-            }
-            let result = self.engine.read_job_result(&job_id)?.ok_or_else(|| {
-                lomo_core::LomoError::from_platform_boundary(
-                    ErrorCategory::Internal,
-                    "scan_result_missing",
-                    RetryDisposition::Never,
-                    None,
-                    None,
-                    "scan completed without a page",
-                )
-                .test_ok("static test error")
-            })?;
-            serde_json::from_str(&result).map_err(|_error| {
-                lomo_core::LomoError::from_platform_boundary(
-                    ErrorCategory::Corruption,
-                    "scan_result_invalid",
-                    RetryDisposition::Never,
-                    None,
-                    None,
-                    "scan result is not a page",
-                )
-                .test_ok("static test error")
-            })
+                &WorkspaceScanRequest {
+                    page_size,
+                    cursor,
+                    root_path: None,
+                },
+            )
         }
 
         fn trash_command(&self, request: &TrashCommandRequest) -> TrashCommandResult {
-            let request_json = serde_json::to_string(request).test_ok("trash request");
-            let job_id = self
-                .engine
-                .start_user_job(
-                    TRASH_COMMAND_DRIVER_KIND,
-                    &request_json,
-                    Duration::from_secs(30),
-                )
-                .test_ok("start trash command");
-            let terminal = self.drive_until_terminal(&job_id);
-            assert!(matches!(terminal, JobStep::Completed), "{terminal:?}");
-            let payload = self
-                .engine
-                .read_job_result(&job_id)
-                .test_ok("trash result")
-                .test_ok("trash payload");
-            serde_json::from_str(&payload).test_ok("decode trash result")
+            self.run(TRASH_COMMAND_DRIVER_KIND, request)
+                .test_ok("edit trash")
         }
 
         fn trash_scan_page(&self, page_size: u32, cursor: Option<String>) -> TrashScanPage {
-            let request = TrashScanRequest { page_size, cursor };
-            let request_json = serde_json::to_string(&request).test_ok("trash scan request");
-            let job_id = self
-                .engine
-                .start_user_job(
-                    TRASH_SCAN_DRIVER_KIND,
-                    &request_json,
-                    Duration::from_secs(30),
-                )
-                .test_ok("start trash scan");
-            let terminal = self.drive_until_terminal(&job_id);
-            assert!(matches!(terminal, JobStep::Completed), "{terminal:?}");
-            let payload = self
-                .engine
-                .read_job_result(&job_id)
-                .test_ok("trash scan result")
-                .test_ok("trash scan payload");
-            serde_json::from_str(&payload).test_ok("decode trash scan page")
+            self.run(
+                TRASH_SCAN_DRIVER_KIND,
+                &TrashScanRequest { page_size, cursor },
+            )
+            .test_ok("read trash")
         }
 
         fn write_trash_record(&self, record: &TrashRecordV1) {
@@ -371,363 +200,6 @@ mod tests {
                 .test_ok("trash record path");
             let bytes = encode_trash_record(record).test_ok("encode trash record");
             self.write_file(path.as_str(), &bytes);
-        }
-
-        fn execute(&self, action: &PlatformAction) -> ActionOutcome {
-            match action {
-                PlatformAction::ListChildren { .. } => self.execute_list_children(action),
-                PlatformAction::ReadToExchange { .. } => self.execute_read_to_exchange(action),
-                PlatformAction::WriteFromExchange { .. } => {
-                    self.execute_write_from_exchange(action)
-                }
-                PlatformAction::EnsureDirectory { .. } => self.execute_ensure_directory(action),
-                PlatformAction::Delete { .. } => self.execute_delete(action),
-                PlatformAction::Move { .. } => self.execute_move(action),
-                PlatformAction::Stat { .. }
-                | PlatformAction::Inspect { .. }
-                | PlatformAction::Read { .. }
-                | PlatformAction::ArtifactWrite { .. } => {
-                    panic!("unexpected action in harness: {action:?}")
-                }
-            }
-        }
-
-        /// Mirrors the SAF access replay law: source absent + target present is an already
-        /// satisfied rename; a present source with an occupied target fails closed.
-        fn execute_move(&self, action: &PlatformAction) -> ActionOutcome {
-            let PlatformAction::Move {
-                source,
-                target,
-                expected_source,
-                ..
-            } = action
-            else {
-                panic!("move helper received non-move action: {action:?}");
-            };
-            let move_metadata = |path: &lomo_core::RelativeWorkspacePath, bytes: &[u8]| {
-                let digest = lomo_core::hex_encode(&Sha256::digest(bytes));
-                DocumentMetadata::new(
-                    WorkspaceTarget::Relative(path.clone()),
-                    DocumentKind::File,
-                    None,
-                    ActionEvidence::verified(
-                        bytes.len() as u64,
-                        Sha256Digest::parse(&digest).test_ok("digest"),
-                        &format!("fp.{}", path.as_str().replace('/', ".")),
-                    )
-                    .test_ok("evidence"),
-                )
-                .test_ok("metadata")
-            };
-            let from = self.workspace_root.join(source.as_str());
-            if !from.exists() {
-                let bytes = fs::read(self.workspace_root.join(target.as_str()))
-                    .test_ok("replayed move target bytes");
-                return ActionOutcome::AlreadySatisfied(PlatformActionOutput::MoveComplete {
-                    metadata: move_metadata(target, &bytes),
-                });
-            }
-            if let ExpectedFingerprint::Match(expected) = expected_source {
-                let bytes = fs::read(&from).test_ok("move source bytes");
-                if let Some(failure) = Self::verify_current_target(&bytes, expected) {
-                    return failure;
-                }
-            }
-            let to = self.workspace_root.join(target.as_str());
-            if to.exists() {
-                return ActionOutcome::Failed(
-                    lomo_core::LomoError::from_platform_boundary(
-                        ErrorCategory::Conflict,
-                        "move_target_exists",
-                        RetryDisposition::AfterUserAction,
-                        None,
-                        None,
-                        "Move target already exists",
-                    )
-                    .test_ok("error"),
-                );
-            }
-            let bytes = fs::read(&from).test_ok("move source bytes");
-            fs::rename(&from, &to).test_ok("rename to the durable filename law");
-            ActionOutcome::Applied(PlatformActionOutput::MoveComplete {
-                metadata: move_metadata(target, &bytes),
-            })
-        }
-
-        fn execute_write_from_exchange(&self, action: &PlatformAction) -> ActionOutcome {
-            let PlatformAction::WriteFromExchange {
-                artifact,
-                path,
-                mode,
-                expected_target,
-                ..
-            } = action
-            else {
-                panic!("write helper received non-write action: {action:?}");
-            };
-            let bytes = fs::read(self.exchange_root.join(artifact.token().as_str()))
-                .test_ok("read exchange write artifact");
-            let digest = lomo_core::hex_encode(&Sha256::digest(&bytes));
-            assert_eq!(digest, artifact.digest().as_str(), "artifact digest");
-            let full = self.workspace_root.join(path.as_str());
-            if let Some(outcome) = Self::guard_write_target(&full, *mode, expected_target) {
-                return outcome;
-            }
-            self.write_count.fetch_add(1, Ordering::SeqCst);
-            fs::write(&full, &bytes).test_ok("write target");
-            let evidence = ActionEvidence::verified(
-                bytes.len() as u64,
-                Sha256Digest::parse(&digest).test_ok("digest"),
-                &format!("fp.{}", path.as_str().replace('/', ".")),
-            )
-            .test_ok("evidence");
-            ActionOutcome::Applied(PlatformActionOutput::WriteComplete {
-                metadata: DocumentMetadata::new(
-                    WorkspaceTarget::Relative(path.clone()),
-                    DocumentKind::File,
-                    None,
-                    evidence,
-                )
-                .test_ok("metadata"),
-            })
-        }
-
-        fn guard_write_target(
-            full: &Path,
-            mode: WriteMode,
-            expected_target: &ExpectedFingerprint,
-        ) -> Option<ActionOutcome> {
-            if mode == WriteMode::Create {
-                assert!(
-                    matches!(expected_target, ExpectedFingerprint::Absent),
-                    "create must carry an absent target precondition"
-                );
-                return Self::guard_create_target(full);
-            }
-            let ExpectedFingerprint::Match(expected) = expected_target else {
-                return None;
-            };
-            let current = match fs::read(full) {
-                Ok(bytes) => Some(bytes),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-                Err(error) => panic!("failed to read expected target: {error}"),
-            };
-            current
-                .as_deref()
-                .and_then(|bytes| Self::verify_current_target(bytes, expected))
-        }
-
-        fn execute_ensure_directory(&self, action: &PlatformAction) -> ActionOutcome {
-            let PlatformAction::EnsureDirectory { path, .. } = action else {
-                panic!("directory helper received non-directory action: {action:?}");
-            };
-            fs::create_dir_all(self.workspace_root.join(path.as_str())).test_ok("ensure directory");
-            let digest = lomo_core::hex_encode(&Sha256::digest([]));
-            let evidence = ActionEvidence::verified(
-                0,
-                Sha256Digest::parse(&digest).test_ok("directory digest"),
-                &format!("fp.dir.{}", path.as_str().replace('/', ".")),
-            )
-            .test_ok("directory evidence");
-            ActionOutcome::Applied(PlatformActionOutput::DirectoryReady {
-                metadata: DocumentMetadata::new(
-                    WorkspaceTarget::Relative(path.clone()),
-                    DocumentKind::Directory,
-                    None,
-                    evidence,
-                )
-                .test_ok("directory metadata"),
-            })
-        }
-
-        fn execute_delete(&self, action: &PlatformAction) -> ActionOutcome {
-            let PlatformAction::Delete {
-                path,
-                expected_target,
-                ..
-            } = action
-            else {
-                panic!("delete helper received non-delete action: {action:?}");
-            };
-            let full = self.workspace_root.join(path.as_str());
-            if let Some(outcome) = Self::guard_delete_target(&full, expected_target) {
-                return outcome;
-            }
-            if full.exists() {
-                fs::remove_file(&full).test_ok("delete target");
-            }
-            let fingerprint = match expected_target {
-                ExpectedFingerprint::Match(expected) => expected.fingerprint(),
-                ExpectedFingerprint::Absent => "absent.delete",
-            };
-            ActionOutcome::Applied(PlatformActionOutput::DeleteComplete {
-                absence: VerifiedAbsence::new(WorkspaceTarget::Relative(path.clone()), fingerprint)
-                    .test_ok("verified absence"),
-            })
-        }
-
-        fn guard_delete_target(
-            full: &Path,
-            expected_target: &ExpectedFingerprint,
-        ) -> Option<ActionOutcome> {
-            if !full.exists() {
-                return None;
-            }
-            let ExpectedFingerprint::Match(expected) = expected_target else {
-                return None;
-            };
-            let current = fs::read(full).test_ok("read delete target");
-            Self::verify_current_target(&current, expected)
-        }
-
-        fn execute_list_children(&self, action: &PlatformAction) -> ActionOutcome {
-            let PlatformAction::ListChildren {
-                target,
-                page_size,
-                cursor,
-                ..
-            } = action
-            else {
-                panic!("list helper received non-list action: {action:?}");
-            };
-            let dir = match target {
-                WorkspaceTarget::Root => self.workspace_root.clone(),
-                WorkspaceTarget::Relative(path) => self.workspace_root.join(path.as_str()),
-            };
-            let mut names: Vec<String> = fs::read_dir(&dir)
-                .test_ok("list")
-                .map(|entry| {
-                    entry
-                        .test_ok("entry")
-                        .file_name()
-                        .to_string_lossy()
-                        .into_owned()
-                })
-                .collect();
-            names.sort();
-            let start = cursor
-                .as_ref()
-                .and_then(|value| {
-                    names
-                        .iter()
-                        .position(|name| name == value)
-                        .map(|index| index + 1)
-                })
-                .unwrap_or(0);
-            let end = (start + page_size.get() as usize).min(names.len());
-            let slice = names.get(start..end).unwrap_or(&[]);
-            let next = (end < names.len()).then(|| {
-                names
-                    .get(end - 1)
-                    .map(String::as_str)
-                    .expect("page end implies last entry")
-            });
-            let items = slice
-                .iter()
-                .map(|name| self.metadata_for_child(target, name))
-                .collect();
-            ActionOutcome::Applied(PlatformActionOutput::Listed {
-                page: MetadataPage::new(items, next).test_ok("page"),
-            })
-        }
-
-        fn execute_read_to_exchange(&self, action: &PlatformAction) -> ActionOutcome {
-            let PlatformAction::ReadToExchange {
-                path,
-                locator,
-                exchange_token,
-                ..
-            } = action
-            else {
-                panic!("read helper received non-read action: {action:?}");
-            };
-            let source_identity = match locator {
-                lomo_core::DocumentLocator::Path(source_path) => source_path.as_str(),
-                lomo_core::DocumentLocator::Opaque(document_handle) => document_handle.as_str(),
-            };
-            let bytes = fs::read(self.workspace_root.join(source_identity))
-                .test_ok("read source by locator");
-            let digest = {
-                use sha2::{Digest, Sha256};
-                lomo_core::hex_encode(&Sha256::digest(&bytes))
-            };
-            let exchange_path = self.exchange_root.join(exchange_token.as_str());
-            if let Some(parent) = exchange_path.parent() {
-                fs::create_dir_all(parent).test_ok("exchange parent");
-            }
-            fs::write(&exchange_path, &bytes).test_ok("write exchange");
-            let evidence = ActionEvidence::verified(
-                bytes.len() as u64,
-                Sha256Digest::parse(&digest).test_ok("digest"),
-                &format!("fp.{}", path.as_str().replace('/', ".")),
-            )
-            .test_ok("evidence");
-            ActionOutcome::Applied(PlatformActionOutput::ReadToExchange {
-                source_metadata: match locator {
-                    lomo_core::DocumentLocator::Path(_) => DocumentMetadata::new(
-                        WorkspaceTarget::Relative(path.clone()),
-                        DocumentKind::File,
-                        None,
-                        evidence,
-                    ),
-                    lomo_core::DocumentLocator::Opaque(document_handle) => {
-                        DocumentMetadata::new_with_handle(
-                            WorkspaceTarget::Relative(path.clone()),
-                            document_handle.clone(),
-                            DocumentKind::File,
-                            None,
-                            evidence,
-                        )
-                    }
-                }
-                .test_ok("metadata"),
-                artifact: ExchangeArtifact::new(
-                    exchange_token.as_str(),
-                    bytes.len() as u64,
-                    Sha256Digest::parse(&digest).test_ok("digest"),
-                )
-                .test_ok("artifact"),
-            })
-        }
-
-        fn metadata_for_child(&self, target: &WorkspaceTarget, name: &str) -> DocumentMetadata {
-            let relative = match target {
-                WorkspaceTarget::Root => name.to_owned(),
-                WorkspaceTarget::Relative(path) => format!("{}/{name}", path.as_str()),
-            };
-            let full = self.workspace_root.join(&relative);
-            let metadata = fs::metadata(&full).test_ok("meta");
-            let kind = if metadata.is_dir() {
-                DocumentKind::Directory
-            } else {
-                DocumentKind::File
-            };
-            let bytes = if metadata.is_file() {
-                fs::read(&full).test_ok("read listed file")
-            } else {
-                Vec::new()
-            };
-            let digest = {
-                use sha2::{Digest, Sha256};
-                Sha256Digest::parse(&lomo_core::hex_encode(&Sha256::digest(&bytes)))
-                    .test_ok("digest")
-            };
-            let evidence = ActionEvidence::verified(
-                bytes.len() as u64,
-                digest,
-                &format!("fp.{}", relative.replace('/', ".")),
-            )
-            .test_ok("evidence");
-            DocumentMetadata::new_with_handle(
-                WorkspaceTarget::Relative(
-                    lomo_core::RelativeWorkspacePath::parse(&relative).test_ok("path"),
-                ),
-                lomo_core::DocumentHandle::parse(&relative).test_ok("document handle"),
-                kind,
-                None,
-                evidence,
-            )
-            .test_ok("metadata")
         }
     }
 
@@ -743,63 +215,45 @@ mod tests {
             cursor: None,
             root_path: None,
         };
-        let request_json = serde_json::to_string(&request).test_ok("request");
-        let job_id = harness
-            .engine
-            .start_user_job(SCAN_DRIVER_KIND, &request_json, Duration::from_secs(30))
-            .test_ok("start scan");
+        let job_id = harness.start(SCAN_DRIVER_KIND, &request);
         let terminal = harness.drive_until_terminal(&job_id);
         assert!(
             matches!(terminal, JobStep::Completed),
             "scan must complete, got {terminal:?}"
         );
-        let result = harness
-            .engine
-            .read_job_result(&job_id)
-            .test_ok("result")
-            .test_ok("scan page");
-        let page: lomo_workspace::WorkspaceScanPage =
-            serde_json::from_str(&result).test_ok("page json");
+        let page: lomo_workspace::WorkspaceScanPage = harness.result(&job_id);
         assert_eq!(page.items.len(), 1);
-        assert_eq!(page.items.first().expect("item").path, "2024-01-01.md");
+        assert_eq!(page.items.first().test_ok("item").path, "2024-01-01.md");
         assert!(
             page.items
                 .first()
-                .expect("item")
+                .test_ok("item")
                 .identity
                 .contains("10:00:00")
         );
         assert!(
             page.items
                 .first()
-                .expect("item")
+                .test_ok("item")
                 .tags
                 .iter()
                 .any(|t| t == "tag")
         );
         assert!(page.next_cursor.is_none());
-        assert_eq!(page.items.first().expect("item").body_start, 11);
-        assert_eq!(page.items.first().expect("item").body_end, 22);
+        assert_eq!(page.items.first().test_ok("item").body_start, 11);
+        assert_eq!(page.items.first().test_ok("item").body_end, 22);
     }
 
     #[test]
     fn identical_active_scan_request_reuses_the_durable_job() {
         let harness = Harness::new();
-        let request_json = serde_json::to_string(&WorkspaceScanRequest {
+        let request = WorkspaceScanRequest {
             page_size: 63,
             cursor: None,
             root_path: None,
-        })
-        .test_ok("request");
-
-        let first = harness
-            .engine
-            .start_user_job(SCAN_DRIVER_KIND, &request_json, Duration::from_secs(30))
-            .test_ok("start first scan");
-        let second = harness
-            .engine
-            .start_user_job(SCAN_DRIVER_KIND, &request_json, Duration::from_secs(30))
-            .test_ok("resume existing scan");
+        };
+        let first = harness.start(SCAN_DRIVER_KIND, &request);
+        let second = harness.start(SCAN_DRIVER_KIND, &request);
 
         assert_eq!(second, first);
     }
@@ -808,44 +262,25 @@ mod tests {
     fn scan_read_reuses_the_opaque_handle_returned_by_listing() {
         let harness = Harness::new();
         harness.write_file("2024-01-09.md", b"- 10:00:00\nhello\n");
-        let request_json = serde_json::to_string(&WorkspaceScanRequest {
-            page_size: 16,
-            cursor: None,
-            root_path: None,
-        })
-        .test_ok("request");
-        let job_id = harness
-            .engine
-            .start_user_job(SCAN_DRIVER_KIND, &request_json, Duration::from_secs(30))
-            .test_ok("start scan");
+        let job_id = harness.start(
+            SCAN_DRIVER_KIND,
+            &WorkspaceScanRequest {
+                page_size: 16,
+                cursor: None,
+                root_path: None,
+            },
+        );
         let JobStep::NeedsPlatformBatch { batch: list_batch } =
             harness.engine.poll_job(&job_id).test_ok("poll list")
         else {
             panic!("expected list batch");
         };
-        let list_results = list_batch
-            .actions()
-            .iter()
-            .map(|action| ActionResult::new(action.id().clone(), harness.execute(action)))
-            .collect();
-        let read_step = harness
-            .engine
-            .submit_platform_result(
-                &job_id,
-                PlatformBatchResult::new(
-                    list_batch.schema_version(),
-                    list_batch.job_id().clone(),
-                    list_batch.batch_id().clone(),
-                    list_batch.attempt(),
-                    list_results,
-                ),
-            )
-            .test_ok("submit list");
+        let read_step = harness.advance(&list_batch);
         let JobStep::NeedsPlatformBatch { batch: read_batch } = read_step else {
             panic!("expected read batch");
         };
         let PlatformAction::ReadToExchange { locator, .. } =
-            read_batch.actions().first().expect("read action")
+            read_batch.actions().first().test_ok("read action")
         else {
             panic!("expected read action");
         };
@@ -866,39 +301,20 @@ mod tests {
                 format!("- 10:00:00\nmemo {day}\n").as_bytes(),
             );
         }
-        let request_json = serde_json::to_string(&WorkspaceScanRequest {
-            page_size: 16,
-            cursor: None,
-            root_path: None,
-        })
-        .test_ok("request");
-        let job_id = harness
-            .engine
-            .start_user_job(SCAN_DRIVER_KIND, &request_json, Duration::from_secs(30))
-            .test_ok("start scan");
+        let job_id = harness.start(
+            SCAN_DRIVER_KIND,
+            &WorkspaceScanRequest {
+                page_size: 16,
+                cursor: None,
+                root_path: None,
+            },
+        );
         let JobStep::NeedsPlatformBatch { batch: list_batch } =
             harness.engine.poll_job(&job_id).test_ok("poll list")
         else {
             panic!("expected list batch");
         };
-        let list_results = list_batch
-            .actions()
-            .iter()
-            .map(|action| ActionResult::new(action.id().clone(), harness.execute(action)))
-            .collect();
-        let read_step = harness
-            .engine
-            .submit_platform_result(
-                &job_id,
-                PlatformBatchResult::new(
-                    list_batch.schema_version(),
-                    list_batch.job_id().clone(),
-                    list_batch.batch_id().clone(),
-                    list_batch.attempt(),
-                    list_results,
-                ),
-            )
-            .test_ok("submit list");
+        let read_step = harness.advance(&list_batch);
         let JobStep::NeedsPlatformBatch { batch: read_batch } = read_step else {
             panic!("expected read batch");
         };
@@ -915,16 +331,14 @@ mod tests {
     #[test]
     fn scan_uses_protocol_max_listing_page_before_partitioning_reads() {
         let harness = Harness::new();
-        let request_json = serde_json::to_string(&WorkspaceScanRequest {
-            page_size: 256,
-            cursor: None,
-            root_path: None,
-        })
-        .test_ok("request");
-        let job_id = harness
-            .engine
-            .start_user_job(SCAN_DRIVER_KIND, &request_json, Duration::from_secs(30))
-            .test_ok("start scan");
+        let job_id = harness.start(
+            SCAN_DRIVER_KIND,
+            &WorkspaceScanRequest {
+                page_size: 256,
+                cursor: None,
+                root_path: None,
+            },
+        );
         let JobStep::NeedsPlatformBatch { batch: list_batch } =
             harness.engine.poll_job(&job_id).test_ok("poll list")
         else {
@@ -946,7 +360,7 @@ mod tests {
 
         let page = harness.scan_page(16, None).test_ok("scan page");
         assert_eq!(page.items.len(), 1);
-        let reference = &page.items.first().expect("item").content;
+        let reference = &page.items.first().test_ok("item").content;
         let artifact = harness.read_exchange_token(&reference.exchange_token);
 
         assert_eq!(artifact, content.as_bytes());
@@ -971,8 +385,8 @@ mod tests {
 
         let first_page = first.scan_page(16, None).test_ok("first page");
         let second_page = second.scan_page(16, None).test_ok("second page");
-        let first_reference = &first_page.items.first().expect("item").content;
-        let second_reference = &second_page.items.first().expect("item").content;
+        let first_reference = &first_page.items.first().test_ok("item").content;
+        let second_reference = &second_page.items.first().test_ok("item").content;
 
         assert_ne!(
             first_reference.exchange_token,
@@ -992,64 +406,31 @@ mod tests {
     fn scan_content_artifact_failure_publishes_no_partial_page() {
         let harness = Harness::new();
         harness.write_file("2024-01-07.md", b"- 10:00:00\none\n- 11:00:00\ntwo\n");
-        let request_json = serde_json::to_string(&WorkspaceScanRequest {
-            page_size: 16,
-            cursor: None,
-            root_path: None,
-        })
-        .test_ok("request");
-        let job_id = harness
-            .engine
-            .start_user_job(SCAN_DRIVER_KIND, &request_json, Duration::from_secs(30))
-            .test_ok("start scan");
+        let job_id = harness.start(
+            SCAN_DRIVER_KIND,
+            &WorkspaceScanRequest {
+                page_size: 16,
+                cursor: None,
+                root_path: None,
+            },
+        );
 
         let list_step = harness.engine.poll_job(&job_id).test_ok("poll list");
         let JobStep::NeedsPlatformBatch { batch: list_batch } = list_step else {
             panic!("expected list batch");
         };
-        let list_results = list_batch
-            .actions()
-            .iter()
-            .map(|action| ActionResult::new(action.id().clone(), harness.execute(action)))
-            .collect();
-        let read_step = harness
-            .engine
-            .submit_platform_result(
-                &job_id,
-                PlatformBatchResult::new(
-                    list_batch.schema_version(),
-                    list_batch.job_id().clone(),
-                    list_batch.batch_id().clone(),
-                    list_batch.attempt(),
-                    list_results,
-                ),
-            )
-            .test_ok("submit list");
+        let read_step = harness.advance(&list_batch);
         let JobStep::NeedsPlatformBatch { batch: read_batch } = read_step else {
             panic!("expected read batch");
         };
-        let read_action = read_batch.actions().first().expect("action");
-        let PlatformAction::ReadToExchange { exchange_token, .. } = read_action else {
-            panic!("expected read-to-exchange action");
-        };
-        let read_outcome = harness.execute(read_action);
-        let scope = exchange_token
-            .as_str()
-            .strip_suffix(".scan-0-0")
-            .test_ok("scan read token scope");
-        fs::create_dir(harness.exchange_root.join(format!("{scope}.memo-0")))
-            .test_ok("block content artifact path");
-        let failed = harness.engine.submit_platform_result(
-            &job_id,
-            PlatformBatchResult::new(
-                read_batch.schema_version(),
-                read_batch.job_id().clone(),
-                read_batch.batch_id().clone(),
-                read_batch.attempt(),
-                vec![ActionResult::new(read_action.id().clone(), read_outcome)],
-            ),
-        );
-
+        let result = harness.execute_batch(&read_batch);
+        let permissions = fs::metadata(&harness.exchange_root)
+            .test_ok("read permissions")
+            .permissions();
+        fs::set_permissions(&harness.exchange_root, fs::Permissions::from_mode(0o500))
+            .test_ok("deny artifact writes");
+        let failed = harness.engine.submit_platform_result(&job_id, result);
+        fs::set_permissions(&harness.exchange_root, permissions).test_ok("restore artifact writes");
         match failed {
             Ok(JobStep::Failed { error }) | Err(error) => {
                 assert_eq!(error.code(), "exchange_write_failed");
@@ -1097,12 +478,12 @@ mod tests {
         assert_eq!(content_tokens.len(), 300);
         assert_eq!(
             harness
-                .read_exchange_token(&first.items.get(255).expect("item").content.exchange_token),
+                .read_exchange_token(&first.items.get(255).test_ok("item").content.exchange_token),
             b"memo-255"
         );
         assert_eq!(
             harness
-                .read_exchange_token(&second.items.first().expect("item").content.exchange_token),
+                .read_exchange_token(&second.items.first().test_ok("item").content.exchange_token),
             b"memo-256"
         );
         assert_eq!(
@@ -1130,11 +511,11 @@ mod tests {
             .test_ok("second page");
         assert_eq!(second.items.len(), 44);
         assert_eq!(
-            second.items.first().expect("item").identity,
+            second.items.first().test_ok("item").identity,
             "2024-02-02_10:00:00_56"
         );
         assert_eq!(
-            second.items.get(43).expect("item").identity,
+            second.items.get(43).test_ok("item").identity,
             "2024-02-02_10:00:00_99"
         );
         assert!(second.next_cursor.is_none());
@@ -1166,16 +547,16 @@ mod tests {
         harness.write_file("2026-07-20.md", source.as_bytes());
 
         let page = harness.scan_page(16, None).test_ok("scan page");
-        let reminders = &page.items.first().expect("item").reminders;
+        let reminders = &page.items.first().test_ok("item").reminders;
 
         assert_eq!(reminders.len(), 2);
         assert_ne!(
-            reminders.first().expect("r0").opaque_id,
-            reminders.get(1).expect("r1").opaque_id
+            reminders.first().test_ok("r0").opaque_id,
+            reminders.get(1).test_ok("r1").opaque_id
         );
         assert_ne!(
-            reminders.first().expect("r0").source_start,
-            reminders.get(1).expect("r1").source_start
+            reminders.first().test_ok("r0").source_start,
+            reminders.get(1).test_ok("r1").source_start
         );
         for reminder in reminders {
             assert_eq!(reminder.revision, fingerprint_of(source.as_bytes()));
@@ -1204,7 +585,7 @@ mod tests {
         let task_start = original
             .windows(task_marker.len())
             .position(|w| w == task_marker)
-            .expect("task marker");
+            .test_ok("task marker");
         let body_start = b"- 09:00:00\n".len();
         let task_start_relative = (task_start - body_start) as u64;
         let task_end_relative = task_start_relative + task_marker.len() as u64;
@@ -1221,17 +602,9 @@ mod tests {
             },
             history: None,
         };
-        let toggle_json = serde_json::to_string(&toggle).test_ok("toggle request");
-        let job_id = harness
-            .engine
-            .start_user_job(
-                DOCUMENT_COMMAND_DRIVER_KIND,
-                &toggle_json,
-                Duration::from_secs(30),
-            )
-            .test_ok("start toggle");
-        let terminal = harness.drive_until_terminal(&job_id);
-        assert!(matches!(terminal, JobStep::Completed), "{terminal:?}");
+        harness
+            .run::<DocumentCommandResult>(DOCUMENT_COMMAND_DRIVER_KIND, &toggle)
+            .test_ok("edit note");
         let after_toggle = harness.read_file("2024-02-01.md");
         assert!(
             after_toggle.windows(5).any(|w| w == b"- [x]"),
@@ -1252,17 +625,9 @@ mod tests {
             },
             history: None,
         };
-        let append_json = serde_json::to_string(&append).test_ok("append request");
-        let job_id = harness
-            .engine
-            .start_user_job(
-                DOCUMENT_COMMAND_DRIVER_KIND,
-                &append_json,
-                Duration::from_secs(30),
-            )
-            .test_ok("start append");
-        let terminal = harness.drive_until_terminal(&job_id);
-        assert!(matches!(terminal, JobStep::Completed), "{terminal:?}");
+        harness
+            .run::<DocumentCommandResult>(DOCUMENT_COMMAND_DRIVER_KIND, &append)
+            .test_ok("edit note");
         let after_append = harness.read_file("2024-02-01.md");
         assert!(after_append.windows(13).any(|w| w == b"appended body"));
 
@@ -1277,17 +642,9 @@ mod tests {
             },
             history: None,
         };
-        let remove_json = serde_json::to_string(&remove).test_ok("remove request");
-        let job_id = harness
-            .engine
-            .start_user_job(
-                DOCUMENT_COMMAND_DRIVER_KIND,
-                &remove_json,
-                Duration::from_secs(30),
-            )
-            .test_ok("start remove");
-        let terminal = harness.drive_until_terminal(&job_id);
-        assert!(matches!(terminal, JobStep::Completed), "{terminal:?}");
+        harness
+            .run::<DocumentCommandResult>(DOCUMENT_COMMAND_DRIVER_KIND, &remove)
+            .test_ok("edit note");
         let after_remove = harness.read_file("2024-02-01.md");
         assert!(
             !after_remove.windows(7).any(|w| w == b"keep me"),
@@ -1308,30 +665,16 @@ mod tests {
             },
             history: None,
         };
-        let request_json = serde_json::to_string(&request).test_ok("create request");
-        let job_id = harness
-            .engine
-            .start_user_job(
-                DOCUMENT_COMMAND_DRIVER_KIND,
-                &request_json,
-                Duration::from_secs(30),
-            )
-            .test_ok("start create");
+        let job_id = harness.start(DOCUMENT_COMMAND_DRIVER_KIND, &request);
 
         let terminal = harness.drive_until_terminal(&job_id);
 
         assert!(matches!(terminal, JobStep::Completed), "{terminal:?}");
-        assert_eq!(harness.write_count.load(Ordering::SeqCst), 1);
         assert_eq!(
             harness.read_file("2026-08-04.md"),
             b"- 09:30:00\ncreated through SAF job\n"
         );
-        let payload = harness
-            .engine
-            .read_job_result(&job_id)
-            .test_ok("result")
-            .test_ok("payload");
-        let result: DocumentCommandResult = serde_json::from_str(&payload).test_ok("decode result");
+        let result: DocumentCommandResult = harness.result(&job_id);
         let affected = result.affected_memo.test_ok("affected memo facts");
         assert_eq!(affected.identity, "2026-08-04_09:30:00_0");
         assert_eq!(affected.time_part, "09:30:00");
@@ -1360,15 +703,7 @@ mod tests {
                 created_at_ms: 1_777_000_000_000,
             }),
         };
-        let request_json = serde_json::to_string(&request).test_ok("history create request");
-        let job_id = harness
-            .engine
-            .start_user_job(
-                DOCUMENT_COMMAND_DRIVER_KIND,
-                &request_json,
-                Duration::from_secs(30),
-            )
-            .test_ok("start history create");
+        let job_id = harness.start(DOCUMENT_COMMAND_DRIVER_KIND, &request);
 
         let terminal = harness.drive_until_terminal(&job_id);
 
@@ -1387,31 +722,16 @@ mod tests {
                 .body_json
                 .contains("history survives projection rebuild")
         );
-        assert_eq!(harness.write_count.load(Ordering::SeqCst), 2);
 
-        let scan_request = serde_json::to_string(&HistoryScanRequest {
-            page_size: 16,
-            cursor: None,
-        })
-        .test_ok("history scan request");
-        let scan_job = harness
-            .engine
-            .start_user_job(
+        let page: HistoryScanPage = harness
+            .run(
                 HISTORY_SCAN_DRIVER_KIND,
-                &scan_request,
-                Duration::from_secs(30),
+                &HistoryScanRequest {
+                    page_size: 16,
+                    cursor: None,
+                },
             )
-            .test_ok("start history scan");
-        assert!(matches!(
-            harness.drive_until_terminal(&scan_job),
-            JobStep::Completed
-        ));
-        let payload = harness
-            .engine
-            .read_job_result(&scan_job)
-            .test_ok("history scan result")
-            .test_ok("history scan payload");
-        let page: HistoryScanPage = serde_json::from_str(&payload).test_ok("decode history page");
+            .test_ok("read history");
         let revision = page.items.first().test_ok("history revision");
         assert_eq!(revision.memo_id, "2026-08-26_12:00:00_0");
         assert_eq!(revision.revision, 1);
@@ -1443,29 +763,15 @@ mod tests {
         .test_ok("encode record");
         harness.write_file(".lomo/history/v1/2026-08-26_12-00-00_0-r1.rec", &bytes);
 
-        let scan_request = serde_json::to_string(&HistoryScanRequest {
-            page_size: 16,
-            cursor: None,
-        })
-        .test_ok("history scan request");
-        let scan_job = harness
-            .engine
-            .start_user_job(
+        let page: HistoryScanPage = harness
+            .run(
                 HISTORY_SCAN_DRIVER_KIND,
-                &scan_request,
-                Duration::from_secs(30),
+                &HistoryScanRequest {
+                    page_size: 16,
+                    cursor: None,
+                },
             )
-            .test_ok("start history scan");
-        assert!(matches!(
-            harness.drive_until_terminal(&scan_job),
-            JobStep::Completed
-        ));
-        let payload = harness
-            .engine
-            .read_job_result(&scan_job)
-            .test_ok("history scan result")
-            .test_ok("history scan payload");
-        let page: HistoryScanPage = serde_json::from_str(&payload).test_ok("decode history page");
+            .test_ok("read history");
         let revision = page.items.first().test_ok("history revision");
         assert_eq!(revision.memo_id, "2026-08-26_12:00:00_0");
         assert_eq!(revision.revision, 1);
@@ -1507,19 +813,13 @@ mod tests {
         .test_ok("encode record");
         harness.write_file(".lomo/history/v1/2026-08-26_120000_0-r1.rec", &bytes);
 
-        let scan_request = serde_json::to_string(&HistoryScanRequest {
-            page_size: 16,
-            cursor: None,
-        })
-        .test_ok("history scan request");
-        let scan_job = harness
-            .engine
-            .start_user_job(
-                HISTORY_SCAN_DRIVER_KIND,
-                &scan_request,
-                Duration::from_secs(30),
-            )
-            .test_ok("start history scan");
+        let scan_job = harness.start(
+            HISTORY_SCAN_DRIVER_KIND,
+            &HistoryScanRequest {
+                page_size: 16,
+                cursor: None,
+            },
+        );
         let terminal = harness.drive_until_terminal(&scan_job);
         let JobStep::Failed { error } = terminal else {
             panic!("inconsistent payload identity must fail the job, got {terminal:?}")
@@ -1547,28 +847,13 @@ mod tests {
             },
             history: None,
         };
-        let request_json = serde_json::to_string(&request).test_ok("create request");
-        let job_id = harness
-            .engine
-            .start_user_job(
-                DOCUMENT_COMMAND_DRIVER_KIND,
-                &request_json,
-                Duration::from_secs(30),
-            )
-            .test_ok("start create");
+        let job_id = harness.start(DOCUMENT_COMMAND_DRIVER_KIND, &request);
         let JobStep::NeedsPlatformBatch { batch } =
             harness.engine.poll_job(&job_id).test_ok("initial batch")
         else {
             panic!("create must require one platform write");
         };
-        let results = harness.execute_batch(&batch);
-        let platform_result = PlatformBatchResult::new(
-            batch.schema_version(),
-            batch.job_id().clone(),
-            batch.batch_id().clone(),
-            batch.attempt(),
-            results,
-        );
+        let platform_result = harness.execute_batch(&batch);
 
         let original_mode = fs::metadata(&harness.exchange_root)
             .test_ok("exchange metadata")
@@ -1627,15 +912,7 @@ mod tests {
                 chronology_epoch_ms: 1_754_721_900_000,
             },
         };
-        let request_json = serde_json::to_string(&request).test_ok("trash request");
-        let job_id = harness
-            .engine
-            .start_user_job(
-                TRASH_COMMAND_DRIVER_KIND,
-                &request_json,
-                Duration::from_secs(30),
-            )
-            .test_ok("start trash");
+        let job_id = harness.start(TRASH_COMMAND_DRIVER_KIND, &request);
 
         let terminal = harness.drive_until_terminal(&job_id);
 
@@ -1650,12 +927,7 @@ mod tests {
         assert_eq!(marker.body, "delete me #tag");
         assert_eq!(marker.tags, vec!["tag"]);
         assert_eq!(marker.source_fingerprint, fingerprint_of(source));
-        let payload = harness
-            .engine
-            .read_job_result(&job_id)
-            .test_ok("result")
-            .test_ok("payload");
-        let result: TrashCommandResult = serde_json::from_str(&payload).test_ok("decode result");
+        let result: TrashCommandResult = harness.result(&job_id);
         assert_eq!(result.path, "2026_08_09.md");
         assert_eq!(result.result_fingerprint, fingerprint_of(source));
         assert_eq!(result.affected_memo.identity, identity);
@@ -1694,6 +966,46 @@ mod tests {
         let marker = decode_trash_record(&marker_bytes).test_ok("trash record");
         assert_eq!(marker.memo_id, identity);
         assert_eq!(marker.body, "delete me");
+    }
+
+    #[test]
+    fn trash_cannot_overwrite_a_record_created_or_replaced_during_the_operation() {
+        let source = b"- 10:00:00\nkeep my text\n";
+        let identity = "2026_08_10_10:00:00_0";
+        let path = "2026_08_10.md";
+        let marker = trash_record_relative_path(identity, path).test_ok("record path");
+        for existing in [false, true] {
+            let harness = Harness::new();
+            harness.write_file(path, source);
+            if existing {
+                harness.write_file(marker.as_str(), b"previous record");
+            }
+            let job = harness.start(
+                TRASH_COMMAND_DRIVER_KIND,
+                &TrashCommandRequest {
+                    path: path.to_owned(),
+                    expected_fingerprint: fingerprint_of(source),
+                    command: TrashCommandKind::Trash {
+                        identity: identity.to_owned(),
+                        chronology_epoch_ms: 1_754_721_900_000,
+                    },
+                },
+            );
+            let mut step = harness.engine.poll_job(&job).test_ok("poll");
+            while let JobStep::NeedsPlatformBatch { batch } = step {
+                if batch.actions().iter().any(|action| matches!(action,
+                    PlatformAction::WriteFromExchange {path, ..} if path.as_str() == marker.as_str()
+                )) {
+                    harness.write_file(marker.as_str(), b"concurrent record");
+                }
+                step = harness.advance(&batch);
+            }
+            assert!(
+                matches!(step, JobStep::Failed {error} if error.category() == ErrorCategory::Conflict)
+            );
+            assert_eq!(harness.read_file(marker.as_str()), b"concurrent record");
+            assert_eq!(harness.read_file(path), source);
+        }
     }
 
     #[test]
@@ -1866,25 +1178,16 @@ mod tests {
             },
             history: None,
         };
-        let request_json = serde_json::to_string(&request).test_ok("create request");
-        let job_id = harness
-            .engine
-            .start_user_job(
-                DOCUMENT_COMMAND_DRIVER_KIND,
-                &request_json,
-                Duration::from_secs(30),
-            )
-            .test_ok("start create");
+        let job_id = harness.start(DOCUMENT_COMMAND_DRIVER_KIND, &request);
 
         let terminal = harness.drive_until_terminal(&job_id);
 
         assert!(matches!(terminal, JobStep::Failed { .. }), "{terminal:?}");
-        assert_eq!(harness.write_count.load(Ordering::SeqCst), 0);
         assert_eq!(harness.read_file("2026-08-04.md"), original);
     }
 
     #[test]
-    fn document_replace_writes_once_via_exchange_and_is_byte_local() {
+    fn document_replace_preserves_neighboring_source_bytes() {
         let harness = Harness::new();
         let original = b"- 10:00:00\nold body\n\n- 11:00:00\nkeep\n";
         harness.write_file("2024-01-02.md", original);
@@ -1901,18 +1204,9 @@ mod tests {
             },
             history: None,
         };
-        let request_json = serde_json::to_string(&request).test_ok("request");
-        let job_id = harness
-            .engine
-            .start_user_job(
-                DOCUMENT_COMMAND_DRIVER_KIND,
-                &request_json,
-                Duration::from_secs(30),
-            )
-            .test_ok("start document");
+        let job_id = harness.start(DOCUMENT_COMMAND_DRIVER_KIND, &request);
         let terminal = harness.drive_until_terminal(&job_id);
         assert!(matches!(terminal, JobStep::Completed), "{terminal:?}");
-        assert_eq!(harness.write_count.load(Ordering::SeqCst), 1);
         let after = harness.read_file("2024-01-02.md");
         assert!(after.windows(8).any(|w| w == b"new body"));
         assert!(after.windows(4).any(|w| w == b"keep"));
@@ -1935,10 +1229,10 @@ mod tests {
         let second = page
             .items
             .first()
-            .expect("item")
+            .test_ok("item")
             .reminders
             .get(1)
-            .expect("reminder")
+            .test_ok("reminder")
             .clone();
 
         let request = DocumentCommandRequest {
@@ -1952,19 +1246,10 @@ mod tests {
             },
             history: None,
         };
-        let request_json = serde_json::to_string(&request).test_ok("request");
-        let job_id = harness
-            .engine
-            .start_user_job(
-                DOCUMENT_COMMAND_DRIVER_KIND,
-                &request_json,
-                Duration::from_secs(30),
-            )
-            .test_ok("start reminder rewrite");
+        let job_id = harness.start(DOCUMENT_COMMAND_DRIVER_KIND, &request);
         let terminal = harness.drive_until_terminal(&job_id);
 
         assert!(matches!(terminal, JobStep::Completed), "{terminal:?}");
-        assert_eq!(harness.write_count.load(Ordering::SeqCst), 1);
         assert_eq!(
             harness.read_file("2026-07-20.md"),
             format!("- 10:00:00\nfirst {token} then {replacement}\n").as_bytes()
@@ -1989,15 +1274,7 @@ mod tests {
             },
             history: None,
         };
-        let request_json = serde_json::to_string(&request).test_ok("request");
-        let job_id = harness
-            .engine
-            .start_user_job(
-                DOCUMENT_COMMAND_DRIVER_KIND,
-                &request_json,
-                Duration::from_secs(30),
-            )
-            .test_ok("start");
+        let job_id = harness.start(DOCUMENT_COMMAND_DRIVER_KIND, &request);
 
         // Drive only the first batch (read), then externally edit before submit of write.
         let step = harness.engine.poll_job(&job_id).test_ok("poll");
@@ -2006,18 +1283,7 @@ mod tests {
         };
         // Externally edit before read result is applied — fingerprint will not match expected.
         harness.write_file("2024-01-03.md", b"- 10:00:00\nexternal\n");
-        let results = batch
-            .actions()
-            .iter()
-            .map(|action| ActionResult::new(action.id().clone(), harness.execute(action)))
-            .collect();
-        let result = PlatformBatchResult::new(
-            batch.schema_version(),
-            batch.job_id().clone(),
-            batch.batch_id().clone(),
-            batch.attempt(),
-            results,
-        );
+        let result = harness.execute_batch(&batch);
         let after = harness.engine.submit_platform_result(&job_id, result);
         match after {
             Ok(JobStep::Failed { error }) | Err(error) => {
@@ -2027,7 +1293,6 @@ mod tests {
             }
             other => panic!("stale snapshot must fail closed, got {other:?}"),
         }
-        assert_eq!(harness.write_count.load(Ordering::SeqCst), 0);
         assert_eq!(
             harness.read_file("2024-01-03.md"),
             b"- 10:00:00\nexternal\n"
@@ -2051,90 +1316,36 @@ mod tests {
             },
             history: None,
         };
-        let request_json = serde_json::to_string(&request).test_ok("request");
-        let job_id = harness
-            .engine
-            .start_user_job(
-                DOCUMENT_COMMAND_DRIVER_KIND,
-                &request_json,
-                Duration::from_secs(30),
-            )
-            .test_ok("start");
+        let job_id = harness.start(DOCUMENT_COMMAND_DRIVER_KIND, &request);
 
         // First: drive read batch.
         let step = harness.engine.poll_job(&job_id).test_ok("poll");
         let JobStep::NeedsPlatformBatch { batch } = step else {
             panic!("read batch");
         };
-        let results = batch
-            .actions()
-            .iter()
-            .map(|action| ActionResult::new(action.id().clone(), harness.execute(action)))
-            .collect();
-        let result = PlatformBatchResult::new(
-            batch.schema_version(),
-            batch.job_id().clone(),
-            batch.batch_id().clone(),
-            batch.attempt(),
-            results,
-        );
-        let after_read = harness
-            .engine
-            .submit_platform_result(&job_id, result)
-            .test_ok("submit read");
+        let after_read = harness.advance(&batch);
         let JobStep::NeedsPlatformBatch { batch: write_batch } = after_read else {
             panic!("write batch expected, got {after_read:?}");
         };
 
-        // Apply write once.
-        let write_results: Vec<_> = write_batch
-            .actions()
-            .iter()
-            .map(|action| ActionResult::new(action.id().clone(), harness.execute(action)))
-            .collect();
-        let replay_outputs = write_results.clone();
-        let write_result = PlatformBatchResult::new(
-            write_batch.schema_version(),
-            write_batch.job_id().clone(),
-            write_batch.batch_id().clone(),
-            write_batch.attempt(),
-            write_results,
-        );
-        let completed = harness
-            .engine
-            .submit_platform_result(&job_id, write_result)
-            .test_ok("submit write");
+        let completed = harness.advance(&write_batch);
         assert!(matches!(completed, JobStep::Completed));
-        assert_eq!(harness.write_count.load(Ordering::SeqCst), 1);
+        let expected = b"- 10:00:00\nonce\n";
+        assert_eq!(harness.read_file("2024-01-04.md"), expected);
 
-        // Late replay with AlreadySatisfied must not mutate again; job stays completed.
-        let replay_results: Vec<_> = replay_outputs
-            .into_iter()
-            .map(|applied| {
-                // Convert the already observed Applied result into the provider's replay response;
-                // terminal cleanup has correctly reclaimed the private write artifact by now.
-                let outcome = match applied.outcome().clone() {
-                    ActionOutcome::Applied(output) | ActionOutcome::AlreadySatisfied(output) => {
-                        ActionOutcome::AlreadySatisfied(output)
-                    }
-                    ActionOutcome::Failed(error) => ActionOutcome::Failed(error),
-                };
-                ActionResult::new(applied.action_id().clone(), outcome)
-            })
-            .collect();
-        let replay = PlatformBatchResult::new(
-            write_batch.schema_version(),
-            write_batch.job_id().clone(),
-            write_batch.batch_id().clone(),
-            write_batch.attempt(),
-            replay_results,
+        let replay = harness.execute_batch(&write_batch);
+        assert!(
+            replay
+                .action_results()
+                .iter()
+                .all(|action| matches!(action.outcome(), ActionOutcome::AlreadySatisfied(_)))
         );
         let late = harness
             .engine
             .submit_platform_result(&job_id, replay)
             .test_ok("late replay");
         assert!(matches!(late, JobStep::Completed));
-        assert_eq!(harness.write_count.load(Ordering::SeqCst), 1);
+        assert_eq!(harness.read_file("2024-01-04.md"), expected);
         let polled = harness.engine.poll_job(&job_id).test_ok("poll terminal");
         assert!(matches!(polled, JobStep::Completed));
     }

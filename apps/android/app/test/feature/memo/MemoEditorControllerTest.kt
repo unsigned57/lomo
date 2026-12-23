@@ -1,56 +1,20 @@
-/*
- * Behavior Contract:
- * - Unit under test: MemoEditorController.
- * - Owning layer: app.
- * - Priority tier: P1.
- * - Capability: own one editor session, including acknowledged submit/close transitions.
- *
- * Scenarios:
- * - Given create/edit input, when open/append/expand/backfill/close actions run, then session state
- *   changes without losing text unexpectedly.
- * - Given a submit is in flight, when dismiss is requested, then close is refused and the draft is
- *   retained; failure unlocks retry, and only the matching committed retry closes the editor.
- *
- * Observable outcomes:
- * - Visibility, editing memo, input/selection, mode, backfill state, submission status and ids.
- *
- * TDD proof:
- * - RED on 2026-08-09 because submit had no controller state and the sheet closed unconditionally
- *   immediately after dispatching a fire-and-forget mutation.
- *
- * Excludes:
- * - Compose sheet animation, activity-result launchers, repository writes, and media save wiring.
- *
- * Test Change Justification:
- * - Reason category: editor submission lifecycle and controller state machine; editor back-press query removal.
- * - Old behavior/assertion being replaced: unconditional editor close on submission dispatch; consumeBackPress()
- *   returning true once from the long form and false from the compact card.
- * - Why old assertion is no longer correct: editor must remain open until durable acknowledgement is received;
- *   the sheet now collapses through setExpanded(false) itself, so consumeBackPress() had no caller and was deleted.
- * - Coverage preserved by: all text editing, cursor insertion, mode switching, and submission retry scenarios remain
- *   fully tested; the collapse scenario still asserts compact mode with text and selection intact, and that a
- *   second collapse from compact changes nothing.
- * - Why this is not fitting the test to the implementation: verifies invariant preventing user draft data loss.
- */
-
 package com.lomo.app.feature.memo
 
+import androidx.activity.result.contract.ActivityResultContracts.PickVisualMedia
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
 import com.lomo.app.testing.AppFunSpec
 import com.lomo.app.testing.verifiedEditSession
+import com.lomo.app.util.CameraMode
+import com.lomo.app.util.PendingCapture
+import com.lomo.domain.model.DraftId
 import com.lomo.domain.model.Memo
 import com.lomo.ui.component.input.InputEditorDisplayMode
 import io.kotest.matchers.shouldBe
+import kotlin.io.path.createTempDirectory
+
 class MemoEditorControllerTest : AppFunSpec() {
     init {
-        /*
-         * Behavior Contract:
-         * - Capability: Strict cursor-position attachment insertion.
-         * - Given: A text editor with an active cursor position or range selection.
-         * - When: `appendMarkdownBlock` or `appendImageMarkdown` is invoked.
-         * - Then: The markdown content is inserted/replaced strictly at the cursor position, formatted as a proper block with clean newlines as necessary, and selection is placed at the end of insertion.
-         */
         test("appendMarkdownBlock inserts strictly at active selection cursor and range") {
             val controller = MemoEditorController()
 
@@ -69,13 +33,6 @@ class MemoEditorControllerTest : AppFunSpec() {
             controller.inputValue.text shouldBe "Hello \n![image](path)\n World"
         }
 
-        /*
-         * Behavior Contract:
-         * - Capability: Multi-image markdown block insertion.
-         * - Given: A text editor with active cursor.
-         * - When: `appendImagesMarkdown` is invoked with empty or multiple paths.
-         * - Then: Empty paths leave text unchanged; multiple paths insert consecutive image lines separated by newline, cursor at end.
-         */
         test("appendImagesMarkdown formats multiple images as consecutive block lines") {
             val controller = MemoEditorController()
             controller.openForCreate("Prefix Note")
@@ -92,15 +49,54 @@ class MemoEditorControllerTest : AppFunSpec() {
             controller.inputValue.text shouldBe "Prefix Note\n![image](images/1.jpg)\n![image](images/2.png)"
             controller.inputValue.selection shouldBe TextRange(controller.inputValue.text.length)
         }
-        /*
-         * Behavior Contract:
-         * - Capability: List auto-continuation on Enter.
-         * - Given: A text editor containing a list item (ordered, unordered, checkbox/task list).
-         * - When: The user types a newline character (\n) at the end of a list item.
-         * - Then:
-         *   1. If the list item has non-blank content, the list format (bullet/number/checkbox/indent) is continued on the new line, with ordered list numbers incremented by 1.
-         *   2. If the list item has blank content (meaning the user pressed Enter on an empty list item), the list marker is deleted to cleanly end the list.
-         */
+        test("camera results keep only nonempty successful captures for the originating draft") {
+            val cache = createTempDirectory("camera").toFile()
+            val draft = DraftId("camera")
+            try {
+                val clip = PendingCapture.create(cache, CameraMode.VIDEO, draft)
+                clip.file.extension shouldBe "mp4"
+                clip.file.writeBytes(byteArrayOf(1))
+                clip.accept(true, draft) shouldBe true
+                clip.file.exists() shouldBe true
+                clip.discard()
+                clip.file.exists() shouldBe false
+
+                val cancelled = PendingCapture.create(cache, CameraMode.PHOTO, draft)
+                cancelled.file.extension shouldBe "jpg"
+                cancelled.file.writeBytes(byteArrayOf(2))
+                cancelled.accept(false, draft) shouldBe false
+                cancelled.file.exists() shouldBe false
+
+                val empty = PendingCapture.create(cache, CameraMode.VIDEO, draft)
+                empty.accept(true, draft) shouldBe false
+                empty.file.exists() shouldBe false
+
+                val stale = PendingCapture.create(cache, CameraMode.VIDEO, draft)
+                stale.file.writeBytes(byteArrayOf(3))
+                stale.accept(true, DraftId("other")) shouldBe false
+                stale.file.exists() shouldBe false
+            } finally {
+                cache.deleteRecursively()
+            }
+        }
+
+        test("photo and video picking requires an active image directory") {
+            val session = MemoEditorSessionState(imageDirectory = null, ownerDraftId = DraftId("picker"))
+            session.pickerMediaType() shouldBe null
+            val workspace = session.copy(rootPath = "/notes")
+            workspace.pickerMediaType() shouldBe null
+            workspace.copy(imageDirectory = "/notes").pickerMediaType() shouldBe PickVisualMedia.ImageAndVideo
+            workspace.copy(imageDirectory = "/images").pickerMediaType() shouldBe PickVisualMedia.ImageAndVideo
+        }
+
+        test("mixed visual attachments preserve picker order at the selection") {
+            val controller = MemoEditorController()
+            controller.openForCreate("a-b")
+            controller.updateInputValue(TextFieldValue("a-b", TextRange(1, 2)))
+            controller.appendImagesMarkdown(listOf("media/a.jpg", "media/b.mp4"))
+            controller.inputValue.text shouldBe "a\n![image](media/a.jpg)\n![video](media/b.mp4)\nb"
+        }
+
         test("updateInputValue auto continues list marker on newline and clears empty markers") {
             val controller = MemoEditorController()
 

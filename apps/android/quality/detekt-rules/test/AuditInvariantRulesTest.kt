@@ -15,53 +15,6 @@ import java.nio.file.Files
 import kotlin.io.path.createDirectories
 import kotlin.io.path.writeText
 
-/*
- * Behavior Contract:
- * - Unit under test: audit-invariant rules (NoMintedIdentity, NoErrorMessageControlFlow,
- *   NoPlaceholderCollaborator, NoCapabilitySeam, NoSecretInWorkPayload, NoNamePredicateDelete,
- *   NoCorruptionEmptyReset, NoDomainClock, NoConstantStatusValue)
- * - Owning layer: quality (first-principles audit invariants)
- * - Priority tier: P0
- *
- * Capability:
- * - Identity fields must not be forged at call sites: UUID/Random/clock mints into
- *   identity fields, and content-hash mints into sequencing identity (token/epoch/generation/
- *   fence/revision/version/nonce). Content-addressed digests into id/digest fields are measured
- *   identity and allowed.
- *   Id/Token/Epoch/Generation/Fence/Revision/Nonce-named targets or Request/Command/
- *   Intent/Envelope constructor arguments.
- * - Control flow must not decide on diagnostic message text.
- * - Capability collaborators must not be placeholder objects or optional seams.
- * - WorkManager payloads must not carry secret values.
- * - Destructive operations must not select targets by fuzzy name predicates.
- * - Corruption handlers must not silently reset to empty state.
- * - domain must not read the platform wall clock inline.
- * - Measured status fields must not be fed literal constants.
- *
- * Scenarios:
- * - Given each violation shape in a compiled fixture, when linted, then a finding is reported.
- * - Given the owner-minted, injected-seam, exact-match, typed-error and measured-value shapes,
- *   when linted, then no finding is reported.
- *
- * Observable outcomes:
- * - Registered rule presence, finding counts and finding messages.
- *
- * TDD proof:
- * - Fails before the rules exist because the fixture shapes compile without findings.
- *
- * Excludes:
- * - Rust-side equivalents (lomo-architecture-tests policy module) and runtime behavior.
- *
- * Test Change Justification:
- * Reason category: Mechanical formatting and import alignment for AuditInvariantRules.
- * Old behavior/assertion being replaced: None; existing scenario bodies and expected results are retained.
- * Why old assertion is no longer correct: Existing assertions remain correct. Layout, imports, and equivalent
- * fixture declaration syntax do not change their behavior.
- * Coverage preserved by: The existing scenarios, including registers all audit-invariant rules in the rule
- * set; NoMintedIdentity: flags UUID minted into request operationId argument.
- * Why this is not fitting the test to the implementation: No expected result is relaxed or replaced; the
- * original behavior locks remain executable.
- */
 class AuditInvariantRulesTest :
     FunSpec({
         test("registers all audit-invariant rules in the rule set") {

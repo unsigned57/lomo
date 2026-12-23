@@ -1,26 +1,30 @@
 package com.lomo.data.repository
 
 import com.lomo.data.engine.SessionNativeBridge
+import com.lomo.data.engine.store.toStoreLong
 import com.lomo.data.engine.withEngineFailureConversion
 import com.lomo.domain.model.EngineReadiness
+import com.lomo.domain.model.MemoOperationId
 import com.lomo.domain.model.MemoTask
+import com.lomo.domain.model.MemoTaskTarget
 import com.lomo.domain.model.WorkspaceMount
+import com.lomo.domain.model.markdown.MarkdownSourceSpan
 import com.lomo.domain.repository.EngineReadinessRepository
 import com.lomo.domain.repository.MemoTaskRepository
 import com.lomo.domain.repository.WorkspaceMutationLease
-import com.lomo.domain.usecase.DefaultDispatcherProvider
 import com.lomo.domain.usecase.DispatcherProvider
+import com.lomo.nativebridge.SessionMemoVersion
 import com.lomo.nativebridge.SessionTaskItem
+import com.lomo.nativebridge.SessionTaskTarget
 import com.lomo.nativebridge.SessionToggleTaskRequest
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
-import java.util.UUID
 
 internal class StoreMemoTaskRepository(
     private val session: SessionNativeBridge,
     private val writeLease: WorkspaceMutationLease,
     private val readiness: EngineReadinessRepository,
-    private val dispatcherProvider: DispatcherProvider = DefaultDispatcherProvider(),
+    private val dispatcherProvider: DispatcherProvider = DispatcherProvider.Default,
 ) : MemoTaskRepository {
     /**
      * A task snapshot is only a fact once the mount admits projection reads. While the engine is
@@ -52,23 +56,18 @@ internal class StoreMemoTaskRepository(
         }
     }
 
-    // The repository is the command origin for task toggles; operation ids are minted here,
-    // once per invocation, never at the engine adapter call boundary.
-    private fun newOperationId(): String = UUID.randomUUID().toString()
-
-    override suspend fun toggleTask(task: MemoTask, done: Boolean) {
-        writeLease.withWrite { _ ->
+    override suspend fun toggleTask(target: MemoTaskTarget) {
+        val command = SessionToggleTaskRequest(
+            operationId = MemoOperationId.mint().value,
+            target = SessionTaskTarget(
+                SessionMemoVersion(target.memoId, target.contentRevision.toULong(), target.fileFingerprint),
+                target.actionSpan.startByte,
+                target.actionSpan.endByte,
+            ),
+        )
+        writeLease.withWrite {
             withContext(dispatcherProvider.io) {
-                withEngineFailureConversion {
-                    session.sessionToggleTask(
-                        SessionToggleTaskRequest(
-                            operationId = newOperationId(),
-                            memoId = task.memoId,
-                            lineIndex = task.lineIndex.toUInt(),
-                            done = done,
-                        ),
-                    )
-                }
+                withEngineFailureConversion { session.sessionToggleTask(command) }
             }
         }
     }
@@ -82,7 +81,12 @@ private fun WorkspaceMount.settledWithoutProjectionReads(): Boolean =
 private fun SessionTaskItem.toDomainTask(): MemoTask {
     require(lineIndex <= Int.MAX_VALUE.toUInt()) { "task line_index exceeds the Kotlin Int range" }
     return MemoTask(
-        memoId = memoId,
+        target = MemoTaskTarget(
+            target.version.memoId,
+            target.version.contentRevision.toStoreLong("task revision"),
+            target.version.fileFingerprint,
+            MarkdownSourceSpan(target.start, target.end),
+        ),
         lineIndex = lineIndex.toInt(),
         done = done,
         text = text,

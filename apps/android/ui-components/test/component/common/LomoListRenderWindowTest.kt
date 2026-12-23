@@ -4,24 +4,6 @@ import io.kotest.assertions.throwables.shouldThrow
 import io.kotest.core.spec.style.FunSpec
 import io.kotest.matchers.shouldBe
 
-/*
- * Behavior Contract:
- * Capability: preserve render cardinality and source identity while deletion races paging;
- * owning layer: ui-components; priority: P1.
- * Scenarios:
- * - Given a visible exit, when the source drops it first, then render keys/count stay stable
- *   and every survivor accesses its own source rank; the retained row has no source access.
- * - Given trailing placeholders, then retention shifts their source ranks without dropping one.
- * - Given multiple adjacent exits or deletion of the only row, then cardinality remains exact.
- * - Given settled retention removal, then each survivor returns to the canonical source rank.
- * - Given an invalid window, then it is rejected before list rendering.
- * Observable outcomes: actual merged render keys, item count and rendered-to-source indices.
- * TDD proof: the related enter regression failed with rank-300; deletion's original list count
- * was the raw source count (19 with 20 rendered rows) and accesses used clamped render indices.
- * GREEN: ./kotlin test --include-module=ui-components
- * --include-classes='com.lomo.ui.component.common.LomoListRenderWindowTest'
- * Excludes: physical animation frames, paging driver and persistent writes.
- */
 class LomoListRenderWindowTest :
     FunSpec({
         test(

@@ -1,8 +1,14 @@
 package com.lomo.data.reminder
 
+import com.lomo.data.engine.WorkspaceRenderBoundaryException
 import com.lomo.domain.model.Recurrence
 import com.lomo.domain.model.ReminderInterval
+import com.lomo.domain.model.ReminderMarker
+import com.lomo.domain.model.ReminderReference
+import com.lomo.domain.model.markdown.MarkdownSourceSpan
 import com.lomo.nativebridge.ReminderSnoozeInterval
+import com.lomo.nativebridge.WorkspaceReminderReference
+import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
 
 /**
@@ -35,4 +41,44 @@ internal fun ReminderInterval.toNativeSnoozeInterval(): ReminderSnoozeInterval =
     ReminderInterval.FIFTEEN_MINUTES -> ReminderSnoozeInterval.FIFTEEN_MINUTES
     ReminderInterval.THIRTY_MINUTES -> ReminderSnoozeInterval.THIRTY_MINUTES
     ReminderInterval.SIXTY_MINUTES -> ReminderSnoozeInterval.SIXTY_MINUTES
+}
+
+internal fun WorkspaceReminderReference.toDomainMarker(): ReminderMarker = ReminderMarker(
+    dueAtLocal = dueAtLocal,
+    dueAt =
+    try {
+        LocalDateTime.parse(dueAtLocal, REMINDER_DUE_AT_FORMATTER)
+    } catch (error: java.time.format.DateTimeParseException) {
+        throw WorkspaceRenderBoundaryException(
+            code = "invalid_reminder_due_at",
+            message = "Rust reminder due-at fact is invalid: ${error.message}",
+            cause = error,
+        )
+    },
+    repeatCount = repeatCount.toIntExact("repeat_count"),
+    firedCount = firedCount.toIntExact("fired_count"),
+    done = done,
+    intervalMinutes = intervalMinutes.toIntExact("interval_minutes"),
+    recurrence = recurrence.toDomainRecurrence(),
+    reference =
+    ReminderReference(
+        opaqueId = opaqueId,
+        revision = revision,
+        memoIdentity = memoIdentity,
+        sourceSpan = MarkdownSourceSpan(startByte = sourceStart, endByte = sourceEnd),
+        tokenFingerprint = tokenFingerprint,
+        fingerprintOrdinal = fingerprintOrdinal,
+        embeddedId = embeddedId,
+    ),
+    token = token,
+)
+
+private fun UInt.toIntExact(field: String): Int {
+    if (this > Int.MAX_VALUE.toUInt()) {
+        throw WorkspaceRenderBoundaryException(
+            code = "invalid_reminder_$field",
+            message = "Rust reminder $field exceeds Kotlin Int",
+        )
+    }
+    return toInt()
 }

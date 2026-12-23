@@ -41,8 +41,9 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.lomo.app.R
 import com.lomo.app.benchmark.BenchmarkAnchorContract
-import com.lomo.app.feature.update.AppUpdateDialogState
+import com.lomo.domain.model.AppUpdateInfo
 import com.lomo.domain.model.StorageArea
+import com.lomo.domain.model.StorageAreaUpdate
 import com.lomo.ui.benchmark.benchmarkAnchor
 import com.lomo.ui.benchmark.benchmarkAnchorRoot
 import com.lomo.ui.component.common.LomoIconButton
@@ -67,7 +68,7 @@ internal fun SettingsScreenScaffold(
     storagePickers: StoragePickerActions,
     currentVersion: String,
     manualUpdateState: SettingsManualUpdateState,
-    onOpenAvailableUpdateDialog: (AppUpdateDialogState) -> Unit,
+    onOpenAvailableUpdateDialog: (AppUpdateInfo) -> Unit,
 ) {
     val motionScheme = MaterialTheme.motionScheme
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
@@ -166,7 +167,7 @@ private fun SettingsBody(
     storagePickers: StoragePickerActions,
     currentVersion: String,
     manualUpdateState: SettingsManualUpdateState,
-    onOpenAvailableUpdateDialog: (AppUpdateDialogState) -> Unit,
+    onOpenAvailableUpdateDialog: (AppUpdateInfo) -> Unit,
 ) {
     val heroState =
         remember(uiState.git, uiState.webDav, uiState.s3) {
@@ -370,14 +371,14 @@ private fun triggerEnabledProviderSyncs(features: SettingsFeatures, uiState: Set
 
 @Composable
 private fun SettingsStorageSection(
-    storage: SettingsStorageFeatureViewModel,
+    storage: SettingsStorageActions,
     directories: StorageSectionState,
     storagePickers: StoragePickerActions,
     notSetLabel: String,
 ) {
     val rootOperationState by storage.rootOperationState.collectAsStateWithLifecycle()
     val memoDirectoryLabel =
-        when (rootOperationState) {
+        when (val operation = rootOperationState) {
             WorkspaceRootOperationState.Idle -> directories.rootDirectory.subtitle(notSetLabel)
 
             WorkspaceRootOperationState.Switching ->
@@ -387,12 +388,22 @@ private fun SettingsStorageSection(
                 stringResource(R.string.settings_storage_scanning_workspace)
 
             is WorkspaceRootOperationState.Failed ->
-                stringResource(R.string.settings_storage_index_failed)
+                stringResource(
+                    if (operation.stage == com.lomo.domain.model.WorkspaceFailureStage.INDEX) {
+                        R.string.settings_storage_index_failed
+                    } else {
+                        R.string.settings_storage_open_failed
+                    },
+                    operation.reasonCode,
+                )
         }
     val pendingMediaAreas by storage.pendingMediaAreas.collectAsStateWithLifecycle()
     val applyingDirectoryLabel = stringResource(R.string.settings_storage_applying_directory)
-
+    val retryTarget = (rootOperationState as? WorkspaceRootOperationState.Failed)?.retryTarget
     SettingsStorageQuickGroup(
+        onRetry = retryTarget?.let { location ->
+            { storage.updateDirectory(StorageAreaUpdate(StorageArea.ROOT, location)) }
+        },
         memoDirectoryLabel = memoDirectoryLabel,
         imageDirectoryLabel =
         if (StorageArea.IMAGE in pendingMediaAreas) {
@@ -406,6 +417,12 @@ private fun SettingsStorageSection(
         } else {
             directories.voiceDirectory.subtitle(notSetLabel)
         },
+        onClearImage = (directories.imageDirectory as? DirectoryDisplayState.Resolved)?.value
+            ?.takeUnless { StorageArea.IMAGE in pendingMediaAreas }
+            ?.let { { storage.updateDirectory(StorageAreaUpdate(StorageArea.IMAGE, null)) } },
+        onClearVoice = (directories.voiceDirectory as? DirectoryDisplayState.Resolved)?.value
+            ?.takeUnless { StorageArea.VOICE in pendingMediaAreas }
+            ?.let { { storage.updateDirectory(StorageAreaUpdate(StorageArea.VOICE, null)) } },
         onMemoDirectoryClick = storagePickers.openRoot,
         onImageDirectoryClick = storagePickers.openImage,
         onVoiceDirectoryClick = storagePickers.openVoice,

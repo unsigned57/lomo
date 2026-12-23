@@ -245,14 +245,11 @@ internal class WidgetProjectionBinder(
 
     private suspend fun snapshotTasks(): List<WidgetGlanceTaskItem> {
         val allTasks = sources.taskRepository.listTasks(limit = WIDGET_TASK_LIMIT)
-        val active = allTasks.filterNot { it.done }
-        val completed = allTasks.filter { it.done }
-        return (active + completed)
+        return allTasks.sortedBy { it.done }
             .take(WIDGET_TASK_LIMIT)
             .map { task ->
                 WidgetGlanceTaskItem(
-                    memoId = task.memoId,
-                    lineIndex = task.lineIndex,
+                    key = WidgetTaskKey.from(task),
                     done = task.done,
                     text = formatWidgetTaskText(task.text),
                     dateKey = task.sourcePath.substringAfterLast('/').removeSuffix(MARKDOWN_FILE_EXTENSION),

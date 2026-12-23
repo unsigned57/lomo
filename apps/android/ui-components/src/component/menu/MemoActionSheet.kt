@@ -13,7 +13,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import com.lomo.ui.benchmark.benchmarkAnchorRoot
-import com.lomo.ui.icon.LomoIconSpec
+import com.lomo.ui.icon.LomoIcons
 import com.lomo.ui.util.AppHapticFeedback
 import com.lomo.ui.util.LocalAppHapticFeedback
 import kotlinx.collections.immutable.ImmutableList
@@ -27,6 +27,9 @@ enum class ActionItemHaptic {
 
 /** Visual tier of an action inside the shared action sheet. */
 enum class ActionItemPlacement {
+    /** Full-width inline capsule row placed directly under the top tiles. */
+    FeaturedCapsule,
+
     /** Side-by-side filled capsules for aligned secondary/decision actions. */
     Capsule,
 
@@ -35,7 +38,7 @@ enum class ActionItemPlacement {
 }
 
 data class ActionItemUi(
-    val icon: LomoIconSpec,
+    val icon: LomoIcons,
     val label: String,
     val onClick: () -> Unit,
     val placement: ActionItemPlacement,
@@ -47,7 +50,11 @@ data class ActionItemUi(
     val subActions: ImmutableList<ActionItemUi> = persistentListOf(),
 )
 
-internal data class ActionSheetPlan(val capsules: List<ActionItemUi>, val tiles: List<ActionItemUi>)
+internal data class ActionSheetPlan(
+    val featuredCapsules: List<ActionItemUi>,
+    val capsules: List<ActionItemUi>,
+    val tiles: List<ActionItemUi>,
+)
 
 internal fun planActionSheet(actions: List<ActionItemUi>): ActionSheetPlan {
     val byPlacement = actions.groupBy(ActionItemUi::placement)
@@ -57,6 +64,7 @@ internal fun planActionSheet(actions: List<ActionItemUi>): ActionSheetPlan {
             tiles.joinToString(transform = ActionItemUi::label)
     }
     return ActionSheetPlan(
+        featuredCapsules = byPlacement[ActionItemPlacement.FeaturedCapsule].orEmpty(),
         capsules = byPlacement[ActionItemPlacement.Capsule].orEmpty(),
         tiles = tiles,
     )
@@ -104,14 +112,20 @@ fun MemoActionSheet(
                 onPerform = perform,
             )
         }
-        if (plan.capsules.isNotEmpty()) {
+        if (plan.featuredCapsules.isNotEmpty()) {
             if (plan.tiles.isNotEmpty()) {
+                Spacer(modifier = Modifier.height(ActionSheetTokens.SectionSpacing))
+            }
+            ActionCapsuleRow(actions = plan.featuredCapsules, onPerform = perform)
+        }
+        if (plan.capsules.isNotEmpty()) {
+            if (plan.tiles.isNotEmpty() || plan.featuredCapsules.isNotEmpty()) {
                 Spacer(modifier = Modifier.height(ActionSheetTokens.SectionSpacing))
             }
             ActionCapsuleRow(actions = plan.capsules, onPerform = perform)
         }
         if (state != null && state.createdTime.isNotBlank()) {
-            if (plan.tiles.isNotEmpty() || plan.capsules.isNotEmpty()) {
+            if (plan.tiles.isNotEmpty() || plan.featuredCapsules.isNotEmpty() || plan.capsules.isNotEmpty()) {
                 Spacer(modifier = Modifier.height(ActionSheetTokens.SectionSpacing))
             }
             MemoInfoCard(state = state)

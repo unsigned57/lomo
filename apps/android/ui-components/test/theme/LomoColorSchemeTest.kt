@@ -10,34 +10,6 @@ import io.kotest.matchers.shouldBe
 import io.kotest.matchers.shouldNotBe
 import io.mockk.mockk
 
-/*
- * Behavior Contract:
- * - Unit under test: resolveLomoColorScheme (canonical ColorSource -> ColorScheme resolver)
- * - Owning layer: ui-components
- * - Priority tier: P1
- * - Capability: every surface (in-app theme and the off-composition share-card renderer) derives its scheme
- *   from the user's selected ColorSource through one resolver, instead of a divergent dynamic / Material-default path.
- *
- * Scenarios:
- * - Given a Preset ColorSource, when resolved, then the scheme equals colorSchemeFromSeed(presetSeed, isDark)
- *   for both light and dark.
- * - Given a CustomSeed ColorSource, when resolved, then the scheme equals colorSchemeFromSeed(customArgb, isDark).
- * - Given two different presets, when resolved, then their accent (primary) differs and is not the Material 3
- *   baseline default - i.e. the palette actually follows the selected source (the share-card defect).
- *
- * Observable outcomes:
- * - The returned ColorScheme primary/surface/onPrimaryContainer slots versus colorSchemeFromSeed and versus the
- *   Material baseline lightColorScheme().
- *
- * TDD proof:
- * - RED: resolveLomoColorScheme did not exist; the share card built its own scheme (system dynamic colors or the
- *   Material baseline), so a Preset's resolved primary did not match colorSchemeFromSeed(presetSeed).
- * - RED command: `./kotlin test --include-classes='com.lomo.ui.theme.LomoColorSchemeTest'`.
- * - GREEN: the resolver routes Preset / CustomSeed through colorSchemeFromSeed.
- *
- * Excludes:
- * - The DynamicWallpaper path (platform wallpaper extraction needs a real Android context) and Compose runtime.
- */
 class LomoColorSchemeTest : UiComponentsFunSpec() {
     // Context is only touched on the DynamicWallpaper path, which is out of scope here; the Preset / CustomSeed
     // paths never call it, so an unused framework mock is the right seam.

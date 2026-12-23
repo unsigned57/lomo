@@ -10,6 +10,7 @@ import com.lomo.data.share.NsdDiscoveryService
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.coroutineScope
@@ -18,20 +19,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import java.util.concurrent.atomic.AtomicLong
-
-/** Public lifecycle boundary used by the share controller. */
-interface LanRuntimePlatform {
-    suspend fun startServices(displayName: String): Boolean
-
-    suspend fun startDiscovery(displayName: String): Boolean
-
-    fun stopServices()
-
-    fun stopDiscovery()
-}
 
 internal enum class LanRuntimeFailureOperation {
     Permission,
@@ -67,6 +55,8 @@ internal interface LanRuntimeMulticastLease {
 }
 
 internal interface LanCoordinatorEngine {
+    val installedGeneration: StateFlow<Long?>
+
     fun configureLanIdentity(identity: LanDeviceIdentity): LanLocalIdentity
 
     fun updateLanNetworkSnapshot(snapshot: LanNetworkFacts)
@@ -95,6 +85,8 @@ internal sealed interface LanReceivedItemResolution {
 }
 
 private class ManagedLanCoordinatorEngine(private val engine: ManagedEngineSession) : LanCoordinatorEngine {
+    override val installedGeneration = engine.installedGeneration
+
     override fun configureLanIdentity(identity: LanDeviceIdentity): LanLocalIdentity =
         engine.configureLanIdentity(identity)
 
@@ -161,8 +153,7 @@ internal class LanRuntimeCoordinator internal constructor(
     private val multicastLease: LanRuntimeMulticastLease,
     private val clockMillis: () -> Long = { System.currentTimeMillis() },
     private val dispatcher: CoroutineDispatcher = Dispatchers.IO,
-) : LanRuntimePlatform,
-    AutoCloseable {
+) : AutoCloseable {
     internal constructor(
         context: Context,
         engine: ManagedEngineSession,
@@ -179,20 +170,16 @@ internal class LanRuntimeCoordinator internal constructor(
     )
 
     private val revision = AtomicLong(0)
-    private val reconcileMutex = Mutex()
+    private val lifecycle = Any()
     private val _inbox = MutableStateFlow(emptyRuntimeInbox())
     private val _discoveredPeers = MutableStateFlow<List<LanDiscoveredPeer>>(emptyList())
     private val _serviceState = MutableStateFlow(LanServiceState(LanServicePhase.Stopped, null))
     private val _failure = MutableStateFlow<LanRuntimeFailure?>(null)
-    private var localIdentity: LanLocalIdentity? = null
-    private var listenerJob: Job? = null
-    private var discoveryJob: Job? = null
-    private var servicesDesired = false
-    private var discoveryDesired = false
-    private var serviceStarted = false
-    private var discoveryStarted = false
-    private var publishedNetwork: LanPlatformNetworkSnapshot? = null
-    private var serviceNetwork: LanPlatformNetworkSnapshot? = null
+    private var identity: InstalledIdentity? = null
+    private val observations = Observations()
+    private var requestedName: String? = null
+    private var discoveryName: String? = null
+    private var registration: Registration? = null
     private var discoveryNetwork: LanPlatformNetworkSnapshot? = null
 
     val inbox: StateFlow<LanRuntimeInbox> = _inbox.asStateFlow()
@@ -200,306 +187,312 @@ internal class LanRuntimeCoordinator internal constructor(
     val serviceState: StateFlow<LanServiceState> = _serviceState.asStateFlow()
     val failure: StateFlow<LanRuntimeFailure?> = _failure.asStateFlow()
 
-    override suspend fun startServices(displayName: String): Boolean {
-        servicesDesired = true
+    fun startServices(displayName: String): Boolean = synchronized(lifecycle) {
+        requestedName = displayName
+        reconcile(LanRuntimeFailureOperation.ServiceFailed)
+    }
+
+    fun startDiscovery(displayName: String): Boolean = synchronized(lifecycle) {
+        discoveryName = displayName
+        reconcile(LanRuntimeFailureOperation.Discovery)
+    }
+
+    private fun reconcile(operation: LanRuntimeFailureOperation): Boolean {
+        val name = requestedName ?: discoveryName ?: return false
         return try {
-            ensureIdentity(displayName)
-            ensureNetworkMonitor()
-            reconcileMutex.withLock { reconcileService(displayName) }
-        } catch (error: CancellationException) {
-            throw error
+            observations.watchInstallation()
+            val generation = engine.installedGeneration.value
+            if (identity?.generation != generation) {
+                stopActualDiscovery()
+                stopActualService()
+                _inbox.value = emptyRuntimeInbox()
+                identity = null
+            }
+            if (generation == null) return false
+            if (identity == null) {
+                identity = InstalledIdentity(generation, engine.configureLanIdentity(deviceKey.publicIdentity(name)))
+            }
+            val network = usableNetwork() ?: return false
+            if (requestedName?.let { reconcileService(network, it) } == false) return false
+            discoveryName == null || reconcileDiscovery(network)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
         } catch (error: Exception) {
-            if (error is CancellationException) throw error
-            reportFailure(LanRuntimeFailureOperation.ServiceFailed, error.lanRuntimeDiagnostic())
-            // behavior-contract: silent-result-ok: LAN start failure is reported; false is the typed outcome
+            reportFailure(operation, error.lanRuntimeDiagnostic())
+            // behavior-contract: silent-result-ok: failed startup is also published on the runtime failure stream.
             false
         }
     }
 
-    override suspend fun startDiscovery(displayName: String): Boolean {
-        discoveryDesired = true
-        return try {
-            ensureIdentity(displayName)
-            ensureNetworkMonitor()
-            reconcileMutex.withLock { reconcileDiscovery() }
-        } catch (error: CancellationException) {
-            throw error
-        } catch (error: Exception) {
-            if (error is CancellationException) throw error
-            reportFailure(LanRuntimeFailureOperation.Discovery, error.lanRuntimeDiagnostic())
-            // behavior-contract: silent-result-ok: LAN discovery failure is reported; false is the typed outcome
-            false
-        }
-    }
-
-    override fun stopServices() {
-        servicesDesired = false
-        discoveryDesired = false
-        stopListener()
+    fun stopServices() = synchronized(lifecycle) {
+        requestedName = null
+        discoveryName = null
+        observations.stopMonitoring()
         stopActualDiscovery()
         stopActualService()
-        networkMonitor.stop()
-        publishedNetwork = null
         _failure.value = null
     }
 
-    override fun stopDiscovery() {
-        discoveryDesired = false
+    fun stopDiscovery() = synchronized(lifecycle) {
+        discoveryName = null
         stopActualDiscovery()
-        if (!servicesDesired) {
-            networkMonitor.stop()
-            publishedNetwork = null
-        }
+        if (requestedName == null) observations.stopMonitoring()
     }
 
     override fun close() = stopServices()
 
-    private fun ensureIdentity(displayName: String) {
-        if (localIdentity == null) {
-            localIdentity = engine.configureLanIdentity(deviceKey.publicIdentity(displayName))
-        }
-    }
+    private data class InstalledIdentity(val generation: Long, val local: LanLocalIdentity)
 
-    private fun ensureNetworkMonitor() {
-        if (publishedNetwork == null) {
-            networkMonitor.start { snapshot ->
-                publishedNetwork = snapshot
-                scope.launch(dispatcher) {
-                    try {
-                        reconcileMutex.withLock {
-                            engine.publishNetwork(revision, snapshot)
-                            if (servicesDesired) reconcileService(localIdentity?.displayName.orEmpty())
-                            if (discoveryDesired) reconcileDiscovery()
-                        }
-                    } catch (error: CancellationException) {
-                        throw error
-                    } catch (error: Exception) {
-                        reportFailure(LanRuntimeFailureOperation.Network, error.lanRuntimeDiagnostic())
-                    }
-                }
-            }
-            publishedNetwork = networkMonitor.snapshot()
-        }
-    }
+    private data class Registration(val network: LanPlatformNetworkSnapshot, val name: String)
 
-    private fun reconcileService(displayName: String): Boolean {
+    private fun usableNetwork(): LanPlatformNetworkSnapshot? {
         val snapshot = networkMonitor.snapshot()
         engine.publishNetwork(revision, snapshot)
-        return when {
-            !snapshot.permissionGranted -> {
-                stopActualService()
+        when {
+            !snapshot.permissionGranted ->
                 reportFailure(LanRuntimeFailureOperation.Permission, "local-network permission is not granted")
-                false
-            }
 
-            snapshot.candidates.isEmpty() -> {
-                stopActualService()
+            snapshot.candidates.isEmpty() ->
                 reportFailure(LanRuntimeFailureOperation.Topology, "no eligible LAN network candidate is available")
-                false
-            }
 
-            serviceStarted && serviceNetwork == snapshot -> true
+            else -> return snapshot
+        }
+        return null
+    }
 
-            else -> {
-                if (serviceStarted) stopActualService()
+    private fun reconcileService(network: LanPlatformNetworkSnapshot, displayName: String): Boolean {
+        val requested = Registration(network, displayName)
+        if (registration == requested) return true
+        return try {
+            // A rename replaces the NSD announcement, leaving transfers and scanning alone.
+            if (registration?.network != network) {
+                if (registration != null) stopActualService()
                 multicastLease.acquireService()
+                registration = requested
+                _serviceState.value = engine.startLanService()
+            }
+            val listener = _serviceState.value
+            check(listener.phase == LanServicePhase.Listening) { "Rust LAN listener did not enter Listening" }
+            val port = listener.listenAddress?.run { substringAfterLast(':').toIntOrNull() }
+                ?: error("Rust LAN listener did not return a numeric port")
+            val registered = discovery.registerService(
+                port = port,
+                deviceName = requested.name,
+                deviceId = checkNotNull(identity).local.deviceId,
+                protocolVersion = engine.lanProtocolLimits().protocolVersion,
+            )
+            check(registered) { "NSD registration failed" }
+            registration = requested
+            observations.startListenerPolling()
+            _failure.value = null
+            true
+        } catch (cancelled: CancellationException) {
+            stopActualService()
+            throw cancelled
+        } catch (error: Exception) {
+            reportFailure(LanRuntimeFailureOperation.ServiceFailed, error.lanRuntimeDiagnostic())
+            // behavior-contract: silent-result-ok: the UI receives the failure and the caller sees false.
+            false
+        }
+    }
+
+    private fun reconcileDiscovery(network: LanPlatformNetworkSnapshot): Boolean {
+        if (discoveryNetwork == network) return true
+        if (discoveryNetwork != null) stopActualDiscovery()
+        return try {
+            multicastLease.acquireDiscovery()
+            discoveryNetwork = network
+            check(discovery.startDiscovery(checkNotNull(identity).local.deviceId)) { "NSD discovery did not start" }
+            observations.startDiscoveryPolling()
+            _failure.value = null
+            true
+        } catch (cancelled: CancellationException) {
+            stopActualDiscovery()
+            throw cancelled
+        } catch (error: Exception) {
+            reportFailure(LanRuntimeFailureOperation.Discovery, error.lanRuntimeDiagnostic())
+            // behavior-contract: silent-result-ok: the UI receives the failure and the caller sees false.
+            false
+        }
+    }
+
+    private inner class Observations {
+        private var listenerJob: Job? = null
+        private var discoveryJob: Job? = null
+
+        private var installation: Job? = null
+
+        fun watchInstallation() {
+            if (installation != null) return
+            installation = scope.launch(dispatcher, start = CoroutineStart.LAZY) {
+                engine.installedGeneration.collect { generation ->
+                    synchronized(lifecycle) {
+                        if (isActive && identity?.generation != generation) {
+                            reconcile(LanRuntimeFailureOperation.ServiceFailed)
+                        }
+                    }
+                }
+            }
+            networkMonitor.start {
+                scope.launch(dispatcher) {
+                    synchronized(lifecycle) { reconcile(LanRuntimeFailureOperation.Network) }
+                }
+            }
+            installation?.start()
+        }
+
+        fun stopMonitoring() {
+            installation?.cancel()
+            installation = null
+            networkMonitor.stop()
+        }
+
+        fun startListenerPolling() {
+            if (listenerJob != null) return
+            val owner = checkNotNull(identity)
+            listenerJob = scope.launch(dispatcher) {
+                var generation = 0uL
+                var seenRejections = 0uL
                 try {
-                    val state = engine.startLanService()
-                    _serviceState.value = state
-                    check(state.phase == LanServicePhase.Listening) {
-                        "Rust LAN listener did not enter Listening"
-                    }
-                    serviceStarted = true
-                    serviceNetwork = snapshot
-                    val port = state.listenAddress?.run { substringAfterLast(':').toIntOrNull() }
-                        ?: error("Rust LAN listener did not return a numeric port")
-                    discovery.registerService(
-                        port = port,
-                        deviceName = displayName,
-                        deviceId = checkNotNull(localIdentity).deviceId,
-                        protocolVersion = engine.lanProtocolLimits().protocolVersion,
-                    )
-                    startListenerPolling()
-                    _failure.value = null
-                    true
-                } catch (error: Exception) {
-                    multicastLease.releaseService()
-                    reportFailure(LanRuntimeFailureOperation.ServiceFailed, error.lanRuntimeDiagnostic())
-                    // behavior-contract: silent-result-ok: LAN listener failure is reported; false is the typed outcome
-                    false
-                }
-            }
-        }
-    }
-
-    private fun reconcileDiscovery(): Boolean {
-        val snapshot = networkMonitor.snapshot()
-        engine.publishNetwork(revision, snapshot)
-        return when {
-            !snapshot.permissionGranted -> {
-                stopActualDiscovery()
-                reportFailure(LanRuntimeFailureOperation.Permission, "local-network permission is not granted")
-                false
-            }
-
-            snapshot.candidates.isEmpty() -> {
-                stopActualDiscovery()
-                reportFailure(LanRuntimeFailureOperation.Topology, "no eligible LAN network candidate is available")
-                false
-            }
-
-            discoveryStarted && discoveryNetwork == snapshot -> true
-
-            else -> {
-                if (discoveryStarted) stopActualDiscovery()
-                multicastLease.acquireDiscovery()
-                try {
-                    check(discovery.startDiscovery(checkNotNull(localIdentity).deviceId)) {
-                        "NSD discovery did not start"
-                    }
-                    discoveryStarted = true
-                    discoveryNetwork = snapshot
-                    startDiscoveryPolling()
-                    _failure.value = null
-                    true
-                } catch (error: Exception) {
-                    multicastLease.releaseDiscovery()
-                    reportFailure(LanRuntimeFailureOperation.Discovery, error.lanRuntimeDiagnostic())
-                    // behavior-contract: silent-result-ok: LAN reconcile failure is reported; false is typed outcome
-                    false
-                }
-            }
-        }
-    }
-
-    private fun startListenerPolling() {
-        if (listenerJob != null) return
-        listenerJob = scope.launch(dispatcher) {
-            var generation = 0uL
-            var seenRejections = 0uL
-            try {
-                while (isActive) {
-                    // behavior-contract: loop-io-ok: bounded wait for the next inbox generation
-                    val observed = engine.awaitLanInbox(generation, INBOX_RECONCILE_TIMEOUT_MS)
-                    if (observed.rejectedConnectionCount > seenRejections) {
-                        seenRejections = observed.rejectedConnectionCount
-                        reportFailure(
-                            LanRuntimeFailureOperation.ConnectionRejected,
-                            observed.lastRejectionDiagnostic ?: "an inbound LAN connection was rejected",
-                        )
-                    }
-                    if (observed.generation == generation) continue
-                    generation = observed.generation
-                    val snapshot = observed.inbox
-                        ?: error("an advanced inbox generation must carry its snapshot")
-                    publishInboxAndProcess(snapshot)
-                }
-            } catch (error: CancellationException) {
-                throw error
-            } catch (error: Exception) {
-                reportFailure(LanRuntimeFailureOperation.ServiceFailed, error.lanRuntimeDiagnostic())
-            }
-        }
-    }
-
-    private fun startDiscoveryPolling() {
-        if (discoveryJob != null) return
-        discoveryJob = scope.launch(dispatcher) {
-            coroutineScope {
-                launch {
-                    var seenRejected = 0
-                    discovery.rejectedRecordCount.collect { count ->
-                        if (count > seenRejected) {
-                            seenRejected = count
+                    while (isActive) {
+                        // behavior-contract: loop-io-ok: bounded wait for the next inbox generation
+                        val observed = engine.awaitLanInbox(generation, INBOX_RECONCILE_TIMEOUT_MS)
+                        if (!isActive || owner.generation != engine.installedGeneration.value) break
+                        if (observed.rejectedConnectionCount > seenRejections) {
+                            seenRejections = observed.rejectedConnectionCount
                             reportFailure(
-                                LanRuntimeFailureOperation.PeerDiscoveryRejected,
-                                "malformed NSD record discarded ($count total)",
+                                LanRuntimeFailureOperation.ConnectionRejected,
+                                observed.lastRejectionDiagnostic ?: "an inbound LAN connection was rejected",
                             )
                         }
-                    }
-                }
-                try {
-                    discovery.discoveredDevices.collect {
-                        _discoveredPeers.value = publishDiscoverySnapshot(engine, discovery, revision)
+                        if (observed.generation != generation) {
+                            generation = observed.generation
+                            val snapshot = checkNotNull(observed.inbox) {
+                                "An advanced inbox generation must carry its snapshot"
+                            }
+                            publishInboxAndProcess(snapshot)
+                        }
                     }
                 } catch (error: CancellationException) {
                     throw error
                 } catch (error: Exception) {
-                    reportFailure(LanRuntimeFailureOperation.Discovery, error.lanRuntimeDiagnostic())
+                    synchronized(lifecycle) {
+                        if (isActive && owner.generation == engine.installedGeneration.value) {
+                            reportFailure(LanRuntimeFailureOperation.ServiceFailed, error.lanRuntimeDiagnostic())
+                        }
+                    }
                 }
             }
         }
-    }
 
-    private fun publishInboxAndProcess(observed: LanRuntimeInbox) {
-        _inbox.value = observed
-        observed.sessionChallenges.forEach { challenge ->
-            // behavior-contract: loop-io-ok: no bulk session-confirm API; each iteration is one bounded session id
-            try {
-                engine.confirmLanSession(
-                    challenge.sessionId,
-                    deviceKey.sign(challenge),
-                    clockMillis(),
-                )
-            } catch (error: CancellationException) {
-                throw error
-            } catch (error: Exception) {
-                reportFailure(
-                    LanRuntimeFailureOperation.ConnectionRejected,
-                    "session ${challenge.sessionId} confirmation failed: ${error.lanRuntimeDiagnostic()}",
-                )
+        fun startDiscoveryPolling() {
+            if (discoveryJob != null) return
+            discoveryJob = scope.launch(dispatcher) {
+                coroutineScope {
+                    launch {
+                        var seenRejected = 0
+                        discovery.rejectedRecordCount.collect { count ->
+                            if (count > seenRejected) {
+                                seenRejected = count
+                                reportFailure(
+                                    LanRuntimeFailureOperation.PeerDiscoveryRejected,
+                                    "malformed NSD record discarded ($count total)",
+                                )
+                            }
+                        }
+                    }
+                    try {
+                        discovery.discoveredDevices.collect {
+                            _discoveredPeers.value = publishDiscoverySnapshot(engine, discovery, revision)
+                        }
+                    } catch (error: CancellationException) {
+                        throw error
+                    } catch (error: Exception) {
+                        reportFailure(LanRuntimeFailureOperation.Discovery, error.lanRuntimeDiagnostic())
+                    }
+                }
             }
         }
-        observed.committableItems.forEach { item ->
-            // behavior-contract: loop-io-ok: no bulk received-item commit API; each iteration is one bounded item
-            try {
-                engine.resolveReceivedLanItem(
-                    item.batchId,
-                    item.itemIndex,
-                    LanReceivedItemResolution.Commit(clockMillis()),
-                )
-            } catch (error: CancellationException) {
-                throw error
-            } catch (error: Exception) {
-                engine.resolveReceivedLanItem(
-                    item.batchId,
-                    item.itemIndex,
-                    LanReceivedItemResolution.Fail(error.lanRuntimeDiagnostic()),
-                )
-                reportFailure(
-                    LanRuntimeFailureOperation.ItemFailed,
-                    "received item ${item.batchId}:${item.itemIndex} failed to commit: ${error.lanRuntimeDiagnostic()}",
-                )
-            }
-        }
-        // Post-action state arrives as the next generation's single observation: engine-side
-        // mutations bump the pump generation, so no second pull is needed here.
-    }
 
-    private fun stopListener() {
-        listenerJob?.cancel()
-        listenerJob = null
+        private fun publishInboxAndProcess(observed: LanRuntimeInbox) {
+            _inbox.value = observed
+            observed.sessionChallenges.forEach { challenge ->
+                // behavior-contract: loop-io-ok: no bulk session-confirm API; each iteration is one bounded session id
+                try {
+                    engine.confirmLanSession(
+                        challenge.sessionId,
+                        deviceKey.sign(challenge),
+                        clockMillis(),
+                    )
+                } catch (error: CancellationException) {
+                    throw error
+                } catch (error: Exception) {
+                    reportFailure(
+                        LanRuntimeFailureOperation.ConnectionRejected,
+                        "session ${challenge.sessionId} confirmation failed: ${error.lanRuntimeDiagnostic()}",
+                    )
+                }
+            }
+            observed.committableItems.forEach { item ->
+                // behavior-contract: loop-io-ok: no bulk received-item commit API; each iteration is one bounded item
+                try {
+                    engine.resolveReceivedLanItem(
+                        item.batchId,
+                        item.itemIndex,
+                        LanReceivedItemResolution.Commit(clockMillis()),
+                    )
+                } catch (error: CancellationException) {
+                    throw error
+                } catch (error: Exception) {
+                    val diagnostic = error.lanRuntimeDiagnostic()
+                    engine.resolveReceivedLanItem(
+                        item.batchId,
+                        item.itemIndex,
+                        LanReceivedItemResolution.Fail(diagnostic),
+                    )
+                    reportFailure(
+                        LanRuntimeFailureOperation.ItemFailed,
+                        "received item ${item.batchId}:${item.itemIndex} failed to commit: $diagnostic",
+                    )
+                }
+            }
+            // Post-action state arrives as the next generation's single observation: engine-side
+            // mutations bump the pump generation, so no second pull is needed here.
+        }
+
+        fun stopListener() {
+            listenerJob?.cancel()
+            listenerJob = null
+        }
+
+        fun stopDiscovery() {
+            discoveryJob?.cancel()
+            discoveryJob = null
+            _discoveredPeers.value = emptyList()
+        }
     }
 
     private fun stopActualService() {
-        stopListener()
-        if (serviceStarted || _serviceState.value.phase != LanServicePhase.Stopped) {
-            _serviceState.value = engine.stopLanService()
+        observations.stopListener()
+        if (_serviceState.value.phase != LanServicePhase.Stopped) {
+            // A retired adapter has already closed its own listener. Never stop the new owner here.
+            _serviceState.value = if (identity?.generation == engine.installedGeneration.value) {
+                engine.stopLanService()
+            } else {
+                LanServiceState(LanServicePhase.Stopped, null)
+            }
         }
-        if (serviceStarted) multicastLease.releaseService()
-        serviceStarted = false
-        serviceNetwork = null
+        if (registration != null) multicastLease.releaseService()
+        registration = null
         discovery.unregisterService()
     }
 
     private fun stopActualDiscovery() {
-        discoveryJob?.cancel()
-        discoveryJob = null
-        if (discoveryStarted) {
+        observations.stopDiscovery()
+        if (discoveryNetwork != null) {
             discovery.stopDiscovery()
             multicastLease.releaseDiscovery()
         }
-        discoveryStarted = false
         discoveryNetwork = null
     }
 

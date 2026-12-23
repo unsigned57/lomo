@@ -22,32 +22,28 @@ use crate::{
     resource::{MAX_TRANSACTION_BYTES, MAX_TRANSACTION_FILES},
     session::WorkspaceSession,
     transaction::{PlannedFile, TransactionInput, payload_digest},
-    types::{UpdateMemoRequest, UpdateMemoResult},
+    types::{MemoVersion, UpdateMemoRequest, UpdateMemoResult},
     workspace_io::epoch_millis,
 };
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
-pub struct RestoreMemoRequest {
-    pub operation_id: OperationId,
-    pub memo_id: MemoId,
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+pub enum TrashAction {
+    Restore,
+    PermanentDelete,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct RestoreMemoResult {
-    pub commit_result: SafProjectionCommitResult,
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct TrashMemoRequest {
+    pub operation_id: OperationId,
+    pub version: MemoVersion,
+    pub action: TrashAction,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct RestoreRevisionRequest {
     pub operation_id: OperationId,
-    pub memo_id: MemoId,
-    pub revision: u64,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
-pub struct PermanentDeleteRequest {
-    pub operation_id: OperationId,
-    pub memo_id: MemoId,
+    pub version: MemoVersion,
+    pub record_id: String,
 }
 
 /// One verified trash target in a permanent-delete batch.
@@ -149,66 +145,123 @@ impl WorkspaceSession {
         self.with_reader(|store| store.list_memo_history(memo_id.as_str(), cursor, limit))
     }
 
-    /// Restores a soft-deleted memo with its original durable ID.
+    /// Applies the action to the trash entry the caller saw. A replay can
+    /// succeed even when the entry has already disappeared.
     ///
     /// # Errors
-    /// Missing trash records, identity conflicts and write failures.
-    pub fn restore_memo(
+    /// Rejects stale versions, invalid trash records and failed writes.
+    pub fn apply_trash_action(
         &self,
-        request: &RestoreMemoRequest,
-    ) -> Result<RestoreMemoResult, LomoError> {
+        request: &TrashMemoRequest,
+    ) -> Result<SafProjectionCommitResult, LomoError> {
+        request.version.validate()?;
         let held = self.write_behind.exclusive()?;
-        let digest = payload_digest(&request)?;
+        let digest = payload_digest(request)?;
         if let Some(receipt) = self.replay(&held, &request.operation_id, &digest)? {
-            return Ok(RestoreMemoResult {
-                commit_result: receipt,
-            });
+            return Ok(receipt);
         }
         self.recover_pending(&held)?;
-        self.restore_trashed(&held, request, digest)
+        let id = &request.version.id;
+        let (current, trash, deletion) = self.checked_trash_record(&request.version)?;
+        let path = RelativeWorkspacePath::parse(&current.summary.source_path)?;
+        if request.action == TrashAction::Restore {
+            self.ensure_legacy_state_for_memo(id)?;
+        }
+        let loaded = LoadedDocument::load(
+            &self.io(),
+            &self.control,
+            path.clone(),
+            crate::document_plan::DocumentRead::UncataloguedDestination,
+        )?;
+        let mut control = PendingControlCommit::default();
+        let mut files = Vec::new();
+        let now = epoch_millis()?;
+        let (kind, projection) = match request.action {
+            TrashAction::Restore => {
+                let changed = loaded.apply(
+                    request.operation_id.clone(),
+                    loaded.identities.trash_restore_change(&trash)?,
+                    &DocumentPatchCommand::Append {
+                        path: loaded.logical_path.clone(),
+                        expected_fingerprint: loaded.document.source().fingerprint().clone(),
+                        time_part: trash.time_part,
+                        content: trash.body,
+                    },
+                )?;
+                let projection = project_memo(
+                    &path,
+                    id,
+                    changed.document.source().fingerprint().as_str(),
+                    loaded.changed_memo(&changed, id)?,
+                    &self.config.time_zone,
+                )?;
+                files = loaded.files(&changed);
+                control.identity = Some(changed.identities);
+                control.state_changes.push(PendingControlStateChange {
+                    memo_id: id.clone(),
+                    change: PendingStateChangeKind::Restore,
+                    operation_id: request.operation_id.clone(),
+                    updated_at_ms: now,
+                });
+                (SafProjectionMutationKind::Restore, projection)
+            }
+            TrashAction::PermanentDelete => {
+                control.purges.push(PendingControlPurge {
+                    memo_id: id.clone(),
+                    purged_at_ms: now,
+                    operation_id: request.operation_id.clone(),
+                });
+                (
+                    SafProjectionMutationKind::PermanentDelete,
+                    remaining_projection(id, &current, loaded.fingerprint())?,
+                )
+            }
+        };
+        files.push(deletion);
+        self.commit_transaction(
+            &held,
+            TransactionInput {
+                operation_id: request.operation_id.clone(),
+                memo_id: id.clone(),
+                path,
+                payload_digest: digest,
+                files,
+                mutations: vec![DocumentPublication {
+                    history: None,
+                    mutation: SafProjectionMutation {
+                        operation_id: request.operation_id.as_str().to_owned(),
+                        kind,
+                        memo_id: id.as_str().to_owned(),
+                        expected_revision: current.summary.content_revision,
+                        expected_fingerprint: Some(current.summary.file_fingerprint),
+                        projection: Some(projection),
+                        trashed_at_ms: None,
+                        batch_targets: Vec::new(),
+                    },
+                }],
+                staging: Vec::new(),
+                control: Some(control),
+            },
+        )
     }
 
-    /// Replaces the active body with a historical snapshot through the shared write path.
+    /// Replaces the active body with a specific immutable history record.
     ///
     /// # Errors
-    /// Missing revisions and stale baselines.
+    /// Rejects unknown records, records from another memo, and stale edits.
     pub fn restore_revision(
         &self,
         request: RestoreRevisionRequest,
     ) -> Result<UpdateMemoResult, LomoError> {
-        let page = self.list_history(&request.memo_id, None, 256)?;
-        let revision = page
-            .items
-            .iter()
-            .find(|item| item.revision == request.revision)
-            .ok_or_else(|| validation("history_revision_missing", "revision is not in window"))?;
-        let current = self.current_memo(&request.memo_id)?;
+        let content = self.with_reader(|store| {
+            store.history_record_body(request.version.id.as_str(), &request.record_id)
+        })?;
         self.update_memo(UpdateMemoRequest {
             operation_id: request.operation_id,
-            memo_id: request.memo_id,
-            content: revision.content.clone(),
-            expected_document_fingerprint: current.summary.file_fingerprint,
+            version: request.version,
+            content,
             pending_promotes: Vec::new(),
         })
-    }
-
-    /// Permanently drops a trashed memo after the Markdown block is already gone.
-    ///
-    /// # Errors
-    /// Requires a current trash projection and matching trash record.
-    pub fn permanently_delete_memo(
-        &self,
-        request: &PermanentDeleteRequest,
-    ) -> Result<RestoreMemoResult, LomoError> {
-        let held = self.write_behind.exclusive()?;
-        let digest = payload_digest(&request)?;
-        if let Some(receipt) = self.replay(&held, &request.operation_id, &digest)? {
-            return Ok(RestoreMemoResult {
-                commit_result: receipt,
-            });
-        }
-        self.recover_pending(&held)?;
-        self.drop_trashed(&held, request, digest)
     }
 
     /// Permanently drops trashed memos as bounded, replay-safe child batches.
@@ -552,149 +605,31 @@ impl WorkspaceSession {
 }
 
 impl WorkspaceSession {
-    fn restore_trashed(
+    fn checked_trash_record(
         &self,
-        held: &crate::write_behind::Exclusive<'_>,
-        request: &RestoreMemoRequest,
-        digest: String,
-    ) -> Result<RestoreMemoResult, LomoError> {
-        let current = self.trashed_snapshot(&request.memo_id)?;
+        version: &MemoVersion,
+    ) -> Result<(MemoSnapshot, lomo_workspace::TrashRecordV1, PlannedFile), LomoError> {
+        let id = &version.id;
+        let current = self
+            .projected_memo(id.as_str())?
+            .filter(|memo| memo.summary.is_trashed)
+            .ok_or_else(|| validation("memo_not_trashed", "memo is not in the trash projection"))?;
+        version.check_snapshot(&current.summary)?;
         let trash_path = RelativeWorkspacePath::parse(
-            trash_record_relative_path(request.memo_id.as_str(), &current.summary.source_path)?
-                .as_str(),
+            trash_record_relative_path(id.as_str(), &current.summary.source_path)?.as_str(),
         )?;
         let trash_file = self.io().require(&trash_path)?;
         let trash = decode_trash_record(&trash_file.bytes)?;
-        let path = RelativeWorkspacePath::parse(&trash.source_path)?;
-        self.ensure_legacy_state_for_memo(&request.memo_id)?;
-        let loaded = LoadedDocument::load(
-            &self.io(),
-            &self.control,
-            path.clone(),
-            crate::document_plan::DocumentRead::UncataloguedDestination,
-        )?;
-        let command = DocumentPatchCommand::Append {
-            path: loaded.logical_path.clone(),
-            expected_fingerprint: loaded.document.source().fingerprint().clone(),
-            time_part: trash.time_part.clone(),
-            content: trash.body.clone(),
-        };
-        let identity_change = loaded.identities.trash_restore_change(&trash)?;
-        let changed = loaded.apply(request.operation_id.clone(), identity_change, &command)?;
-        let fingerprint = changed.document.source().fingerprint().as_str();
-        let projection = project_memo(
-            &path,
-            &request.memo_id,
-            fingerprint,
-            loaded.changed_memo(&changed, &request.memo_id)?,
-            &self.config.time_zone,
-        )?;
-        let mut files = loaded.files(&changed);
-        files.push(PlannedFile::delete(trash_path, &trash_file));
-        let now = epoch_millis()?;
-        let control_commit = PendingControlCommit {
-            identity: Some(changed.identities),
-            state_changes: vec![PendingControlStateChange {
-                memo_id: request.memo_id.clone(),
-                change: PendingStateChangeKind::Restore,
-                operation_id: request.operation_id.clone(),
-                updated_at_ms: now,
-            }],
-            ..PendingControlCommit::default()
-        };
-        let receipt = self.commit_transaction(
-            held,
-            TransactionInput {
-                operation_id: request.operation_id.clone(),
-                memo_id: request.memo_id.clone(),
-                path,
-                payload_digest: digest,
-                files,
-                mutations: vec![DocumentPublication {
-                    history: None,
-                    mutation: SafProjectionMutation {
-                        operation_id: request.operation_id.as_str().to_owned(),
-                        kind: SafProjectionMutationKind::Restore,
-                        memo_id: request.memo_id.as_str().to_owned(),
-                        expected_revision: current.summary.content_revision,
-                        expected_fingerprint: Some(current.summary.file_fingerprint),
-                        projection: Some(projection),
-                        trashed_at_ms: None,
-                        batch_targets: Vec::new(),
-                    },
-                }],
-                staging: Vec::new(),
-                control: Some(control_commit),
-            },
-        )?;
-        Ok(RestoreMemoResult {
-            commit_result: receipt,
-        })
-    }
-
-    fn drop_trashed(
-        &self,
-        held: &crate::write_behind::Exclusive<'_>,
-        request: &PermanentDeleteRequest,
-        digest: String,
-    ) -> Result<RestoreMemoResult, LomoError> {
-        let current = self.trashed_snapshot(&request.memo_id)?;
-        let path = RelativeWorkspacePath::parse(&current.summary.source_path)?;
-        let loaded = LoadedDocument::load(
-            &self.io(),
-            &self.control,
-            path.clone(),
-            crate::document_plan::DocumentRead::UncataloguedDestination,
-        )?;
-        let trash_path = RelativeWorkspacePath::parse(
-            trash_record_relative_path(request.memo_id.as_str(), &current.summary.source_path)?
-                .as_str(),
-        )?;
-        let trash_file = self.io().require(&trash_path)?;
-        let projection = remaining_projection(&request.memo_id, &current, loaded.fingerprint())?;
-        let now = epoch_millis()?;
-        let control_commit = PendingControlCommit {
-            purges: vec![PendingControlPurge {
-                memo_id: request.memo_id.clone(),
-                purged_at_ms: now,
-                operation_id: request.operation_id.clone(),
-            }],
-            ..PendingControlCommit::default()
-        };
-        let receipt = self.commit_transaction(
-            held,
-            TransactionInput {
-                operation_id: request.operation_id.clone(),
-                memo_id: request.memo_id.clone(),
-                path,
-                payload_digest: digest,
-                files: vec![PlannedFile::delete(trash_path, &trash_file)],
-                mutations: vec![DocumentPublication {
-                    history: None,
-                    mutation: SafProjectionMutation {
-                        operation_id: request.operation_id.as_str().to_owned(),
-                        kind: SafProjectionMutationKind::PermanentDelete,
-                        memo_id: request.memo_id.as_str().to_owned(),
-                        expected_revision: current.summary.content_revision,
-                        expected_fingerprint: Some(current.summary.file_fingerprint),
-                        projection: Some(projection),
-                        trashed_at_ms: None,
-                        batch_targets: Vec::new(),
-                    },
-                }],
-                staging: Vec::new(),
-                control: Some(control_commit),
-            },
-        )?;
-        Ok(RestoreMemoResult {
-            commit_result: receipt,
-        })
-    }
-
-    fn trashed_snapshot(&self, id: &MemoId) -> Result<MemoSnapshot, LomoError> {
-        self.with_reader(|store| store.get_projected_memo(id.as_str()))?
-            .filter(|memo| memo.summary.is_trashed)
-            .ok_or_else(|| validation("memo_not_trashed", "memo is not in the trash projection"))
+        if trash.memo_id != id.as_str()
+            || trash.source_path != current.summary.source_path
+            || trash.body != current.body
+        {
+            return Err(conflict(
+                "stale_snapshot",
+                "trash record changed since it was displayed",
+            ));
+        }
+        Ok((current, trash, PlannedFile::delete(trash_path, &trash_file)))
     }
 }
 

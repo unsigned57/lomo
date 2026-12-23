@@ -16,6 +16,7 @@ use crate::error::validation;
 /// Projection facts derived from one memo body.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ContentFacts {
+    pub references: Vec<lomo_workspace::MemoReference>,
     pub has_todo: bool,
     pub has_open_todo: bool,
     pub has_url: bool,
@@ -69,6 +70,11 @@ pub fn project_content_facts(content: &str) -> Result<ContentFacts, LomoError> {
     }
     let has_url = content.contains("http://") || content.contains("https://");
     Ok(ContentFacts {
+        references: doc
+            .semantic_facts()
+            .iter()
+            .filter_map(lomo_workspace::SemanticFact::memo_reference)
+            .collect(),
         has_todo,
         has_open_todo,
         has_url,
@@ -132,30 +138,6 @@ pub fn project_reminder_references(
             lomo_workspace::ReminderReference::from(&rebound)
         })
         .collect())
-}
-
-/// Merges explicit command tags with content-derived tags (stable unique order).
-///
-/// # Errors
-///
-/// Returns validation when a tag is empty, longer than 128 bytes, or contains `'`.
-pub fn merge_tags(
-    command_tags: &[String],
-    content_tags: &[String],
-) -> Result<Vec<String>, LomoError> {
-    let mut out = Vec::with_capacity(command_tags.len() + content_tags.len());
-    for tag in command_tags.iter().chain(content_tags.iter()) {
-        if tag.is_empty() || tag.len() > 128 || tag.contains('\'') {
-            return Err(validation(
-                "invalid_tag",
-                "tag is empty, too long, or contains disallowed characters",
-            ));
-        }
-        if !out.iter().any(|existing| existing == tag) {
-            out.push(tag.clone());
-        }
-    }
-    Ok(out)
 }
 
 /// Hex SHA-256 of content bytes (memo file fingerprint authority).
@@ -245,14 +227,4 @@ impl ProjectionDigest {
     pub fn finish(self) -> String {
         lomo_core::hex_encode(&self.0.finalize())
     }
-}
-
-/// Aggregate digest over sorted `(memo_id, fingerprint)` pairs for cutover compare.
-#[must_use]
-pub fn aggregate_memo_digest(pairs: &[(String, String)]) -> String {
-    let mut digest = ProjectionDigest::default();
-    for (memo_id, fingerprint) in pairs {
-        digest.update(memo_id, fingerprint);
-    }
-    digest.finish()
 }

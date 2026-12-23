@@ -25,6 +25,7 @@ internal fun MainScreenEventEffectsHost(
     onEnsureEditorVisible: () -> Unit,
     /** Opens the verified full-snapshot editor for this identity — never a row's carried body. */
     onOpenEditMemo: (String) -> Unit,
+    onQuoteMemo: (com.lomo.app.feature.memo.PendingMemoQuote) -> Unit,
     onFocusMemoInList: suspend (String) -> MainScreenFocusAttempt,
     onMainListFocusConsumed: () -> Unit,
     focusRetryKey: Any?,
@@ -49,6 +50,7 @@ internal fun MainScreenEventEffectsHost(
         focusMemoInList = onFocusMemoInList,
         resolveMemoById = onResolveMemoById,
         openEdit = onOpenEditMemo,
+        quoteMemo = onQuoteMemo,
         focusRetryKey = focusRetryKey,
         onConsume = onConsumeAppActionEvent,
         snackbarHostState = snackbarHostState,
@@ -100,6 +102,7 @@ internal fun HandleAppActionEvents(
     focusMemoInList: suspend (String) -> MainScreenFocusAttempt,
     resolveMemoById: suspend (String) -> com.lomo.domain.model.Memo?,
     openEdit: (String) -> Unit,
+    quoteMemo: (com.lomo.app.feature.memo.PendingMemoQuote) -> Unit,
     focusRetryKey: Any?,
     onConsume: (Long) -> Unit,
     snackbarHostState: SnackbarHostState,
@@ -128,6 +131,11 @@ internal fun HandleAppActionEvents(
                         }
                         result
                     }
+
+                    is MainViewModel.AppAction.QuoteMemo -> {
+                        quoteMemo(action.quote)
+                        null
+                    }
                 }
             if (shouldConsumeAppActionAfterHandling(action = action, attempt = attempt)) {
                 if (action is MainViewModel.AppAction.FocusMemo) {
@@ -146,7 +154,9 @@ internal fun shouldConsumeAppActionAfterHandling(
     is MainViewModel.AppAction.FocusMemo ->
         attempt == MainScreenFocusAttempt.Placed || attempt == MainScreenFocusAttempt.Missing
 
-    is MainViewModel.AppAction.OpenMemo -> true
+    is MainViewModel.AppAction.OpenMemo,
+    is MainViewModel.AppAction.QuoteMemo,
+    -> true
 }
 
 @Composable

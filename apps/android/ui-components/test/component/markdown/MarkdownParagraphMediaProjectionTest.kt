@@ -8,18 +8,6 @@ import com.lomo.ui.testing.UiComponentsFunSpec
 import io.kotest.matchers.shouldBe
 import io.kotest.matchers.types.shouldBeInstanceOf
 
-/*
- * Behavior Contract:
- * Capability: paragraph media extraction preserves only meaningful text lines; owner: ui-components; priority: P1.
- * Scenarios:
- * - Given image-only lines among text, when extracting media, then text has no orphan blank lines.
- * - Given leading/trailing image lines, when extracting media, then text has no leading/trailing break.
- * - Given formatted image-only content, when extracting media, then formatting cannot retain a blank row.
- * - Given multiline formatting across image and text lines, when extracting, then paragraph-wide line boundaries remain correct.
- * Observable outcomes: paragraph display text and extracted media destinations.
- * TDD proof: RED/GREEN: ./kotlin test --include-module=ui-components --include-classes='com.lomo.ui.component.markdown.MarkdownParagraphMediaProjectionTest'.
- * Excludes: Markdown parsing, Coil loading and Compose drawing.
- */
 class MarkdownParagraphMediaProjectionTest : UiComponentsFunSpec() {
     init {
         val span = MarkdownSourceSpan(0uL, 1uL)

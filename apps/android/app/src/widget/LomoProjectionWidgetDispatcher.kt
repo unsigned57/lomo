@@ -13,7 +13,6 @@ import androidx.glance.appwidget.AppWidgetId
 import androidx.glance.appwidget.AppWidgetSession
 import androidx.glance.appwidget.GlanceAppWidget
 import androidx.glance.session.runSession
-import com.lomo.domain.usecase.DefaultDispatcherProvider
 import com.lomo.domain.usecase.DispatcherProvider
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -85,7 +84,7 @@ private class OneShotAppWidgetSession(
 internal class LomoProjectionWidgetDispatcher(
     private val receiverClass: Class<out AppWidgetProvider>,
     private val glanceAppWidget: GlanceAppWidget,
-    private val dispatcherProvider: DispatcherProvider = DefaultDispatcherProvider(),
+    private val dispatcherProvider: DispatcherProvider = DispatcherProvider.Default,
 ) {
     fun onReceive(receiver: BroadcastReceiver, context: Context, intent: Intent, fallbackOnReceive: () -> Unit) {
         when (intent.action) {

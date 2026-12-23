@@ -28,7 +28,6 @@ internal object StatsChartTokens {
     val HourlyBarSpacing = 3.dp
     val LabelFontSize = 9.sp
     val HourlyChartAreaHeight = 100.dp
-    val WeeklyCellSize = 10.dp
     val WeeklyCellSpacing = 3.dp
 
     private const val RampLevelOne = 0.30f

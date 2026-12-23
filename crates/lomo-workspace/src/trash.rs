@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::Path;
 
-use crate::limits::{MAX_EDITABLE_MEMO_UTF8_CHARS, corruption, storage, validation};
+use crate::limits::{MAX_EDITABLE_MEMO_UTF8_CHARS, corruption, validation};
 use crate::lomo_record::{LOMO_MAX_PAYLOAD_BYTES, write_bytes_atomic};
 
 use crate::reminder::{ReminderRef, ReminderReference};
@@ -296,21 +296,6 @@ pub fn decode_trash_record(bytes: &[u8]) -> Result<TrashRecordV1, LomoError> {
     }
     trash.validate()?;
     Ok(trash)
-}
-
-/// Reads a bounded trash Markdown document.
-///
-/// # Errors
-/// Propagates storage, decode and checksum failures.
-pub fn read_trash_record(path: &Path) -> Result<TrashRecordV1, LomoError> {
-    use std::io::Read;
-    let file = std::fs::File::open(path)
-        .map_err(|error| storage("trash_read_failed", &error.to_string()))?;
-    let mut bytes = Vec::new();
-    file.take(LOMO_MAX_PAYLOAD_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|error| storage("trash_read_failed", &error.to_string()))?;
-    decode_trash_record(&bytes)
 }
 
 /// Atomically writes the recoverable Markdown document.

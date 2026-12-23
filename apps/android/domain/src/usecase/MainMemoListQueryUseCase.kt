@@ -3,7 +3,6 @@ package com.lomo.domain.usecase
 import androidx.paging.PagingSource
 import com.lomo.domain.model.GalleryMemo
 import com.lomo.domain.model.Memo
-import com.lomo.domain.model.MemoListFilter
 import com.lomo.domain.model.MemoQuerySpec
 import com.lomo.domain.repository.MainListQueryRepository
 import com.lomo.domain.repository.MemoListQueryRepository
@@ -13,15 +12,13 @@ class MainMemoListQueryUseCase(
     private val mainListQueryRepository: MainListQueryRepository,
     private val memoListQueryRepository: MemoListQueryRepository,
 ) {
-    fun getMainListPagingSource(query: String, filter: MemoListFilter): PagingSource<String, Memo> =
-        mainListQueryRepository.getMainListPagingSource(
-            spec = MemoQuerySpec.fromFilter(queryText = query, filter = filter),
-        )
+    fun getMainListPagingSource(spec: MemoQuerySpec): PagingSource<String, Memo> =
+        mainListQueryRepository.getMainListPagingSource(spec)
 
     fun getGalleryItemsPagingSource(): PagingSource<String, GalleryMemo> =
         memoListQueryRepository.getGalleryItemsPagingSource()
 
-    suspend fun rankInDefaultMainList(id: String): Int? = mainListQueryRepository.rankInDefaultMainList(id)
+    suspend fun rankInDefaultMainList(id: String): Int? = rankInMainListQuery(MemoQuerySpec.fromFilter(), id)
 
     suspend fun rankInMainListQuery(spec: MemoQuerySpec, id: String): Int? =
         mainListQueryRepository.rankInMainListQuery(spec, id)

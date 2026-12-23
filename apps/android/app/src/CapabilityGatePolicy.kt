@@ -200,8 +200,6 @@ internal object CapabilityGatePolicies {
 
     fun requirePolicy(id: CapabilityGateId): CapabilityGate =
         requireNotNull(byId[id]) { "Missing capability gate policy for $id." }
-
-    fun firstScreenBlockers(): List<CapabilityGate> = all.filter { gate -> gate.blocksFirstScreen }
 }
 
 internal const val ANDROID_BAKLAVA_API_LEVEL = 36

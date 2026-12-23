@@ -83,70 +83,27 @@ if [ ! -f "$exec_file" ] || [ ! -s "$exec_file" ]; then
   exit 1
 fi
 
-# Prefer Toolchain module jars (stable, production class files).
-# AndroidDebug and jarJvm both emit `<module>-jvm.jar`; Release is a third copy.
-# JaCoCo rejects duplicate class names, so keep one jar per basename.
-# Prefer AndroidDebug (the test compilation) over jarJvm. Never use AndroidRelease.
+# Use only the variant tested by the host suite. Missing modules cannot shrink the denominator.
 classfiles_args=()
-while IFS= read -r jar; do
-  [ -f "$jar" ] || continue
-  classfiles_args+=(--classfiles "$jar")
-done < <(
-  python3 - "$build_dir/tasks" <<'PY'
-import sys
-from pathlib import Path
-
-root = Path(sys.argv[1])
-names = {
-    "domain-jvm.jar",
-    "app-jvm.jar",
-    "data-jvm.jar",
-    "ui-components-jvm.jar",
-    "detekt-rules-jvm.jar",
-}
-
-def score(path: Path) -> int:
-    text = str(path)
-    if "AndroidRelease" in text:
-        return 0
-    if "AndroidDebug" in text:
-        return 3
-    if "jarJvm" in text:
-        return 2
-    return 1
-
-best: dict[str, tuple[int, Path]] = {}
-for jar in root.rglob("*.jar"):
-    if jar.name not in names:
-        continue
-    ranked = score(jar)
-    if ranked == 0:
-        continue
-    current = best.get(jar.name)
-    if current is None or ranked > current[0]:
-        best[jar.name] = (ranked, jar)
-
-for name in sorted(best):
-    print(best[name][1])
-PY
-)
-
-if [ "${#classfiles_args[@]}" -eq 0 ]; then
-  echo "kotlin-coverage-check: no module jars found under $build_dir/tasks" >&2
-  exit 1
-fi
-
-echo "kotlin-coverage-check: generating report from ${#classfiles_args[@]} classfile roots"
 sourcefiles_args=()
-for mod in app data domain ui-components; do
-  src_dir="$repo_root/apps/android/$mod/src"
-  if [ ! -d "$src_dir" ]; then
-    echo "kotlin-coverage-check: missing expected module source directory: $src_dir" >&2
+for arg in "${toolchain_test_modules[@]}"; do
+  mod="${arg#--include-module=}"
+  variant=jarAndroidDebug
+  module_dir="$repo_root/apps/android/$mod"
+  if [ "$mod" = detekt-rules ]; then
+    variant=jarJvm
+    module_dir="$repo_root/apps/android/quality/$mod"
+  fi
+  jar="$build_dir/tasks/_${mod}_$variant/$mod-jvm.jar"
+  if [ ! -s "$jar" ] || [ ! -d "$module_dir/src" ]; then
+    echo "kotlin-coverage-check: missing $mod production jar or sources: $jar, $module_dir/src" >&2
     exit 1
   fi
-  sourcefiles_args+=(--sourcefiles "$src_dir")
+  classfiles_args+=(--classfiles "$jar")
+  sourcefiles_args+=(--sourcefiles "$module_dir/src")
 done
 
+echo "kotlin-coverage-check: generating report from ${#toolchain_test_modules[@]} modules"
 rm -rf "$html_report"
 mkdir -p "$html_report"
 java -jar "$cli_jar" report "$exec_file" \
@@ -182,7 +139,6 @@ class_patterns = [
     "*.R",
     "*.R$*",
     "*.ComposableSingletons*",
-    "com.lomo.ui.util.AppHapticFeedback*",
     "com.lomo.app.MainActivity*",
     "com.lomo.app.LomoApplication*",
     "com.lomo.app.LomoAppRootKt*",
@@ -193,13 +149,7 @@ class_patterns = [
     "com.lomo.app.theme*",
     "com.lomo.app.benchmark*",
     "com.lomo.app.media.AudioPlayerManager*",
-    "com.lomo.app.util.ShareCardComposeRenderer*",
-    "com.lomo.app.util.ShareCardComposableKt*",
-    "com.lomo.app.util.ShareUtils*",
-    "com.lomo.app.util.HapticManager*",
-    "com.lomo.app.util.CameraCaptureUtils*",
     "com.lomo.app.feature.main.MemoUiImageContentResolver*",
-    "com.lomo.app.feature.settings.SettingsCoordinatorFactory*",
     "com.lomo.app.provider.ImageMapProvider*",
     "com.lomo.app.feature.*.*Presenter*",
     "com.lomo.app.feature.*.*ScreenKt*",
@@ -272,9 +222,6 @@ class_patterns = [
     "com.lomo.data.engine.lan.AndroidLanRuntimeNetworkMonitor*",
     "com.lomo.data.local.datastore.LomoDataStoreKeys*",
     "com.lomo.data.local.datastore.LomoDataStoreKt*",
-    "com.lomo.data.source.FileMediaStorageDataSourceDelegate*",
-    "com.lomo.data.media.AudioRecorder*",
-    "com.lomo.data.media.AudioPlaybackUriResolverImpl*",
     "com.lomo.data.recording.RecordingNotifier*",
     "com.lomo.data.recording.RecordingForegroundService*",
     "com.lomo.data.recording.RecordingActionReceiver*",
@@ -287,8 +234,6 @@ class_patterns = [
     "com.lomo.data.share.NsdDiscoveryService*",
     "com.lomo.data.share.ShareServiceLifecycleController*",
     "com.lomo.data.share.ShareServiceManager*",
-    "com.lomo.ui.util.SharedTransitionLocalsKt*",
-    "com.lomo.ui.media.AudioPlayerManagerKt*",
 ]
 
 
@@ -309,6 +254,16 @@ def class_excluded(class_slash: str) -> bool:
             return True
     return False
 
+
+all_lines = root.find("counter[@type='LINE']")
+if all_lines is None:
+    raise SystemExit("kotlin-coverage-check: missing aggregate line counter")
+all_covered = int(all_lines.attrib["covered"])
+all_total = all_covered + int(all_lines.attrib["missed"])
+if not all_total:
+    raise SystemExit("kotlin-coverage-check: no executable lines")
+print(f"kotlin-coverage-check: unfiltered line coverage {100 * all_covered / all_total:.2f}% "
+      f"covered={all_covered} total={all_total}")
 
 missed = 0.0
 covered = 0.0

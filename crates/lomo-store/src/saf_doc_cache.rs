@@ -347,7 +347,11 @@ pub fn upsert_saf_doc_cache_batch(
                      document_id = excluded.document_id,
                      size_bytes = excluded.size_bytes,
                      last_modified_ms = excluded.last_modified_ms,
-                     updated_at_ms = excluded.updated_at_ms",
+                     updated_at_ms = excluded.updated_at_ms
+                 WHERE relative_path IS NOT excluded.relative_path
+                    OR document_id IS NOT excluded.document_id
+                    OR size_bytes IS NOT excluded.size_bytes
+                    OR last_modified_ms IS NOT excluded.last_modified_ms",
             )
             .map_err(|error| from_sqlite(&error))?;
         for entry in entries {

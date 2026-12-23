@@ -3,6 +3,7 @@ package com.lomo.app.feature.settings
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.res.stringResource
 import com.lomo.app.R
+import com.lomo.domain.model.CredentialField
 import com.lomo.domain.model.S3EncryptionMode
 import com.lomo.domain.model.S3RcloneFilenameEncryption
 import com.lomo.ui.component.settings.PreferenceItem
@@ -139,7 +140,7 @@ private fun SettingsGroupScope.s3CredentialPreferences(state: S3SectionState, ac
             title = stringResource(R.string.settings_s3_access_key_id),
             subtitle =
             credentialStatusSubtitle(
-                status = providerSettings.credentialStatus(RemoteProviderCredentialField.S3AccessKeyId),
+                status = providerSettings.credentials.statusFor(CredentialField.S3_ACCESS_KEY_ID),
                 configuredResId = R.string.settings_s3_access_key_configured,
                 missingResId = R.string.settings_s3_access_key_not_set,
             ),
@@ -152,7 +153,7 @@ private fun SettingsGroupScope.s3CredentialPreferences(state: S3SectionState, ac
             title = stringResource(R.string.settings_s3_secret_access_key),
             subtitle =
             credentialStatusSubtitle(
-                status = providerSettings.credentialStatus(RemoteProviderCredentialField.S3SecretAccessKey),
+                status = providerSettings.credentials.statusFor(CredentialField.S3_SECRET_ACCESS_KEY),
                 configuredResId = R.string.settings_s3_access_key_configured,
                 missingResId = R.string.settings_s3_access_key_not_set,
             ),
@@ -165,7 +166,7 @@ private fun SettingsGroupScope.s3CredentialPreferences(state: S3SectionState, ac
             title = stringResource(R.string.settings_s3_session_token),
             subtitle =
             credentialStatusSubtitle(
-                status = providerSettings.credentialStatus(RemoteProviderCredentialField.S3SessionToken),
+                status = providerSettings.credentials.statusFor(CredentialField.S3_SESSION_TOKEN),
                 configuredResId = R.string.settings_s3_session_token_configured,
                 missingResId = R.string.settings_s3_session_token_not_set,
             ),
@@ -203,7 +204,7 @@ private fun SettingsGroupScope.s3EncryptionPreferences(
             title = stringResource(R.string.settings_s3_encryption_password),
             subtitle =
             credentialStatusSubtitle(
-                status = providerSettings.credentialStatus(RemoteProviderCredentialField.S3EncryptionPassword),
+                status = providerSettings.credentials.statusFor(CredentialField.S3_ENCRYPTION_PASSWORD),
                 configuredResId = R.string.settings_s3_encryption_password_configured,
                 missingResId = R.string.settings_s3_encryption_password_not_set,
             ),
@@ -238,8 +239,8 @@ private fun SettingsGroupScope.s3RcloneCryptAdvancedPreferences(
                 subtitle =
                 credentialStatusSubtitle(
                     status =
-                    providerSettings.credentialStatus(
-                        RemoteProviderCredentialField.S3EncryptionPassword2,
+                    providerSettings.credentials.statusFor(
+                        CredentialField.S3_ENCRYPTION_PASSWORD2,
                     ),
                     configuredResId = R.string.settings_s3_encryption_password2_configured,
                     missingResId = R.string.settings_s3_encryption_password2_not_set,

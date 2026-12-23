@@ -7,17 +7,11 @@ import com.lomo.app.ExternalAppCommandTerminalResult
 import com.lomo.app.feature.memo.MemoEditorController
 import com.lomo.app.feature.memo.captureMarkdownInsertion
 import kotlinx.collections.immutable.ImmutableList
-import kotlinx.coroutines.flow.StateFlow
 
 @Composable
 internal fun ExternalAppCommandExecutionEffect(
     commands: ImmutableList<ExternalAppCommand>,
     readiness: ExternalAppCommandReadiness,
-    /**
-     * Read at execution time, never an effect key: a keystroke change used to restart this effect
-     * and re-run every pending command's steps (including re-seeding the draft editor).
-     */
-    draftText: StateFlow<String>,
     onRequireVoiceDirectory: () -> Unit,
     editorController: MemoEditorController,
     onRequestRecordAudioPermission: (ExternalAppCommand) -> Unit,
@@ -42,7 +36,6 @@ internal fun ExternalAppCommandExecutionEffect(
                         command = command,
                         readiness = readiness,
                     ),
-                    draftText = draftText,
                     onRequireVoiceDirectory = onRequireVoiceDirectory,
                     editorController = editorController,
                     onRequestRecordAudioPermission = onRequestRecordAudioPermission,
@@ -55,7 +48,6 @@ internal fun ExternalAppCommandExecutionEffect(
 private fun executeExternalAppCommandPlan(
     command: ExternalAppCommand,
     plan: ExternalAppCommandExecutionPlan,
-    draftText: StateFlow<String>,
     onRequireVoiceDirectory: () -> Unit,
     editorController: MemoEditorController,
     onRequestRecordAudioPermission: (ExternalAppCommand) -> Unit,
@@ -69,14 +61,15 @@ private fun executeExternalAppCommandPlan(
         when (step) {
             ExternalAppCommandStep.RequestVoiceDirectory -> onRequireVoiceDirectory()
 
-            ExternalAppCommandStep.OpenDraftEditor -> editorController.openForCreate(draftText.value)
+            ExternalAppCommandStep.OpenDraftEditor ->
+                editorController.openForCreate(executionTarget.editorBindings.state.value.draftText)
 
             ExternalAppCommandStep.EnsureEditorVisible -> editorController.ensureVisible()
 
             ExternalAppCommandStep.RequestRecordAudioPermission -> onRequestRecordAudioPermission(command)
 
             ExternalAppCommandStep.StartRecording -> executionTarget.recordingActions.onStartRecording(
-                editorController.editingSession?.draftId ?: executionTarget.editorBindings.flows.getOwnerDraftId(),
+                editorController.editingSession?.draftId ?: executionTarget.editorBindings.state.value.draftId,
             )
 
             ExternalAppCommandStep.StopRecording -> {
@@ -85,7 +78,6 @@ private fun executeExternalAppCommandPlan(
                 executionTarget.recordingActions.onStopRecording { markdown ->
                     if (markdown != null) {
                         insertRecording(markdown)
-                        executionTarget.editorBindings.actions.onTrackVoiceMarkdown(markdown)
                         executionTarget.commandActions.onCompleteExternalAppCommand(
                             command.id,
                             ExternalAppCommandTerminalResult.Executed,

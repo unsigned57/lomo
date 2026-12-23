@@ -2,7 +2,6 @@ package com.lomo.data.engine
 
 import com.lomo.nativebridge.WorkspaceTarget
 import com.lomo.nativebridge.WriteMode
-import java.io.File
 
 /** Explicit attachment grants mounted into the session's logical images/voice namespaces. */
 internal class MediaRootDocumentTree(
@@ -10,6 +9,7 @@ internal class MediaRootDocumentTree(
     private val media: Map<String, BoundDocumentTree>,
     private val capability: String,
     private val rootPages: SafDirectoryPages,
+    private val permits: (String) -> Boolean,
 ) : BoundDocumentTree {
     private data class Route(val tree: BoundDocumentTree, val mount: String?, val target: WorkspaceTarget) {
         fun path(): String = (target as? WorkspaceTarget.Relative)?.path
@@ -28,6 +28,7 @@ internal class MediaRootDocumentTree(
     private fun route(target: WorkspaceTarget): Route {
         val path = (target as? WorkspaceTarget.Relative)?.path ?: return Route(workspace, null, target)
         require(isValidWorkspacePath(path)) { "Invalid workspace path" }
+        if (!permits(path)) throw java.io.FileNotFoundException("Attachment directory not selected")
         val prefix = path.substringBefore('/')
         val tree = media[prefix] ?: return Route(workspace, null, target)
         val nested = if (path == prefix) WorkspaceTarget.Root else WorkspaceTarget.Relative(path.substringAfter('/'))
@@ -42,7 +43,7 @@ internal class MediaRootDocumentTree(
     }
 
     override fun listChildren(target: WorkspaceTarget, cursor: String?, pageSize: UInt): PlatformMetadataPage {
-        if (target == WorkspaceTarget.Root) return listRoot(cursor, pageSize)
+        if (target == WorkspaceTarget.Root && media.isNotEmpty()) return listRoot(cursor, pageSize)
         val routed = route(target)
         val page = routed.tree.listChildren(routed.target, cursor, pageSize)
         return page.copy(items = page.items.map(routed::logical))
@@ -62,23 +63,11 @@ internal class MediaRootDocumentTree(
                         ?: throw unavailableMediaRoot()
                     yield(routed.logical(entry))
                 }
-                var providerCursor: String? = null
-                do {
-                    val page = workspace.listChildren(root, providerCursor, 512u)
-                    if (page.incomplete || (page.nextCursor != null && page.nextCursor == providerCursor)) {
-                        throw PlatformActionAccessException(
-                            category = "storage",
-                            code = "metadata_enumeration_incomplete",
-                            diagnostic = "Unable to enumerate the mounted workspace root",
-                        )
+                for (item in workspace.children(root)) {
+                    if ((item.target as? WorkspaceTarget.Relative)?.path !in media) {
+                        yield(item)
                     }
-                    for (item in page.items) {
-                        if ((item.target as? WorkspaceTarget.Relative)?.path !in media) {
-                            yield(item)
-                        }
-                    }
-                    providerCursor = page.nextCursor
-                } while (providerCursor != null)
+                }
             },
         )
     }
@@ -107,28 +96,15 @@ internal class MediaRootDocumentTree(
         }
     }
 
-    override fun writeFromExchange(
+    override fun write(
         path: String,
-        bytes: ByteArray,
+        source: DocumentPayload,
         mode: WriteMode,
         mimeType: String?,
         arbitrate: WriteArbitration,
     ): WriteOutcome {
         val routed = route(path)
-        val outcome = routed.tree.writeFromExchange(routed.path(), bytes, mode, mimeType) { snapshot ->
-            arbitrate(snapshot?.let(routed::logical))
-        }
-        return logicalOutcome(routed, outcome)
-    }
-
-    override fun writeFromFile(
-        path: String,
-        source: File,
-        mimeType: String?,
-        arbitrate: WriteArbitration,
-    ): WriteOutcome {
-        val routed = route(path)
-        val outcome = routed.tree.writeFromFile(routed.path(), source, mimeType) { snapshot ->
+        val outcome = routed.tree.write(routed.path(), source, mode, mimeType) { snapshot ->
             arbitrate(snapshot?.let(routed::logical))
         }
         return logicalOutcome(routed, outcome)

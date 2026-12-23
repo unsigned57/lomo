@@ -5,14 +5,39 @@ import androidx.datastore.preferences.core.MutablePreferences
 import androidx.datastore.preferences.core.Preferences
 import com.lomo.domain.model.MediaDirectoryChange
 import com.lomo.domain.model.StorageArea
+import com.lomo.domain.model.StorageAreaUpdate
 import com.lomo.domain.model.StorageLocation
 import com.lomo.domain.model.WorkspaceRootTransition
 import com.lomo.domain.model.WorkspaceRootTransitionPhase
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
 import java.util.UUID
 
 internal class WorkspaceRootTransitionStoreImpl(private val dataStore: DataStore<Preferences>) :
     LomoWorkspaceRootTransitionStore {
+    override fun observeLocation(area: StorageArea): Flow<StorageLocation?> =
+        dataStore.nullableStringFlow(area.locationKey(), area.name).map { it?.let(::StorageLocation) }
+
+    override suspend fun updateLocation(update: StorageAreaUpdate) {
+        dataStore.setOrRemove(update.area.locationKey(), update.location?.raw)
+    }
+
+    override suspend fun activeDirectoryLocations(): Set<String> {
+        val preferences = dataStore.data.first()
+        val pending = preferences.readRootTransition()
+        return buildSet {
+            StorageArea.entries.mapNotNullTo(this) { preferences[it.locationKey()] }
+            preferences[LomoDataStoreKeys.S3_LOCAL_SYNC_DIRECTORY]?.let(::add)
+            if (pending != null) {
+                add(pending.candidate.raw)
+                val media = pending.mediaChange
+                listOfNotNull(pending.previous, media?.previous, media?.candidate)
+                    .mapTo(this, StorageLocation::raw)
+            }
+        }
+    }
+
     override suspend fun prepareRootTransition(
         previous: StorageLocation?,
         candidate: StorageLocation,
@@ -77,7 +102,7 @@ internal class WorkspaceRootTransitionStoreImpl(private val dataStore: DataStore
             requireCommittedRoot(this, current.previous)
             requireCommittedMedia(this, current.mediaChange)
             putCommittedRoot(current.candidate)
-            current.mediaChange?.let { setOrRemove(mediaLocationKey(it.area), it.candidate?.raw) }
+            current.mediaChange?.let { setOrRemove(it.area.locationKey(), it.candidate?.raw) }
             clearRootTransition()
         }
     }
@@ -122,14 +147,15 @@ private fun requireCommittedRoot(preferences: Preferences, expected: StorageLoca
     }
 }
 
-private fun mediaLocationKey(area: StorageArea): Preferences.Key<String> = when (area) {
+private fun StorageArea.locationKey(): Preferences.Key<String> = when (this) {
     StorageArea.IMAGE -> LomoDataStoreKeys.IMAGE_LOCATION
     StorageArea.VOICE -> LomoDataStoreKeys.VOICE_LOCATION
-    StorageArea.ROOT, StorageArea.SYNC_INBOX -> throw transitionCorruption("Invalid attachment transition area")
+    StorageArea.ROOT -> LomoDataStoreKeys.ROOT_LOCATION
+    StorageArea.SYNC_INBOX -> LomoDataStoreKeys.SYNC_INBOX_LOCATION
 }
 
 private fun requireCommittedMedia(preferences: Preferences, change: MediaDirectoryChange?) {
-    if (change != null && preferences[mediaLocationKey(change.area)] != change.previous?.raw) {
+    if (change != null && preferences[change.area.locationKey()] != change.previous?.raw) {
         throw transitionCorruption("Committed media selection changed during workspace transition")
     }
 }

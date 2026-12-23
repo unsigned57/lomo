@@ -13,8 +13,6 @@ internal interface WorkspaceMediaSyncBridge {
         coldAudit: Boolean,
     ): SyncCyclePlanSummaryDto
 
-    fun runColdSyncAudit(workspaceRoot: String, config: SyncBackendConfigDto, leaseId: String): SyncCyclePlanSummaryDto
-
     fun mediaSyncConflicts(workspaceRoot: String, config: SyncBackendConfigDto, cursor: UInt): SyncConflictPageDto
 
     fun resolveMediaSyncConflict(

@@ -11,6 +11,7 @@ import com.lomo.domain.model.EngineDiagnosticsRecorder
 import com.lomo.domain.model.MemoStatistics
 import com.lomo.domain.usecase.MemoStatisticsUseCase
 import com.lomo.domain.usecase.PersistShareImageUseCase
+import com.lomo.domain.usecase.SharePngSource
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -74,18 +75,10 @@ class StatisticsViewModel(
         statisticsCollectionAttempt.value += 1
     }
 
-    fun shareStatisticsImage(source: StatisticsPngSource) {
+    fun shareStatisticsImage(source: SharePngSource) {
         viewModelScope.launch(start = CoroutineStart.UNDISPATCHED) {
             try {
-                val filePath =
-                    try {
-                        persistShareImageUseCase(
-                            fileNamePrefix = STATS_SHARE_FILE_PREFIX,
-                            writer = source::writeTo,
-                        )
-                    } finally {
-                        source.close()
-                    }
+                val filePath = persistShareImageUseCase.statistics(source)
                 _shareErrorMessage.value = when (shareImageEventQueue.enqueue(filePath)) {
                     is UiEventEnqueueResult.Accepted -> null
 
@@ -115,9 +108,5 @@ class StatisticsViewModel(
 
     fun clearShareError() {
         _shareErrorMessage.value = null
-    }
-
-    private companion object {
-        const val STATS_SHARE_FILE_PREFIX = "stats_share"
     }
 }

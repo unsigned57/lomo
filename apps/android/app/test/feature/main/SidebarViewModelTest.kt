@@ -1,28 +1,14 @@
 package com.lomo.app.feature.main
 
-/*
- * Behavior Contract:
- * Capability: Kotest Migration
- * Scenarios: Given standard test execution, when tests run, then assertions hold.
- * Observable outcomes: Green tests
- * TDD proof: Compilation failure on Kotest transition
- * Excludes: none
- *
- * Test Change Justification:
- * Reason category: Migration
- * Old behavior/assertion being replaced: JUnit4 assertions
- * Why old assertion is no longer correct: Transitioning to Kotest
- * Coverage preserved by: Kotest functional matching
- * Why this is not fitting the test to the implementation: Syntax translation
- */
-
 import com.lomo.app.feature.common.AppConfigUiCoordinator
 import com.lomo.app.testing.AppFunSpec
 import com.lomo.app.testing.MainDispatcherExtension
 import com.lomo.app.testing.fakes.FakeAppConfigRepository
 import com.lomo.app.testing.fakes.FakeMemoStore
+import com.lomo.app.testing.screen
 import com.lomo.domain.model.Memo
-import com.lomo.domain.usecase.ObserveSidebarStatisticsUseCase
+import com.lomo.domain.usecase.DispatcherProvider
+import com.lomo.domain.usecase.MemoStatisticsUseCase
 import io.kotest.matchers.shouldBe
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.first
@@ -43,7 +29,6 @@ class SidebarViewModelTest : AppFunSpec() {
 
         beforeTest {
             memoRepository.setActiveMemos(emptyList())
-            memoRepository.resetCallCounts()
         }
 
         test("sidebarUiState aggregates stats filters invalid dates and sorts tags") {
@@ -74,11 +59,7 @@ class SidebarViewModelTest : AppFunSpec() {
                 }
                 memoRepository.setActiveMemos(memos)
 
-                val viewModel = SidebarViewModel(
-                    observeSidebarStatisticsUseCase = observeSidebarStatisticsUseCase(),
-                    stateHolder = stateHolder,
-                    appConfigCoordinator = appConfigCoordinator,
-                )
+                val viewModel = screen { sidebar() }
 
                 val state = viewModel.sidebarUiState.first { it.stats.memoCount == 10 && it.tags.isNotEmpty() }
 
@@ -97,13 +78,30 @@ class SidebarViewModelTest : AppFunSpec() {
             }
         }
 
+        test("reopening a stopped sidebar never paints stale tags while the next library loads") {
+            runTest {
+                val page = screen { sidebar() }
+                val entry = Memo(
+                    id = "one",
+                    timestamp = 1,
+                    content = "a",
+                    rawContent = "a",
+                    dateKey = "2026_05_08",
+                    tags = listOf("private"),
+                )
+                memoRepository.setActiveMemos(listOf(entry))
+                page.sidebarUiState.first { it.tags.isNotEmpty() }
+                kotlinx.coroutines.delay(60_000)
+                memoRepository.setActiveMemos(emptyList())
+                val first = page.sidebarUiState.first()
+                first.tags shouldBe emptyList()
+                first.stats.memoCount shouldBe 0
+            }
+        }
+
         test("the session owner clears the query through one explicit reset") {
             runTest {
-                val viewModel = SidebarViewModel(
-                    observeSidebarStatisticsUseCase = observeSidebarStatisticsUseCase(),
-                    stateHolder = stateHolder,
-                    appConfigCoordinator = appConfigCoordinator,
-                )
+                val viewModel = screen { sidebar() }
 
                 viewModel.onSearch("meeting")
                 viewModel.searchQuery.value shouldBe "meeting"
@@ -115,7 +113,10 @@ class SidebarViewModelTest : AppFunSpec() {
         }
     }
 
-    private fun observeSidebarStatisticsUseCase(): ObserveSidebarStatisticsUseCase = ObserveSidebarStatisticsUseCase(
-        com.lomo.app.testing.fakes.FakeMemoStatisticsRepository(memoRepository),
+    private fun sidebar() = SidebarViewModel(
+        statistics = MemoStatisticsUseCase(com.lomo.app.testing.fakes.FakeMemoStatisticsRepository(memoRepository)),
+        stateHolder = stateHolder,
+        appConfigCoordinator = appConfigCoordinator,
+        dispatcherProvider = DispatcherProvider(testDispatcher),
     )
 }

@@ -18,6 +18,10 @@ Use [Meaningful tests](meaningful-tests.md) to decide what evidence a change nee
 
 ## Conventions and isolation
 
+Observe results through the public crate API, a reopened workspace or the CLI. Use a PTY flow for
+interactive behavior. Share setup and fixtures across related scenarios in one integration target
+when they have the same owner and build requirements. Keep the expected outcome visible in each case.
+
 - Assert plans, typed error variants, bytes, persisted artifacts, state transitions, dependency graphs,
   or CLI JSON/exit codes — never source tokens as a proxy for product behavior.
 - Keep each case focused on one guarantee with setup and assertions inline, reusing small fixture

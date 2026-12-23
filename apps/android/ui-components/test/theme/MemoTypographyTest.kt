@@ -1,37 +1,12 @@
 package com.lomo.ui.theme
 
-/*
- * Behavior Contract:
- * Test Change Justification:
- * Reason category: user-requested smaller default reading size.
- * Old behavior/assertion being replaced: memo body/editor/summary/hint used 15sp/22sp.
- * Why old assertion is no longer correct: the user found 15sp too large; 14sp/21sp keeps a 2sp step above 12sp header
- *   timestamps and tag pills, and the 1.5 line-height ratio keeps CJK prose airy with the 6dp paragraph spacing.
- * Coverage preserved by: shared body/editor/summary/hint metrics, CJK layout and user scaling remain covered.
- * Why this is not fitting the test to the implementation: 14sp/21sp/6dp is the requested reading size, asserted
- *   before MemoTypography changed.
- * - Unit under test: MemoTypography memo text tokens
- * - Capability: memo reading typography keeps one Expressive baseline across body, editor, hint
- *   and summary styles, with CJK glyphs aligned proportionally.
- * - Scenarios:
- *   1. Given memo body/editor/hint/summary styles, when resolved, then they keep the balanced
- *      14sp/21sp reading rhythm and 6dp paragraph block spacing.
- *   2. Given CJK glyphs in editor or hint styles, when rendered, then line-height aligns
- *      proportionally and Android font padding is disabled so CJK characters share the same
- *      in-line balance as Latin.
- * - Observable outcomes: TextStyle.fontSize, lineHeight, letterSpacing, lineHeightStyle, platformStyle
- *   and memoParagraphBlockSpacing.
- * - TDD proof: `./kotlin test --include-module=ui-components --include-classes=com.lomo.ui.theme.MemoTypographyTest` fails when MemoTypography returns 15sp/22sp instead of 14sp/21sp/6dp.
- * - Earlier TDD proof: Fails before the CJK alignment fix because lineHeightStyle on memoEditorTextStyle/memoHintTextStyle is Center instead of Proportional.
- * - Excludes: MaterialTheme composition wiring, OEM font rendering differences, BasicTextField layout.
- */
-
 import androidx.compose.ui.text.PlatformTextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.LineHeightStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.lomo.ui.testing.UiComponentsFunSpec
+import com.lomo.ui.text.scriptAwareFor
 import io.kotest.matchers.shouldBe
 import androidx.compose.material3.Typography as MaterialTypography
 
@@ -46,6 +21,13 @@ class MemoTypographyTest : UiComponentsFunSpec() {
                 trim = LineHeightStyle.Trim.None,
             )
         val cjkPlatformStyle = PlatformTextStyle(includeFontPadding = false)
+
+        test("letter spacing preferences apply to both displayed and editable CJK text") {
+            val scales = TypographyScales(letterSpacingScale = 1.5f)
+            val text = "今天 review memo"
+            typography.memoBodyTextStyle(scales).scriptAwareFor(text).letterSpacing shouldBe 0.6.sp
+            typography.memoEditorTextStyle(scales).scriptAwareFor(text).letterSpacing shouldBe 0.6.sp
+        }
 
         test("material body medium follows the current Material type scale") {
             (appTypography.bodyMedium.fontSize) shouldBe (14.sp)

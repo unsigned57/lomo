@@ -900,11 +900,14 @@ impl LanServiceManager {
             pairing_challenges: self
                 .pending_pairings
                 .values()
+                .filter(|pending| !pending.local_confirmed)
                 .map(|pending| pending.challenge.clone())
                 .collect(),
             session_challenges: self
                 .pending_sessions
                 .values()
+                // The opener receives its own challenge directly from begin_session.
+                .filter(|pending| pending.role == SessionRole::Responder && !pending.local_confirmed)
                 .map(|pending| pending.challenge.clone())
                 .collect(),
             active_sessions: self

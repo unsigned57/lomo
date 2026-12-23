@@ -4,7 +4,6 @@ import android.app.Activity
 import android.content.ClipData
 import android.content.Context
 import android.content.Intent
-import android.graphics.Bitmap
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -13,14 +12,9 @@ import androidx.compose.ui.graphics.layer.GraphicsLayer
 import androidx.core.content.FileProvider
 import com.lomo.app.R
 import com.lomo.app.feature.common.PendingUiEvent
-import com.lomo.app.util.requireSuccessfulPngEncode
-import com.lomo.domain.usecase.DefaultDispatcherProvider
-import com.lomo.domain.usecase.DispatcherProvider
-import kotlinx.coroutines.withContext
+import com.lomo.app.util.BitmapPngSource
+import com.lomo.domain.usecase.SharePngSource
 import java.io.File
-import java.io.OutputStream
-
-private const val STATS_SCREENSHOT_PNG_QUALITY = 100
 
 @Composable
 internal fun StatisticsShareEffects(
@@ -47,36 +41,8 @@ internal fun StatisticsShareEffects(
     }
 }
 
-interface StatisticsPngSource {
-    suspend fun writeTo(output: OutputStream)
-
-    fun close()
-}
-
-internal suspend fun captureStatisticsPngSource(
-    graphicsLayer: GraphicsLayer,
-    dispatcherProvider: DispatcherProvider = DefaultDispatcherProvider(),
-): StatisticsPngSource {
-    val bitmap = graphicsLayer.toImageBitmap().asAndroidBitmap()
-    return BitmapStatisticsPngSource(bitmap, dispatcherProvider)
-}
-
-private class BitmapStatisticsPngSource(
-    private val bitmap: android.graphics.Bitmap,
-    private val dispatcherProvider: DispatcherProvider = DefaultDispatcherProvider(),
-) : StatisticsPngSource {
-    override suspend fun writeTo(output: OutputStream) {
-        withContext(dispatcherProvider.default) {
-            requireSuccessfulPngEncode(
-                bitmap.compress(Bitmap.CompressFormat.PNG, STATS_SCREENSHOT_PNG_QUALITY, output),
-            )
-        }
-    }
-
-    override fun close() {
-        bitmap.recycle()
-    }
-}
+internal suspend fun captureStatisticsPngSource(graphicsLayer: GraphicsLayer): SharePngSource =
+    BitmapPngSource(graphicsLayer.toImageBitmap().asAndroidBitmap())
 
 private fun shareStatisticsImageFile(context: Context, filePath: String) {
     val imageUri =

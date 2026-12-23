@@ -19,11 +19,34 @@ appId: com.lomo.app
           id: "benchmark_drawer_settings"
 - waitForAnimationToEnd
 - tapOn: "Memo Directory|备忘录目录"
-- tapOn:
-    id: "com.android.documentsui:id/breadcrumb_text"
-    index: 0
+# Reveal the Downloads breadcrumb even when the last library was many folders deep.
+- assertVisible:
+    id: "com.android.documentsui:id/horizontal_breadcrumb"
+- repeat:
+    times: 40
+    while:
+      notVisible: "Download|Downloads"
+    commands:
+      - swipe:
+          from:
+            id: "com.android.documentsui:id/horizontal_breadcrumb"
+          direction: RIGHT
+          duration: 150
+      - waitForAnimationToEnd
 - tapOn: "Download|Downloads"
+- scrollUntilVisible:
+    element:
+      text: ${LAN_WORKSPACE}
 - tapOn: ${LAN_WORKSPACE}
+- tapOn: "USE THIS FOLDER"
+- tapOn: "Allow"
+- assertVisible:
+    id: "benchmark_settings_root"
+- waitForAnimationToEnd
+# Select this test folder for photos too. Only the selected photo root may be read.
+- tapOn:
+    id: "benchmark_settings_image_directory"
+- assertVisible: ${LAN_WORKSPACE}
 - tapOn: "USE THIS FOLDER"
 - tapOn: "Allow"
 - assertVisible:

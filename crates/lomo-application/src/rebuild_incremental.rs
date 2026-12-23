@@ -39,29 +39,10 @@ pub fn control_state_diverged(
     control: &Mutex<ControlStore>,
     store: &Store,
 ) -> Result<bool, LomoError> {
-    let (desired_purged, control_pins) = {
-        let guard = control
-            .lock()
-            .map_err(|error| storage("control_lock_poisoned", error.to_string()))?;
-        (guard.list_purged_ids()?, guard.list_pin_states()?)
-    };
-    if desired_purged != store.purged_memo_ids()? {
-        return Ok(true);
-    }
-    let committed_pins = store.pinned_memo_timestamps()?;
-    for (memo_id, desired_pin) in control_pins {
-        let differs = match desired_pin {
-            None => committed_pins.contains_key(&memo_id),
-            Some(ts) => {
-                committed_pins.get(&memo_id).copied() != Some(ts)
-                    && store.memo_source_path(&memo_id)?.is_some()
-            }
-        };
-        if differs {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+    let guard = control
+        .lock()
+        .map_err(|error| storage("control_lock_poisoned", error.to_string()))?;
+    store.control_state_diverged(&guard)
 }
 
 /// Reconciles a trustworthy watcher batch consisting solely of existing journal files.
@@ -402,32 +383,43 @@ impl Gather<'_> {
             .iter()
             .map(|path| RelativeWorkspacePath::parse(path))
             .collect::<Result<Vec<_>, _>>()?;
-        let mut memos = Vec::new();
-        scan_markdown_files(config, executor, self.control, &paths, |document| {
-            for projection in document.initial_history {
+        scan_markdown_files(config, executor, self.control, &paths, |chunk, batch| {
+            for projection in batch.initial_history {
                 self.initial_history
                     .insert(projection.memo_id.clone(), projection);
             }
-            memos.extend(document.memos);
+            // Keep empty documents in the batch: removing the final block retires its ID.
+            let mut documents: BTreeMap<_, Vec<_>> = chunk
+                .iter()
+                .map(|path| (path.as_str(), Vec::new()))
+                .collect();
+            for memo in batch.memos {
+                documents
+                    .get_mut(memo.source_path.as_str())
+                    .ok_or_else(|| {
+                        storage(
+                            "unexpected_document",
+                            "scan returned a document outside its batch",
+                        )
+                    })?
+                    .push(memo);
+            }
+            for (path, memos) in documents {
+                if self.store.matches_active_document(path, &memos)? {
+                    continue;
+                }
+                let ids: BTreeSet<_> = memos.iter().map(|memo| memo.memo_id.as_str()).collect();
+                for old_id in self.store.memo_ids_for_source_path(path)? {
+                    if !ids.contains(old_id.as_str()) {
+                        self.retire_memo(&old_id);
+                    }
+                }
+                self.emitted_ids
+                    .extend(memos.iter().map(|memo| memo.memo_id.clone()));
+                self.facts.memo_upserts.extend(memos);
+            }
             Ok(())
         })?;
-        let mut ids_by_path: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
-        for memo in &memos {
-            ids_by_path
-                .entry(&memo.source_path)
-                .or_default()
-                .insert(&memo.memo_id);
-            self.emitted_ids.insert(memo.memo_id.clone());
-        }
-        for path in &paths {
-            let new_ids = ids_by_path.get(path.as_str());
-            for old_id in self.store.memo_ids_for_source_path(path.as_str())? {
-                if new_ids.is_none_or(|ids| !ids.contains(old_id.as_str())) {
-                    self.retire_memo(&old_id);
-                }
-            }
-        }
-        self.facts.memo_upserts.extend(memos);
         for path in self.scope.docs_removed.clone() {
             for old_id in self.store.memo_ids_for_source_path(path.as_str())? {
                 self.retire_memo(&old_id);

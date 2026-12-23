@@ -13,42 +13,6 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.runTest
 import java.nio.file.Files
 
-/*
- * Behavior Contract:
- * - Unit under test: sync backend persistence (GitSyncBehaviorStoreImpl + SyncBackendPreferenceMigration)
- * - Owning layer: data/local datastore
- * - Priority tier: P0
- * - Capability: `syncBackendType` is the single persisted backend-selection fact; the three
- *   enabled values are derived views, never independently writable keys, and a controlled
- *   migration retires the legacy flag keys without losing the recorded selection.
- *
- * Scenarios:
- * - Given a stored backend type, when the enabled flows are observed, then exactly the matching
- *   backend reports enabled.
- * - Given a backend write, when preferences are persisted, then only the backend-type key is
- *   written and no per-backend flag keys exist.
- * - Given legacy flag keys without a backend type, when the migration runs, then the backend
- *   type is derived and the flag keys are removed.
- * - Given a corrupted or unknown backend string, when the enabled flows are observed, then
- *   every backend reports disabled without rewriting the stored value.
- *
- * Observable outcomes: derived enabled flows, persisted key sets, migrated preferences.
- *
- * TDD proof:
- * - Fails before the fix because the contract surface under test did not exist.
- * Excludes: scheduler/work execution, UI presentation.
- *
- * Test Change Justification:
- * Reason category: Mechanical formatting and import alignment for SyncBackendPreferencesContract.
- * Old behavior/assertion being replaced: None; existing scenario bodies and expected results are retained.
- * Why old assertion is no longer correct: Existing assertions remain correct. Layout, imports, and equivalent
- * fixture declaration syntax do not change their behavior.
- * Coverage preserved by: The existing scenarios, including given a stored backend type when enabled flows are
- * read then only that backend is enabled; given a backend write when preferences are inspected then no flag
- * keys are persisted.
- * Why this is not fitting the test to the implementation: No expected result is relaxed or replaced; the
- * original behavior locks remain executable.
- */
 class SyncBackendPreferencesContractTest : DataFunSpec() {
     init {
         test("given a stored backend type when enabled flows are read then only that backend is enabled") {

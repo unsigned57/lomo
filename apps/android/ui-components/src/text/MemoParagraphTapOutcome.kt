@@ -1,12 +1,14 @@
 package com.lomo.ui.text
 
+import androidx.compose.ui.text.LinkAnnotation
+
 /**
  * Outcome of a tap on a memo paragraph. Lets a pure decision function drive the gesture
  * handler in [MemoComposeParagraphText] so the per-paragraph vs. scope-level selection
  * dismissal contract is testable without spinning up a Compose host.
  */
 internal sealed interface MemoParagraphTapOutcome {
-    data class OpenLink(val url: String) : MemoParagraphTapOutcome
+    data class OpenLink(val link: LinkAnnotation) : MemoParagraphTapOutcome
     data object ClearSelection : MemoParagraphTapOutcome
     data object InvokeBodyClick : MemoParagraphTapOutcome
     data object Ignore : MemoParagraphTapOutcome
@@ -27,11 +29,11 @@ internal sealed interface MemoParagraphTapOutcome {
  * after the selection is cleared.
  */
 internal fun resolveMemoParagraphTapOutcome(
-    link: MemoTextLinkRange?,
+    link: LinkAnnotation?,
     paragraphHasSelection: Boolean,
     scopeHasSelection: Boolean,
 ): MemoParagraphTapOutcome = when {
     paragraphHasSelection || scopeHasSelection -> MemoParagraphTapOutcome.ClearSelection
-    link != null -> MemoParagraphTapOutcome.OpenLink(link.url)
+    link != null -> MemoParagraphTapOutcome.OpenLink(link)
     else -> MemoParagraphTapOutcome.InvokeBodyClick
 }

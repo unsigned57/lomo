@@ -1,40 +1,5 @@
 package com.lomo.data.engine
 
-/*
- * Behavior Contract:
- * - Unit under test: WorkspaceCandidateProbe.
- * - Owning layer: data.
- * - Priority tier: P0.
- * - Capability: reject blank/missing/non-writable Direct roots before freeze+persist; accept
- *   existing writable directories; fail closed for SAF without grant/write.
- *
- * Scenarios:
- * - Given a missing path, when validate runs, then it fails closed.
- * - Given an existing writable directory, when validate runs, then it succeeds.
- * - Given blank location, when validate runs, then it fails closed.
- * - Given a known non-writable directory, when validate runs, then it fails closed.
- * - Given content uri without grant, when validate runs, then it fails closed.
- *
- * Observable outcomes: exception vs success.
- * TDD proof: fails before production probe exists (blank-only default) and before canWrite check.
- * TDD proof (selected-directory boundary): target/lomo/reports/manual/directory-selection/candidate-red.log
- * accepts an unavailable child and a null listing; candidate-green.log covers typed rejection and empty directories.
- * Test Change Justification:
- * Reason category: explicit provider-validation failure.
- * Old behavior/assertion being replaced: missing grants accepted any Throwable, including a broken framework fixture.
- * Why old assertion is no longer correct: a missing grant must be rejected before any document query.
- * Coverage preserved by: all Direct cases and a stricter saf_grant_revoked assertion without relaxed collaborators.
- * Why this is not fitting the test to the implementation: the Android grant boundary must produce a classified failure.
- * Excludes: live SAF grant matrix.
- *
- * Test Change Justification:
- * - Reason category: SAF permission boundary correction.
- * - Old behavior/assertion being replaced: any persisted URI grant was treated as sufficient for a candidate tree.
- * - Why old assertion is no longer correct: the selected tree must be covered by a matching read/write grant.
- * - Coverage preserved by: direct-directory validation and invalid-candidate failures remain covered.
- * - Why this is not fitting the test to the implementation: assertions constrain accepted and rejected storage capabilities.
- */
-
 import android.content.Context
 import android.net.Uri
 import com.lomo.data.testing.DataFunSpec
@@ -56,9 +21,8 @@ class WorkspaceCandidateProbeTest : DataFunSpec() {
         test("given blank location when validate runs then fails closed") {
             runTest {
                 val probe = WorkspaceCandidateProbe(
-                    dispatcherProvider = com.lomo.domain.usecase.DefaultDispatcherProvider(),
+                    dispatcherProvider = com.lomo.domain.usecase.DispatcherProvider.Default,
                     context = mockk<Context>(),
-                    isContentUri = { false },
                 )
                 shouldThrow<IllegalArgumentException> {
                     probe.validate(StorageLocation("   "))
@@ -69,9 +33,8 @@ class WorkspaceCandidateProbeTest : DataFunSpec() {
         test("given missing direct path when validate runs then fails closed") {
             runTest {
                 val probe = WorkspaceCandidateProbe(
-                    dispatcherProvider = com.lomo.domain.usecase.DefaultDispatcherProvider(),
+                    dispatcherProvider = com.lomo.domain.usecase.DispatcherProvider.Default,
                     context = mockk<Context>(),
-                    isContentUri = { false },
                 )
                 val missing = File("/tmp/lomo-missing-candidate-${System.nanoTime()}")
                 shouldThrow<EngineCommandFailureException> {
@@ -85,9 +48,8 @@ class WorkspaceCandidateProbeTest : DataFunSpec() {
                 val dir = kotlin.io.path.createTempDirectory("ws-candidate-ok").toFile()
                 try {
                     val probe = WorkspaceCandidateProbe(
-                        dispatcherProvider = com.lomo.domain.usecase.DefaultDispatcherProvider(),
+                        dispatcherProvider = com.lomo.domain.usecase.DispatcherProvider.Default,
                         context = mockk<Context>(),
-                        isContentUri = { false },
                     )
                     shouldNotThrowAny {
                         probe.validate(StorageLocation(dir.absolutePath))
@@ -106,9 +68,8 @@ class WorkspaceCandidateProbeTest : DataFunSpec() {
                     "Host must expose a non-writable directory for this contract"
                 }
                 val probe = WorkspaceCandidateProbe(
-                    dispatcherProvider = com.lomo.domain.usecase.DefaultDispatcherProvider(),
+                    dispatcherProvider = com.lomo.domain.usecase.DispatcherProvider.Default,
                     context = mockk<Context>(),
-                    isContentUri = { false },
                 )
                 shouldThrow<EngineCommandFailureException> {
                     probe.validate(StorageLocation(proc.absolutePath))
@@ -126,9 +87,8 @@ class WorkspaceCandidateProbeTest : DataFunSpec() {
                 every { context.contentResolver.persistedUriPermissions } returns emptyList()
                 val probe =
                     WorkspaceCandidateProbe(
-                        dispatcherProvider = com.lomo.domain.usecase.DefaultDispatcherProvider(),
+                        dispatcherProvider = com.lomo.domain.usecase.DispatcherProvider.Default,
                         context = context,
-                        isContentUri = { it.startsWith("content://") },
                     )
                 try {
                     shouldThrow<EngineCommandFailureException> {

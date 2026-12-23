@@ -36,6 +36,10 @@ import com.lomo.app.feature.image.galleryBackgroundImageRequest
 import com.lomo.app.feature.image.rememberImageChromeTapInteractions
 import com.lomo.app.feature.memo.MemoMenuSelection
 import com.lomo.app.feature.memo.memoMenuSelection
+import com.lomo.app.presentation.markdown.MemoVideoPoster
+import com.lomo.app.presentation.markdown.MemoVideoTile
+import com.lomo.app.presentation.markdown.ReelChrome
+import com.lomo.app.util.isVideoAttachment
 import com.lomo.ui.benchmark.benchmarkAnchorRoot
 import com.lomo.ui.component.image.RetainedAsyncImage
 import dev.chrisbanes.haze.HazeInput
@@ -244,7 +248,7 @@ private fun BoxScope.GalleryReelContent(
 ) {
     // Only media is captured: the Glass chrome must never sample itself.
     Box(Modifier.fillMaxSize().hazeSource(hazeState).background(Color.Black)) {
-        if (activeImageUrl != null) {
+        if (activeImageUrl != null && !activeImageUrl.isVideoAttachment()) {
             GalleryReelBackground(activeImageUrl)
         }
         if (viewerMode.allowsMemoPaging) {
@@ -254,6 +258,7 @@ private fun BoxScope.GalleryReelContent(
                 launchImageIndex = launchImageIndex,
                 onMemoAccess = onMemoAccess,
                 verticalPagerState = verticalPagerState,
+                chromeVisible = chromeVisibility == GalleryReelChromeVisibility.Visible,
                 activeZoomFraction = activeZoomFraction,
                 onImageClick = onToggleChrome,
                 onActiveZoomFractionChanged = onActiveZoomFractionChanged,
@@ -263,6 +268,7 @@ private fun BoxScope.GalleryReelContent(
             GalleryReelSingleMemoPage(
                 entry = activeEntry ?: request.entries.getOrNull(initialMemoIndex),
                 initialImageIndex = launchImageIndex,
+                chromeVisible = chromeVisibility == GalleryReelChromeVisibility.Visible,
                 onImageClick = onToggleChrome,
                 onActiveZoomFractionChanged = onActiveZoomFractionChanged,
                 onActiveImagePageChanged = onActiveImagePageChanged,
@@ -304,6 +310,7 @@ private fun GalleryReelVerticalPager(
     launchImageIndex: Int,
     onMemoAccess: (String) -> Unit,
     verticalPagerState: PagerState,
+    chromeVisible: Boolean,
     activeZoomFraction: Float,
     onImageClick: () -> Unit,
     onActiveZoomFractionChanged: (Float) -> Unit,
@@ -324,6 +331,7 @@ private fun GalleryReelVerticalPager(
             isLaunchMemo = entry.memoId == launchMemoId,
             initialImageIndex = launchImageIndex,
             isActive = page == verticalPagerState.currentPage,
+            chromeVisible = chromeVisible,
             onImageClick = onImageClick,
             onZoomFractionChanged = { zoomFraction ->
                 if (page == verticalPagerState.currentPage) {
@@ -339,6 +347,7 @@ private fun GalleryReelVerticalPager(
 private fun GalleryReelSingleMemoPage(
     entry: GalleryReelEntry?,
     initialImageIndex: Int,
+    chromeVisible: Boolean,
     onImageClick: () -> Unit,
     onActiveZoomFractionChanged: (Float) -> Unit,
     onActiveImagePageChanged: (memoId: String, currentPage: Int, pageCount: Int) -> Unit,
@@ -350,6 +359,7 @@ private fun GalleryReelSingleMemoPage(
         isLaunchMemo = true,
         initialImageIndex = initialImageIndex,
         isActive = true,
+        chromeVisible = chromeVisible,
         onImageClick = onImageClick,
         onZoomFractionChanged = onActiveZoomFractionChanged,
         onImagePageChanged = onActiveImagePageChanged,
@@ -443,8 +453,13 @@ private fun GalleryReelScreenEffects(
     onBackClick: () -> Unit,
 ) {
     val latestChromeVisibility by rememberUpdatedState(chromeVisibility)
+    val latestActiveMemoId by rememberUpdatedState(activeMemoId)
 
     LaunchedEffect(verticalPagerState, request.entries) {
+        val anchoredIndex = request.entries.indexOfFirst { it.memoId == latestActiveMemoId }
+        if (anchoredIndex >= 0 && anchoredIndex != verticalPagerState.currentPage) {
+            verticalPagerState.scrollToPage(anchoredIndex)
+        }
         snapshotFlow { verticalPagerState.currentPage }
             .collectLatest { page ->
                 onActiveZoomFractionChanged(0f)
@@ -481,6 +496,7 @@ private fun GalleryReelPage(
     isLaunchMemo: Boolean,
     initialImageIndex: Int,
     isActive: Boolean,
+    chromeVisible: Boolean,
     onImageClick: () -> Unit,
     onZoomFractionChanged: (Float) -> Unit,
     onImagePageChanged: (memoId: String, currentPage: Int, pageCount: Int) -> Unit,
@@ -540,6 +556,21 @@ private fun GalleryReelPage(
             imageUrls.size > GALLERY_REEL_SINGLE_PAGE_THRESHOLD &&
                 activeZoomFraction <= GALLERY_REEL_SCROLL_LOCK_THRESHOLD,
         ) { imageIndex ->
+            val url = imageUrls[imageIndex]
+            if (url.isVideoAttachment()) {
+                val activeVideo = isActive && imageIndex == pagerState.currentPage
+                if (activeVideo) {
+                    LaunchedEffect(url) { activeZoomFraction = 0f }
+                    MemoVideoTile(
+                        source = url,
+                        modifier = Modifier.fillMaxSize(),
+                        reel = ReelChrome(chromeVisible, onImageClick),
+                    )
+                } else {
+                    MemoVideoPoster(url, Modifier.fillMaxSize(), showDurationBadge = false)
+                }
+                return@HorizontalPager
+            }
             GalleryReelImage(
                 memoId = memoId,
                 imageUrl = imageUrls[imageIndex],

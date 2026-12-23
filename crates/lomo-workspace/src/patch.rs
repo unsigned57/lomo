@@ -357,6 +357,18 @@ fn plan_toggle_task(
         body_span.start() + relative_end,
         source.len(),
     )?;
+    // Marker bytes alone can also occur in examples, prose and fenced code.
+    if !document
+        .render_document()
+        .semantic_facts()
+        .iter()
+        .any(|fact| fact.kind() == crate::SemanticFactKind::TaskItem && fact.source_span() == span)
+    {
+        return Err(validation(
+            "task_target_not_found",
+            "span must address a rendered task marker",
+        ));
+    }
     let marker = source.slice(span)?;
     let replacement = match marker {
         "[ ]" => b"[x]".to_vec(),

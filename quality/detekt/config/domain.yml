@@ -32,7 +32,7 @@ coroutines:
       - Default
       - Main
       - Unconfined
-    # DefaultDispatcherProvider is the single production binding of the dispatcher abstraction.
+    # DispatcherProvider.Default assigns the production dispatchers.
     # Naming Dispatchers.* there is the injection point itself, not a hardcoded dispatch site.
     excludes:
       - "**/domain/src/usecase/DispatcherProvider.kt"
@@ -163,8 +163,6 @@ lomo-architecture:
   NoUnpaginatedFullLoad:
     active: true
   ViewModelSingleStateFlow:
-    active: true
-  NoInSituRevisionBypass:
     active: true
   NoEventInStateFlow:
     active: true

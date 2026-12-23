@@ -59,7 +59,7 @@ internal fun InputSheetContent(params: InputSheetContentParams) {
             onEditorCommand = ::dispatchEditorCommand,
             onToolbarOrderChanged = params.callbacks.onToolbarOrderChanged,
             onSubmit = {
-                if (params.inputValue.text.isNotBlank()) {
+                if (params.inputValue.text.isNotBlank() || params.state.surface.canSubmitWhenTextBlank) {
                     params.submitWithLock(
                         params.inputValue.text.trim(),
                         params.inputValue.text,
@@ -92,6 +92,7 @@ private fun InputSheetBody(
 
     InputSheetScaffold(
         isSheetVisible = state.isSheetVisible,
+        searching = slots.picker is InputSheetPicker.Search,
         expansion = state.motion.expansion,
         onRequestDismiss = callbacks.onRequestDismiss,
         benchmarkRootTag = benchmarkTags.root,

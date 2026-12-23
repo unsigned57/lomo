@@ -595,8 +595,9 @@ pub(crate) fn calculate_projected_statistics(
 ) -> Result<MemoStatistics, lomo_core::LomoError> {
     let zone = crate::calendar::resolve_zone(&snapshot.zone).map_err(StatisticsError::from)?;
     let bounds = compute_period_boundaries(snapshot.as_of)?;
+    let exact_time_range = exact_year_time_range(bounds.this_year, bounds.next_year)?;
     let mut acc = AggregationAccumulator::default();
-    let tags = reader.visit_statistics(&zone, |bucket| {
+    let tags = reader.visit_statistics(&zone, Some(exact_time_range), |bucket| {
         acc.process_bucket(&bucket, &zone, &bounds)
             .map_err(Into::into)
     })?;
@@ -607,6 +608,34 @@ pub(crate) fn calculate_projected_statistics(
         acc.tag_map.insert(tag.name, count);
     }
     Ok(finish_statistics(snapshot.as_of, acc)?)
+}
+
+fn exact_year_time_range(
+    this_year: CivilDate,
+    next_year: CivilDate,
+) -> Result<(i64, i64), StatisticsError> {
+    // Pad by +/-26 hours around UTC year boundaries to cover every IANA offset (-12..+14).
+    const TZ_PAD_MS: i64 = 26 * 3_600_000;
+    let start_ms = civil_date_to_jiff(this_year)?
+        .at(0, 0, 0, 0)
+        .to_zoned(jiff::tz::TimeZone::UTC)
+        .map_err(|e| StatisticsError::Overflow {
+            message: e.to_string(),
+        })?
+        .timestamp()
+        .as_millisecond();
+    let end_ms = civil_date_to_jiff(next_year)?
+        .at(0, 0, 0, 0)
+        .to_zoned(jiff::tz::TimeZone::UTC)
+        .map_err(|e| StatisticsError::Overflow {
+            message: e.to_string(),
+        })?
+        .timestamp()
+        .as_millisecond();
+    Ok((
+        start_ms.saturating_sub(TZ_PAD_MS),
+        end_ms.saturating_add(TZ_PAD_MS),
+    ))
 }
 
 fn finish_statistics(

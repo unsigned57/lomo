@@ -4,9 +4,6 @@ internal data class MemoTextSelectionState(val anchorOffset: Int?, val focusOffs
     val hasSelection: Boolean
         get() = selectedRange != null
 
-    val isCollapsed: Boolean
-        get() = anchorOffset != null && anchorOffset == focusOffset
-
     val selectedRange: IntRange?
         get() {
             val anchor = anchorOffset ?: return null
@@ -25,8 +22,6 @@ internal data class MemoTextSelectionState(val anchorOffset: Int?, val focusOffs
         val end = (range.last + 1).coerceIn(start, text.length)
         return text.substring(start, end)
     }
-
-    fun updateFocus(offset: Int): MemoTextSelectionState = copy(focusOffset = offset)
 
     fun clear(): MemoTextSelectionState = None
 
@@ -139,11 +134,3 @@ internal data class MemoMultiParagraphSelection(
         val None = MemoMultiParagraphSelection(anchor = null, focus = null)
     }
 }
-
-internal data class MemoTextLinkRange(val start: Int, val end: Int, val url: String) {
-    fun contains(offset: Int): Boolean = offset in start until end
-}
-
-internal fun MemoTextSelectionState.selectedAnchorOffset(): Int? = selectedRange?.first
-
-internal fun MemoTextSelectionState.selectedFocusOffset(): Int? = selectedRange?.let { it.last + 1 }

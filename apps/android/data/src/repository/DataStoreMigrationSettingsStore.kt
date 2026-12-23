@@ -1,5 +1,10 @@
 package com.lomo.data.repository
+
+import androidx.datastore.preferences.core.Preferences
 import com.lomo.data.local.datastore.LomoDataStore
+import com.lomo.data.local.datastore.LomoDataStoreKeys
+import com.lomo.data.local.datastore.StoredSetting
+import com.lomo.data.local.datastore.readSetting
 import com.lomo.data.sync.SyncIdentityResetPolicy
 import com.lomo.domain.model.CredentialField
 import com.lomo.domain.model.CredentialSecretReadResult
@@ -8,54 +13,65 @@ import com.lomo.domain.model.SettingsCatalog
 import com.lomo.domain.model.SettingsExportPolicy
 import com.lomo.domain.model.SettingsReadModel
 import com.lomo.domain.model.SettingsSensitivity
+import com.lomo.domain.model.SyncBackendType
 import com.lomo.domain.repository.CredentialRepository
 import com.lomo.domain.repository.SecuritySessionPolicy
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.first
-class DataStoreMigrationSettingsStore
-constructor(
+
+class DataStoreMigrationSettingsStore(
     private val dataStore: LomoDataStore,
     private val credentialRepository: CredentialRepository,
     private val securitySessionPolicy: SecuritySessionPolicy,
     private val identityReset: SyncIdentityResetPolicy,
 ) : MigrationSettingsStore,
     MigrationSettingsRestoreValidator {
-    override suspend fun snapshot(): MigrationSettingsSnapshot = MigrationSettingsSnapshot(
-        preferences = buildPreferenceSnapshot(),
-        sensitive = buildSensitiveSnapshot(),
+    override suspend fun snapshot(): MigrationSettingsSnapshot {
+        val committed = dataStore.readPreferences()
+        return MigrationSettingsSnapshot(
+            preferences = buildPreferenceSnapshot(committed),
+            sensitive = buildSensitiveSnapshot(committed[LomoDataStoreKeys.WEBDAV_USERNAME]),
+        )
+    }
+
+    override suspend fun validateRestore(snapshot: MigrationSettingsSnapshot): MigrationSettingsValidationReport =
+        snapshot.validatedRestore().report
+
+    private data class ValidatedRestore(
+        val report: MigrationSettingsValidationReport,
+        val plan: OrdinarySettingsRestorePlan,
     )
-    override suspend fun validateRestore(snapshot: MigrationSettingsSnapshot): MigrationSettingsValidationReport {
-        val report = snapshot.toValidationReport()
-        val ordinaryPlan = snapshot.preferences.toOrdinaryRestorePlan(report.ordinary)
+
+    private fun MigrationSettingsSnapshot.validatedRestore(): ValidatedRestore {
+        val report = toValidationReport()
+        val ordinaryPlan = preferences.toOrdinaryRestorePlan(report.ordinary)
         if (report.hasUnsupportedKeys() ||
             (ordinaryPlan is OrdinarySettingsRestorePlan.Restore && report.hasMissingRequiredCoverage())
         ) {
             throw MigrationSettingsCoverageException(report)
         }
-        return report
+        return ValidatedRestore(report, ordinaryPlan)
     }
+
     override suspend fun restore(snapshot: MigrationSettingsSnapshot) {
-        val report = validateRestore(snapshot)
-        val ordinaryPlan = snapshot.preferences.toOrdinaryRestorePlan(report.ordinary)
+        val ordinaryPlan = snapshot.validatedRestore().plan
         val rollbackSnapshot = snapshot()
         val sensitiveSettings = snapshot.sensitive.withLegacyWebDavUsername(snapshot.preferences)
-        val syncIdentityMoved =
-            RestoreSyncIdentityPreflight(
-                dataStore = dataStore,
-                credentialRepository = credentialRepository,
-                securitySessionPolicy = securitySessionPolicy,
-            ).movesSyncIdentity(snapshot, sensitiveSettings, ordinaryPlan)
+        val restored = when (ordinaryPlan) {
+            is OrdinarySettingsRestorePlan.Restore -> snapshot.preferences
+            is OrdinarySettingsRestorePlan.Skip -> rollbackSnapshot.preferences
+        }
         var ordinaryRestoreAttempted = false
         try {
             // Bulk restore bypasses the per-field mutation repositories: dispose the
             // stale-identity surfaces before the first write lands, same as a settings edit.
-            if (syncIdentityMoved) {
+            if (rollbackSnapshot.changesSyncIdentity(restored, sensitiveSettings)) {
                 identityReset.resetIdentityScopedSyncState()
             }
             // Imports and omission clears are one atomic credential commit: a cancellation
             // observed inside the batch can only land before or after the whole unit, never
             // between two fields — the store therefore never leaves a mixed credential set.
-            restoreSensitive(sensitive = sensitiveSettings, clearMissing = true)
+            restoreSensitive(sensitiveSettings)
             ordinaryRestoreAttempted = true
             restorePreferences(ordinaryPlan)
         } catch (exception: CancellationException) {
@@ -69,9 +85,10 @@ constructor(
             throw exception
         }
     }
+
     private suspend fun rollbackRestore(
         rollbackSnapshot: MigrationSettingsSnapshot,
-        restoreOrdinary: Boolean = true,
+        restoreOrdinary: Boolean,
         originalFailure: Throwable,
     ) {
         if (restoreOrdinary) {
@@ -84,64 +101,49 @@ constructor(
             }
         }
         try {
-            restoreSensitive(
-                sensitive = rollbackSnapshot.sensitive,
-                clearMissing = true,
-            )
+            restoreSensitive(rollbackSnapshot.sensitive)
         } catch (error: CancellationException) {
             throw error
         } catch (error: Exception) {
             originalFailure.addSuppressed(error)
         }
     }
-    private suspend fun buildPreferenceSnapshot(): Map<String, String> = buildMap {
-        putCatalogAppPreferenceSettings(dataStore)
-        MigrationOrdinarySettings.strings.forEach { setting ->
-            if (setting.nullable) {
-                putStringIfPresent(setting.wireKey, setting.read(dataStore))
-            } else {
-                putString(
-                    setting.wireKey,
-                    requireNotNull(setting.read(dataStore)) {
-                        "Required migration setting ${setting.wireKey} produced no value"
-                    },
-                )
-            }
+
+    private fun buildPreferenceSnapshot(stored: Preferences): Map<String, String> = buildMap {
+        for (field in catalogAppPreferenceDescriptors) {
+            put(field.storageKey, stored.readSetting(field).serializeMigrationValue())
         }
-        MigrationOrdinarySettings.booleans.forEach { setting ->
-            putBoolean(setting.wireKey, setting.read(dataStore))
+        putSettings(MigrationOrdinarySettings.strings, stored)
+        putSettings(MigrationOrdinarySettings.booleans, stored)
+        putSettings(MigrationOrdinarySettings.ints, stored)
+        for ((name, key) in MigrationOrdinarySettings.optionalStrings) {
+            putStringIfPresent(name, stored[key])
         }
-        MigrationOrdinarySettings.ints.forEach { setting ->
-            putInt(setting.wireKey, setting.read(dataStore))
-        }
-        // Derived enabled views are still exported under their retired keys so older
-        // builds can read the same backup; they are drained — never restored — here.
-        putBoolean(SettingsKey.GIT_SYNC_ENABLED, dataStore.gitSyncEnabled.first())
-        putBoolean(SettingsKey.WEBDAV_SYNC_ENABLED, dataStore.webDavSyncEnabled.first())
-        putBoolean(SettingsKey.S3_SYNC_ENABLED, dataStore.s3SyncEnabled.first())
+        // Older builds read three flags. They are views of the same committed provider selection.
+        val selected = SyncBackendType.fromStorageValue(getValue(SettingsKey.SYNC_BACKEND_TYPE))
+        put(SettingsKey.GIT_SYNC_ENABLED, (selected == SyncBackendType.GIT).toString())
+        put(SettingsKey.WEBDAV_SYNC_ENABLED, (selected == SyncBackendType.WEBDAV).toString())
+        put(SettingsKey.S3_SYNC_ENABLED, (selected == SyncBackendType.S3).toString())
     }
-    private suspend fun buildSensitiveSnapshot(): Map<String, String> {
+
+    private suspend fun buildSensitiveSnapshot(legacyUsername: String?): Map<String, String> {
         val sensitive = mutableMapOf<String, String>()
-        drainLegacyWebDavUsername()?.let { username ->
-            sensitive.putStringIfPresent(SettingsKey.WEBDAV_STORED_USERNAME, username)
+        for (field in CredentialField.entries) {
+            sensitive.putCredentialIfPresent(field.migrationSensitiveKey(), field)
         }
-        sensitive.putCredentialIfPresent(SettingsKey.GIT_TOKEN, CredentialField.GIT_TOKEN)
-        sensitive.putCredentialIfPresent(SettingsKey.GIT_USERNAME, CredentialField.GIT_USERNAME)
-        sensitive.putCredentialIfPresent(SettingsKey.WEBDAV_STORED_USERNAME, CredentialField.WEBDAV_USERNAME)
-        sensitive.putCredentialIfPresent(SettingsKey.WEBDAV_PASSWORD, CredentialField.WEBDAV_PASSWORD)
-        sensitive.putCredentialIfPresent(SettingsKey.S3_ACCESS_KEY_ID, CredentialField.S3_ACCESS_KEY_ID)
-        sensitive.putCredentialIfPresent(SettingsKey.S3_SECRET_ACCESS_KEY, CredentialField.S3_SECRET_ACCESS_KEY)
-        sensitive.putCredentialIfPresent(SettingsKey.S3_SESSION_TOKEN, CredentialField.S3_SESSION_TOKEN)
-        sensitive.putCredentialIfPresent(
-            SettingsKey.S3_ENCRYPTION_PASSWORD,
-            CredentialField.S3_ENCRYPTION_PASSWORD,
-        )
-        sensitive.putCredentialIfPresent(
-            SettingsKey.S3_ENCRYPTION_PASSWORD2,
-            CredentialField.S3_ENCRYPTION_PASSWORD2,
-        )
+        // A failed first-open migration can leave a stale plaintext copy. Never promote it
+        // before all reads have succeeded or over a newer secure value.
+        val legacy = legacyUsername?.trim()
+        if (!legacy.isNullOrEmpty()) {
+            if (SettingsKey.WEBDAV_STORED_USERNAME !in sensitive) {
+                credentialRepository.writeSecret(CredentialField.WEBDAV_USERNAME, legacy)
+                sensitive[SettingsKey.WEBDAV_STORED_USERNAME] = legacy
+            }
+            dataStore.updateWebDavUsername(null)
+        }
         return sensitive
     }
+
     private fun Map<String, String>.withLegacyWebDavUsername(preferences: Map<String, String>): Map<String, String> {
         val legacyUsername = preferences.legacyWebDavUsernameCredentialValue()
         if (legacyUsername == null || SettingsKey.WEBDAV_STORED_USERNAME in this) {
@@ -149,6 +151,7 @@ constructor(
         }
         return this + (SettingsKey.WEBDAV_STORED_USERNAME to legacyUsername)
     }
+
     private suspend fun restorePreferences(plan: OrdinarySettingsRestorePlan) {
         when (plan) {
             is OrdinarySettingsRestorePlan.Restore -> dataStore.restoreOrdinarySettings(plan.transaction)
@@ -159,17 +162,14 @@ constructor(
                 }
         }
     }
-    private suspend fun restoreSensitive(sensitive: Map<String, String>, clearMissing: Boolean) {
-        val writes = LinkedHashMap<CredentialField, String?>()
-        sensitiveCredentialFields.forEach { field ->
-            val key = field.migrationSensitiveKey()
-            when {
-                key in sensitive -> writes[field] = sensitive.getValue(key)
-                clearMissing -> writes[field] = null
-            }
-        }
-        credentialRepository.writeSecrets(writes)
+
+    /** Omitted credentials must also be cleared when restoring a backup or rolling back a failed import. */
+    private suspend fun restoreSensitive(sensitive: Map<String, String>) {
+        credentialRepository.writeSecrets(
+            CredentialField.entries.associateWith { sensitive[it.migrationSensitiveKey()] },
+        )
     }
+
     private suspend fun MutableMap<String, String>.putCredentialIfPresent(key: String, field: CredentialField) {
         when (
             val result =
@@ -189,14 +189,7 @@ constructor(
                 error("Migration credential $key read denied: ${result.reason}")
         }
     }
-    private suspend fun drainLegacyWebDavUsername(): String? {
-        val legacyUsername = dataStore.webDavUsername.first()?.run { trim().takeIf(String::isNotBlank) }
-        if (legacyUsername != null) {
-            credentialRepository.writeSecret(CredentialField.WEBDAV_USERNAME, legacyUsername)
-            dataStore.updateWebDavUsername(null)
-        }
-        return legacyUsername
-    }
+
     internal companion object {
         const val migrationSettingsSchemaVersion = 1
         val catalogAppPreferenceDescriptors =
@@ -210,29 +203,6 @@ constructor(
             catalogAppPreferenceDescriptors.associateBy { descriptor -> descriptor.storageKey }
         val catalogAppPreferenceKeys =
             appPreferenceDescriptorsByStorageKey.keys
-        val credentialSensitiveKeys = emptySet<String>()
-        val sensitiveCredentialFields =
-            listOf(
-                CredentialField.GIT_TOKEN,
-                CredentialField.GIT_USERNAME,
-                CredentialField.WEBDAV_USERNAME,
-                CredentialField.WEBDAV_PASSWORD,
-                CredentialField.S3_ACCESS_KEY_ID,
-                CredentialField.S3_SECRET_ACCESS_KEY,
-                CredentialField.S3_SESSION_TOKEN,
-                CredentialField.S3_ENCRYPTION_PASSWORD,
-                CredentialField.S3_ENCRYPTION_PASSWORD2,
-            )
-
-        // GIT_SYNC_ENABLED/WEBDAV_SYNC_ENABLED/S3_SYNC_ENABLED are intentionally absent:
-        // the keys are retired in favor of SYNC_BACKEND_TYPE, so restoring them would
-        // re-introduce the duplicate facts. Exports still emit the derived values for
-        // older versions reading the same backup format.
-        val booleanPreferenceKeys = MigrationOrdinarySettings.booleanWireKeys
-        val intPreferenceKeys = MigrationOrdinarySettings.intWireKeys
-        val floatPreferenceKeys =
-            emptySet<String>()
-        val stringPreferenceKeys = MigrationOrdinarySettings.stringWireKeys
 
         // Retired keys are drained without being restored: GIT/WEBDAV/S3_SYNC_ENABLED were
         // replaced by SYNC_BACKEND_TYPE, so an older backup may carry them but they must
@@ -246,34 +216,32 @@ constructor(
                 SettingsKey.DATE_FORMAT_ONLY,
                 SettingsKey.TIME_FORMAT_ONLY,
             )
-        val nullablePreferenceKeys = MigrationOrdinarySettings.nullableStringWireKeys
-        val requiredStringPreferenceKeys =
-            stringPreferenceKeys - nullablePreferenceKeys
         val requiredOrdinaryPreferenceKeys =
-            catalogAppPreferenceKeys + requiredStringPreferenceKeys + booleanPreferenceKeys + intPreferenceKeys
+            catalogAppPreferenceKeys + MigrationOrdinarySettings.requiredKeys
         val supportedPreferenceKeys =
-            catalogAppPreferenceKeys + stringPreferenceKeys + booleanPreferenceKeys + intPreferenceKeys +
-                legacyDrainPreferenceKeys
-        val supportedSensitiveKeys =
-            sensitiveCredentialFields.mapTo(mutableSetOf()) { field -> field.migrationSensitiveKey() }
+            requiredOrdinaryPreferenceKeys + MigrationOrdinarySettings.optionalStrings.keys + legacyDrainPreferenceKeys
+        val supportedSensitiveKeys = CredentialField.entries.mapTo(mutableSetOf()) { it.migrationSensitiveKey() }
     }
 }
+
 private fun MigrationSettingsValidationReport.hasUnsupportedKeys(): Boolean =
     manifest.unsupportedPreferenceKeys.isNotEmpty() ||
         manifest.unsupportedSensitiveKeys.isNotEmpty()
+
 private fun MigrationSettingsValidationReport.hasMissingRequiredCoverage(): Boolean =
     ordinary.missingRequiredKeys.isNotEmpty() ||
         sensitive.missingRequiredKeys.isNotEmpty() ||
         sensitive.invalidRequiredKeys.isNotEmpty()
-private suspend fun MutableMap<String, String>.putCatalogAppPreferenceSettings(dataStore: LomoDataStore) {
-    DataStoreMigrationSettingsStore.catalogAppPreferenceDescriptors.forEach { descriptor ->
-        putString(
-            key = descriptor.storageKey,
-            // behavior-contract: loop-io-ok: no bulk DataStore snapshot API; each iteration is one catalog key
-            value = dataStore.settingValueFlow(descriptor).first().serializeMigrationValue(),
-        )
+
+private fun <T : Any> MutableMap<String, String>.putSettings(
+    settings: Map<String, StoredSetting<T>>,
+    stored: Preferences,
+) {
+    for ((name, setting) in settings) {
+        put(name, setting.read(stored).toString())
     }
 }
+
 private fun SettingValue.serializeMigrationValue(): String = when (this) {
     is SettingValue.Bool -> value.toString()
     is SettingValue.Decimal -> value.toString()

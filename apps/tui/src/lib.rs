@@ -39,4 +39,5 @@ pub mod stats_draw;
 pub mod text_layout;
 pub mod ui;
 pub mod update;
+pub mod video;
 pub mod xdg;

@@ -9,39 +9,11 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.map
 
-/*
- * Behavior Contract:
- * - Unit under test: data repository test media collaborators.
- * - Owning layer: data test infrastructure.
- * - Priority tier: P1.
- * - Capability: mutation lifecycle tests must either fail on unexpected media repository work
- *   or assert the observed media refresh handoff explicitly.
- *
- * Scenarios:
- * - Given a mutation test that does not include media behavior, when the pipeline calls media
- *   repository methods unexpectedly, then the test fails at that boundary.
- * - Given a version-restore outbox flush test, when restore completion refreshes media locations,
- *   then the collaborator records that observable handoff.
- *
- * Observable outcomes:
- * - thrown unexpected-call failures or recorded refresh counts.
- *
- * TDD proof:
- * - RED: compile failed after the lifecycle restore owner started requiring a MediaRepository
- *   collaborator in MemoMutationRuntime.
- *
- * Excludes:
- * - production media import/delete implementation and Android storage backends.
- */
 internal object ThrowingMediaRepository : MediaRepository {
     override suspend fun importImage(
         source: StorageLocation,
         draftId: com.lomo.domain.model.DraftId,
     ): StorageLocation = unexpected("importImage")
-
-    override suspend fun removeImage(entryId: MediaEntryId, draftId: com.lomo.domain.model.DraftId) {
-        unexpected("removeImage")
-    }
 
     override fun observeImageLocations(): Flow<ImageLocationSnapshot> = unexpected("observeImageLocations")
 
@@ -106,10 +78,6 @@ internal class RecordingMediaRepository : MediaRepository {
         source: StorageLocation,
         draftId: com.lomo.domain.model.DraftId,
     ): StorageLocation = source
-
-    override suspend fun removeImage(entryId: MediaEntryId, draftId: com.lomo.domain.model.DraftId) {
-        locations.value = locations.value - entryId
-    }
 
     override fun observeImageLocations(): Flow<ImageLocationSnapshot> =
         locations.map { ImageLocationSnapshot.Ready(it) }

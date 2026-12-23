@@ -8,7 +8,7 @@ multiple-versions = "deny"
 skip = [
     # extsort's build-time doctest generator (skeptic) still uses pulldown-cmark 0.9.
     { name = "pulldown-cmark", version = "=0.9.6" },
-    # git2 0.21 requires openssl-probe 0.1; rustls-native-certs uses 0.2.
+    # git2 requires openssl-probe 0.1; rustls-native-certs uses 0.2.
     { name = "openssl-probe", version = "=0.1.6" },
     # ratatui-image 11.1 retains rustix 0.38 (and its Linux/Windows backends).
     { name = "rustix", version = "=0.38.44" },

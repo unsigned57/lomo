@@ -5,7 +5,6 @@ import com.lomo.data.engine.archive.ArchivePort
 import com.lomo.data.engine.media.WorkspaceFilesystemRoot
 import com.lomo.domain.repository.MigrationArchiveRepository
 import com.lomo.domain.repository.SyncPolicyRepository
-import com.lomo.domain.usecase.DefaultDispatcherProvider
 import com.lomo.domain.usecase.DispatcherProvider
 import com.lomo.domain.usecase.MigrationArchiveSummary
 import com.lomo.domain.usecase.MigrationEnvelopeException
@@ -31,7 +30,7 @@ constructor(
     private val settingsStore: MigrationSettingsStore,
     private val invalidation: StoreInvalidationBus,
     private val syncPolicyRepository: SyncPolicyRepository,
-    private val dispatcherProvider: DispatcherProvider = DefaultDispatcherProvider(),
+    private val dispatcherProvider: DispatcherProvider = DispatcherProvider.Default,
 ) : MigrationArchiveRepository {
     override suspend fun importAllNotesArchive(input: InputStream): MigrationArchiveSummary =
         withContext(dispatcherProvider.io) {

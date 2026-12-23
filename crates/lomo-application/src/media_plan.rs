@@ -1,6 +1,9 @@
 //! Staged media joins the transaction as identity plus a recoverable source, never as bytes.
 
-use std::{collections::BTreeSet, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
 
 use lomo_core::{
     LomoError, OperationId, RelativeWorkspacePath, Sha256Digest, StagedArtifactSource,
@@ -42,7 +45,7 @@ pub fn shard_pending_attachments(
             )
         })
         .collect();
-    let mut mappings = std::collections::BTreeMap::new();
+    let mut mappings = BTreeMap::new();
     for plan in pending {
         if !selected_keys.contains(&(
             plan.final_relative_path.as_str(),
@@ -51,12 +54,8 @@ pub fn shard_pending_attachments(
             continue;
         }
         let original = plan.final_relative_path.as_str();
-        let target = lomo_media::sharded_media_path(
-            &plan.staged.staging_path,
-            original,
-            date.year(),
-            date.month(),
-        )?;
+        let target =
+            lomo_media::sharded_media_path(&plan.staged.staging_path, original, date.year())?;
         if let Some(previous) = mappings.insert(original.to_owned(), target.as_str().to_owned())
             && previous != target.as_str()
         {
@@ -103,6 +102,7 @@ pub fn discard_private_staging(plans: &[PromotePlan]) {
         release_lease(
             &plan.staged.staging_path,
             plan.staged.digest.as_str(),
+            StageOwnerKind::PendingOperation,
             &plan.operation_id,
         );
     }
@@ -118,14 +118,15 @@ pub fn release_committed_artifacts(operation_id: &OperationId, files: &[PlannedF
         release_lease(
             Path::new(source.path()),
             source.digest().as_str(),
+            StageOwnerKind::PendingOperation,
             operation_id.as_str(),
         );
     }
 }
 
-/// Releases one pending-operation lease, reclaiming staged bytes only when no holder remains.
+/// Releases a media lease, reclaiming staged bytes only when no holder remains.
 /// An artifact the ledger never recorded is an orphan: unleased private stage bytes go away.
-fn release_lease(staging_path: &Path, artifact: &str, owner_id: &str) {
+fn release_lease(staging_path: &Path, artifact: &str, kind: StageOwnerKind, owner_id: &str) {
     let Ok(stage_dir) = stage_directory_of(staging_path) else {
         return;
     };
@@ -136,11 +137,7 @@ fn release_lease(staging_path: &Path, artifact: &str, owner_id: &str) {
     let Ok(artifact_id) = ArtifactId::parse(artifact) else {
         return;
     };
-    let Ok(lease) = StageLease::new(
-        artifact_id.clone(),
-        StageOwnerKind::PendingOperation,
-        owner_id,
-    ) else {
+    let Ok(lease) = StageLease::new(artifact_id.clone(), kind, owner_id) else {
         return;
     };
     match ledger.release(&stage_dir, &lease) {
@@ -155,14 +152,27 @@ fn release_lease(staging_path: &Path, artifact: &str, owner_id: &str) {
     }
 }
 
-fn planned_attachment(plan: &PromotePlan) -> Result<PlannedFile, LomoError> {
-    let path = RelativeWorkspacePath::parse(plan.final_relative_path.as_str())?;
-    if plan.staged.size > crate::resource::MAX_FILE_BYTES {
+fn validate_attachment_size(staged: &lomo_media::MediaStaged) -> Result<(), LomoError> {
+    let limit = if matches!(
+        staged.mime,
+        lomo_media::MediaMime::VideoMp4 | lomo_media::MediaMime::VideoQuickTime
+    ) {
+        crate::resource::MAX_VIDEO_BYTES
+    } else {
+        crate::resource::MAX_FILE_BYTES
+    };
+    if staged.size > limit {
         return Err(crate::error::resource_limit(
             "promote_staged_too_large",
             "staged attachment exceeds the per-file budget",
         ));
     }
+    Ok(())
+}
+
+fn planned_attachment(plan: &PromotePlan) -> Result<PlannedFile, LomoError> {
+    let path = RelativeWorkspacePath::parse(plan.final_relative_path.as_str())?;
+    validate_attachment_size(&plan.staged)?;
     let metadata = std::fs::metadata(&plan.staged.staging_path).map_err(|error| {
         storage(
             "promote_staged_missing",
@@ -242,7 +252,112 @@ fn require_referenced_attachments(
     Ok(())
 }
 
+/// Verified transfer facts. The delivery journal retains the source file until retirement.
+pub struct ReceivedAttachment<'a> {
+    pub reference: &'a str,
+    pub name: &'a str,
+    pub path: &'a Path,
+    pub digest: &'a str,
+    pub size: u64,
+}
+
 impl crate::session::WorkspaceSession {
+    /// Imports through the same mounted destinations and write transaction as an editor save.
+    /// A receipt for another device requires the files themselves to have converged.
+    ///
+    /// # Errors
+    /// Rejects changed payloads, ambiguous references, unavailable destinations and failed writes.
+    pub fn create_received_memo<'a>(
+        &self,
+        operation_id: OperationId,
+        content: &str,
+        timestamp_ms: i64,
+        attachments: impl IntoIterator<Item = ReceivedAttachment<'a>>,
+    ) -> Result<crate::CreateMemoResult, LomoError> {
+        let mut plans = BTreeMap::new();
+        let create = (|| {
+            let mut remaps = BTreeMap::new();
+            for incoming in attachments {
+                let plan = match plans.entry(incoming.digest) {
+                    std::collections::btree_map::Entry::Occupied(existing) => existing.into_mut(),
+                    std::collections::btree_map::Entry::Vacant(slot) => {
+                        slot.insert(self.prepare_received_media(&operation_id, &incoming)?)
+                    }
+                };
+                let destination = plan.final_relative_path.as_str();
+                if let Some(previous) =
+                    remaps.insert(incoming.reference.to_owned(), destination.to_owned())
+                    && previous != destination
+                {
+                    return Err(validation(
+                        "lan_attachment_source_reference_conflict",
+                        "one Markdown reference cannot name different received files",
+                    ));
+                }
+            }
+            self.create_memo(crate::CreateMemoRequest {
+                operation_id,
+                relative_path: None,
+                time_token: None,
+                content: lomo_workspace::remap_attachment_destinations(content, &remaps)?,
+                expected_document_fingerprint: None,
+                pinned: false,
+                pending_promotes: plans.values().cloned().collect(),
+                chronology_epoch_ms: Some(timestamp_ms),
+                date_format: None,
+                timestamp_format: None,
+            })
+        })();
+        // A frozen transaction retains its own lease. A rejected request leaves no transfer claim.
+        if !plans.is_empty() {
+            let _held = self.write_behind.exclusive()?;
+            for plan in plans.values() {
+                release_lease(
+                    &plan.staged.staging_path,
+                    plan.staged.digest.as_str(),
+                    StageOwnerKind::IncomingTransfer,
+                    &plan.operation_id,
+                );
+            }
+        }
+        let created = create?;
+        self.settle_workspace()?;
+        Ok(created)
+    }
+
+    fn prepare_received_media(
+        &self,
+        operation: &OperationId,
+        file: &ReceivedAttachment<'_>,
+    ) -> Result<PromotePlan, LomoError> {
+        let staged = lomo_media::stage_media(
+            &self.config.media_stage_root,
+            lomo_media::MediaSource::DirectPath {
+                path: file.path.to_owned(),
+            },
+            file.name,
+        )?;
+        if staged.digest.as_str() != file.digest || staged.size != file.size {
+            return Err(validation(
+                "lan_attachment_media_digest_mismatch",
+                "received media no longer matches the approved bytes",
+            ));
+        }
+        let lease = StageLease::new(
+            ArtifactId::of_digest(&staged.digest),
+            StageOwnerKind::IncomingTransfer,
+            operation.as_str(),
+        )?;
+        let record = self.record_media_stage_lease(&staged, lease)?;
+        Ok(PromotePlan {
+            operation_id: operation.as_str().to_owned(),
+            final_relative_path: lomo_media::MediaRelativePath::parse(
+                &record.suggested_final_relative_path,
+            )?,
+            staged: record.to_staged(),
+        })
+    }
+
     /// Acquires a draft lease after resolving its destination under the mounted capability.
     ///
     /// # Errors
@@ -260,7 +375,22 @@ impl crate::session::WorkspaceSession {
                 "staged artifact belongs to another session root",
             ));
         }
-        StageLedger::load(&stage_dir)?.record_with_probe(staged, lease, |candidate| {
+        validate_attachment_size(staged)?;
+        let mut ledger = StageLedger::load(&stage_dir)?;
+        if self.workspace_layout_mode()? == Some(lomo_workspace::WorkspaceLayoutMode::Sharded) {
+            // The dated destination is chosen at commit, once the memo's calendar date is known.
+            return ledger.record(None, staged, lease);
+        }
+        let mut staged = staged.clone();
+        if let Some(name) = staged.suggested_final_relative_path.strip_prefix("media/") {
+            let root = if staged.mime.as_str().starts_with("audio/") {
+                lomo_workspace::VOICE_ROOT_NAME
+            } else {
+                lomo_workspace::IMAGES_ROOT_NAME
+            };
+            staged.suggested_final_relative_path = format!("{root}/{name}");
+        }
+        ledger.record_with_probe(&staged, lease, |candidate| {
             let path = RelativeWorkspacePath::parse(candidate.as_str())?;
             let Some(inspected) = self.io().inspect(&path)? else {
                 return Ok(true);

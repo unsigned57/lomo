@@ -3,8 +3,12 @@ appId: com.lomo.app
 ---
 - tapOn:
     id: "benchmark_lan_device_name_input"
+    point: "95%,50%"
 - eraseText
 - inputText: ${LAN_DEVICE_NAME}
+- assertVisible:
+    id: "benchmark_lan_device_name_input"
+    text: ${LAN_DEVICE_NAME}
 - hideKeyboard
 - tapOn:
     id: "benchmark_lan_device_name_save"

@@ -1,21 +1,5 @@
 package com.lomo.domain.usecase
 
-/*
- * Behavior Contract:
- * Capability: Kotest Migration
- * Scenarios: Given standard test execution, when tests run, then assertions hold.
- * Observable outcomes: Green tests
- * TDD proof: Compilation failure on Kotest transition
- * Excludes: none
- *
- * Test Change Justification:
- * Reason category: Migration
- * Old behavior/assertion being replaced: JUnit4 assertions
- * Why old assertion is no longer correct: Transitioning to Kotest
- * Coverage preserved by: Kotest functional matching
- * Why this is not fitting the test to the implementation: Syntax translation
- */
-
 import com.lomo.domain.model.DailyReviewSession
 import com.lomo.domain.repository.DailyReviewSessionRepository
 import com.lomo.domain.testing.DomainFunSpec
@@ -23,14 +7,6 @@ import io.kotest.matchers.shouldBe
 import kotlinx.coroutines.test.runTest
 import java.time.LocalDate
 
-/*
- * Behavior Contract:
- * - Unit under test: DailyReviewSessionUseCase
- * - Behavior focus: same-day session reuse, cross-day reset, and persisted page updates for the active random-review session.
- * - Observable outcomes: returned session date, seed, page index, and repository writes.
- * - TDD proof: Fails before the fix because random review has no persisted same-day session contract, so it cannot restore the previous page against a stable ordering.
- * - Excludes: UI pager rendering, DataStore key wiring, and memo query pagination.
- */
 class DailyReviewSessionUseCaseTest : DomainFunSpec() {
     init {
         test("prepareSession reuses the existing same-day session") {

@@ -21,14 +21,6 @@
     <string name="settings_home_hero_syncing">正在同步…</string>
     <string name="settings_home_hero_never_synced">尚未同步</string>
     <string name="settings_home_hero_sync_now">立即同步</string>
-    <string name="settings_home_hero_tip_title">使用提示</string>
-    <string name="settings_home_hero_tip_next">下一条</string>
-    <string name="settings_home_hero_tip_dismiss">关闭提示</string>
-    <string name="settings_home_tip_1">配置 Git、WebDAV 或 S3 同步,自动备份每条备忘录</string>
-    <string name="settings_home_tip_2">开启同步收件箱,收集来自其他应用分享的笔记</string>
-    <string name="settings_home_tip_3">备忘录快照会保留近期版本,随时可以恢复</string>
-    <string name="settings_home_tip_4">应用锁和触感反馈位于「交互与安全」</string>
-    <string name="settings_home_tip_5">在「存储与格式」中选择日期和时间格式</string>
     <string name="settings_home_storage_section_title">存储</string>
     <string name="settings_home_preferences_section_title">偏好</string>
     <string name="settings_home_more_section_title">更多</string>
@@ -38,14 +30,37 @@
     <!-- Storage Group -->
     <string name="settings_group_sync">同步</string>
     <string name="settings_group_formats">格式</string>
-    <string name="settings_memo_directory">备忘录目录</string>
+    <string name="settings_memo_directory">笔记目录</string>
     <string name="settings_not_set">未设置</string>
+    <string name="workspace_opening">正在打开工作区…</string>
     <string name="settings_storage_switching_workspace">正在切换工作区…</string>
     <string name="settings_storage_scanning_workspace">正在为工作区建立索引…</string>
     <string name="settings_storage_applying_directory">正在应用文件夹…</string>
-    <string name="settings_storage_index_failed">已切换工作区，但建立索引失败</string>
-    <string name="settings_image_storage">图片存储</string>
-    <string name="settings_voice_storage">语音存储</string>
+    <string name="settings_storage_index_failed">索引失败（%1$s）</string>
+    <string name="settings_storage_open_failed">工作区不可用（%1$s）</string>
+    <string name="workspace_layout_flat">自选目录</string>
+    <string name="workspace_layout_dated">按年整理</string>
+    <string name="workspace_layout_flat_short">笔记保存在主目录，可分别指定图片与视频目录、音频目录。</string>
+    <string name="workspace_layout_dated_short">每年一个文件夹，笔记放在 note/，图片、视频和音频放在 media/。</string>
+    <string name="workspace_layout_apply">应用</string>
+    <string name="workspace_layout_empty">保存第一条笔记或附件前，可以随时切换。</string>
+    <string name="workspace_layout_recommended">当前目录文件较多，建议按年整理。选中后可先查看迁移说明。</string>
+    <string name="workspace_layout_review">选择「按年整理」可先查看迁移说明。</string>
+    <string name="workspace_layout_locked_hint">已有文件按年整理，无法切回自选目录。</string>
+    <string name="workspace_layout_migrating">正在整理文件…</string>
+    <string name="workspace_layout_migrate_sheet_title">按年份整理现有文件？</string>
+    <string name="workspace_layout_migrate_counts">在原目录中找到 %1$d 份日记和 %2$d 个媒体文件。</string>
+    <string name="workspace_layout_migrate_phase_scanning">正在扫描工作区文件…</string>
+    <string name="workspace_layout_migrate_phase_planning">正在规划迁移（%1$d/%2$d）…</string>
+    <string name="workspace_layout_migrate_phase_copying_media">正在整理媒体文件（%1$d/%2$d）…</string>
+    <string name="workspace_layout_migrate_phase_updating_notes">正在更新笔记链接（%1$d/%2$d）…</string>
+    <string name="workspace_layout_migrate_phase_cleaning_up">正在清理旧路径（%1$d/%2$d）…</string>
+    <string name="workspace_layout_migrate_phase_rebuilding">正在刷新本地索引…</string>
+    <string name="workspace_layout_migrate_done">已按年份整理文件。</string>
+    <string name="settings_unset_directory">取消选择目录，保留原文件</string>
+    <string name="workspace_layout_wait">选择笔记目录并完成索引后可用</string>
+    <string name="settings_image_storage">图片与视频目录</string>
+    <string name="settings_voice_storage">音频目录</string>
     <string name="settings_sync_inbox_enabled">同步收件箱文件夹</string>
     <string name="settings_sync_inbox_enabled_subtitle">先审阅此目录中的 markdown、图片和音频，再决定是否应用到当前主线</string>
     <string name="settings_sync_inbox_directory">同步收件箱目录</string>
@@ -55,29 +70,9 @@
     <!-- Migration Group -->
     <string name="settings_group_migration">迁移</string>
     <string name="workspace_mirror_title">局域网换机</string>
-    <string name="git_media_sync_title">附件同步</string>
-    <string name="git_media_sync_explanation">小附件可以使用 Git。其他附件可使用已配置的 WebDAV 或 S3。附件会随 Git 同步。</string>
-    <string name="git_media_sync_small_git">Git（小附件）</string>
-    <string name="git_media_sync_disabled">关闭</string>
-    <string name="git_media_sync_webdav">WebDAV</string>
-    <string name="git_media_sync_s3">S3</string>
-    <string name="git_media_sync_running">正在通过 %1$s 同步附件…</string>
-    <string name="git_media_sync_completed">已通过 %1$s 同步附件</string>
-    <string name="git_media_sync_conflicts">有 %1$d 个附件冲突</string>
-    <string name="git_media_sync_needs_config">请补全 %1$s 的设置和凭据。</string>
-    <string name="git_media_sync_failed">附件同步失败。%1$s</string>
-    <string name="git_media_conflict_title">附件冲突</string>
-    <string name="git_media_conflict_loading">正在读取附件冲突…</string>
-    <string name="git_media_conflict_empty">本页没有待处理的附件冲突。</string>
-    <string name="git_media_conflict_apply">所选版本将在下一次同步时应用。</string>
-    <string name="git_media_conflict_keep_local">保留本机版本</string>
-    <string name="git_media_conflict_keep_remote">使用远端版本</string>
-    <string name="git_media_conflict_next">下一页</string>
     <string name="workspace_mirror_subtitle">将工作区传输到同一局域网中的另一台设备</string>
     <string name="workspace_mirror_instructions">先在新设备上找到旧设备并点击「接收」，再在旧设备上找到新设备并点击「发送」。连接中断后，重复这两步即可继续。</string>
-    <string name="workspace_mirror_enable_lan">请先在「同步与备份」中开启局域网分享。</string>
-    <string name="workspace_mirror_permission">允许访问局域网</string>
-    <string name="workspace_mirror_discovering">正在查找局域网中的设备…</string>
+    <string name="workspace_mirror_enable_lan">请先在「同步与备份」中启用局域网分享，以发现另一台设备。</string>
     <string name="workspace_mirror_pair">配对设备</string>
     <string name="workspace_mirror_receive">接收</string>
     <string name="workspace_mirror_send">发送</string>
@@ -92,26 +87,30 @@
     <string name="settings_migration_archive_compress_text">压缩笔记和历史记录（Zstandard）</string>
     <string name="settings_migration_export_notes_subtitle">将笔记、附件、回收站和历史记录按年分卷保存到新文件夹</string>
     <string name="settings_migration_import_notes">恢复工作区备份</string>
-    <string name="settings_migration_import_notes_subtitle">请选择包含 manifest.ndjson 的备份文件夹。</string>
+    <string name="settings_migration_import_notes_subtitle">从备份文件夹恢复笔记、附件、回收站和历史记录</string>
     <string name="settings_migration_restore_title">恢复工作区</string>
-    <string name="settings_migration_restore_confirmation">直接访问模式会在校验后替换工作区。通过 Android 文件选择器挂载的文件夹会补齐缺失文件，遇到同名异内容时会停止。版本历史在校验后恢复。</string>
+    <string name="settings_migration_restore_confirmation">校验通过后，直接路径工作区将被备份替换；通过系统文件选择器授权的文件夹会补齐缺失文件，遇到内容冲突时将停止。版本历史会在校验后恢复。</string>
     <string name="settings_migration_backup_files">已备份 %1$d 个工作区文件。</string>
     <string name="settings_migration_restore_files">已恢复 %1$d 个工作区文件。</string>
     <string name="settings_migration_legacy_zip">导入旧版 ZIP 备份</string>
-    <string name="settings_migration_incremental_title">复用封存年份备份</string>
+    <string name="settings_migration_legacy_zip_subtitle">从旧版 ZIP 归档中恢复笔记与附件</string>
+    <string name="settings_migration_incremental_title">增量备份</string>
+    <string name="settings_migration_incremental_subtitle">复用上一份备份中的封存年份以节省时间</string>
     <string name="settings_migration_incremental_years">封存年份</string>
-    <string name="settings_migration_incremental_years_help">输入上一份备份中要沿用的年份，用逗号分隔。所选年份将保留上一份备份中的版本。</string>
+    <string name="settings_migration_incremental_years_help">请用逗号分隔，且只选未改动的年份。所选年份沿用旧备份，不包含此后的新增、修改和删除。</string>
+    <string name="settings_migration_incremental_years_error">请输入有效的年份，用逗号分隔，例如 2023, 2024</string>
     <string name="settings_migration_incremental_destination">选择保存位置</string>
-    <string name="workspace_layout_title">工作区布局</string>
-    <string name="workspace_layout_subtitle">将大型工作区整理到按日期划分的文件夹</string>
-    <string name="workspace_layout_recommended">建议迁移此工作区</string>
-    <string name="workspace_layout_checking">正在检查工作区布局…</string>
-    <string name="workspace_layout_migrating">正在移动文件并更新附件链接…</string>
-    <string name="workspace_layout_sharded">此工作区已使用按日期划分的文件夹。</string>
-    <string name="workspace_layout_legacy">旧版目录中有 %1$d 个日报文件和 %2$d 张图片。迁移后将按日期存放。</string>
-    <string name="workspace_layout_large">旧版目录中有 %1$d 个日报文件和 %2$d 张图片。建议迁移此工作区。</string>
-    <string name="workspace_layout_failed">无法更新工作区布局。%1$s</string>
-    <string name="workspace_layout_migrate">迁移工作区</string>
+    <string name="settings_migration_running_backup">正在备份工作区…</string>
+    <string name="settings_migration_running_restore">正在恢复工作区备份…</string>
+    <string name="settings_migration_running_export_settings">正在导出设置…</string>
+    <string name="settings_migration_running_import_settings">正在导入设置…</string>
+    <string name="workspace_layout_title">存储模式</string>
+    <string name="workspace_layout_checking">正在检查目录…</string>
+    <string name="workspace_layout_sharded">将旧目录中的笔记和附件移入对应年份的 note/ 和 media/，并更新链接。</string>
+    <string name="workspace_layout_consolidate">整理旧文件</string>
+    <string name="workspace_layout_legacy">工作区内的笔记和附件会移到对应年份的文件夹，并更新链接。单独选择的外部目录会保留原文件，Lomo 将停止读取这些目录。整理后无法切回。</string>
+    <string name="workspace_layout_failed_generic">无法更新存储模式，请重试。</string>
+    <string name="workspace_layout_migrate">开始整理</string>
     <string name="settings_migration_export_settings">导出设置文件</string>
     <string name="settings_migration_export_settings_subtitle">将应用和同步设置保存为密码加密文件</string>
     <string name="settings_migration_import_settings">导入设置文件</string>
@@ -297,7 +296,7 @@
     <string name="failure_workspace_probe">检查目录访问权限超时。请重试选择目录。</string>
     <string name="failure_workspace_loading">存储提供方仍在读取目录，请等待读取完成后重试。</string>
     <string name="failure_workspace_name_conflict">目录中存在多个同名文件，请重命名或清理重复项后重试。</string>
-    <string name="failure_media_root_unavailable">所选的图片或语音目录不可用，请重新选择或切换为跟随笔记目录。</string>
+    <string name="failure_media_root_unavailable">所选的媒体目录不可用，请重新选择。</string>
     <string name="failure_workspace_time_zone">Lomo 无法使用设备的时区，请检查系统时区设置。</string>
     <string name="failure_workspace_date_format">请在存储设置中选择受支持的文件日期格式，然后重试。</string>
     <string name="failure_workspace_memo_date">有笔记的日期或时间无效，请检查工作区文件后重试。</string>
@@ -401,7 +400,6 @@
     <string name="shortcut_start_recording_long_label">开始录制音频</string>
     
     <!-- Share -->
-    <string name="copied_to_clipboard">已复制到剪贴板</string>
     <string name="share_lan_title">局域网分享</string>
     <string name="share_nearby_devices">附近设备</string>
     <plurals name="share_devices_count">
@@ -414,8 +412,12 @@
     <string name="share_status_sent">已发送到 %1$s</string>
     <string name="share_searching_devices">正在搜索附近设备…</string>
     <string name="share_searching_hint">请确保两台设备连接到同一 WiFi</string>
-    <string name="share_searching_probe_backoff_hint">仍在轮询附近地址；热点网络下可能需要更长时间。</string>
-    <string name="share_searching_degraded_route_hint">本地路由已降级；请保持两台设备唤醒并连接同一热点。</string>
+    <string name="share_discovery_start_failed">无法启动设备发现</string>
+    <string name="share_registration_failed">无法将此设备注册到局域网共享服务</string>
+    <string name="share_content_unavailable">分享内容不可用，请重新打开分享页面。</string>
+    <string name="share_disabled_in_settings">局域网分享已在设置中关闭。</string>
+    <string name="share_device_name_failed">无法更新设备名称</string>
+    <string name="share_reset_failed">无法重置传输状态</string>
     <string name="share_permission_required_title">需要本地网络权限</string>
     <string name="share_permission_required_hint">请允许本地网络访问，以便在当前 Wi‑Fi 下发现附近设备。</string>
     <string name="share_open_settings">打开设置</string>
@@ -449,16 +451,9 @@
     <string name="share_error_storage_failed">传输过程中发生存储错误</string>
     <string name="share_error_transfer_cancelled">传输已取消</string>
     <string name="share_error_unknown">未知错误</string>
-    <string name="share_error_invalid_attachment_size">图片/音频大小无效</string>
     <string name="share_error_attachment_too_large">附件过大</string>
     <string name="share_error_attachment_resolve_failed">无法解析附件文件路径</string>
     <string name="share_error_unsupported_attachment_type">不支持的附件类型</string>
-    <string name="share_error_device_unreachable">目标设备不可达</string>
-    <string name="share_incoming_title">收到备忘录</string>
-    <string name="share_incoming_from">来自：%1$s</string>
-    <plurals name="share_incoming_attachments_count">
-        <item quantity="other">%1$d 个附件</item>
-    </plurals>
 
     <!-- Settings Keys (New) -->
     <string name="settings_language">语言</string>
@@ -499,7 +494,6 @@
     <string name="cd_menu">菜单</string>
     <string name="cd_collapse_sidebar">收起侧边栏</string>
     <string name="cd_expand_sidebar">展开侧边栏</string>
-    <string name="cd_close">关闭</string>
     <string name="cd_image_viewer_fullscreen">全屏图片</string>
     <string name="cd_search">搜索</string>
     <string name="cd_filter">筛选</string>
@@ -511,9 +505,6 @@
     <string name="main_filter_sort_updated_time">按更新时间</string>
     <string name="main_filter_sort_direction_ascending">升序</string>
     <string name="main_filter_sort_direction_descending">降序</string>
-    <string name="main_filter_section_sort">排序方式</string>
-    <string name="main_filter_section_content">内容</string>
-    <string name="main_filter_content_flag_label">%1$s · %2$s</string>
     <string name="main_filter_section_time_range">日期范围</string>
     <string name="main_filter_start_date">开始日期</string>
     <string name="main_filter_end_date">结束日期</string>
@@ -530,7 +521,33 @@
     <string name="search_filter_open">筛选结果</string>
     <string name="search_filter_active_cd">已应用筛选</string>
     <string name="cd_memo_editor_take_photo">拍照</string>
-    <string name="cd_memo_editor_add_image">添加图片</string>
+    <string name="cd_memo_editor_add_image">添加图片或视频</string>
+    <string name="memo_record_video">录像</string>
+    <string name="memo_capture_failed">无法保存拍摄内容</string>
+    <string name="memo_pause_video">暂停视频</string>
+    <string name="memo_video_fullscreen">全屏播放</string>
+    <string name="memo_video_exit_fullscreen">退出全屏</string>
+    <string name="memo_play_video">播放视频</string>
+    <string name="memo_video_failed">无法播放此视频</string>
+    <string name="memo_video_mute">静音</string>
+    <string name="memo_video_unmute">取消静音</string>
+    <string name="memo_video_loop">循环播放</string>
+    <string name="memo_video_speed">播放速度</string>
+    <string name="memo_video_position">播放进度</string>
+    <string name="memo_video_opening">正在打开视频…</string>
+    <string name="memo_video_speed_label">%1$sx</string>
+    <string name="memo_video_speed_fast_forward">2x 倍速播放中</string>
+    <string name="memo_video_seek_backward">快退 10 秒</string>
+    <string name="memo_video_seek_forward">快进 10 秒</string>
+    <string name="memo_video_seek_backward_badge">-10s</string>
+    <string name="memo_video_seek_forward_badge">+10s</string>
+    <string name="memo_video_lock">锁定屏幕</string>
+    <string name="memo_video_unlock">解锁屏幕</string>
+    <string name="memo_video_rotate">旋转画面</string>
+    <string name="memo_video_fit">适应屏幕</string>
+    <string name="memo_video_fill">填满屏幕</string>
+    <string name="memo_video_brightness">亮度</string>
+    <string name="memo_video_volume">音量</string>
     <string name="cd_memo_editor_add_voice_memo">录制语音</string>
     <string name="cd_memo_editor_add_tag">添加标签</string>
     <string name="cd_memo_editor_backfill_memo">补录笔记</string>
@@ -583,6 +600,29 @@
     <string name="trash_empty_desc">删除的备忘录会显示在这里</string>
     <string name="trash_clear_confirm_title">清空回收站？</string>
     <string name="trash_clear_confirm_message">此操作会永久删除回收站中的所有备忘录。</string>
+    <string name="reference_empty_recent">还没有可引用的笔记</string>
+    <string name="reference_search">关联笔记</string>
+    <string name="reference_create">引用</string>
+    <string name="reference_no_matches">没有匹配的笔记</string>
+    <string name="reference_failed">无法读取引用，请重试</string>
+    <plurals name="reference_backlinks">
+        <item quantity="other">%1$d 条反向链接</item>
+    </plurals>
+    <string name="reference_backlinks_empty">还没有笔记链接到这里</string>
+    <string name="reference_original">原笔记</string>
+    <string name="reference_choices">此链接对应多条笔记，请选择要查看的原文。</string>
+    <string name="reference_missing">未找到原笔记</string>
+    <string name="reference_recent_memos">最近笔记</string>
+    <string name="reference_search_results">匹配笔记</string>
+    <string name="reference_insert_link">插入链接</string>
+    <string name="reference_insert_quote">引用原文</string>
+    <string name="reference_loading">正在加载引用…</string>
+    <string name="reference_choices_title">选择笔记</string>
+    <string name="reference_missing_item">该笔记已不可用。</string>
+    <string name="reference_search_more">展开搜索</string>
+    <string name="reference_picker_hint">搜索要关联的笔记…</string>
+    <string name="reference_quoting_label">引用自 %1$s</string>
+    <string name="reference_remove_quote">取消引用</string>
     <string name="action_copy">复制</string>
     <string name="action_share_menu">分享</string>
     <string name="action_share">分享为图片</string>
@@ -598,13 +638,11 @@
     <string name="action_delete_permanently">永久删除</string>
     <string name="clipboard_label_memo">备忘录</string>
     <string name="cd_clear_trash">清空回收站</string>
-    <string name="cd_scroll_to_top">回到顶部</string>
     <string name="error_unknown">未知错误</string>
     <string name="memo_copy_failed">无法复制完整笔记</string>
     <string name="main_list_focus_memo_missing">当前列表里已经没有这条笔记</string>
 
     <!-- FAB -->
-    <string name="fab_new_memo">新建备忘录</string>
     <string name="memo_auto_saved">已保存为备忘录</string>
 
     <!-- Update Dialog -->
@@ -649,7 +687,6 @@
     <string name="update_progress_installing">正在打开安装程序…</string>
     <string name="update_progress_completed">安装程序已准备就绪。</string>
     <string name="update_download_failed_generic">更新下载失败。</string>
-    <string name="debug_update_simulation_failed">用于 debug 测试的模拟更新失败。</string>
     <string name="app_lock_action_retry">重试解锁</string>
     <string name="app_lock_gate_title">解锁 Lomo</string>
     <string name="app_lock_gate_subtitle">进入应用前需要先完成身份验证。</string>
@@ -679,6 +716,29 @@
 
     <!-- Git Sync -->
     <string name="settings_git_sync_enable">启用 Git 同步</string>
+    <string name="git_media_sync_title">附件同步</string>
+    <string name="git_media_sync_explanation">小附件可以使用 Git。其他附件可使用已配置的 WebDAV 或 S3。附件会随 Git 同步。</string>
+    <string name="git_media_sync_small_git">Git（小附件）</string>
+    <string name="git_media_sync_disabled">关闭</string>
+    <string name="git_media_sync_webdav">WebDAV</string>
+    <string name="git_media_sync_s3">S3</string>
+    <string name="git_media_sync_running">正在通过 %1$s 同步附件…</string>
+    <string name="git_media_sync_completed">已通过 %1$s 同步附件</string>
+    <plurals name="git_media_sync_conflicts">
+        <item quantity="other">有 %1$d 个附件冲突</item>
+    </plurals>
+    <string name="git_media_sync_needs_config">请补全 %1$s 的设置和凭据</string>
+    <string name="git_media_sync_failed_generic">附件同步失败</string>
+    <string name="git_media_sync_update_failed">无法保存附件同步设置</string>
+    <string name="git_media_conflict_title">附件冲突</string>
+    <string name="git_media_conflict_subtitle">查看并解决附件同步冲突</string>
+    <string name="git_media_conflict_loading">正在读取附件冲突…</string>
+    <string name="git_media_conflict_load_failed">无法读取附件冲突，请重试。</string>
+    <string name="git_media_conflict_empty">本页没有待处理的附件冲突。</string>
+    <string name="git_media_conflict_apply">所选版本将在下一次同步时应用。</string>
+    <string name="git_media_conflict_keep_local">保留本机版本</string>
+    <string name="git_media_conflict_keep_remote">使用远端版本</string>
+    <string name="git_media_conflict_next">下一页</string>
     <string name="settings_git_sync_enable_subtitle">将备忘录同步到 GitHub 仓库</string>
     <string name="settings_git_remote_url">仓库地址</string>
     <string name="settings_git_remote_url_hint">https://github.com/user/repo.git</string>
@@ -730,10 +790,6 @@
     <string name="settings_git_reset_repo_confirm_message">此操作将删除本地 .git 目录。你的备忘录文件不会受到影响，但需要重新初始化同步。</string>
     <string name="action_reset">重置</string>
     <string name="settings_git_sync_conflict_summary">检测到同步冲突，已保留远端变更。</string>
-    <string name="settings_git_conflict_dialog_title">处理 Git 同步冲突</string>
-    <string name="settings_git_conflict_dialog_message">%1$s\n\n请选择：\n• 保留本地版本：将本地提交强制推送到远端。\n• 使用远端版本：将本地分支重置为远端历史。\n根据你的选择，未推送的本地提交可能会被丢弃。</string>
-    <string name="settings_git_conflict_use_remote">使用远端版本</string>
-    <string name="settings_git_conflict_keep_local">保留本地版本</string>
     <string name="settings_git_sync_on_refresh">刷新同步</string>
     <string name="settings_git_sync_on_refresh_subtitle">下拉刷新时触发 Git 同步</string>
 
@@ -975,8 +1031,6 @@
     <string name="sync_center_error">错误：%1$s</string>
     <string name="sync_center_idle_title">暂无同步会话</string>
     <string name="sync_center_idle_prompt">使用工作区打开同步中心以加载会话与冲突。</string>
-    <string name="sync_center_settings_entry_title">同步中心</string>
-    <string name="sync_center_settings_entry_subtitle">配置、会话、冲突与恢复（切换前为暗构建壳层）</string>
 
     <string name="widget_snapshot_unavailable">请打开 Lomo 刷新此小组件。</string>
     <string name="widget_redacted_preview">解锁 Lomo 后查看此备忘。</string>
@@ -989,7 +1043,6 @@
     <string name="review_sort_past">回顾过去</string>
     <string name="review_sort_random">完全随机</string>
     <string name="review_invalid_dates">开始日期不能晚于结束日期</string>
-    <string name="review_apply_options">应用并重新回顾</string>
     <string name="review_no_matches_title">没有符合条件的笔记</string>
     <string name="review_no_matches_desc">调整回顾筛选条件以查看其他笔记</string>
 

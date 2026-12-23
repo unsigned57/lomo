@@ -5,13 +5,13 @@ import com.lomo.domain.model.StoredCredentialStatus
 internal interface SecureStringStore {
     fun readString(key: String): SecureStringReadResult
 
-    fun getString(key: String): String? = when (val result = readString(key)) {
-        SecureStringReadResult.Missing -> null
-        is SecureStringReadResult.Present -> result.value
-        is SecureStringReadResult.Unreadable -> throw SecureStringReadException(key, result.cause)
-    }
-
     fun putString(key: String, value: String?)
+}
+
+internal fun SecureStringStore.getString(key: String): String? = when (val result = readString(key)) {
+    SecureStringReadResult.Missing -> null
+    is SecureStringReadResult.Present -> result.value
+    is SecureStringReadResult.Unreadable -> throw SecureStringReadException(key, result.cause)
 }
 
 internal sealed interface SecureStringReadResult {

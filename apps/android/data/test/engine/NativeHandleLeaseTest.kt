@@ -1,43 +1,5 @@
 package com.lomo.data.engine
 
-/*
- * Behavior Contract:
- * - Close refuses new readers and invokes the owner's wake action before draining old readers.
- *   A wake failure still releases the handle and surfaces the failure.
- * Test Change Justification:
- * Reason category: native retirement must interrupt long-lived observations before draining.
- * Old behavior/assertion being replaced: constructing a lease without an explicit wake owner.
- * Why old assertion is no longer correct: a native inbox wait cannot wake itself while close
- *   waits behind its read lease. Readers in the original tests have no native wait to interrupt.
- * Coverage preserved by: all original ordering/rejection/double-close assertions, plus the
- *   native port and managed-session blocked-observer RED/GREEN tests and wake-failure cleanup.
- * Why this is not fitting the test to the implementation: the release device's empty-root
- *   delay and two controlled timeout failures independently demonstrate the lifecycle inversion.
- * - Unit under test: NativeHandleLease.
- * - Owning layer: data.
- * - Priority tier: P0.
- * - Capability: serialize generated-handle use under a read lease and exclusive close under a
- *   write lease without the activeReaders-before-lock deadlock.
- *
- * Scenarios:
- * - Given an open lease, when withRead runs, then the block executes and returns its value.
- * - Given close has completed, when withRead is requested, then the Kotlin boundary rejects
- *   without entering the block.
- * - Given an in-flight reader holds the read lease, when close starts, then close waits until
- *   the reader exits and only then runs the close body exactly once.
- * - Given double close, when both threads request close, then the close body runs once.
- *
- * Observable outcomes:
- * - block execution counts, close body count, and rejection after close.
- *
- * TDD proof:
- * - RED when close spins on a pre-lock reader counter while holding the write lock, or when
- *   NativeHandleLease does not exist.
- *
- * Excludes:
- * - BoltFFI engine methods, subscription handles, and invalidation queue delivery.
- */
-
 import com.lomo.data.testing.DataFunSpec
 import io.kotest.assertions.throwables.shouldThrow
 import io.kotest.matchers.shouldBe

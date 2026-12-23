@@ -74,7 +74,7 @@ internal fun rememberMemoCoordinateInsertAction(controller: MemoEditorController
     }
 }
 
-internal fun MemoLocationFailure.messageResource(): Int = when (this) {
+private fun MemoLocationFailure.messageResource(): Int = when (this) {
     MemoLocationFailure.PermissionDenied -> R.string.memo_coordinates_permission_denied
     MemoLocationFailure.Unavailable -> R.string.memo_coordinates_unavailable
     MemoLocationFailure.TimedOut -> R.string.memo_coordinates_timeout

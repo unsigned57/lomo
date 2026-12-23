@@ -122,6 +122,7 @@ pub fn includes(path: &str) -> bool {
         return false;
     }
     is_text(path)
+        || lomo_workspace::layout::is_year_media(path)
         || attachment_media_class(path) != MediaClass::File
         || path.split_once('/').is_some_and(|(root, _)| {
             matches!(root, IMAGES_ROOT_NAME | MEDIA_ROOT_NAME | VOICE_ROOT_NAME)

@@ -27,14 +27,16 @@ appId: com.lomo.app
     notVisible: "USE THIS FOLDER"
     timeout: 10000
 - waitForAnimationToEnd
-- tapOn: "Image Storage"
+- tapOn:
+    id: "benchmark_settings_image_directory"
 - tapOn: "USE THIS FOLDER"
 - tapOn: "Allow"
 - extendedWaitUntil:
     notVisible: "USE THIS FOLDER"
     timeout: 10000
 - waitForAnimationToEnd
-- tapOn: "Voice Storage"
+- tapOn:
+    id: "benchmark_settings_audio_directory"
 - tapOn: "USE THIS FOLDER"
 - tapOn: "Allow"
 - extendedWaitUntil:
@@ -49,12 +51,11 @@ appId: com.lomo.app
     id: "benchmark_main_root"
 - addMedia:
     - "../assets/image-1.png"
-- tapOn:
-    id: "benchmark_main_create_fab"
+- runFlow: common/new_memo.yaml
 - tapOn:
     id: "benchmark_input_editor"
 - inputText: ${output.sharedMemo}
-- tapOn: "Add Image"
+- tapOn: "Add photos or videos"
 - tapOn:
     text: "Photo taken on.*"
     index: 0

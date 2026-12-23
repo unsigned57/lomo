@@ -1,6 +1,6 @@
 package com.lomo.data.worker
 
-import android.content.Context
+import androidx.datastore.preferences.core.Preferences
 import androidx.work.Data
 import androidx.work.ExistingWorkPolicy
 import androidx.work.OneTimeWorkRequestBuilder
@@ -8,54 +8,48 @@ import androidx.work.WorkManager
 import com.lomo.data.engine.media.WorkspaceFilesystemRoot
 import com.lomo.data.engine.sync.SecretMaterialSource
 import com.lomo.data.local.datastore.LomoDataStore
+import com.lomo.data.local.datastore.StoredSettings
 import com.lomo.data.sync.RustSyncWorkPolicyPlanner
+import com.lomo.data.sync.remoteSyncTarget
+import com.lomo.domain.model.CredentialProvider
 import com.lomo.domain.model.GitMediaSyncProvider
 import com.lomo.domain.model.SyncBackendType
-import kotlinx.coroutines.flow.first
+import com.lomo.domain.model.identityField
+import com.lomo.domain.model.secretField
 import timber.log.Timber
 
-/**
- * Post P5-13 single remote-sync enqueue path for WorkManager [RustSyncWorker].
- *
- * Non-secret backend fields travel in WorkManager input; credential fields travel only as
- * [com.lomo.domain.model.CredentialField] names. Identity and secrets are read at the worker
- * execution boundary. Cycle-input derivation lives in [RustSyncCycleInputFactory] so the
- * config→input rules stay host-testable without WorkManager.
- */
+/** WorkManager receives a destination and field names. Only the worker can acquire a secret lease. */
 class RustSyncScheduler(
-    private val context: Context,
+    workManager: Lazy<WorkManager>,
     private val dataStore: LomoDataStore,
     private val workspaceRoot: WorkspaceFilesystemRoot,
     private val policyPlanner: RustSyncWorkPolicyPlanner = RustSyncWorkPolicyPlanner(),
-    identityMaterial: SecretMaterialSource,
+    private val identityMaterial: SecretMaterialSource,
 ) {
-    private val inputFactory = RustSyncCycleInputFactory(dataStore, identityMaterial)
+    private val workManager by workManager
 
     suspend fun reschedule() {
-        val plan = resolveAutoSchedulePlan() ?: return
-        val workManager = WorkManager.getInstance(context)
-        val decision = policyPlanner.planAutoSchedule(plan.interval)
-        decision.scheduledWork.forEach { scheduled ->
-            workManager.enqueueSyncScheduledWork<RustSyncWorker>(
-                scheduledWork = scheduled,
-                inputData = plan.cycleInput,
-            )
-        }
+        val stored = dataStore.syncPreferences() ?: return
+        val plan = resolveAutoSchedulePlan(stored) ?: return
+        workManager.enqueueSyncScheduledWork<RustSyncWorker>(
+            policyPlanner.planAutoSchedule(plan.interval),
+            plan.cycleInput,
+        )
         val audit = plan.backend != SyncBackendType.GIT ||
-            GitMediaSyncProvider.valueOf(dataStore.gitMediaSyncProvider.first()).usesObjectStorage
+            GitMediaSyncProvider.valueOf(StoredSettings.gitMediaSyncProvider.read(stored)).usesObjectStorage
         if (audit) {
             val input = Data.Builder().putAll(plan.cycleInput)
                 .putBoolean(RustSyncWorkRequest.INPUT_COLD_AUDIT, true)
                 .build()
-            workManager.enqueueSyncScheduledWork<RustSyncWorker>(policyPlanner.planColdAudit(plan.backend), input)
+            workManager.enqueueSyncScheduledWork<RustSyncWorker>(policyPlanner.planColdAudit(), input)
         } else {
             workManager.cancelUniqueWork(RustSyncWorker.COLD_AUDIT_WORK_NAME)
         }
         Timber.d("Rust remote sync scheduled backend=%s interval=%s", plan.backend, plan.interval)
     }
 
-    private suspend fun resolveAutoSchedulePlan(): AutoSchedulePlan? {
-        val backend = SyncBackendType.fromStorageValue(dataStore.syncBackendType.first())
+    private fun resolveAutoSchedulePlan(stored: Preferences): AutoSchedulePlan? {
+        val backend = SyncBackendType.fromStorageValue(StoredSettings.syncBackendType.read(stored))
         return when (backend) {
             SyncBackendType.NONE,
             SyncBackendType.INBOX,
@@ -70,21 +64,23 @@ class RustSyncScheduler(
                 null
             }
 
-            else -> remoteSchedulePlan(backend)
+            else -> remoteSchedulePlan(backend, stored)
         }
     }
 
-    private suspend fun remoteSchedulePlan(backend: SyncBackendType): AutoSchedulePlan? {
+    private fun remoteSchedulePlan(backend: SyncBackendType, stored: Preferences): AutoSchedulePlan? {
         val autoSync =
             when (backend) {
                 SyncBackendType.GIT ->
-                    dataStore.gitAutoSyncEnabled.first() to dataStore.gitAutoSyncInterval.first()
+                    StoredSettings.gitAutoSyncEnabled.read(stored) to StoredSettings.gitAutoSyncInterval.read(stored)
 
                 SyncBackendType.WEBDAV ->
-                    dataStore.webDavAutoSyncEnabled.first() to dataStore.webDavAutoSyncInterval.first()
+                    StoredSettings.webDavAutoSyncEnabled.read(
+                        stored,
+                    ) to StoredSettings.webDavAutoSyncInterval.read(stored)
 
                 SyncBackendType.S3 ->
-                    dataStore.s3AutoSyncEnabled.first() to dataStore.s3AutoSyncInterval.first()
+                    StoredSettings.s3AutoSyncEnabled.read(stored) to StoredSettings.s3AutoSyncInterval.read(stored)
 
                 SyncBackendType.NONE,
                 SyncBackendType.INBOX,
@@ -105,7 +101,7 @@ class RustSyncScheduler(
             return null
         }
 
-        val cycleInput = inputFactory.resolveCycleInput(backend, root)
+        val cycleInput = cycleInput(stored, backend, root)
         if (cycleInput == null) {
             Timber.w("RustSyncScheduler skip schedule: incomplete backend config backend=%s", backend)
             cancel()
@@ -114,30 +110,32 @@ class RustSyncScheduler(
         return AutoSchedulePlan(backend = backend, interval = interval, cycleInput = cycleInput)
     }
 
-    private data class AutoSchedulePlan(
-        val backend: SyncBackendType,
-        val interval: String,
-        val cycleInput: androidx.work.Data,
-    )
-
-    fun cancel() {
-        val workManager = WorkManager.getInstance(context)
-        RustSyncWorker.cancelTargets().forEach(workManager::cancelUniqueWork)
-        Timber.d("Rust remote sync cancelled")
+    private fun cycleInput(stored: Preferences, backend: SyncBackendType, root: String): Data? {
+        val provider = CredentialProvider.entries.firstOrNull { it.backend == backend } ?: return null
+        val target = stored.remoteSyncTarget(provider, root) ?: return null
+        val identity = provider.identityField().name.takeIf { identityMaterial.hasMaterial(it) }
+        if (identity == null && provider != CredentialProvider.GIT) return null
+        return RustSyncWorker.inputData(
+            workspaceRoot = target.workspaceRoot,
+            backendKind = target.backendKind,
+            endpointUrl = target.endpointUrl,
+            remoteDatasetId = target.remoteDatasetId,
+            s3Bucket = target.s3Bucket,
+            s3Prefix = target.s3Prefix,
+            s3Region = target.s3Region,
+            gitBranch = target.gitBranch,
+            gitAuthorName = target.gitAuthorName,
+            gitAuthorEmail = target.gitAuthorEmail,
+            identityFieldKey = identity,
+            secretFieldKey = provider.secretField().name,
+        )
     }
 
-    fun enqueueSaved(input: androidx.work.Data) {
-        val request =
-            OneTimeWorkRequestBuilder<RustSyncWorker>()
-                .setInputData(input)
-                .build()
-        WorkManager
-            .getInstance(context)
-            .enqueueUniqueWork(
-                RustSyncWorker.DEFERRED_WORK_NAME,
-                ExistingWorkPolicy.REPLACE,
-                request,
-            )
+    private data class AutoSchedulePlan(val backend: SyncBackendType, val interval: String, val cycleInput: Data)
+
+    fun cancel() {
+        RustSyncWorker.cancelTargets().forEach(workManager::cancelUniqueWork)
+        Timber.d("Rust remote sync cancelled")
     }
 
     /**
@@ -148,54 +146,35 @@ class RustSyncScheduler(
      * [com.lomo.data.engine.sync.RustSyncCycleStatusStore]. Rejections carry the real skip
      * reason instead of silently returning.
      */
-    suspend fun enqueueOneShot(secretFieldKey: String?): RustSyncEnqueueOutcome {
+    internal suspend fun enqueueOneShot(provider: CredentialProvider): SyncAdmission {
         val root = workspaceRoot.absolutePathOrNull().orEmpty()
         if (root.isBlank()) {
             Timber.w("RustSyncScheduler one-shot skipped: no Direct workspace root")
-            return RustSyncEnqueueOutcome.Rejected(RustSyncEnqueueRejection.NO_DIRECT_ROOT)
+            return SyncAdmission.NO_DIRECT_ROOT
         }
-        val backend = SyncBackendType.fromStorageValue(dataStore.syncBackendType.first())
-        if (backend == SyncBackendType.NONE ||
-            backend == SyncBackendType.INBOX ||
-            backend == SyncBackendType.UNKNOWN
-        ) {
-            Timber.w("RustSyncScheduler one-shot skipped: no active remote backend")
-            return RustSyncEnqueueOutcome.Rejected(RustSyncEnqueueRejection.NO_ACTIVE_BACKEND)
+        val stored = dataStore.syncPreferences() ?: return SyncAdmission.NOT_CONFIGURED
+        val backend = SyncBackendType.fromStorageValue(StoredSettings.syncBackendType.read(stored))
+        if (backend != provider.backend) {
+            Timber.w("RustSyncScheduler one-shot skipped: requested backend is not active")
+            return SyncAdmission.NOT_CONFIGURED
         }
         val cycleInput =
-            inputFactory.resolveCycleInput(backend, root, secretFieldKeyOverride = secretFieldKey) ?: run {
+            cycleInput(stored, backend, root) ?: run {
                 Timber.w("RustSyncScheduler one-shot skipped: incomplete backend config")
-                return RustSyncEnqueueOutcome.Rejected(RustSyncEnqueueRejection.INCOMPLETE_CONFIG)
+                return SyncAdmission.NOT_CONFIGURED
             }
-        val request =
-            OneTimeWorkRequestBuilder<RustSyncWorker>()
-                .setInputData(cycleInput)
-                .build()
-        WorkManager
-            .getInstance(context)
-            .enqueueUniqueWork(
-                RustSyncWorker.ONESHOT_WORK_NAME,
-                ExistingWorkPolicy.REPLACE,
-                request,
-            )
-        return RustSyncEnqueueOutcome.Accepted(RustSyncWorker.ONESHOT_WORK_NAME)
+        workManager.enqueueSync(RustSyncWorker.ONESHOT_WORK_NAME, cycleInput)
+        return SyncAdmission.ACCEPTED
     }
 }
 
-/**
- * WorkManager enqueue outcome — acceptance only, never cycle completion.
- *
- * [Accepted.workName] is the unique-work name observers can correlate with the durable record.
- */
-sealed interface RustSyncEnqueueOutcome {
-    data class Accepted(val workName: String) : RustSyncEnqueueOutcome
-
-    data class Rejected(val reason: RustSyncEnqueueRejection) : RustSyncEnqueueOutcome
+internal fun WorkManager.enqueueSync(name: String, input: Data) {
+    val request = OneTimeWorkRequestBuilder<RustSyncWorker>().setInputData(input).build()
+    enqueueUniqueWork(name, ExistingWorkPolicy.REPLACE, request)
 }
 
-/** Real skip reasons for a rejected one-shot enqueue (no silent returns). */
-enum class RustSyncEnqueueRejection {
+internal enum class SyncAdmission {
+    ACCEPTED,
     NO_DIRECT_ROOT,
-    NO_ACTIVE_BACKEND,
-    INCOMPLETE_CONFIG,
+    NOT_CONFIGURED,
 }

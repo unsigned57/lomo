@@ -3,7 +3,7 @@ set -euo pipefail
 # Contract test: successful Amper task states select only active compiled outputs and
 # runtime archives while rejecting stale/unrelated caches and missing declared inputs.
 repo_root="$(git rev-parse --show-toplevel)"
-python3 - "$repo_root" <<'PY'
+python3 -E - "$repo_root" <<'PY'
 import json
 from pathlib import Path
 import subprocess

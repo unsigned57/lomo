@@ -3,7 +3,6 @@ package com.lomo.app.feature.main
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import com.lomo.ui.component.common.LomoButton
-import com.lomo.ui.icon.LomoIconSpec
 import com.lomo.ui.icon.LomoIcons
 import com.lomo.ui.util.LocalAppHapticFeedback
 
@@ -82,4 +81,4 @@ private fun resolveMainEmptyStateContent(searchQuery: String, hasDirectory: Bool
     }
 }
 
-private data class MainEmptyStateContent(val icon: LomoIconSpec, val title: String, val subtitle: String)
+private data class MainEmptyStateContent(val icon: LomoIcons, val title: String, val subtitle: String)

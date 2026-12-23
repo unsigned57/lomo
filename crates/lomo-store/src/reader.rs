@@ -171,15 +171,20 @@ impl StoreReader {
         })
     }
 
-    /// Reads only active reminder facts and their revision in one snapshot.
+    /// Plans one bounded platform window from the indexed active reminders in a single snapshot.
     ///
     /// # Errors
-    /// Returns projection storage or reminder corruption errors.
-    pub fn reminder_projections(
+    /// Reports storage failures, invalid reminder projections and unresolved local times.
+    pub fn reminder_window(
         &self,
-    ) -> Result<(u64, Vec<crate::MemoReminderProjection>), LomoError> {
+        query: &crate::ReminderQuery,
+        snooze: &crate::SnoozeStore,
+    ) -> Result<(u64, crate::ReminderWindow), LomoError> {
         self.snapshot(|connection, revision| {
-            Ok((revision, crate::query_reminder_projections(connection)?))
+            Ok((
+                revision,
+                crate::reminder::read_window(connection, query, snooze)?,
+            ))
         })
     }
 
@@ -457,10 +462,16 @@ impl StoreReader {
     pub fn visit_statistics(
         &self,
         zone: &jiff::tz::TimeZone,
+        exact_time_range: Option<(i64, i64)>,
         visit: impl FnMut(crate::StatisticsBucket) -> Result<(), LomoError>,
     ) -> Result<Vec<crate::SidebarTagCount>, LomoError> {
         self.snapshot(|connection, _revision| {
-            crate::statistics_projection::visit_statistics_buckets(connection, zone, visit)?;
+            crate::statistics_projection::visit_statistics_buckets(
+                connection,
+                zone,
+                exact_time_range,
+                visit,
+            )?;
             crate::query::query_active_tag_counts(connection)
         })
     }
@@ -529,6 +540,22 @@ impl StoreReader {
         limit: usize,
     ) -> Result<MemoHistoryPage, LomoError> {
         self.snapshot(|connection, _revision| list_memo_history(connection, memo_id, cursor, limit))
+    }
+
+    /// Loads one selected revision without walking earlier pages or decoding other bodies.
+    ///
+    /// # Errors
+    /// Rejects an unknown or foreign record and reports storage errors.
+    pub fn history_record_body(&self, memo_id: &str, record_id: &str) -> Result<String, LomoError> {
+        self.snapshot(|connection, _revision| {
+            use rusqlite::OptionalExtension;
+            connection.query_row(
+                "SELECT lomo_read_body(content) FROM revision_index \
+                 WHERE memo_id=?1 AND history_record_id=?2 AND content IS NOT NULL AND file_fingerprint IS NOT NULL",
+                rusqlite::params![memo_id, record_id], |row| row.get(0)
+            ).optional().map_err(|error| from_sqlite(&error))?
+             .ok_or_else(|| validation("history_revision_missing", "memo has no such history record"))
+        })
     }
 
     /// Browses projected attachment paths with bounded owner previews.
@@ -625,5 +652,32 @@ impl StoreReader {
     /// Returns projection storage errors.
     pub fn memo_source_path(&self, memo_id: &str) -> Result<Option<String>, LomoError> {
         self.snapshot(|connection, _revision| memo_source_path(connection, memo_id))
+    }
+
+    /// Streams root and flat `images/` paths from one snapshot without retaining the listing.
+    ///
+    /// # Errors
+    ///
+    /// Returns projection storage errors.
+    pub fn visit_legacy_layout_paths(&self, mut visit: impl FnMut(&str)) -> Result<(), LomoError> {
+        self.snapshot(|connection, _revision| {
+            let mut statement = connection
+                .prepare(
+                    "SELECT path FROM file_listing
+                     WHERE instr(path, '/') = 0
+                        OR (path >= 'images/' AND path < 'images0' AND instr(substr(path, 8), '/') = 0)",
+                )
+                .map_err(|error| from_sqlite(&error))?;
+            let mut rows = statement.query([]).map_err(|error| from_sqlite(&error))?;
+            while let Some(row) = rows.next().map_err(|error| from_sqlite(&error))? {
+                let path = row
+                    .get_ref(0)
+                    .map_err(|error| from_sqlite(&error))?
+                    .as_str()
+                    .map_err(|error| crate::error::corruption("invalid_listing_path", &error.to_string()))?;
+                visit(path);
+            }
+            Ok(())
+        })
     }
 }

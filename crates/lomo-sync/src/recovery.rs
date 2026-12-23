@@ -561,56 +561,48 @@ pub fn assert_fence_for_revival(
     Ok(())
 }
 
-/// Clears durable sync control tree for identity reset (session/baseline/tombstone/conflict).
+/// Clears the identity-scoped records, cycle status and pending cancellation under the cycle lock.
 /// Never deletes user Markdown/media — only `.lomo/sync/v1` control records.
 ///
 /// # Errors
 ///
 /// Storage when removal fails.
 pub fn reset_sync_control_tree(paths: &SyncPaths) -> Result<(), LomoError> {
-    let wal_path = sqlite_sidecar_path(&paths.sync_db, "-wal");
-    let shm_path = sqlite_sidecar_path(&paths.sync_db, "-shm");
+    // A mirror can embed the previous endpoint. Failure must stop the identity change.
+    for dir in [
+        &paths.git_mirror,
+        &paths.multipart,
+        &paths.tmp,
+        &paths.conflict_artifacts,
+    ] {
+        check_removal(dir, fs::remove_dir_all(dir))?;
+    }
     for path in [
         &paths.session,
         &paths.baseline,
         &paths.tombstones,
         &paths.conflicts,
         &paths.sync_db,
-        &wal_path,
-        &shm_path,
+        &sqlite_sidecar_path(&paths.sync_db, "-wal"),
+        &sqlite_sidecar_path(&paths.sync_db, "-shm"),
+        &paths.cycle_cancel,
+        &paths.cycle_state,
     ] {
-        if path.exists() {
-            fs::remove_file(path).map_err(|err| {
-                storage(
-                    "sync_control_reset_failed",
-                    &format!("cannot remove {}: {err}", path.display()),
-                )
-            })?;
-        }
-    }
-    // Directory trees (conflict artifacts, durable multipart sessions, the app-private git
-    // mirror, transient exchange temp) are not user files but may be large — best-effort
-    // remove. The git mirror must go: its config embeds the endpoint that just changed.
-    for dir in [
-        &paths.conflict_artifacts,
-        &paths.git_mirror,
-        &paths.multipart,
-        &paths.tmp,
-    ] {
-        if dir.exists() {
-            // behavior-contract: silent-result-ok: control-tree dir cleanup is best-effort on identity reset.
-            drop(fs::remove_dir_all(dir));
-        }
+        check_removal(path, fs::remove_file(path))?;
     }
     Ok(())
 }
 
-/// Helper for tests: workspace-relative check that a path is under the sync control root.
-#[must_use]
-pub fn path_is_sync_control(workspace_root: &Path, candidate: &Path) -> bool {
-    let root = SyncPaths::for_control_root(workspace_root).root;
-    let media = SyncPaths::for_media_control_root(workspace_root).root;
-    candidate.starts_with(root) || candidate.starts_with(media)
+fn check_removal(path: &Path, result: std::io::Result<()>) -> Result<(), LomoError> {
+    if let Err(error) = result
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(storage(
+            "sync_control_reset_failed",
+            &format!("cannot remove {}: {error}", path.display()),
+        ));
+    }
+    Ok(())
 }
 
 fn sqlite_sidecar_path(db_path: &Path, suffix: &str) -> std::path::PathBuf {

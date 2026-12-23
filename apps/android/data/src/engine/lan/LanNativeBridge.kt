@@ -247,8 +247,6 @@ internal interface LanPairingNativeBridge {
 
     fun beginLanPairing(peerDeviceId: String, nowMs: Long, ttlMs: Long): LanPairingChallenge
 
-    fun lanPairingChallenge(pairingId: String): LanPairingChallenge
-
     fun confirmLanPairing(pairingId: String, signature: ByteArray, nowMs: Long)
 
     fun declineLanPairing(pairingId: String)
@@ -256,8 +254,6 @@ internal interface LanPairingNativeBridge {
     fun beginLanSession(peerDeviceId: String, nowMs: Long, ttlMs: Long): LanSessionChallenge
 
     fun confirmLanSession(sessionId: String, signature: ByteArray, nowMs: Long)
-
-    fun lanSessionState(sessionId: String): LanSessionState
 }
 
 internal interface LanTransferNativeBridge {

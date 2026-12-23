@@ -114,6 +114,7 @@ enum IdentityTransition {
     External,
     Discover(Vec<MemoId>),
     RetireAbsent(Vec<MemoId>),
+    Detach(Vec<MemoId>),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -159,7 +160,7 @@ impl IdentityJournalCheckpoint {
             IdentityTransition::Patch(MemoIdentityChange::Append(id)) => {
                 self.allocated_ids.insert(id.clone());
             }
-            IdentityTransition::RetireAbsent(ids) => {
+            IdentityTransition::RetireAbsent(ids) | IdentityTransition::Detach(ids) => {
                 self.retired_ids.extend(ids.iter().cloned());
             }
             IdentityTransition::Patch(MemoIdentityChange::Remove(id)) => {
@@ -185,6 +186,8 @@ pub struct MemoIdentityMap {
     bindings: Vec<MemoBinding>,
     unbound: Vec<MemoLocator>,
     conflicts: Vec<MemoIdentityConflict>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    archived_conflicts: Vec<MemoIdentityConflict>,
     allocated_ids: BTreeSet<MemoId>,
     retired_ids: BTreeSet<MemoId>,
     /// Retained replay-witness tail. Bounded by [`MAX_RETAINED_OPERATIONS`]; records
@@ -224,6 +227,7 @@ impl MemoIdentityMap {
             bindings,
             unbound: Vec::new(),
             conflicts: Vec::new(),
+            archived_conflicts: Vec::new(),
             allocated_ids,
             retired_ids: BTreeSet::new(),
             operations: vec![MemoIdentityOperation {
@@ -285,6 +289,12 @@ impl MemoIdentityMap {
                     "memo has no uniquely proven current locator",
                 )
             })
+    }
+
+    /// Fingerprint of the document currently bound to these identities.
+    #[must_use]
+    pub const fn source_fingerprint(&self) -> &SourceFingerprint {
+        &self.fingerprint
     }
 
     /// The document path this identity authority covers.
@@ -421,6 +431,8 @@ impl MemoIdentityMap {
             }
             MemoIdentityChange::Restore(id) => {
                 next.retired_ids.remove(&id);
+                next.archived_conflicts
+                    .retain(|item| item.previous.memo_id != id);
             }
             MemoIdentityChange::Update(_) => {}
         }
@@ -648,7 +660,8 @@ impl MemoIdentityMap {
         Ok(next)
     }
 
-    /// Reconciles external edits only with unique, equal raw block bytes. Ambiguity is recorded.
+    /// Reconciles unique raw blocks, allowing a new line separator before the next header.
+    /// The previous bytes must match in full. Ambiguity is recorded.
     ///
     /// # Errors
     /// Rejects operation-ID reuse, malformed records or source coordinates.
@@ -689,18 +702,32 @@ impl MemoIdentityMap {
             .collect();
         // Identity survives exactly when this raw-block fingerprint is unique on both sides.
         // Index the equivalence classes once instead of re-scanning both documents per ID.
-        let mut candidates_by_hash: BTreeMap<&str, Vec<_>> = BTreeMap::new();
-        for (locator, hash) in &candidates {
-            candidates_by_hash
-                .entry(hash.as_str())
-                .or_default()
-                .push((locator, hash));
-        }
         let mut prior_counts = BTreeMap::new();
         for binding in &previous {
             *prior_counts
                 .entry(binding.block_fingerprint.as_str())
                 .or_insert(0usize) += 1;
+        }
+        let mut candidates_by_hash: BTreeMap<&str, Vec<_>> = BTreeMap::new();
+        for (index, ((locator, hash), memo)) in candidates.iter().zip(document.memos()).enumerate()
+        {
+            // A newly inserted blank line is part of the preceding raw span. Only
+            // try one separator when there is a following header and no full match.
+            // Keep the actual current hash on the binding for the next edit.
+            let mut key = hash.as_str();
+            if index + 1 < candidates.len() && !prior_counts.contains_key(key) {
+                let raw = document.source().slice(memo.memo_span())?;
+                if let Some(prefix) = raw.strip_suffix("\r\n").or_else(|| raw.strip_suffix('\n'))
+                    && let Some((old, _)) = prior_counts
+                        .get_key_value(SourceFingerprint::of_bytes(prefix.as_bytes()).as_str())
+                {
+                    key = old;
+                }
+            }
+            candidates_by_hash
+                .entry(key)
+                .or_default()
+                .push((locator, hash));
         }
         let mut next = self.clone();
         next.bindings.clear();
@@ -788,6 +815,39 @@ impl MemoIdentityMap {
         }
         next.validate()?;
         Ok(next)
+    }
+
+    /// Evidence for historical IDs that must never be guessed from position or time.
+    #[must_use]
+    pub fn archived_conflicts(&self) -> &[MemoIdentityConflict] {
+        &self.archived_conflicts
+    }
+
+    /// Separates unresolved historical IDs from the current physical blocks.
+    /// An old scan may have persisted conflicts even for the current fingerprint.
+    ///
+    /// # Errors
+    /// Rejects reused operations or invalid identity accounting.
+    pub fn detach_conflicts(mut self, operation_id: OperationId) -> Result<Self, LomoError> {
+        if self.conflicts.is_empty() {
+            return Ok(self);
+        }
+        let ids: Vec<_> = self
+            .conflicts
+            .iter()
+            .map(|item| item.previous.memo_id.clone())
+            .collect();
+        self.retired_ids.extend(ids.iter().cloned());
+        self.archived_conflicts.append(&mut self.conflicts);
+        self.operations.push(MemoIdentityOperation {
+            operation_id,
+            before: Some(self.fingerprint.clone()),
+            after: self.fingerprint.clone(),
+            transition: IdentityTransition::Detach(ids),
+        });
+        self.retain_witness_window();
+        self.validate()?;
+        Ok(self)
     }
 
     /// Assigns fresh IDs to genuinely new blocks after a conflict-free external discovery.

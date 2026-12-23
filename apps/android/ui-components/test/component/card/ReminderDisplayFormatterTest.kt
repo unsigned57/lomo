@@ -9,39 +9,6 @@ import io.kotest.matchers.shouldBe
 import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
 
-/*
- * Behavior Contract:
- * - Unit under test: ReminderDisplayFormatter
- * - Owning layer: ui-components
- * - Priority tier: P2
- * - Capability: Format the display text of a reminder capsule shown in the memo card footer.
- *
- * Scenarios:
- * - Given an active reminder with a single alarm, when formatted, then the date-time is returned in "yyyy-MM-dd HH:mm" format.
- * - Given an active repeating reminder that has not fired, when formatted, then the date-time and repeat count suffix are returned.
- * - Given an active repeating reminder that has partially fired, when formatted, then the date-time, repeat suffix, and fraction (fired/repeat) are returned.
- * - Given an exhausted/done reminder, when formatted, then the date-time and done label suffix are returned.
- *
- * Observable outcomes:
- * - The formatted string matches the localized display pattern for the reminder capsule.
- *
- * TDD proof:
- * - Fails before implementation because the formatter returns an empty string.
- *
- * Excludes:
- * - Direct UI rendering on device, string resource resolution outside the test environment, haptic feedback triggers.
-
- * Test Change Justification:
- * - Reason category: production Markdown ownership cutover to Rust workspace IR / document commands.
- * - Old behavior/assertion being replaced: tests that assumed Kotlin MarkdownParser, MemoTextProcessor,
- *   JetBrains render plans, or dual-authority analysis helpers as production collaborators.
- * - Why old assertion is no longer correct: production storage analysis and presentation consume
- *   lomo-workspace typed IR and workspace adapters; the deleted Kotlin/JetBrains authorities are gone.
- * - Coverage preserved by: the same observable product outcomes (mapping, mutation gates, DI wiring,
- *   share/card presentation) re-asserted against FakeMarkdownWorkspace / IR / projector seams.
- * - Why this is not fitting the test to the implementation: assertions still check public behavior and
- *   fail-closed boundaries, not private parser implementation details.
- */
 class ReminderDisplayFormatterTest : UiComponentsFunSpec() {
     private fun marker(dueAt: java.time.LocalDateTime, repeatCount: Int, firedCount: Int, done: Boolean) =
         ReminderMarker(

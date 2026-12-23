@@ -208,30 +208,21 @@ internal data class NativeEngineOpenRequest(
 }
 
 internal sealed interface NativeWorkspaceSelection {
+    val grant: RootCapabilityGrant
+    val capabilityToken: String get() = grant.capabilityToken
+    val stableWorkspaceId: StableWorkspaceId get() = grant.stableWorkspaceId
+
     /**
      * Direct filesystem workspace bound to a registered root capability.
      *
      * The grant is the execution root. Constructing a selection cannot create a missing directory:
      * [CapabilityRegistry.registerDirect] fails closed when the path is not an existing directory.
      */
-    data class Direct(val grant: DirectCapabilityGrant) : NativeWorkspaceSelection {
-        val rootPath: File
-            get() = grant.canonicalRoot
-
-        val capabilityToken: String
-            get() = grant.capabilityToken
-
-        val stableWorkspaceId: StableWorkspaceId
-            get() = grant.stableWorkspaceId
+    data class Direct(override val grant: DirectCapabilityGrant) : NativeWorkspaceSelection {
+        val rootPath: File get() = grant.canonicalRoot
     }
 
-    data class Saf(val grant: SafCapabilityGrant) : NativeWorkspaceSelection {
-        val stableWorkspaceId: StableWorkspaceId
-            get() = grant.stableWorkspaceId
-
-        val capabilityToken: String
-            get() = grant.capabilityToken
-    }
+    data class Saf(override val grant: SafCapabilityGrant) : NativeWorkspaceSelection
 }
 
 internal fun normalizeEngineTimeZone(zone: ZoneId): String {

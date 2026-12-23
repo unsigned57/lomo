@@ -48,7 +48,7 @@ pub struct SyncCycleRecord {
     pub cycle_id: String,
     /// Identity fence the cycle ran under (`generation|dataset|remote-identity`).
     pub fence_key: String,
-    /// `hermetic_fake` | `webdav` | `s3` | `git`.
+    /// `webdav` | `s3` | `git`.
     pub backend_kind: String,
     pub session_id: String,
     /// True when the cycle was authorized to publish remote mutations.

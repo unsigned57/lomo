@@ -2,10 +2,11 @@ package com.lomo.domain.usecase
 
 import com.lomo.domain.model.DailyReviewCollectionPage
 import com.lomo.domain.model.DailyReviewCollectionSource
-import com.lomo.domain.repository.MemoQueryRepository
+import com.lomo.domain.repository.DailyReviewCandidateRepository
+import com.lomo.domain.repository.MemoLookup
 
 /** Hydrates one bounded owner-ordered page; Kotlin never reshuffles an engine query. */
-class DailyReviewQueryUseCase(private val repository: MemoQueryRepository) {
+class DailyReviewQueryUseCase(private val repository: DailyReviewCandidateRepository) : MemoLookup by repository {
     suspend fun loadPage(source: DailyReviewCollectionSource): DailyReviewCollectionPage {
         if (source.exhausted) return DailyReviewCollectionPage(emptyList(), source)
         val page = repository.getDailyReviewPage(source.options, source.seed, source.cursor, source.pageSize)

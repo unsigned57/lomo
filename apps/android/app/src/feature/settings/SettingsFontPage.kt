@@ -65,7 +65,7 @@ import java.util.Locale
 @Composable
 internal fun FontSettingsPage(
     uiState: DisplaySectionState,
-    displayFeature: SettingsDisplayFeatureViewModel,
+    displayFeature: SettingsDisplayActions,
     onBack: () -> Unit,
 ) {
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
@@ -79,7 +79,7 @@ internal fun FontSettingsPage(
         selectedPreference = selectedPreference,
         availableCustomFonts = uiState.availableCustomFonts,
         customFontStatus = customFontStatus,
-        onUpdateFontPreference = displayFeature::updateFontPreference,
+        onUpdateFontPreference = displayFeature.updateFontPreference,
         onPreviewVariableFontFamily = displayFeature.previewVariableFontFamily,
     )
 
@@ -464,7 +464,7 @@ private fun formatBytes(bytes: Long): String = when {
     else -> "$bytes B"
 }
 
-private fun handleFontImport(context: Context, uri: Uri, displayFeature: SettingsDisplayFeatureViewModel) {
+private fun handleFontImport(context: Context, uri: Uri, displayFeature: SettingsDisplayActions) {
     val resolver = context.contentResolver
     val originalName = resolveDisplayName(resolver, uri) ?: "imported.ttf"
 

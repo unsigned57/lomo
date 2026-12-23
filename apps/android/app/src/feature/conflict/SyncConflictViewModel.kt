@@ -8,7 +8,6 @@ import com.lomo.domain.model.SyncConflictResolutionChoice
 import com.lomo.domain.model.SyncConflictSet
 import com.lomo.domain.model.SyncReviewResolutionChoice
 import com.lomo.domain.model.SyncReviewSession
-import com.lomo.domain.usecase.BackupSyncConflictFilesUseCase
 import com.lomo.domain.usecase.RemoteSyncConflictDialogUseCase
 import com.lomo.domain.usecase.SyncReviewResolutionUseCase
 import kotlinx.collections.immutable.toImmutableMap
@@ -28,7 +27,6 @@ import kotlinx.coroutines.launch
 class SyncConflictViewModel(
     private val remoteSyncConflictDialogUseCase: RemoteSyncConflictDialogUseCase,
     private val syncReviewResolutionUseCase: SyncReviewResolutionUseCase,
-    private val backupSyncConflictFilesUseCase: BackupSyncConflictFilesUseCase,
 ) : ViewModel() {
     private val _state = MutableStateFlow<SyncConflictDialogState>(SyncConflictDialogState.Hidden)
     val state: StateFlow<SyncConflictDialogState> = _state.asStateFlow()
@@ -186,15 +184,6 @@ class SyncConflictViewModel(
                             _state.value = current.copy(isResolving = false)
                             return@runSuspendCatching
                         }
-                        val filesToBackup =
-                            current.conflictSet.files.filter { file ->
-                                current.perFileChoices[file.relativePath] !=
-                                    SyncConflictResolutionChoice.SKIP_FOR_NOW
-                            }
-                        backupSyncConflictFilesUseCase(
-                            files = filesToBackup,
-                            localFileReader = { null },
-                        )
                         _state.value =
                             resolveRemoteConflictDialogState(
                                 current = current,
@@ -269,7 +258,7 @@ internal suspend fun resolveRemoteConflictDialogState(
     onSessionUpdated: (RemoteSyncConflictDialogUseCase.OpenSession?) -> Unit,
 ): SyncConflictDialogState = when (
     val result =
-        useCase.resolveSuspending(
+        useCase.resolve(
             session = session,
             resolution = SyncConflictResolution(current.perFileChoices),
         )

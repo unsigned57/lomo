@@ -7,10 +7,8 @@ import com.lomo.app.ExternalAppCommand
 import com.lomo.app.ExternalAppCommandStatus
 import com.lomo.app.ExternalAppCommandStore
 import com.lomo.app.ExternalAppCommandTerminalResult
-import com.lomo.app.feature.common.AppConfigStateProvider
-import com.lomo.app.feature.common.AppConfigUiCoordinator
-import com.lomo.app.feature.common.MemoCollectionActionStateHolder
-import com.lomo.app.feature.common.MemoCollectionCapabilities
+import com.lomo.app.feature.common.EditableMemoCollectionDependencies
+import com.lomo.app.feature.common.MemoCollectionActions
 import com.lomo.app.feature.common.PendingUiEvent
 import com.lomo.app.feature.common.UiEventEnqueueResult
 import com.lomo.app.feature.common.UiEventQueueCoordinator
@@ -20,21 +18,16 @@ import com.lomo.app.feature.common.reportUserFailure
 import com.lomo.app.feature.memo.MemoEditorSubmissionId
 import com.lomo.app.feature.preferences.AppPreferencesState
 import com.lomo.app.provider.MediaLocations
-import com.lomo.app.provider.MediaResolver
-import com.lomo.domain.model.EngineDiagnosticsRecorder
 import com.lomo.domain.model.EngineReadiness
 import com.lomo.domain.model.Memo
 import com.lomo.domain.model.MemoListFilter
 import com.lomo.domain.model.MemoQuerySpec
 import com.lomo.domain.model.MemoRevision
-import com.lomo.domain.model.MemoSortOption
 import com.lomo.domain.model.RecoveryDiagnosticReport
 import com.lomo.domain.model.ReminderMarker
 import com.lomo.domain.model.canRebuildDerivedIndex
 import com.lomo.domain.usecase.MainMemoListQueryUseCase
 import com.lomo.domain.usecase.MarkReminderDoneUseCase
-import com.lomo.domain.usecase.ObserveActiveDayCountUseCase
-import com.lomo.domain.usecase.SetMemoPinnedUseCase
 import com.lomo.ui.component.common.EnterAnimationRegistry
 import kotlinx.collections.immutable.ImmutableList
 import kotlinx.collections.immutable.persistentListOf
@@ -45,80 +38,64 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.filter
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import timber.log.Timber
-import java.time.LocalDate
 import java.util.concurrent.atomic.AtomicReference
 
 private const val MANUAL_REFRESH_TIMEOUT_MILLIS = 30_000L
 
 /** Collaborators of the main screen. */
-data class MainViewModelDependencies(
-    val diagnostics: EngineDiagnosticsRecorder,
+class MainViewModelDependencies(
     val mainMemoListQueryUseCase: MainMemoListQueryUseCase,
-    val observeActiveDayCountUseCase: ObserveActiveDayCountUseCase,
-    val setMemoPinnedUseCase: SetMemoPinnedUseCase,
-    val appConfigStateProvider: AppConfigStateProvider,
-    val appConfigUiCoordinator: AppConfigUiCoordinator,
     val sidebarStateHolder: MainSidebarStateHolder,
     val versionHistoryCoordinator: MainVersionHistoryCoordinator,
-    val memoUiMapper: MemoUiMapper,
     val galleryImages: com.lomo.app.feature.gallery.GalleryImageProjection,
-    val imageMapProvider: MediaResolver,
-    val mainMemoMutationCoordinator: MainMemoMutationCoordinator,
     val workspaceCoordinator: MainWorkspaceCoordinator,
-    val startupCoordinator: MainStartupCoordinator,
-    val markReminderDoneUseCase: MarkReminderDoneUseCase,
+    val completeReminder: MarkReminderDoneUseCase,
     val dispatcherProvider: com.lomo.domain.usecase.DispatcherProvider,
     val externalAppCommandStore: ExternalAppCommandStore,
 )
 
-class MainViewModel(dependencies: MainViewModelDependencies) : ViewModel() {
-    private val diagnostics = dependencies.diagnostics
+class MainViewModel(notes: EditableMemoCollectionDependencies, dependencies: MainViewModelDependencies) : ViewModel() {
+    private val diagnostics = notes.diagnostics
     private val mainMemoListQueryUseCase = dependencies.mainMemoListQueryUseCase
-    private val observeActiveDayCountUseCase = dependencies.observeActiveDayCountUseCase
-    private val setMemoPinnedUseCase = dependencies.setMemoPinnedUseCase
-    private val appConfigStateProvider = dependencies.appConfigStateProvider
-    private val appConfigUiCoordinator = dependencies.appConfigUiCoordinator
+    private val appConfigStateProvider = notes.appConfigStateProvider
+    private val appConfigUiCoordinator = notes.appConfigUiCoordinator
     private val sidebarStateHolder = dependencies.sidebarStateHolder
     private val versionHistoryCoordinator = dependencies.versionHistoryCoordinator
-    private val memoUiMapper = dependencies.memoUiMapper
-    private val imageMapProvider = dependencies.imageMapProvider
-    private val mainMemoMutationCoordinator = dependencies.mainMemoMutationCoordinator
+    private val memoUiMapper = notes.memoUiMapper
+    private val imageMapProvider = notes.imageMapProvider
+    private val edits = notes.edits
+    private val toggleMemoCheckboxUseCase = notes.toggleMemoCheckboxUseCase
     private val workspaceCoordinator = dependencies.workspaceCoordinator
-    private val markReminderDoneUseCase = dependencies.markReminderDoneUseCase
+    private val completeReminder = dependencies.completeReminder
     private val dispatcherProvider = dependencies.dispatcherProvider
     private val externalAppCommandStore = dependencies.externalAppCommandStore
     private val _errorMessage = MutableStateFlow<String?>(null)
-    private val collectionActionStateHolder =
-        MemoCollectionActionStateHolder(
+    private val collectionActions =
+        MemoCollectionActions(
             diagnostics = diagnostics,
-            capabilities =
-            MemoCollectionCapabilities.DeletableTodo(
-                deleteMemo = mainMemoMutationCoordinator::deleteMemo,
-                toggleTodo = { memo, actionSpan ->
-                    mainMemoMutationCoordinator.toggleCheckboxLineAndUpdate(memo, actionSpan)
-                },
-            ),
             scope = viewModelScope,
             mapToUiModel = { memo ->
-                memoUiMapper.mapToCachedUiModel(
+                memoUiMapper.mapToUiModel(
                     memo = memo,
                     rootPath = rootDirectory.value,
                     imagePath = imageDirectory.value,
                     imageMap = imageMap.value,
-                    reminders = memo.reminders,
                 )
             },
         )
 
     val errorMessage: StateFlow<String?> =
-        combine(collectionActionStateHolder.errorMessage, _errorMessage) { collectionError, mainError ->
+        combine(collectionActions.errorMessage, _errorMessage) { collectionError, mainError ->
             mainError ?: collectionError
         }.stateIn(viewModelScope, appWhileSubscribed(), null)
 
@@ -169,6 +146,8 @@ class MainViewModel(dependencies: MainViewModelDependencies) : ViewModel() {
         data class OpenMemo(val memoId: String) : AppAction
 
         data class FocusMemo(val memoId: String) : AppAction
+
+        data class QuoteMemo(val quote: com.lomo.app.feature.memo.PendingMemoQuote) : AppAction
     }
 
     private val appActionQueue = UiEventQueueCoordinator<AppAction>()
@@ -180,8 +159,8 @@ class MainViewModel(dependencies: MainViewModelDependencies) : ViewModel() {
     internal val pendingNewMemoCreationEvents: StateFlow<List<PendingUiEvent<PendingNewMemoCreationRequest>>> =
         pendingNewMemoCreationQueue.events
 
-    val deletingMemoIds: StateFlow<Set<String>> = collectionActionStateHolder.deletingMemoIds
-    val exitAnimationRegistry = collectionActionStateHolder.exitAnimationRegistry
+    val deletingMemoIds: StateFlow<Set<String>> = collectionActions.deletingMemoIds
+    val exitAnimationRegistry = collectionActions.exitAnimationRegistry
 
     val enterAnimationRegistry = EnterAnimationRegistry()
 
@@ -248,11 +227,10 @@ class MainViewModel(dependencies: MainViewModelDependencies) : ViewModel() {
                         retainedProjection = mount.admitsProjectionReads,
                     )
 
-                directory == null -> MainScreenState.NoDirectory
-
-                readiness is EngineReadiness.Opening ||
-                    readiness is EngineReadiness.ShuttingDown ->
+                readiness is EngineReadiness.Opening || readiness is EngineReadiness.ShuttingDown ->
                     MainScreenState.OpeningEngine
+
+                directory == null -> MainScreenState.NoDirectory
 
                 authority == null -> MainScreenState.OpeningEngine
 
@@ -280,6 +258,12 @@ class MainViewModel(dependencies: MainViewModelDependencies) : ViewModel() {
     }
 
     init {
+        viewModelScope.launch {
+            workspaceCoordinator.mount.map { it.admittedAuthority?.generation }
+                .distinctUntilChanged()
+                .drop(1)
+                .collect { versionHistoryCoordinator.hide() }
+        }
         viewModelScope.launch {
             var lastRecordedRecovery: EngineReadiness.ReadOnlyRecovery? = null
             workspaceCoordinator.mount
@@ -327,15 +311,6 @@ class MainViewModel(dependencies: MainViewModelDependencies) : ViewModel() {
 
     val appLockEnabled: StateFlow<Boolean?> = appConfigStateProvider.appLockEnabled
 
-    val activeDayCount: StateFlow<Int> =
-        observeActiveDayCountUseCase()
-            .stateIn(viewModelScope, appWhileSubscribed(), 0)
-
-    val gitSyncEnabled: StateFlow<Boolean> =
-        versionHistoryCoordinator
-            .historyEnabled()
-            .stateIn(viewModelScope, appWhileSubscribed(), false)
-
     val versionHistoryState: StateFlow<MainVersionHistoryState> = versionHistoryCoordinator.state
 
     val handleSharedText: (String) -> Unit = { text ->
@@ -360,17 +335,15 @@ class MainViewModel(dependencies: MainViewModelDependencies) : ViewModel() {
         }
     }
 
-    val requestFocusMemo: (String) -> Unit = { memoId ->
-        if (memoId.isNotBlank()) {
-            enqueueUiCommand(appActionQueue, AppAction.FocusMemo(memoId))
-        }
-    }
-
     val requestFocusMemoInDefaultMainList: (String) -> Unit = { memoId ->
         if (memoId.isNotBlank()) {
             sidebarStateHolder.clearAll()
             enqueueUiCommand(appActionQueue, AppAction.FocusMemo(memoId))
         }
+    }
+
+    val requestQuoteMemo: (com.lomo.app.feature.memo.PendingMemoQuote) -> Unit = { quote ->
+        enqueueUiCommand(appActionQueue, AppAction.QuoteMemo(quote))
     }
 
     /**
@@ -444,17 +417,6 @@ class MainViewModel(dependencies: MainViewModelDependencies) : ViewModel() {
             pendingNewMemoCreationCoordinator.consume(event.payload.requestId) ?: event.payload
         }
 
-    internal val consumePendingNewMemoCreationRequest: (Long) -> PendingNewMemoCreationRequest? = { requestId ->
-        val event =
-            pendingNewMemoCreationQueue.events.value.firstOrNull { pending ->
-                pending.payload.requestId == requestId
-            }
-        if (event != null) {
-            pendingNewMemoCreationQueue.consume(event.id)
-        }
-        pendingNewMemoCreationCoordinator.consume(requestId)
-    }
-
     internal val cancelPendingNewMemoCreationEvent: (Long) -> Unit =
         cancelEvent@{ eventId ->
             val event =
@@ -464,44 +426,9 @@ class MainViewModel(dependencies: MainViewModelDependencies) : ViewModel() {
             pendingNewMemoCreationCoordinator.cancel(event.payload.requestId)
         }
 
-    internal val cancelPendingNewMemoCreationRequest: (Long) -> Unit = { requestId ->
-        pendingNewMemoCreationQueue.events.value
-            .firstOrNull { pending -> pending.payload.requestId == requestId }
-            ?.let { event -> pendingNewMemoCreationQueue.consume(event.id) }
-        pendingNewMemoCreationCoordinator.cancel(requestId)
-    }
-
-    val onDirectorySelected: (String) -> Unit = { path ->
-        viewModelScope.launch {
-            withContext(dispatcherProvider.io) {
-                try {
-                    workspaceCoordinator.switchRootAndRefresh(path)
-                } catch (error: CancellationException) {
-                    throw error
-                } catch (error: Exception) {
-                    handleRefreshFailure(
-                        throwable = error,
-                        fallbackMessage = "Failed to switch storage folder",
-                    )
-                }
-            }
-        }
-    }
-
     val onSearch: (String) -> Unit = { query ->
         sidebarStateHolder.updateSearchQuery(query)
     }
-
-    val updateMemoSortOption: (MemoSortOption) -> Unit = memoListFilterController.onSortOptionSelected
-    val updateMemoSortDirection: (Boolean) -> Unit = memoListFilterController.onSortDirectionSelected
-    val updateMemoStartDate: (LocalDate?) -> Unit = memoListFilterController.onStartDateSelected
-    val updateMemoEndDate: (LocalDate?) -> Unit = memoListFilterController.onEndDateSelected
-    val updateMemoHasTodo: (Boolean?) -> Unit = memoListFilterController.onHasTodoChanged
-    val updateMemoHasAttachment: (Boolean?) -> Unit = memoListFilterController.onHasAttachmentChanged
-    val updateMemoHasUrl: (Boolean?) -> Unit = memoListFilterController.onHasUrlChanged
-    val filterMemosByDate: (LocalDate) -> Unit = memoListFilterController.filterByDate
-    val clearMemoDateRange: () -> Unit = memoListFilterController.clearDateRange
-    val clearMemoFilter: () -> Unit = memoListFilterController.clearFilter
 
     val refresh: suspend () -> Unit = refresh@{
         if (!refreshMutex.tryLock()) return@refresh
@@ -564,7 +491,12 @@ class MainViewModel(dependencies: MainViewModelDependencies) : ViewModel() {
     }
 
     val deleteMemo: (Memo, String?) -> Unit = { memo, anchoredAfterKey ->
-        collectionActionStateHolder.actions.delete(memo, anchoredAfterKey)
+        collectionActions.removeRow(
+            memo,
+            anchoredAfterKey,
+            "Failed to delete memo",
+            mutation = edits::delete,
+        )
     }
 
     internal fun onPagedDeleteAnimationSettled(memoId: String) {
@@ -575,7 +507,7 @@ class MainViewModel(dependencies: MainViewModelDependencies) : ViewModel() {
     val markReminderDone: (String, String) -> Unit = { memoId, reminderId ->
         viewModelScope.launch(dispatcherProvider.io) {
             try {
-                markReminderDoneUseCase(memoId, reminderId)
+                completeReminder(memoId, reminderId)
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
@@ -591,7 +523,7 @@ class MainViewModel(dependencies: MainViewModelDependencies) : ViewModel() {
     val setMemoPinned: (Memo, Boolean) -> Unit = { memo, pinned ->
         viewModelScope.launch(dispatcherProvider.io) {
             try {
-                setMemoPinnedUseCase(memo.id, pinned, newMemoOperationId())
+                edits.setPinned(memo.id, pinned, newMemoOperationId())
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
@@ -601,7 +533,7 @@ class MainViewModel(dependencies: MainViewModelDependencies) : ViewModel() {
     }
 
     val updateMemo: (Memo, com.lomo.domain.model.markdown.MarkdownSourceSpan) -> Unit = { memo, actionSpan ->
-        collectionActionStateHolder.actions.toggleTodo(memo, actionSpan)
+        collectionActions.launchMutation("Failed to update todo") { toggleMemoCheckboxUseCase(memo, actionSpan) }
     }
 
     val loadVersionHistory: (Memo) -> Unit = { memo ->
@@ -612,7 +544,6 @@ class MainViewModel(dependencies: MainViewModelDependencies) : ViewModel() {
                 throw error
             } catch (error: Exception) {
                 Timber.w(error, "Failed to load version history")
-                versionHistoryCoordinator.hide()
                 _errorMessage.value = diagnostics.reportUserFailure(
                     "history.load",
                     error,
@@ -665,7 +596,7 @@ class MainViewModel(dependencies: MainViewModelDependencies) : ViewModel() {
     }
 
     val clearError: () -> Unit = {
-        collectionActionStateHolder.errors.clear()
+        collectionActions.clearError()
         _errorMessage.value = null
     }
 
@@ -683,7 +614,7 @@ class MainViewModel(dependencies: MainViewModelDependencies) : ViewModel() {
                 if (location == null) {
                     _errorMessage.value = "No workspace location is available to retry opening the engine"
                 } else {
-                    workspaceCoordinator.retryEngineOpen(location)
+                    workspaceCoordinator.openWorkspace(location)
                 }
             } catch (error: CancellationException) {
                 throw error

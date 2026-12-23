@@ -54,7 +54,7 @@ impl GitSyncScope {
         if !lomo_sync::is_owned_sync_user_path(path) {
             return false;
         }
-        let media = matches!(path.split('/').next(), Some("media" | "images" | "voice"));
+        let media = lomo_sync::is_sync_media_path(path);
         if media {
             self == Self::TextAndSmallMedia
         } else {
@@ -209,13 +209,6 @@ impl<S: GitObjectSource> GitAdapter<S> {
             tree_walks: self.stats.tree_walks.load(Ordering::Acquire),
             object_bytes: self.stats.object_bytes.load(Ordering::Acquire),
         }
-    }
-
-    /// Test-only: override stale-lock threshold.
-    #[must_use]
-    pub const fn with_stale_lock_threshold(mut self, threshold: Duration) -> Self {
-        self.stale_lock_threshold = threshold;
-        self
     }
 
     /// Test-only: shrink the per-object byte budget.
@@ -606,10 +599,14 @@ impl<S: GitObjectSource> GitAdapter<S> {
             }
             let mut updater = TreeUpdateBuilder::new();
             for path in &removes {
-                updater.remove(path.as_str());
+                updater
+                    .remove(path.as_str())
+                    .map_err(|error| from_git2("git_tree_update_failed", &error))?;
             }
             for (path, oid) in &upserts {
-                updater.upsert(path.as_str(), *oid, FileMode::Blob);
+                updater
+                    .upsert(path.as_str(), *oid, FileMode::Blob)
+                    .map_err(|error| from_git2("git_tree_update_failed", &error))?;
             }
             updater
                 .create_updated(repo, &tree)

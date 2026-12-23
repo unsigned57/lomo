@@ -1,571 +1,242 @@
 package com.lomo.app.feature.settings
 
-import com.lomo.app.feature.common.appWhileSubscribed
-import com.lomo.domain.model.CalendarHeatmapThresholds
-import com.lomo.domain.model.ColorSource
-import com.lomo.domain.model.ContrastLevel
-import com.lomo.domain.model.CustomFontInfo
-import com.lomo.domain.model.FontPreference
-import com.lomo.domain.model.QuickBallConfig
-import com.lomo.domain.model.WebDavProvider
+import com.lomo.domain.model.PreferenceDefaults
+import com.lomo.domain.model.S3EncryptionMode
+import com.lomo.domain.model.S3PathStyle
+import com.lomo.domain.model.S3RcloneFilenameEncoding
+import com.lomo.domain.model.S3RcloneFilenameEncryption
+import com.lomo.domain.model.StorageArea
 import kotlinx.collections.immutable.toImmutableList
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.flow.stateIn
 
-class SettingsStateProvider(
-    appConfigCoordinator: SettingsAppConfigCoordinator,
-    lanShareCoordinator: SettingsLanShareCoordinator,
-    gitCoordinator: SettingsGitCoordinator,
-    webDavCoordinator: SettingsWebDavCoordinator,
-    s3Coordinator: SettingsS3Coordinator,
-    val operationError: StateFlow<SettingsOperationError?>,
-    scope: CoroutineScope,
+/** A section uses the same projection for the first frame and subsequent updates. */
+internal class SettingsStateProvider(
+    config: SettingsPreferences,
+    lan: SettingsLanShareCoordinator,
+    git: SettingsGitCoordinator,
+    dav: SettingsWebDavCoordinator,
+    s3: SettingsS3Coordinator,
+    errors: StateFlow<SettingsOperationError?>,
+    private val scope: CoroutineScope,
 ) {
-    private data class GitExtensionState(
-        val remoteUrl: String,
-        val branch: String,
-        val authorName: String,
-        val authorEmail: String,
-    )
+    private val repository = config.repository
 
-    private data class WebDavExtensionState(
-        val provider: WebDavProvider,
-        val baseUrl: String,
-        val endpointUrl: String,
-        val username: String,
-    )
+    private fun directory(area: StorageArea): StateFlow<DirectoryDisplayState> =
+        repository.observeDisplayName(area).map(DirectoryDisplayState::Resolved)
+            .settingsStateIn(scope, DirectoryDisplayState.Loading)
 
-    private data class InteractionPrimaryState(
-        val hapticEnabled: Boolean,
-        val showInputHints: Boolean,
-        val doubleTapEditEnabled: Boolean,
-    )
-
-    private data class InteractionSecondaryState(
-        val quickSaveOnBackEnabled: Boolean,
-        val scrollbarEnabled: Boolean,
-        val autoOpenInputOnForeground: Boolean,
-        val quickBallConfig: QuickBallConfig,
-    )
-
-    private data class PrimaryUiSections(
-        val storage: StorageSectionState,
+    private data class Appearance(
         val display: DisplaySectionState,
-        val lanShare: LanShareSectionState,
-        val shareCard: ShareCardSectionState,
-        val snapshot: SnapshotSectionState,
+        val interaction: InteractionSectionState,
+        val share: ShareCardSectionState,
     )
 
-    private data class DisplayPrimaryState(
-        val themeMode: com.lomo.domain.model.ThemeMode,
-        val pureBlackDark: Boolean,
-        val calendarHeatmapThresholds: CalendarHeatmapThresholds,
-    )
+    private val appearance = section(
+        config.current.appPreferences,
+        config.fonts.observeFonts().settingsStateIn(scope, emptyList()),
+        repository.getColorHistory().settingsStateIn(scope, emptyList()),
+        repository.isAppLockEnabled().settingsStateIn(scope, PreferenceDefaults.APP_LOCK_ENABLED),
+    ) { app, fonts, history, locked ->
+        Appearance(
+            DisplaySectionState(
+                themeMode = app.themeMode,
+                pureBlackDark = app.pureBlackDark,
+                calendarHeatmapThresholds = app.calendarHeatmapThresholds,
+                colorSource = app.colorSource,
+                contrastLevel = app.contrastLevel,
+                fontPreference = app.fontPreference,
+                availableCustomFonts = fonts.toImmutableList(),
+                colorHistory = history.toImmutableList(),
+                typographyFontSizeScale = app.typographyFontSizeScale,
+                typographyLineHeightScale = app.typographyLineHeightScale,
+                typographyLetterSpacingScale = app.typographyLetterSpacingScale,
+                typographyParagraphSpacingScale = app.typographyParagraphSpacingScale,
+            ),
+            InteractionSectionState(
+                hapticEnabled = app.hapticFeedbackEnabled,
+                showInputHints = app.showInputHints,
+                doubleTapEditEnabled = app.doubleTapEditEnabled,
+                freeTextCopyEnabled = app.freeTextCopyEnabled,
+                autoOpenInputOnForeground = app.autoOpenInputOnForeground,
+                appLockEnabled = locked,
+                quickSaveOnBackEnabled = app.quickSaveOnBackEnabled,
+                scrollbarEnabled = app.scrollbarEnabled,
+                quickBallConfig = app.quickBallConfig,
+            ),
+            ShareCardSectionState(app.shareCardShowTime, app.shareCardShowBrand, app.shareCardSignatureText),
+        )
+    }
 
-    private data class CoreUiSections(
+    private data class Local(
         val storage: StorageSectionState,
-        val display: DisplaySectionState,
-        val lanShare: LanShareSectionState,
-        val shareCard: ShareCardSectionState,
         val snapshot: SnapshotSectionState,
-        val git: GitSectionState,
-        val webDav: WebDavSectionState,
-        val s3: S3SectionState,
+        val sharing: LanShareSectionState,
+        val system: SystemSectionState,
     )
 
-    private data class StorageDirectoryInputs(
-        val rootDirectory: DirectoryDisplayState,
-        val imageDirectory: DirectoryDisplayState,
-        val voiceDirectory: DirectoryDisplayState,
-        val syncInboxEnabled: Boolean,
+    private val directories = section(
+        directory(StorageArea.ROOT),
+        directory(StorageArea.IMAGE),
+        directory(StorageArea.VOICE),
+        ::Triple,
+    )
+    private val storage = section(
+        directories,
+        repository.isSyncInboxEnabled().settingsStateIn(scope, PreferenceDefaults.SYNC_INBOX_ENABLED),
+        directory(StorageArea.SYNC_INBOX),
+        repository.getStorageFilenameFormat().settingsStateIn(scope, PreferenceDefaults.STORAGE_FILENAME_FORMAT),
+        repository.getStorageTimestampFormat().settingsStateIn(scope, PreferenceDefaults.STORAGE_TIMESTAMP_FORMAT),
+    ) { (root, images, voice), enabled, inbox, filename, timestamp ->
+        StorageSectionState(root, images, voice, enabled, inbox, filename, timestamp)
+    }
+    private val history = section(
+        config.snapshots.isMemoSnapshotsEnabled().settingsStateIn(scope, PreferenceDefaults.MEMO_SNAPSHOTS_ENABLED),
+        config.snapshots.getMemoSnapshotMaxCount().settingsStateIn(scope, PreferenceDefaults.MEMO_SNAPSHOT_MAX_COUNT),
+        config.snapshots.getMemoSnapshotMaxAgeDays().settingsStateIn(
+            scope,
+            PreferenceDefaults.MEMO_SNAPSHOT_MAX_AGE_DAYS,
+        ),
+        ::SnapshotSectionState,
+    )
+    private val local = section(
+        storage,
+        history,
+        lan.lanShareEnabled,
+        lan.lanShareDeviceName,
+        repository.isCheckUpdatesOnStartupEnabled().settingsStateIn(scope, PreferenceDefaults.CHECK_UPDATES_ON_STARTUP),
+    ) { folders, snapshots, enabled, device, updates ->
+        Local(folders, snapshots, LanShareSectionState(enabled, device), SystemSectionState(updates))
+    }
+
+    private data class GitIdentity(val url: String, val branch: String, val author: String, val email: String)
+
+    private val gitIdentity = section(
+        git.gitRemoteUrl,
+        git.gitBranch,
+        git.gitAuthorName,
+        git.gitAuthorEmail,
+        ::GitIdentity,
+    )
+    private val gitState = section(git.provider.model, gitIdentity, git.resetInProgress) { provider, identity, reset ->
+        GitSectionState(provider, identity.url, identity.branch, identity.author, identity.email, reset)
+    }
+    private val davState = section(
+        dav.provider.model,
+        dav.webDavProvider,
+        dav.webDavBaseUrl,
+        dav.webDavEndpointUrl,
+        dav.webDavUsername,
+        ::WebDavSectionState,
     )
 
-    val connectionTestState: StateFlow<RemoteProviderConnectionTestState> = gitCoordinator.connectionTestState
-    val webDavConnectionTestState: StateFlow<RemoteProviderConnectionTestState> = webDavCoordinator.connectionTestState
-    private val s3StateProvider = SettingsS3StateProvider(s3Coordinator = s3Coordinator, scope = scope)
-    val s3ConnectionTestState: StateFlow<RemoteProviderConnectionTestState> = s3StateProvider.connectionTestState
-
-    private val storageState: StateFlow<StorageSectionState> =
-        combine(
-            combine(
-                appConfigCoordinator.rootDirectory,
-                appConfigCoordinator.imageDirectory,
-                appConfigCoordinator.voiceDirectory,
-                appConfigCoordinator.syncInboxEnabled,
-            ) { rootDirectory, imageDirectory, voiceDirectory, syncInboxEnabled ->
-                StorageDirectoryInputs(
-                    rootDirectory = rootDirectory,
-                    imageDirectory = imageDirectory,
-                    voiceDirectory = voiceDirectory,
-                    syncInboxEnabled = syncInboxEnabled,
-                )
-            },
-            appConfigCoordinator.syncInboxDirectory,
-            appConfigCoordinator.storageFilenameFormat,
-            appConfigCoordinator.storageTimestampFormat,
-        ) { directories, syncInboxDirectory, filenameFormat, timestampFormat ->
-            StorageSectionState(
-                rootDirectory = directories.rootDirectory,
-                imageDirectory = directories.imageDirectory,
-                voiceDirectory = directories.voiceDirectory,
-                syncInboxEnabled = directories.syncInboxEnabled,
-                syncInboxDirectory = syncInboxDirectory,
-                filenameFormat = filenameFormat,
-                timestampFormat = timestampFormat,
-            )
-        }.stateIn(
-            scope = scope,
-            started = appWhileSubscribed(),
-            initialValue =
-            StorageSectionState(
-                rootDirectory = appConfigCoordinator.rootDirectory.value,
-                imageDirectory = appConfigCoordinator.imageDirectory.value,
-                voiceDirectory = appConfigCoordinator.voiceDirectory.value,
-                syncInboxEnabled = appConfigCoordinator.syncInboxEnabled.value,
-                syncInboxDirectory = appConfigCoordinator.syncInboxDirectory.value,
-                filenameFormat = appConfigCoordinator.storageFilenameFormat.value,
-                timestampFormat = appConfigCoordinator.storageTimestampFormat.value,
-            ),
-        )
-
-    private val displayState: StateFlow<DisplaySectionState> =
-        combine(
-            combine(
-                appConfigCoordinator.themeMode,
-                appConfigCoordinator.calendarHeatmapThresholds,
-                appConfigCoordinator.pureBlackDark,
-            ) { themeMode, calendarHeatmapThresholds, pureBlackDark ->
-                DisplayPrimaryState(
-                    themeMode = themeMode,
-                    pureBlackDark = pureBlackDark,
-                    calendarHeatmapThresholds = calendarHeatmapThresholds,
-                )
-            },
-            combine(
-                appConfigCoordinator.colorSource,
-                appConfigCoordinator.contrastLevel,
-                appConfigCoordinator.fontPreference,
-                appConfigCoordinator.availableCustomFonts,
-                appConfigCoordinator.colorHistory,
-            ) { colorSource, contrastLevel, fontPreference, customFonts, colorHistory ->
-                DisplaySources(
-                    colorSource = colorSource,
-                    contrastLevel = contrastLevel,
-                    fontPreference = fontPreference,
-                    customFonts = customFonts,
-                    colorHistory = colorHistory,
-                )
-            },
-            combine(
-                appConfigCoordinator.typographyFontSizeScale,
-                appConfigCoordinator.typographyLineHeightScale,
-                appConfigCoordinator.typographyLetterSpacingScale,
-                appConfigCoordinator.typographyParagraphSpacingScale,
-            ) { fontSize, lineHeight, letterSpacing, paragraphSpacing ->
-                floatArrayOf(fontSize, lineHeight, letterSpacing, paragraphSpacing)
-            },
-        ) { primary, sources, typography ->
-            DisplaySectionState(
-                themeMode = primary.themeMode,
-                pureBlackDark = primary.pureBlackDark,
-                calendarHeatmapThresholds = primary.calendarHeatmapThresholds,
-                colorSource = sources.colorSource,
-                contrastLevel = sources.contrastLevel,
-                fontPreference = sources.fontPreference,
-                availableCustomFonts = sources.customFonts.toImmutableList(),
-                colorHistory = sources.colorHistory.toImmutableList(),
-                typographyFontSizeScale = typography[0],
-                typographyLineHeightScale = typography[1],
-                typographyLetterSpacingScale = typography[2],
-                typographyParagraphSpacingScale = typography[3],
-            )
-        }.stateIn(
-            scope = scope,
-            started = appWhileSubscribed(),
-            initialValue =
-            DisplaySectionState(
-                themeMode = appConfigCoordinator.themeMode.value,
-                pureBlackDark = appConfigCoordinator.pureBlackDark.value,
-                calendarHeatmapThresholds = appConfigCoordinator.calendarHeatmapThresholds.value,
-                colorSource = appConfigCoordinator.colorSource.value,
-                contrastLevel = appConfigCoordinator.contrastLevel.value,
-                fontPreference = appConfigCoordinator.fontPreference.value,
-                availableCustomFonts = appConfigCoordinator.availableCustomFonts.value.toImmutableList(),
-                colorHistory = appConfigCoordinator.colorHistory.value.toImmutableList(),
-                typographyFontSizeScale = appConfigCoordinator.typographyFontSizeScale.value,
-                typographyLineHeightScale = appConfigCoordinator.typographyLineHeightScale.value,
-                typographyLetterSpacingScale = appConfigCoordinator.typographyLetterSpacingScale.value,
-                typographyParagraphSpacingScale = appConfigCoordinator.typographyParagraphSpacingScale.value,
-            ),
-        )
-
-    private data class DisplaySources(
-        val colorSource: ColorSource,
-        val contrastLevel: ContrastLevel,
-        val fontPreference: FontPreference,
-        val customFonts: List<CustomFontInfo>,
-        val colorHistory: List<Int>,
+    private data class S3Location(
+        val endpoint: String,
+        val region: String,
+        val bucket: String,
+        val prefix: String,
+        val directory: String,
     )
 
-    private val lanShareState: StateFlow<LanShareSectionState> =
-        combine(
-            lanShareCoordinator.lanShareEnabled,
-            lanShareCoordinator.lanShareDeviceName,
-        ) { enabled, deviceName ->
-            LanShareSectionState(enabled, deviceName)
-        }.stateIn(
-            scope = scope,
-            started = appWhileSubscribed(),
-            initialValue =
-            LanShareSectionState(
-                enabled = lanShareCoordinator.lanShareEnabled.value,
-                deviceName = lanShareCoordinator.lanShareDeviceName.value,
-            ),
+    private data class S3Routing(
+        val style: S3PathStyle,
+        val mode: S3EncryptionMode,
+        val names: S3RcloneFilenameEncryption,
+        val encoding: S3RcloneFilenameEncoding,
+    )
+
+    private data class S3Options(val directories: Boolean, val data: Boolean, val suffix: String)
+
+    private val location = section(
+        s3.s3EndpointUrl,
+        s3.s3Region,
+        s3.s3Bucket,
+        s3.s3Prefix,
+        s3.s3LocalSyncDirectory,
+        ::S3Location,
+    )
+    private val routing = section(
+        s3.s3PathStyle,
+        s3.s3EncryptionMode,
+        s3.s3RcloneFilenameEncryption,
+        s3.s3RcloneFilenameEncoding,
+        ::S3Routing,
+    )
+    private val options = section(
+        s3.s3RcloneDirectoryNameEncryption,
+        s3.s3RcloneDataEncryptionEnabled,
+        s3.s3RcloneEncryptedSuffix,
+        ::S3Options,
+    )
+    private val s3State = section(
+        s3.provider.model,
+        location,
+        routing,
+        options,
+    ) { provider, target, route, encryption ->
+        S3SectionState(
+            providerSettings = provider,
+            endpointUrl = target.endpoint,
+            region = target.region,
+            bucket = target.bucket,
+            prefix = target.prefix,
+            localSyncDirectory = target.directory,
+            pathStyle = route.style,
+            encryptionMode = route.mode,
+            rcloneFilenameEncryption = route.names,
+            rcloneFilenameEncoding = route.encoding,
+            rcloneDirectoryNameEncryption = encryption.directories,
+            rcloneDataEncryptionEnabled = encryption.data,
+            rcloneEncryptedSuffix = encryption.suffix,
+        )
+    }
+
+    private data class Remotes(val git: GitSectionState, val dav: WebDavSectionState, val s3: S3SectionState)
+
+    private val remotes = section(gitState, davState, s3State, ::Remotes)
+
+    val initial = screen(appearance.value, local.value, remotes.value, errors.value)
+    val changes = combine(appearance, local, remotes, errors) { app, local, remotes, error ->
+        screen(app, local, remotes, error)
+    }
+
+    private fun screen(app: Appearance, local: Local, remotes: Remotes, error: SettingsOperationError?) =
+        SettingsScreenUiState(
+            storage = local.storage,
+            display = app.display,
+            lanShare = local.sharing,
+            shareCard = app.share,
+            snapshot = local.snapshot,
+            git = remotes.git,
+            webDav = remotes.dav,
+            s3 = remotes.s3,
+            interaction = app.interaction,
+            system = local.system,
+            operationError = error,
         )
 
-    private val shareCardState: StateFlow<ShareCardSectionState> =
-        combine(
-            appConfigCoordinator.shareCardShowTime,
-            appConfigCoordinator.shareCardShowBrand,
-            appConfigCoordinator.shareCardSignatureText,
-        ) { showTime, showBrand, signatureText ->
-            ShareCardSectionState(showTime, showBrand, signatureText)
-        }.stateIn(
-            scope = scope,
-            started = appWhileSubscribed(),
-            initialValue =
-            ShareCardSectionState(
-                appConfigCoordinator.shareCardShowTime.value,
-                appConfigCoordinator.shareCardShowBrand.value,
-                appConfigCoordinator.shareCardSignatureText.value,
-            ),
-        )
+    private fun <A, B, C, T> section(a: StateFlow<A>, b: StateFlow<B>, c: StateFlow<C>, build: (A, B, C) -> T) =
+        combine(a, b, c) { x, y, z -> build(x, y, z) }
+            .settingsStateIn(scope, build(a.value, b.value, c.value))
 
-    private val memoSnapshotInputs: StateFlow<Triple<Boolean, Int, Int>> =
-        combine(
-            appConfigCoordinator.memoSnapshotsEnabled,
-            appConfigCoordinator.memoSnapshotMaxCount,
-            appConfigCoordinator.memoSnapshotMaxAgeDays,
-        ) { enabled, count, days ->
-            Triple(enabled, count, days)
-        }.stateIn(
-            scope = scope,
-            started = appWhileSubscribed(),
-            initialValue =
-            Triple(
-                appConfigCoordinator.memoSnapshotsEnabled.value,
-                appConfigCoordinator.memoSnapshotMaxCount.value,
-                appConfigCoordinator.memoSnapshotMaxAgeDays.value,
-            ),
-        )
+    private fun <A, B, C, D, T> section(
+        a: StateFlow<A>,
+        b: StateFlow<B>,
+        c: StateFlow<C>,
+        d: StateFlow<D>,
+        build: (A, B, C, D) -> T,
+    ) = combine(a, b, c, d) { w, x, y, z -> build(w, x, y, z) }
+        .settingsStateIn(scope, build(a.value, b.value, c.value, d.value))
 
-    private val snapshotState: StateFlow<SnapshotSectionState> =
-        memoSnapshotInputs.map { memoInputs ->
-            SnapshotSectionState(
-                memoSnapshotsEnabled = memoInputs.first,
-                memoSnapshotMaxCount = memoInputs.second,
-                memoSnapshotMaxAgeDays = memoInputs.third,
-            )
-        }.stateIn(
-            scope = scope,
-            started = appWhileSubscribed(),
-            initialValue =
-            SnapshotSectionState(
-                memoSnapshotsEnabled = appConfigCoordinator.memoSnapshotsEnabled.value,
-                memoSnapshotMaxCount = appConfigCoordinator.memoSnapshotMaxCount.value,
-                memoSnapshotMaxAgeDays = appConfigCoordinator.memoSnapshotMaxAgeDays.value,
-            ),
-        )
-
-    private val gitExtensionState: StateFlow<GitExtensionState> =
-        combine(
-            gitCoordinator.gitRemoteUrl,
-            gitCoordinator.gitBranch,
-            gitCoordinator.gitAuthorName,
-            gitCoordinator.gitAuthorEmail,
-        ) { remoteUrl, branch, authorName, authorEmail ->
-            GitExtensionState(remoteUrl, branch, authorName, authorEmail)
-        }.stateIn(
-            scope = scope,
-            started = appWhileSubscribed(),
-            initialValue =
-            GitExtensionState(
-                remoteUrl = gitCoordinator.gitRemoteUrl.value,
-                branch = gitCoordinator.gitBranch.value,
-                authorName = gitCoordinator.gitAuthorName.value,
-                authorEmail = gitCoordinator.gitAuthorEmail.value,
-            ),
-        )
-
-    private val gitState: StateFlow<GitSectionState> =
-        combine(
-            gitCoordinator.providerSettingsModel,
-            gitExtensionState,
-            gitCoordinator.resetInProgress,
-        ) { providerSettings, extension, resetInProgress ->
-            GitSectionState(
-                providerSettings = providerSettings,
-                remoteUrl = extension.remoteUrl,
-                branch = extension.branch,
-                authorName = extension.authorName,
-                authorEmail = extension.authorEmail,
-                resetInProgress = resetInProgress,
-            )
-        }.stateIn(
-            scope = scope,
-            started = appWhileSubscribed(),
-            initialValue =
-            GitSectionState(
-                providerSettings = gitCoordinator.providerSettingsModel.value,
-                remoteUrl = gitExtensionState.value.remoteUrl,
-                branch = gitExtensionState.value.branch,
-                authorName = gitExtensionState.value.authorName,
-                authorEmail = gitExtensionState.value.authorEmail,
-                resetInProgress = gitCoordinator.resetInProgress.value,
-            ),
-        )
-
-    private val webDavBaseExtensionState: StateFlow<Triple<WebDavProvider, String, String>> =
-        combine(
-            webDavCoordinator.webDavProvider,
-            webDavCoordinator.webDavBaseUrl,
-            webDavCoordinator.webDavEndpointUrl,
-        ) { provider, baseUrl, endpointUrl ->
-            Triple(provider, baseUrl, endpointUrl)
-        }.stateIn(
-            scope = scope,
-            started = appWhileSubscribed(),
-            initialValue =
-            Triple(
-                webDavCoordinator.webDavProvider.value,
-                webDavCoordinator.webDavBaseUrl.value,
-                webDavCoordinator.webDavEndpointUrl.value,
-            ),
-        )
-
-    private val webDavExtensionState: StateFlow<WebDavExtensionState> =
-        combine(
-            webDavBaseExtensionState,
-            webDavCoordinator.webDavUsername,
-        ) { baseInputs, username ->
-            WebDavExtensionState(
-                provider = baseInputs.first,
-                baseUrl = baseInputs.second,
-                endpointUrl = baseInputs.third,
-                username = username,
-            )
-        }.stateIn(
-            scope = scope,
-            started = appWhileSubscribed(),
-            initialValue =
-            WebDavExtensionState(
-                provider = webDavCoordinator.webDavProvider.value,
-                baseUrl = webDavCoordinator.webDavBaseUrl.value,
-                endpointUrl = webDavCoordinator.webDavEndpointUrl.value,
-                username = webDavCoordinator.webDavUsername.value,
-            ),
-        )
-
-    private val webDavState: StateFlow<WebDavSectionState> =
-        combine(
-            webDavCoordinator.providerSettingsModel,
-            webDavExtensionState,
-        ) { providerSettings, extension ->
-            WebDavSectionState(
-                providerSettings = providerSettings,
-                provider = extension.provider,
-                baseUrl = extension.baseUrl,
-                endpointUrl = extension.endpointUrl,
-                username = extension.username,
-            )
-        }.stateIn(
-            scope = scope,
-            started = appWhileSubscribed(),
-            initialValue =
-            WebDavSectionState(
-                providerSettings = webDavCoordinator.providerSettingsModel.value,
-                provider = webDavExtensionState.value.provider,
-                baseUrl = webDavExtensionState.value.baseUrl,
-                endpointUrl = webDavExtensionState.value.endpointUrl,
-                username = webDavExtensionState.value.username,
-            ),
-        )
-
-    private val s3State: StateFlow<S3SectionState> = s3StateProvider.sectionState
-
-    private val interactionPrimaryState: StateFlow<InteractionPrimaryState> =
-        combine(
-            appConfigCoordinator.hapticFeedbackEnabled,
-            appConfigCoordinator.showInputHints,
-            appConfigCoordinator.doubleTapEditEnabled,
-        ) { hapticEnabled, showInputHints, doubleTapEditEnabled ->
-            InteractionPrimaryState(
-                hapticEnabled = hapticEnabled,
-                showInputHints = showInputHints,
-                doubleTapEditEnabled = doubleTapEditEnabled,
-            )
-        }.stateIn(
-            scope = scope,
-            started = appWhileSubscribed(),
-            initialValue =
-            InteractionPrimaryState(
-                hapticEnabled = appConfigCoordinator.hapticFeedbackEnabled.value,
-                showInputHints = appConfigCoordinator.showInputHints.value,
-                doubleTapEditEnabled = appConfigCoordinator.doubleTapEditEnabled.value,
-            ),
-        )
-
-    private val interactionState: StateFlow<InteractionSectionState> =
-        combine(
-            interactionPrimaryState,
-            appConfigCoordinator.freeTextCopyEnabled,
-            appConfigCoordinator.appLockEnabled,
-            combine(
-                appConfigCoordinator.quickSaveOnBackEnabled,
-                appConfigCoordinator.scrollbarEnabled,
-                appConfigCoordinator.autoOpenInputOnForeground,
-                appConfigCoordinator.quickBallConfig,
-            ) { quickSave, scrollbar, autoOpenInputOnForeground, quickBallConfig ->
-                InteractionSecondaryState(quickSave, scrollbar, autoOpenInputOnForeground, quickBallConfig)
-            },
-        ) {
-                primary,
-                freeTextCopyEnabled,
-                appLockEnabled,
-                secondary,
-            ->
-            InteractionSectionState(
-                hapticEnabled = primary.hapticEnabled,
-                showInputHints = primary.showInputHints,
-                doubleTapEditEnabled = primary.doubleTapEditEnabled,
-                freeTextCopyEnabled = freeTextCopyEnabled,
-                appLockEnabled = appLockEnabled,
-                quickSaveOnBackEnabled = secondary.quickSaveOnBackEnabled,
-                scrollbarEnabled = secondary.scrollbarEnabled,
-                quickBallConfig = secondary.quickBallConfig,
-                autoOpenInputOnForeground = secondary.autoOpenInputOnForeground,
-            )
-        }.stateIn(
-            scope = scope,
-            started = appWhileSubscribed(),
-            initialValue =
-            InteractionSectionState(
-                hapticEnabled = appConfigCoordinator.hapticFeedbackEnabled.value,
-                showInputHints = appConfigCoordinator.showInputHints.value,
-                doubleTapEditEnabled = appConfigCoordinator.doubleTapEditEnabled.value,
-                freeTextCopyEnabled = appConfigCoordinator.freeTextCopyEnabled.value,
-                appLockEnabled = appConfigCoordinator.appLockEnabled.value,
-                quickSaveOnBackEnabled = appConfigCoordinator.quickSaveOnBackEnabled.value,
-                scrollbarEnabled = appConfigCoordinator.scrollbarEnabled.value,
-                quickBallConfig = appConfigCoordinator.quickBallConfig.value,
-                autoOpenInputOnForeground = appConfigCoordinator.autoOpenInputOnForeground.value,
-            ),
-        )
-
-    private val systemState: StateFlow<SystemSectionState> =
-        appConfigCoordinator.checkUpdatesOnStartup
-            .map(::SystemSectionState)
-            .stateIn(
-                scope = scope,
-                started = appWhileSubscribed(),
-                initialValue = SystemSectionState(appConfigCoordinator.checkUpdatesOnStartup.value),
-            )
-
-    private val primaryUiSections: StateFlow<PrimaryUiSections> =
-        combine(
-            storageState,
-            displayState,
-            lanShareState,
-            shareCardState,
-            snapshotState,
-        ) { storage, display, lanShare, shareCard, snapshot ->
-            PrimaryUiSections(
-                storage = storage,
-                display = display,
-                lanShare = lanShare,
-                shareCard = shareCard,
-                snapshot = snapshot,
-            )
-        }.stateIn(
-            scope = scope,
-            started = appWhileSubscribed(),
-            initialValue =
-            PrimaryUiSections(
-                storage = storageState.value,
-                display = displayState.value,
-                lanShare = lanShareState.value,
-                shareCard = shareCardState.value,
-                snapshot = snapshotState.value,
-            ),
-        )
-
-    private val coreUiSections: StateFlow<CoreUiSections> =
-        combine(primaryUiSections, gitState, webDavState, s3State) { primary, git, webDav, s3 ->
-            CoreUiSections(
-                storage = primary.storage,
-                display = primary.display,
-                lanShare = primary.lanShare,
-                shareCard = primary.shareCard,
-                snapshot = primary.snapshot,
-                git = git,
-                webDav = webDav,
-                s3 = s3,
-            )
-        }.stateIn(
-            scope = scope,
-            started = appWhileSubscribed(),
-            initialValue =
-            CoreUiSections(
-                storage = storageState.value,
-                display = displayState.value,
-                lanShare = lanShareState.value,
-                shareCard = shareCardState.value,
-                snapshot = snapshotState.value,
-                git = gitState.value,
-                webDav = webDavState.value,
-                s3 = s3State.value,
-            ),
-        )
-
-    val uiState: StateFlow<SettingsScreenUiState> =
-        combine(
-            coreUiSections,
-            interactionState,
-            systemState,
-            operationError,
-        ) { core, interaction, system, operationError ->
-            SettingsScreenUiState(
-                storage = core.storage,
-                display = core.display,
-                lanShare = core.lanShare,
-                shareCard = core.shareCard,
-                snapshot = core.snapshot,
-                git = core.git,
-                webDav = core.webDav,
-                s3 = core.s3,
-                interaction = interaction,
-                system = system,
-                operationError = operationError,
-            )
-        }.stateIn(
-            scope = scope,
-            started = appWhileSubscribed(),
-            initialValue =
-            SettingsScreenUiState(
-                storage = coreUiSections.value.storage,
-                display = coreUiSections.value.display,
-                lanShare = coreUiSections.value.lanShare,
-                shareCard = coreUiSections.value.shareCard,
-                snapshot = coreUiSections.value.snapshot,
-                git = coreUiSections.value.git,
-                webDav = coreUiSections.value.webDav,
-                s3 = coreUiSections.value.s3,
-                interaction = interactionState.value,
-                system = systemState.value,
-                operationError = operationError.value,
-            ),
-        )
+    private fun <A, B, C, D, E, T> section(
+        a: StateFlow<A>,
+        b: StateFlow<B>,
+        c: StateFlow<C>,
+        d: StateFlow<D>,
+        e: StateFlow<E>,
+        build: (A, B, C, D, E) -> T,
+    ) = combine(a, b, c, d, e) { v, w, x, y, z -> build(v, w, x, y, z) }
+        .settingsStateIn(scope, build(a.value, b.value, c.value, d.value, e.value))
 }

@@ -9,8 +9,11 @@ object BenchmarkAnchorContract {
     const val MAIN_SEARCH_BUTTON = "benchmark_main_search_button"
     const val MAIN_FILTER_BUTTON = "benchmark_main_filter_button"
     const val MAIN_CREATE_FAB = "benchmark_main_create_fab"
+    const val TASK_CHECKBOX = "benchmark_task_checkbox"
 
     const val SETTINGS_ROOT = "benchmark_settings_root"
+    const val SETTINGS_IMAGE_DIRECTORY = "benchmark_settings_image_directory"
+    const val SETTINGS_AUDIO_DIRECTORY = "benchmark_settings_audio_directory"
     const val SETTINGS_BACK_BUTTON = "benchmark_settings_back_button"
 
     const val SEARCH_ROOT = "benchmark_search_root"
@@ -43,6 +46,9 @@ object BenchmarkAnchorContract {
     const val INPUT_BACKFILL_BADGE = "benchmark_input_backfill_badge"
     const val INPUT_REMINDER_BADGE = "benchmark_input_reminder_badge"
     const val INPUT_EDITOR = "benchmark_input_editor"
+    const val REFERENCE_SEARCH = "benchmark_reference_search"
+    const val REFERENCE_RESULTS = "benchmark_reference_results"
+    const val REFERENCE_SUGGESTIONS = "benchmark_reference_suggestions"
     const val INPUT_EDITOR_EXPAND = "benchmark_input_editor_expand"
     const val INPUT_SUBMIT = "benchmark_input_submit"
 
@@ -68,6 +74,8 @@ object BenchmarkAnchorContract {
 
     // Reel/image-viewer surface (GalleryReelScreen covers both gallery paging and the
     // single-memo image viewer — one surface, one anchor).
+    const val VIDEO_SURFACE = "benchmark_video_surface"
+    const val VIDEO_ELAPSED = "benchmark_video_elapsed"
     const val GALLERY_REEL_ROOT = "benchmark_gallery_reel_root"
 
     // LAN share page (ShareScreen on NavRoute.Share).

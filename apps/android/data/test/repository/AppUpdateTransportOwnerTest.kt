@@ -18,29 +18,6 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.test.runTest
 import java.nio.file.Files
 
-/*
- * Behavior Contract:
- * - Unit under test: AppUpdateTransportOwner
- * - Owning layer: data
- * - Priority tier: P1
- * - Capability: app update HTTP transport has an explicit app-graph lifecycle owner.
- *
- * Scenarios:
- * - Given an app-scoped update HttpClient, when the transport owner is closed, then the owned Ktor client is closed.
- * - Given the downloader is built from the owner, when DI graph teardown closes the owner, then the downloader cannot silently keep an unowned raw client alive.
- * - Given app code can only depend on domain contracts, when it closes the update transport lifecycle, then the same app-scoped owner closes the owned Ktor client.
- * - Given an already-created downloader and a closed owner, when a later download starts, then the owner supplies a rebuilt live client instead of the permanently closed raw client.
- * - Given a download is in progress, when the lifecycle close path runs, then the owner defers closing the active client until the download releases it.
- *
- * Observable outcomes:
- * - Ktor client coroutine context activity, downloaded file bytes, request paths served by rebuilt clients, and the domain lifecycle close path reaching the owner.
- *
- * TDD proof:
- * - Fails before the fix because the owner stores one raw HttpClient permanently, so a singleton downloader created before close cannot obtain a rebuilt live client for later downloads and close cannot defer while a client is active.
- *
- * Excludes:
- * - APK byte streaming, timeout policy, release metadata discovery, and package-installer state transitions.
- */
 class AppUpdateTransportOwnerTest : DataFunSpec() {
     init {
         test("given app update transport owner when closed then owned ktor client is closed") {

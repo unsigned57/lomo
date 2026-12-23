@@ -1,34 +1,3 @@
-/*
- * Behavior Contract:
- * - Unit under test: EngineReadiness write gate and ProjectionFreshness read admission.
- * - Owning layer: domain.
- * - Priority tier: P0.
- * - Capability: only Ready is writable; all other engine states and write freeze fail closed.
- *
- * Scenarios:
- * - Given Ready, when requireWritable runs, then it succeeds and isWritable is true.
- * - Given AwaitingWorkspaceSelection/Opening/ReadOnlyRecovery/ShuttingDown, when requireWritable
- *   runs, then IllegalStateException is raised and isWritable is false.
- * - Given Ready with write freeze, when requireWritable runs, then it fails closed.
- * - Given a verified mount at matching revision, when admitsProjectionReads is asked, then it is true.
- * - Given Ready without authority or an unavailable projection, when admitsProjectionReads is asked, then it is false.
- * - Given Revalidating at the last verified revision, when reads and writes are asked, then reads match and writes fail.
- *
- * Observable outcomes: exception messages and boolean writability.
- * TDD proof: fails before requireWritable exists and before query admission checks projection state.
- * Excludes: Android recovery UI and Rust engine internals.
- *
- * Test Change Justification:
- * - Reason category: projection freshness collapsed to Unavailable/Revalidating/Verified.
- * - Old behavior/assertion being replaced: Building/Failed/Refreshing/Stale read-admission cases,
- *   including Refreshing/Stale write admission.
- * - Why old assertion is no longer correct: those freshness variants had no production publisher
- *   and Revalidating must be read-only; first-projection unreadability is Unavailable.
- * - Coverage preserved by: Unavailable, Revalidating, Verified, and Ready-without-readable-projection
- *   admission remain asserted at the mount/freshness boundary.
- * - Why this is not fitting the test to the implementation: the new cases are the A02 admission law.
- */
-
 package com.lomo.domain.model
 
 import com.lomo.domain.testing.DomainFunSpec

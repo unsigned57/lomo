@@ -4,45 +4,6 @@ import io.kotest.assertions.throwables.shouldThrow
 import io.kotest.core.spec.style.FunSpec
 import io.kotest.matchers.shouldBe
 
-/*
- * Behavior Contract:
- * - Unit under test: CalendarHeatmapThresholds.
- * - Owning layer: domain
- * - Priority tier: P1
- * - Capability: own the daily calendar heatmap intensity threshold contract as a typed
- *   app preference instead of UI-local constants.
- *
- * Scenarios:
- * - Given default thresholds, when storage and range labels are requested, then they match the
- *   previous 1/3/6 heatmap behavior.
- * - Given valid storage text, when parsed, then the exact boundaries are recovered.
- * - Given invalid, non-increasing, or out-of-bound storage text, when parsed, then the value is
- *   rejected instead of silently falling back.
- * - Given memo counts, when intensity is resolved, then zero is empty and positive counts map
- *   through the configured boundaries.
- *
- * Observable outcomes:
- * - Storage value, parsed model equality, thrown IllegalArgumentException, range labels, and
- *   HeatmapIntensity values.
- *
- * TDD proof:
- * - RED: CalendarHeatmapThresholds does not exist and heatmap intensity is hard-coded in the UI
- *   component before the typed preference contract is introduced.
- *
- * Excludes:
- * - Compose rendering, DataStore implementation, and settings dialog text input mechanics.
- *
- * Test Change Justification:
- * Reason category: Mechanical formatting and import alignment for CalendarHeatmapThresholds.
- * Old behavior/assertion being replaced: None; existing scenario bodies and expected results are retained.
- * Why old assertion is no longer correct: Existing assertions remain correct. Layout, imports, and equivalent
- * fixture declaration syntax do not change their behavior.
- * Coverage preserved by: The existing scenarios, including given defaults when inspected then previous
- * calendar heatmap ranges are preserved; given valid storage text when parsed then exact boundaries are
- * recovered.
- * Why this is not fitting the test to the implementation: No expected result is relaxed or replaced; the
- * original behavior locks remain executable.
- */
 class CalendarHeatmapThresholdsTest :
     FunSpec({
         test("given defaults when inspected then previous calendar heatmap ranges are preserved") {

@@ -8,6 +8,17 @@ in [ARCHITECTURE.md](../../ARCHITECTURE.md); gates and command evidence live in
 
 ## Core principles
 
+Keep acceptance scenarios unchanged when an implementation is replaced. For search, seed two
+distinguishable notes, enter a query, check both inclusion and exclusion, then clear the query.
+Keep the same scenario when the screen state, storage or paging strategy changes. A shared driver
+can adapt user actions to the UI. It must leave expected results in the scenario.
+
+Test an internal API independently when another module relies on the outcome. A cursor that
+skips a note, a retry that duplicates a write, an unselected folder read, and a draft lost on
+restart are regressions. Check the returned pages, durable records, file access or reopened draft.
+Use independent examples or invariants for the oracle. A fake that implements the search, ranking
+or reconciliation under test cannot establish those behaviors.
+
 - **Test at the owner**: assert durable rules in the owning Rust crate; test Kotlin adapters where
   Kotlin adds failure mapping, state transitions, or platform lifecycle behavior.
 - **Black-box observable outcomes**: assert returned values, emitted state/event sequences, persisted

@@ -1,220 +1,168 @@
-/*
- * Behavior Contract:
- * - Unit under test: MemoEditorViewModel.
- * - Owning layer: app.
- * - Priority tier: P1.
- * - Capability: own draft persistence and an acknowledged memo submission state machine.
- * - Scenarios:
- *   - Given starting a memo draft, save/clear persists state to storage.
- *   - Given constructor is called, it does not block on first persisted draft emission.
- *   - Given a recovered create draft while the workspace engine is still Opening, when init
- *     runs, then draft content is adopted immediately but the stage-ledger reconcile waits for
- *     EngineReadiness.Ready — reconciling earlier would throw the mounted-adapter precondition
- *     on the caller's thread and crash the process.
- *   - Given a create/update is still executing, submission remains Submitting and callers cannot
- *     observe success early; after the durable use case returns it becomes Committed.
- *   - Given createMemo/updateMemo success, discard inputs and clear draft text.
- *   - Given create/update failure, submission becomes Failed and the draft remains available.
- *   - Given an accepted create with delayed durability, its exact identity reaches the reveal
- *     listener while the editor remains Submitting; committed state still waits for durability.
- *   - Given a submission that never reaches a terminal state, when the acknowledgement budget
- *     elapses, then a stalled diagnostic is recorded (the only trace of an editor that can never
- *     close because nothing ever throws).
- *   - Given saveImage success or failure, manage tracked image list and propagate error states appropriately.
- * - Observable outcomes:
- *   - draftText/errorMessage/submissionState, terminal await result, and use-case payloads.
- * - TDD proof:
- *   - RED on 2026-08-09 because createMemo/updateMemo were fire-and-forget and exposed no state
- *     distinguishing an accepted click from a durable commit or failure.
- * - Excludes: actual widgets UI layout and Compose rendering components.
- *
- * Test Change Justification:
- * - Reason category: editor submission state machine and engine diagnostics integration.
- * - Old behavior/assertion being replaced: fire-and-forget submission without stalled diagnostics.
- * - Why old assertion is no longer correct: submissions require deterministic acknowledgement and stalled diagnostics.
- * - Coverage preserved by: all draft persistence, submission state machine, and error handling scenarios remain fully tested.
- * - Why this is not fitting the test to the implementation: verifies submission state transitions and timeouts.
- */
-
 package com.lomo.app.feature.memo
 
+import com.lomo.app.feature.common.MemoImageImporter
 import com.lomo.app.testing.AppFunSpec
 import com.lomo.app.testing.MainDispatcherExtension
+import com.lomo.app.testing.collectionMemo
+import com.lomo.app.testing.fakes.FakeAppConfigRepository
+import com.lomo.app.testing.fakes.FakeEngineDiagnosticsRecorder
 import com.lomo.app.testing.fakes.FakeEngineReadinessRepository
 import com.lomo.app.testing.fakes.FakeMediaRepository
+import com.lomo.app.testing.fakes.FakeMemoMutationRepository
+import com.lomo.app.testing.fakes.FakeMemoStore
+import com.lomo.app.testing.fakes.FakeWorkspaceMutationLease
+import com.lomo.app.testing.screen
 import com.lomo.app.testing.verifiedEditSession
 import com.lomo.domain.model.DraftId
+import com.lomo.domain.model.DraftMediaReconciliation
+import com.lomo.domain.model.DraftStagedMediaRef
 import com.lomo.domain.model.EngineDiagnosticEvent
-import com.lomo.domain.model.EngineDiagnosticsRecorder
 import com.lomo.domain.model.EngineReadiness
 import com.lomo.domain.model.Memo
+import com.lomo.domain.model.MemoCreateAttempt
 import com.lomo.domain.model.MemoCreateDraft
+import com.lomo.domain.model.StorageArea
 import com.lomo.domain.model.StorageLocation
+import com.lomo.domain.repository.MediaRepository
+import com.lomo.domain.repository.MemoCreateDraftRepository
+import com.lomo.domain.repository.MemoMutationRepository
 import com.lomo.domain.usecase.CreateMemoUseCase
-import com.lomo.domain.usecase.DiscardDraftMediaUseCase
-import com.lomo.domain.usecase.LoadCreateDraftUseCase
-import com.lomo.domain.usecase.ReconcileDraftMediaUseCase
-import com.lomo.domain.usecase.SaveCreateDraftUseCase
-import com.lomo.domain.usecase.SaveImageResult
-import com.lomo.domain.usecase.SaveImageUseCase
-import com.lomo.domain.usecase.UpdateMemoContentUseCase
+import com.lomo.domain.usecase.DraftMediaUseCase
+import com.lomo.domain.usecase.EditMemoUseCase
+import com.lomo.domain.usecase.MemoCreateDraftUseCase
 import io.kotest.matchers.collections.shouldBeEmpty
 import io.kotest.matchers.collections.shouldHaveSize
 import io.kotest.matchers.shouldBe
+import io.kotest.matchers.string.shouldContain
 import io.kotest.matchers.types.shouldBeInstanceOf
 import io.mockk.every
 import io.mockk.mockk
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
-import java.util.concurrent.Executors
-import java.util.concurrent.TimeUnit
+
 @OptIn(ExperimentalCoroutinesApi::class)
 class MemoEditorViewModelTest : AppFunSpec() {
     private val testDispatcher = StandardTestDispatcher()
 
-    private val sharedDraftText = MutableStateFlow<String?>("initial draft")
-
-    private val createMemoUseCase = FakeCreateMemoUseCase()
-    private val updateMemoContentUseCase = FakeUpdateMemoContentUseCase()
-    private val saveImageUseCase = FakeSaveImageUseCase()
-    private val discardDraftMediaUseCase = FakeDiscardDraftMediaUseCase()
-    private val loadCreateDraftUseCase = FakeLoadCreateDraftUseCase(sharedDraftText)
-    private val saveCreateDraftUseCase = FakeSaveCreateDraftUseCase(sharedDraftText)
-    private val mediaRepository = FakeMediaRepository()
-    private val readinessRepository = FakeEngineReadinessRepository()
-    private val reconcileDraftMediaUseCase =
-        ReconcileDraftMediaUseCase(mediaRepository, readinessRepository)
+    private val drafts = Drafts()
+    private val store = FakeMemoStore()
+    private val writes = EditorWrites(store)
+    private val media = EditorMedia()
+    private val readiness = FakeEngineReadinessRepository()
     private val diagnostics = FakeEngineDiagnosticsRecorder()
 
     init {
         extension(MainDispatcherExtension(testDispatcher))
 
-        beforeTest {
-            sharedDraftText.value = "initial draft"
-            createMemoUseCase.reset()
-            updateMemoContentUseCase.reset()
-            saveImageUseCase.reset()
-            discardDraftMediaUseCase.reset()
-            loadCreateDraftUseCase.reset()
-            saveCreateDraftUseCase.reset()
-            mediaRepository.reconciledDraftIds.clear()
-            mediaRepository.reconcileResult = null
-            readinessRepository.publish(EngineReadiness.Ready)
-            diagnostics.reset()
-        }
-
-        test("saveDraft updates local draft state and persists text") {
+        test("reopening the editor restores the text and its existing attachment owner") {
             runTest {
-                val viewModel = createViewModel()
-
-                viewModel.saveDraft("draft A")
+                val first = editor()
+                advanceUntilIdle()
+                first.saveDraft("draft A")
                 advanceUntilIdle()
 
-                viewModel.draftText.value shouldBe "draft A"
-                saveCreateDraftUseCase.saveCalledWithValue shouldBe "draft A"
-                saveCreateDraftUseCase.saveCalledCount shouldBe 1
+                val reopened = editor()
+                advanceUntilIdle()
+                reopened.state.value.draftText shouldBe "draft A"
+                reopened.state.value.draftId shouldBe DraftId("recovered-create-draft")
             }
         }
 
-        test("clearDraft clears local state and persists null") {
+        test("clearing a draft survives reopening") {
             runTest {
-                val viewModel = createViewModel()
-
-                viewModel.clearDraft()
+                val first = editor()
+                advanceUntilIdle()
+                first.saveDraft("")
                 advanceUntilIdle()
 
-                viewModel.draftText.value shouldBe ""
-                saveCreateDraftUseCase.saveCalledWithValue shouldBe null
-                saveCreateDraftUseCase.saveCalledCount shouldBe 1
+                first.state.value.draftText shouldBe ""
+                val reopened = editor()
+                advanceUntilIdle()
+                reopened.state.value.draftText shouldBe ""
+                drafts.read() shouldBe null
             }
         }
 
-        test("constructor does not wait for the persisted create draft") {
+        test("the editor is usable during recovery and a late read cannot overwrite new input") {
             runTest {
-                sharedDraftText.value = "loaded draft"
-                val firstDraftGate = CompletableDeferred<Unit>()
-                loadCreateDraftUseCase.loadGate = firstDraftGate
-                val executor = Executors.newSingleThreadExecutor()
-
-                try {
-                    val future = executor.submit<MemoEditorViewModel> { createViewModel() }
-                    val viewModel = future.get(200, TimeUnit.MILLISECONDS)
-
-                    viewModel.draftText.value shouldBe ""
-
-                    firstDraftGate.complete(Unit)
-                    advanceUntilIdle()
-
-                    viewModel.draftText.value shouldBe "loaded draft"
-                } finally {
-                    executor.shutdownNow()
-                }
+                val gate = CompletableDeferred<Unit>()
+                drafts.readGate = gate
+                val viewModel = editor()
+                testScheduler.runCurrent()
+                viewModel.state.value.draftText shouldBe ""
+                viewModel.saveDraft("just typed")
+                testScheduler.runCurrent()
+                gate.complete(Unit)
+                advanceUntilIdle()
+                viewModel.state.value.draftText shouldBe "just typed"
+                drafts.read()?.content shouldBe "just typed"
             }
         }
 
-        test("recovered draft reconcile waits for workspace readiness") {
+        test("opening shows recovered text immediately and reports missing photos when the library becomes ready") {
             runTest {
-                readinessRepository.publish(EngineReadiness.Opening)
-
-                val viewModel = createViewModel()
-                advanceUntilIdle()
-
-                // The draft content is adopted immediately; only the stage-ledger read waits —
-                // reconciling before Ready would throw the adapter precondition and crash.
-                viewModel.draftText.value shouldBe "initial draft"
-                mediaRepository.reconciledDraftIds.shouldBeEmpty()
-
-                readinessRepository.publish(EngineReadiness.Ready)
-                advanceUntilIdle()
-
-                mediaRepository.reconciledDraftIds shouldBe
-                    listOf(DraftId("recovered-create-draft"))
-            }
-        }
-
-        test("createMemo success clears tracked images and draft") {
-            runTest {
-                val viewModel = createViewModel()
-                val uri = imageUri("content://memo-editor/image-1")
-                saveImageUseCase.customSaveResults["content://memo-editor/image-1"] =
-                    SaveImageResult.SavedAndCacheSynced(StorageLocation("images/memo-editor-1.jpg"))
-
-                viewModel.saveDraft("to be cleared")
-                viewModel.saveImage(uri, viewModel.ownerDraftId, onResult = {}, onError = null)
-                advanceUntilIdle()
-
-                val submissionId = MemoEditorSubmissionId(1L)
-                viewModel.submissions.create(
-                    submissionId = submissionId,
-                    content = "new memo",
-                    timestampMillis = null,
-                    onAccepted = {},
+                readiness.publish(EngineReadiness.Opening)
+                media.storage.reconcileResult = DraftMediaReconciliation(
+                    DraftId("recovered-create-draft"),
+                    listOf(DraftStagedMediaRef("missing-photo", "images/trip.png", false)),
                 )
+                val model = editor()
                 advanceUntilIdle()
+                model.state.value.draftText shouldBe "initial draft"
+                model.state.value.errorMessage shouldBe null
 
-                viewModel.discardInputs(viewModel.ownerDraftId)
+                readiness.publish(EngineReadiness.Ready)
                 advanceUntilIdle()
+                model.state.value.draftText shouldBe "initial draft"
+                model.state.value.errorMessage shouldContain "images/trip.png"
+            }
+        }
 
-                viewModel.submissions.await(submissionId) shouldBe true
-                viewModel.draftText.value shouldBe ""
-                createMemoUseCase.createMemoCalledWithContent shouldBe "new memo"
-                saveCreateDraftUseCase.saveCalledWithValue shouldBe null
-                discardDraftMediaUseCase.discardCalledWith shouldBe emptyList()
+        test("failure to clear a draft after saving is visible without inviting a duplicate submission") {
+            runTest {
+                val model = editor()
+                advanceUntilIdle()
+                drafts.clearFailure = IllegalStateException("draft storage is read-only")
+                val id = MemoEditorSubmissionId(203)
+                model.submissions.create(id, "submitted", null) {}
+                advanceUntilIdle()
+                model.submissions.await(id) shouldBe true
+                writes.committed.single().content shouldBe "submitted"
+                model.state.value.errorMessage shouldContain "draft storage is read-only"
+            }
+        }
+
+        test("a completed save never reopens the submitted text while draft storage catches up") {
+            runTest {
+                val model = editor()
+                model.saveDraft("submitted")
+                advanceUntilIdle()
+                val allowRemoval = CompletableDeferred<Unit>()
+                drafts.clearGate = allowRemoval
+                val id = MemoEditorSubmissionId(202)
+                model.submissions.create(id, "submitted", null) {}
+                val reopened = async {
+                    model.submissions.await(id) shouldBe true
+                    drafts.read()?.content
+                }
+                advanceUntilIdle()
+                allowRemoval.complete(Unit)
+                reopened.await() shouldBe null
+                writes.committed.single().content shouldBe "submitted"
             }
         }
 
         test("create submission stays pending until the durable use case commits") {
             runTest {
                 val gate = CompletableDeferred<Unit>()
-                createMemoUseCase.createMemoGate = gate
-                val viewModel = createViewModel()
+                writes.gate = gate
+                val viewModel = editor()
                 val submissionId = MemoEditorSubmissionId(101L)
 
                 viewModel.submissions.create(
@@ -226,22 +174,22 @@ class MemoEditorViewModelTest : AppFunSpec() {
                 val terminal = async { viewModel.submissions.await(submissionId) }
                 testScheduler.runCurrent()
 
-                viewModel.submissionState.value shouldBe MemoEditorSubmissionState.Submitting(submissionId)
+                viewModel.submissions.state.value shouldBe MemoEditorSubmissionState.Submitting(submissionId)
                 terminal.isCompleted shouldBe false
 
                 gate.complete(Unit)
                 advanceUntilIdle()
 
                 terminal.await() shouldBe true
-                viewModel.submissionState.value shouldBe MemoEditorSubmissionState.Committed(submissionId)
+                viewModel.submissions.state.value shouldBe MemoEditorSubmissionState.Committed(submissionId)
             }
         }
 
         test("given engine acceptance before durability then the identity is forwarded without acknowledging success") {
             runTest {
                 val gate = CompletableDeferred<Unit>()
-                createMemoUseCase.createMemoGate = gate
-                val viewModel = createViewModel()
+                writes.gate = gate
+                val viewModel = editor()
                 val submissionId = MemoEditorSubmissionId(103L)
                 val acceptedIds = mutableListOf<String>()
                 viewModel.submissions.create(
@@ -252,8 +200,8 @@ class MemoEditorViewModelTest : AppFunSpec() {
                 )
                 testScheduler.runCurrent()
 
-                acceptedIds shouldBe listOf("123")
-                viewModel.submissionState.value shouldBe MemoEditorSubmissionState.Submitting(submissionId)
+                acceptedIds shouldBe listOf("admitted")
+                viewModel.submissions.state.value shouldBe MemoEditorSubmissionState.Submitting(submissionId)
                 viewModel.submissions.committedMemo(submissionId) shouldBe null
 
                 gate.complete(Unit)
@@ -265,8 +213,8 @@ class MemoEditorViewModelTest : AppFunSpec() {
 
         test("createMemo failure surfaces throwable message and preserves draft") {
             runTest {
-                createMemoUseCase.createMemoException = IllegalStateException("create failed")
-                val viewModel = createViewModel()
+                writes.failure = IllegalStateException("create failed")
+                val viewModel = editor()
                 viewModel.saveDraft("keep me")
                 advanceUntilIdle()
 
@@ -278,17 +226,17 @@ class MemoEditorViewModelTest : AppFunSpec() {
                 )
                 advanceUntilIdle()
 
-                viewModel.errorMessage.value shouldBe "create failed"
-                viewModel.draftText.value shouldBe "keep me"
-                viewModel.submissionState.value shouldBe
+                viewModel.state.value.errorMessage shouldBe "create failed"
+                viewModel.state.value.draftText shouldBe "keep me"
+                viewModel.submissions.state.value shouldBe
                     MemoEditorSubmissionState.Failed(MemoEditorSubmissionId(102L))
             }
         }
 
         test("given a failed create when its unchanged draft retries then identity and chronology are preserved") {
             runTest {
-                val viewModel = createViewModel()
-                createMemoUseCase.createMemoException = IllegalStateException("host disconnected")
+                val viewModel = editor()
+                writes.failure = IllegalStateException("host disconnected")
                 viewModel.submissions.create(
                     MemoEditorSubmissionId(700L),
                     "same draft",
@@ -296,7 +244,7 @@ class MemoEditorViewModelTest : AppFunSpec() {
                     onAccepted = {},
                 )
                 advanceUntilIdle()
-                createMemoUseCase.createMemoException = null
+                writes.failure = null
                 viewModel.submissions.create(
                     MemoEditorSubmissionId(701L),
                     "same draft",
@@ -304,9 +252,9 @@ class MemoEditorViewModelTest : AppFunSpec() {
                     onAccepted = {},
                 )
                 advanceUntilIdle()
-                createMemoUseCase.attemptedCreates.shouldHaveSize(2)
-                createMemoUseCase.attemptedCreates.first() shouldBe createMemoUseCase.attemptedCreates.last()
-                viewModel.submissionState.value shouldBe MemoEditorSubmissionState.Committed(
+                writes.attempts.shouldHaveSize(2)
+                writes.attempts.first() shouldBe writes.attempts.last()
+                viewModel.submissions.state.value shouldBe MemoEditorSubmissionState.Committed(
                     MemoEditorSubmissionId(701L),
                 )
             }
@@ -314,7 +262,7 @@ class MemoEditorViewModelTest : AppFunSpec() {
 
         test("createMemo forwards supplied backfill timestamp") {
             runTest {
-                val viewModel = createViewModel()
+                val viewModel = editor()
                 val timestampMillis = 1_777_777_777_000L
 
                 viewModel.submissions.create(
@@ -325,138 +273,90 @@ class MemoEditorViewModelTest : AppFunSpec() {
                 )
                 advanceUntilIdle()
 
-                createMemoUseCase.createMemoCalledWithContent shouldBe "backfilled memo"
-                createMemoUseCase.createMemoCalledWithTimestamp shouldBe timestampMillis
+                writes.committed.single().content shouldBe "backfilled memo"
+                writes.committed.single().timestamp shouldBe timestampMillis
             }
         }
 
         test("updateMemo failure maps to user-facing error") {
             runTest {
-                val viewModel = createViewModel()
-                val memo = sampleMemo("memo-update")
-                updateMemoContentUseCase.updateMemoException = IllegalStateException("update failed")
+                val viewModel = editor()
+                val memo = collectionMemo("memo-update")
+                store.updateMemoFailure = IllegalStateException("update failed")
 
                 val submissionId = MemoEditorSubmissionId(3L)
                 viewModel.submissions.update(submissionId, memo.verifiedEditSession(), "updated")
                 advanceUntilIdle()
 
-                viewModel.errorMessage.value shouldBe "update failed"
-                viewModel.submissionState.value shouldBe MemoEditorSubmissionState.Failed(submissionId)
+                viewModel.state.value.errorMessage shouldBe "update failed"
+                viewModel.submissions.state.value shouldBe MemoEditorSubmissionState.Failed(submissionId)
             }
         }
 
-        test("updateMemo success clears tracked images") {
+        test("saving an edit changes the note and leaves the separate create draft alone") {
             runTest {
-                val viewModel = createViewModel()
-                val memo = sampleMemo("memo-update-success")
-                val uri = imageUri("content://memo-editor/image-success")
-                saveImageUseCase.customSaveResults["content://memo-editor/image-success"] =
-                    SaveImageResult.SavedAndCacheSynced(StorageLocation("images/memo-editor-success.jpg"))
-
-                viewModel.saveImage(uri, viewModel.ownerDraftId, onResult = {}, onError = null)
+                val model = editor()
+                val memo = collectionMemo("memo-update-success")
+                store.setActiveMemos(listOf(memo))
                 advanceUntilIdle()
 
-                val submissionId = MemoEditorSubmissionId(4L)
-                viewModel.submissions.update(submissionId, memo.verifiedEditSession(), "updated")
+                val id = MemoEditorSubmissionId(4L)
+                model.submissions.update(id, memo.verifiedEditSession(), "updated")
                 advanceUntilIdle()
-                viewModel.discardInputs(viewModel.ownerDraftId)
-                advanceUntilIdle()
-
-                updateMemoContentUseCase.updateMemoCalledWithMemo shouldBe memo
-                updateMemoContentUseCase.updateMemoCalledWithContent shouldBe "updated"
-                viewModel.submissions.await(submissionId) shouldBe true
-                discardDraftMediaUseCase.discardCalledWith shouldBe emptyList()
+                model.submissions.await(id) shouldBe true
+                store.findActiveMemoById(memo.id)?.content shouldBe "updated"
+                drafts.read()?.content shouldBe "initial draft"
             }
         }
 
-        test("saveImage success tracks saved path for later discard") {
+        test("a batch of images is inserted in the order selected") {
             runTest {
-                val viewModel = createViewModel()
-                val uri = imageUri("content://memo-editor/image-track")
-                saveImageUseCase.customSaveResults["content://memo-editor/image-track"] =
-                    SaveImageResult.SavedAndCacheSynced(StorageLocation("images/memo-editor-track.jpg"))
-                var savedPath: String? = null
-
-                viewModel.saveImage(uri, viewModel.ownerDraftId, onResult = { savedPath = it }, onError = null)
-                advanceUntilIdle()
-                viewModel.discardInputs(viewModel.ownerDraftId)
-                advanceUntilIdle()
-
-                savedPath shouldBe "images/memo-editor-track.jpg"
-                discardDraftMediaUseCase.discardCalledWith shouldBe listOf("images/memo-editor-track.jpg")
-            }
-        }
-
-        test("saveImages success tracks all saved paths in order for later discard") {
-            runTest {
-                val viewModel = createViewModel()
+                val viewModel = editor()
                 val uri1 = imageUri("content://memo-editor/multi-1")
                 val uri2 = imageUri("content://memo-editor/multi-2")
-                saveImageUseCase.customSaveResults["content://memo-editor/multi-1"] =
-                    SaveImageResult.SavedAndCacheSynced(StorageLocation("images/multi-1.jpg"))
-                saveImageUseCase.customSaveResults["content://memo-editor/multi-2"] =
-                    SaveImageResult.SavedAndCacheSynced(StorageLocation("images/multi-2.jpg"))
+                media.photos["content://memo-editor/multi-1"] =
+                    StorageLocation("images/multi-1.jpg")
+                media.photos["content://memo-editor/multi-2"] =
+                    StorageLocation("images/multi-2.jpg")
                 var savedPaths: List<String>? = null
 
                 viewModel.saveImages(
                     uris = listOf(uri1, uri2),
-                    draftId = viewModel.ownerDraftId,
+                    draftId = viewModel.state.value.draftId,
                     onResult = { savedPaths = it },
                     onError = null,
                 )
                 advanceUntilIdle()
-                viewModel.discardInputs(viewModel.ownerDraftId)
-                advanceUntilIdle()
-
                 savedPaths shouldBe listOf("images/multi-1.jpg", "images/multi-2.jpg")
-                discardDraftMediaUseCase.discardCalledWith shouldBe
-                    listOf("images/multi-1.jpg", "images/multi-2.jpg")
             }
-        }
-
-        test("trackVoiceMarkdown tracks destination for discard like images") {
-            runTest {
-                val viewModel = createViewModel()
-                viewModel.trackVoiceMarkdown("![voice](media/voice_20260101_120000.m4a)")
-                viewModel.discardInputs(viewModel.ownerDraftId)
-                advanceUntilIdle()
-
-                discardDraftMediaUseCase.discardCalledWith shouldBe
-                    listOf("media/voice_20260101_120000.m4a")
-            }
-        }
-
-        test("extractMarkdownDestination strips angle brackets") {
-            MemoEditorViewModel.extractMarkdownDestination("![voice](<media/voice.m4a>)") shouldBe
-                "media/voice.m4a"
         }
 
         test("saveImage cache sync failure sets prefixed error and invokes onError") {
             runTest {
-                val viewModel = createViewModel()
+                val viewModel = editor()
                 val uri = imageUri("content://memo-editor/image-2")
-                saveImageUseCase.saveException = IllegalStateException("cache failed")
+                media.saveException = IllegalStateException("cache failed")
                 var savedPath: String? = null
                 var onErrorCalled = false
 
-                viewModel.saveImage(
-                    uri = uri,
-                    draftId = viewModel.ownerDraftId,
-                    onResult = { path -> savedPath = path },
+                viewModel.saveImages(
+                    uris = listOf(uri),
+                    draftId = viewModel.state.value.draftId,
+                    onResult = { paths -> savedPath = paths.single() },
                     onError = { onErrorCalled = true },
                 )
                 advanceUntilIdle()
 
                 savedPath shouldBe null
-                viewModel.errorMessage.value shouldBe "Failed to save image: cache failed"
+                viewModel.state.value.errorMessage shouldBe "Failed to save image: cache failed"
                 onErrorCalled shouldBe true
             }
         }
 
         test("clearError clears existing error message") {
             runTest {
-                createMemoUseCase.createMemoException = IllegalStateException("create failed")
-                val viewModel = createViewModel()
+                writes.failure = IllegalStateException("create failed")
+                val viewModel = editor()
 
                 viewModel.submissions.create(
                     MemoEditorSubmissionId(5L),
@@ -465,30 +365,30 @@ class MemoEditorViewModelTest : AppFunSpec() {
                     onAccepted = {},
                 )
                 advanceUntilIdle()
-                viewModel.errorMessage.value shouldBe "create failed"
+                viewModel.state.value.errorMessage shouldBe "create failed"
 
                 viewModel.clearError()
 
-                viewModel.errorMessage.value shouldBe null
+                viewModel.state.value.errorMessage shouldBe null
             }
         }
 
         test("discardInputs failure maps to prefixed error") {
             runTest {
-                val viewModel = createViewModel()
-                discardDraftMediaUseCase.discardException = IllegalStateException("discard failed")
+                val viewModel = editor()
+                media.discardException = IllegalStateException("discard failed")
 
-                viewModel.discardInputs(viewModel.ownerDraftId)
+                viewModel.discardInputs(viewModel.state.value.draftId)
                 advanceUntilIdle()
 
-                viewModel.errorMessage.value shouldBe "Failed to discard input: discard failed"
+                viewModel.state.value.errorMessage shouldBe "Failed to discard input: discard failed"
             }
         }
 
         test("given a submission that never acknowledges then a stalled diagnostic is recorded") {
             runTest {
-                val viewModel = createViewModel()
-                createMemoUseCase.createMemoGate = CompletableDeferred()
+                val viewModel = editor()
+                writes.gate = CompletableDeferred()
 
                 viewModel.submissions.create(
                     submissionId = MemoEditorSubmissionId(1L),
@@ -505,171 +405,82 @@ class MemoEditorViewModelTest : AppFunSpec() {
                 val stalled = diagnostics.events.value.filterIsInstance<EngineDiagnosticEvent.Stalled>()
                 stalled shouldHaveSize 1
                 stalled[0].label shouldBe "editor.submit"
-                viewModel.submissionState.value
+                viewModel.submissions.state.value
                     .shouldBeInstanceOf<MemoEditorSubmissionState.Submitting>()
 
-                createMemoUseCase.createMemoGate?.complete(Unit)
+                writes.gate?.complete(Unit)
                 advanceUntilIdle()
             }
         }
     }
 
-    private class FakeEngineDiagnosticsRecorder : EngineDiagnosticsRecorder {
-        private val _events = MutableStateFlow<List<EngineDiagnosticEvent>>(emptyList())
-        override val events: StateFlow<List<EngineDiagnosticEvent>> = _events
+    private fun TestScope.editor() = screen {
+        val settings = FakeAppConfigRepository().apply {
+            setLocation(StorageArea.ROOT, StorageLocation("/workspace"))
+        }
+        MemoEditorViewModel(
+            createMemoUseCase = CreateMemoUseCase(writes, settings, FakeWorkspaceMutationLease(readiness)),
+            edits = EditMemoUseCase(writes),
+            imageImporter = MemoImageImporter(media),
+            drafts = MemoCreateDraftUseCase(drafts),
+            media = DraftMediaUseCase(media, readiness),
+            diagnostics = diagnostics,
+        )
+    }
 
-        fun reset() {
-            _events.value = emptyList()
+    private class Drafts : MemoCreateDraftRepository {
+        private var stored: MemoCreateDraft? = MemoCreateDraft(DraftId("recovered-create-draft"), "initial draft")
+        var readGate: CompletableDeferred<Unit>? = null
+        var clearFailure: Exception? = null
+        var clearGate: CompletableDeferred<Unit>? = null
+
+        override suspend fun read(): MemoCreateDraft? {
+            val snapshot = stored
+            readGate?.await()
+            return snapshot
         }
 
-        override fun record(event: EngineDiagnosticEvent) {
-            _events.value = listOf(event) + _events.value
+        override suspend fun write(draft: MemoCreateDraft) {
+            stored = draft
         }
 
-        override fun clear() {
-            reset()
+        override suspend fun clear() {
+            clearFailure?.let { throw it }
+            clearGate?.await()
+            stored = null
         }
     }
 
-    private fun createViewModel(): MemoEditorViewModel = MemoEditorViewModel(
-        createMemoUseCase = createMemoUseCase,
-        updateMemoContentUseCase = updateMemoContentUseCase,
-        saveImageUseCase = saveImageUseCase,
-        discardDraftMediaUseCase = discardDraftMediaUseCase,
-        loadCreateDraftUseCase = loadCreateDraftUseCase,
-        saveCreateDraftUseCase = saveCreateDraftUseCase,
-        reconcileDraftMediaUseCase = reconcileDraftMediaUseCase,
-        diagnostics = diagnostics,
-    )
+    private class EditorWrites(store: FakeMemoStore) : MemoMutationRepository by FakeMemoMutationRepository(store) {
+        var failure: Throwable? = null
+        var gate: CompletableDeferred<Unit>? = null
+        val attempts = mutableListOf<MemoCreateAttempt>()
+        val committed = mutableListOf<Memo>()
 
-    private fun sampleMemo(id: String): Memo = Memo(
-        id = id,
-        timestamp = 1L,
-        content = "memo content",
-        rawContent = "- 10:00 memo content",
-        dateKey = "2026_03_24",
-        contentRevision = 1L,
-        fileFingerprint = "editor-source-fingerprint",
-        projectedCharCount = "- 10:00 memo content".length.toLong(),
-    )
-
-    class FakeCreateMemoUseCase : CreateMemoUseCase(mockk(), mockk(), mockk(), mockk()) {
-        var createMemoCalledWithContent: String? = null
-        var createMemoCalledWithTimestamp: Long? = null
-        var createMemoException: Throwable? = null
-        var createMemoGate: CompletableDeferred<Unit>? = null
-        val attemptedCreates = mutableListOf<com.lomo.domain.model.MemoCreateAttempt>()
-
-        fun reset() {
-            attemptedCreates.clear()
-            createMemoCalledWithContent = null
-            createMemoCalledWithTimestamp = null
-            createMemoException = null
-            createMemoGate = null
-        }
-
-        override suspend fun invoke(
-            attempt: com.lomo.domain.model.MemoCreateAttempt,
-            onAccepted: (String) -> Unit,
-        ): Memo {
-            val content = attempt.content
-            val timestampMillis = attempt.timestampMillis
-            attemptedCreates += attempt
-            onAccepted(timestampMillis.toString())
-            createMemoGate?.await()
-            createMemoException?.let { throw it }
-            createMemoCalledWithContent = content
-            createMemoCalledWithTimestamp = timestampMillis
-            return Memo(
-                id = timestampMillis.toString(),
-                timestamp = timestampMillis,
-                content = content,
-                rawContent = content,
-                dateKey = "test",
-            )
+        override suspend fun saveMemo(attempt: MemoCreateAttempt, onAccepted: (String) -> Unit): Memo {
+            attempts += attempt
+            val memo = collectionMemo("admitted", attempt.content).copy(timestamp = attempt.timestampMillis)
+            onAccepted(memo.id)
+            gate?.await()
+            failure?.let { throw it }
+            committed += memo
+            return memo
         }
     }
 
-    class FakeUpdateMemoContentUseCase : UpdateMemoContentUseCase(mockk(), mockk()) {
-        var updateMemoCalledWithMemo: Memo? = null
-        var updateMemoCalledWithContent: String? = null
-        var updateMemoException: Throwable? = null
-
-        fun reset() {
-            updateMemoCalledWithMemo = null
-            updateMemoCalledWithContent = null
-            updateMemoException = null
-        }
-
-        override suspend fun invoke(attempt: com.lomo.domain.model.MemoUpdateAttempt) {
-            val memo = attempt.snapshot.memo
-            val newContent = attempt.content
-            updateMemoException?.let { throw it }
-            updateMemoCalledWithMemo = memo
-            updateMemoCalledWithContent = newContent
-        }
-    }
-
-    class FakeSaveImageUseCase : SaveImageUseCase(mockk()) {
-        val customSaveResults = mutableMapOf<String, SaveImageResult>()
+    private class EditorMedia(val storage: FakeMediaRepository = FakeMediaRepository()) : MediaRepository by storage {
+        val photos = mutableMapOf<String, StorageLocation>()
         var saveException: Throwable? = null
-
-        fun reset() {
-            customSaveResults.clear()
-            saveException = null
-        }
-
-        override suspend fun saveWithCacheSyncStatus(
-            source: StorageLocation,
-            draftId: com.lomo.domain.model.DraftId,
-        ): SaveImageResult {
-            saveException?.let { throw it }
-            return customSaveResults[source.raw]
-                ?: SaveImageResult.SavedAndCacheSynced(StorageLocation("images/default.jpg"))
-        }
-    }
-
-    class FakeDiscardDraftMediaUseCase : DiscardDraftMediaUseCase(mockk()) {
-        var discardCalledWith: Collection<String>? = null
         var discardException: Throwable? = null
 
-        fun reset() {
-            discardCalledWith = null
-            discardException = null
+        override suspend fun importImage(source: StorageLocation, draftId: DraftId): StorageLocation {
+            saveException?.let { throw it }
+            return photos.getValue(source.raw)
         }
 
-        override suspend fun invoke(entryIds: Collection<String>, draftId: com.lomo.domain.model.DraftId) {
+        override suspend fun releaseDraftLeases(draftId: DraftId) {
             discardException?.let { throw it }
-            discardCalledWith = entryIds
-        }
-    }
-
-    class FakeLoadCreateDraftUseCase(private val stored: MutableStateFlow<String?>) : LoadCreateDraftUseCase(mockk()) {
-        var loadGate: CompletableDeferred<Unit>? = null
-
-        fun reset() {
-            loadGate = null
-        }
-
-        override suspend operator fun invoke(): MemoCreateDraft? {
-            loadGate?.await()
-            return stored.value?.let { MemoCreateDraft(DraftId("recovered-create-draft"), it) }
-        }
-    }
-
-    class FakeSaveCreateDraftUseCase(private val stored: MutableStateFlow<String?>) : SaveCreateDraftUseCase(mockk()) {
-        var saveCalledCount = 0
-        var saveCalledWithValue: String? = null
-
-        fun reset() {
-            saveCalledCount = 0
-            saveCalledWithValue = null
-        }
-
-        override suspend operator fun invoke(draftId: DraftId, content: String?) {
-            saveCalledCount++
-            saveCalledWithValue = content
-            stored.value = content
+            storage.releaseDraftLeases(draftId)
         }
     }
 }

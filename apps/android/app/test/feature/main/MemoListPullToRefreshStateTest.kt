@@ -1,22 +1,3 @@
-/*
- * Behavior Contract:
- * Capability: cards follow a pull and return on release while refresh remains visible; owner app; P1.
- * Scenarios:
- * - Given a partial drag, when snapped then released below threshold, then content and indicator return to zero.
- * - Given a threshold-crossing drag, when refresh starts, then content returns to zero while the indicator stays at threshold.
- * - Given refresh completion, when another drag begins, then content follows the new distance without stale offset.
- * Observable outcomes: content and indicator distance fractions across the gesture lifecycle.
- * TDD proof: target/lomo/reports/manual/directory-interaction-bugs/lomo-refresh-held-red.log
- * reports contentDistanceFraction=1 instead of 0 after the held refresh distance is snapped.
- * Earlier lifecycle scenarios had no preimplementation motion RED; their assertions remain intact.
- * Test Change Justification:
- * Reason category: canonical refresh phase now constrains content displacement.
- * Old behavior/assertion being replaced: no result assertions are removed or weakened; fixtures now supply refresh state.
- * Why old assertion is no longer correct: prior lifecycle assertions still hold, but did not cover snaps while refreshing.
- * Coverage preserved by: release below threshold, release above threshold, held snaps and the next independent drag.
- * Why this is not fitting the test to the implementation: the new scenario fails against the previous public state behavior.
- * Excludes: nested-scroll dispatch and physical frame timing.
- */
 package com.lomo.app.feature.main
 
 import androidx.compose.animation.core.snap

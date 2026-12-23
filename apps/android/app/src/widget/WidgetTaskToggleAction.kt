@@ -21,6 +21,8 @@ import timber.log.Timber
 
 internal val WIDGET_TASK_MEMO_ID_KEY = ActionParameters.Key<String>("widget_task_memo_id")
 internal val WIDGET_TASK_LINE_INDEX_KEY = ActionParameters.Key<Int>("widget_task_line_index")
+internal val WIDGET_TASK_REVISION_KEY = ActionParameters.Key<Long>("widget_task_revision")
+internal val WIDGET_TASK_FINGERPRINT_KEY = ActionParameters.Key<String>("widget_task_fingerprint")
 internal val WIDGET_TASK_TARGET_DONE_KEY = ActionParameters.Key<Boolean>("widget_task_target_done")
 internal const val WIDGET_WRITE_SETTLE_TIMEOUT_MS: Long = 5_000L
 
@@ -31,8 +33,7 @@ internal sealed interface WidgetTaskToggleOutcome {
 }
 
 internal suspend fun executeWidgetTaskToggle(
-    memoId: String,
-    lineIndex: Int,
+    key: WidgetTaskKey,
     targetDone: Boolean,
     isLocked: suspend () -> Boolean,
     admitsWrites: () -> Boolean,
@@ -41,18 +42,18 @@ internal suspend fun executeWidgetTaskToggle(
     ensureMountReady: suspend () -> Unit = {},
 ): WidgetTaskToggleOutcome {
     if (isLocked()) {
-        return WidgetTaskToggleOutcome.OpenMemoFallback(memoId)
+        return WidgetTaskToggleOutcome.OpenMemoFallback(key.memoId)
     }
     if (!admitsWrites()) {
         ensureMountReady()
     }
     if (!admitsWrites()) {
-        return WidgetTaskToggleOutcome.OpenMemoFallback(memoId)
+        return WidgetTaskToggleOutcome.OpenMemoFallback(key.memoId)
     }
     val liveTask =
         listTasks().firstOrNull { task ->
-            task.memoId == memoId && task.lineIndex == lineIndex
-        } ?: return WidgetTaskToggleOutcome.OpenMemoFallback(memoId)
+            WidgetTaskKey.from(task) == key
+        } ?: return WidgetTaskToggleOutcome.OpenMemoFallback(key.memoId)
     if (liveTask.done != targetDone) {
         toggleTask(liveTask, targetDone)
     }
@@ -81,21 +82,28 @@ private fun WorkspaceMount.settledWithoutProjectionWrites(): Boolean =
         readiness is EngineReadiness.ReadOnlyRecovery ||
         readiness is EngineReadiness.ShuttingDown
 
+private fun ActionParameters.taskKey(memoId: String): WidgetTaskKey? {
+    val line = this[WIDGET_TASK_LINE_INDEX_KEY]?.takeIf { it >= 0 } ?: return null
+    val revision = this[WIDGET_TASK_REVISION_KEY]?.takeIf { it > 0 } ?: return null
+    val fingerprint = this[WIDGET_TASK_FINGERPRINT_KEY]?.takeIf { it.isNotBlank() } ?: return null
+    return WidgetTaskKey(memoId, line, revision, fingerprint)
+}
+
 /**
  * Interactive task checkbox handler for [LomoTasksWidget].
  *
  * Glance runs [ActionCallback] in the default application process where Koin and the Rust workspace
  * kernel live. When woken cold in the background without an Activity, this awaits verified write
  * readiness before verifying the target line, while locked sessions, non-writable mounts, or
- * shifted line indices degrade to opening the owning memo so the wrong Markdown line is never
+ * changed task versions or shifted lines degrade to opening the owning memo so the wrong Markdown line is never
  * mutated.
  */
 class ToggleWidgetTaskAction : ActionCallback {
     override suspend fun onAction(context: Context, glanceId: GlanceId, parameters: ActionParameters) {
         val memoId = parameters[WIDGET_TASK_MEMO_ID_KEY]?.takeIf { it.isNotBlank() } ?: return
-        val lineIndex = parameters[WIDGET_TASK_LINE_INDEX_KEY]
+        val key = parameters.taskKey(memoId)
         val targetDone = parameters[WIDGET_TASK_TARGET_DONE_KEY]
-        if (lineIndex == null || lineIndex < 0 || targetDone == null) {
+        if (key == null || targetDone == null) {
             context.startActivity(WidgetLaunchActivity.createIntent(context, WidgetLaunchTarget.OpenMemo(memoId)))
             return
         }
@@ -113,8 +121,7 @@ class ToggleWidgetTaskAction : ActionCallback {
         val outcome =
             try {
                 executeWidgetTaskToggle(
-                    memoId = memoId,
-                    lineIndex = lineIndex,
+                    key = key,
                     targetDone = targetDone,
                     isLocked = { securitySession.current() != SecuritySessionState.LockOff },
                     ensureMountReady = {
@@ -133,7 +140,7 @@ class ToggleWidgetTaskAction : ActionCallback {
                 throw cancelled
             } catch (failure: Exception) {
                 Timber.w(failure, "Failed to toggle widget task for memo %s", memoId)
-                WidgetTaskToggleOutcome.OpenMemoFallback(memoId)
+                WidgetTaskToggleOutcome.OpenMemoFallback(key.memoId)
             }
 
         when (outcome) {

@@ -1,34 +1,3 @@
-/*
- * Behavior Contract:
- * - Unit under test: Throwable.toUserMessage.
- * - Owning layer: app.
- * - Priority tier: P0.
- * - Capability: turn a failure into a user-visible message that still identifies the cause; a typed
- *   engine rejection must never be reduced to the bare fallback text.
- *
- * Scenarios:
- * - Given a throwable with a message, when mapped, then the message (optionally prefixed) is used.
- * - Given a throwable with a blank message, when mapped, then the fallback is used.
- * - Given a sanitizer, when mapped, then the sanitized text wins.
- * - Given a typed engine rejection, when mapped, then the stable failure code is part of the message
- *   so the user and the log both identify which rejection happened.
- * - Given a typed engine rejection, when mapped, then the raw diagnostic is not pasted into the
- *   user-facing message (it may name workspace paths or memo text).
- *
- * Observable outcomes: returned message string.
- * TDD proof: fails before the mapper understands EngineCommandFailureException — a store rejection
- *   previously arrived with a null message and rendered as the bare fallback ("Failed to delete
- *   memo") with no way to tell which rule refused.
- * Excludes: localization of individual codes, snackbar presentation, diagnostics channel.
- *
- * Test Change Justification:
- * - Reason category: typed engine command failure message mapping.
- * - Old behavior/assertion being replaced: mapping without EngineCommandFailureException code extraction.
- * - Why old assertion is no longer correct: typed engine failure codes must be surfaced cleanly in user messages.
- * - Coverage preserved by: all generic exception mapping and typed engine failure scenarios remain fully tested.
- * - Why this is not fitting the test to the implementation: verifies safe user-facing error message presentation.
- */
-
 package com.lomo.app.feature.common
 
 import com.lomo.app.feature.settings.DiagnosticsEnvironmentSnapshot

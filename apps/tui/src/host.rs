@@ -670,6 +670,15 @@ fn drive_loop(
     loop {
         let mut quit = false;
         while let Ok(reply) = scheduler.replies().try_recv() {
+            let reply = if let RuntimeMessage::VideoReady { req, staged, path } = reply {
+                if !model.pending.contains(req) || state.close.is_closing() {
+                    model.pending.cancel(req);
+                    continue;
+                }
+                play_video(model, terminal, scheduler, ctx, req, &staged, path.as_str())?
+            } else {
+                reply
+            };
             quit |= deliver(model, scheduler, state, reply);
         }
         if quit {
@@ -740,6 +749,62 @@ fn drive_loop(
         }
     }
 }
+fn play_video(
+    model: &mut AppModel,
+    terminal: &mut HostTerminal,
+    scheduler: &Scheduler,
+    ctx: &SessionCtx<'_>,
+    req: crate::model::Req,
+    staged: &std::path::Path,
+    label: &str,
+) -> Result<RuntimeMessage, TuiError> {
+    let failure = |diagnostic| RuntimeMessage::Failed { req, diagnostic };
+    let Some(runtime) = ctx.slot.get() else {
+        return Ok(failure("Workspace unavailable".to_owned()));
+    };
+    let config = runtime.config();
+    let external = || {
+        crate::ops::spawn_attachment(req, &config.player, staged, label, &scheduler.outbox())
+            .unwrap_or_else(|error| failure(error.to_string()))
+    };
+    let protocol = model.graphics.picker().map(|picker| picker.protocol_type());
+    let Some(output) = crate::video::terminal_output(config.video_playback, protocol) else {
+        return Ok(external());
+    };
+    suspend_terminal(terminal, ctx.capabilities)?;
+    let result = std::process::Command::new("mpv")
+        .args([
+            "--no-config",
+            "--no-ytdl",
+            "--load-scripts=no",
+            "--input-terminal=yes",
+            "--force-window=no",
+        ])
+        .arg(format!("--vo={output}"))
+        .arg("--")
+        .arg(staged)
+        .status();
+    resume_terminal(terminal, ctx.capabilities)?;
+    crate::graphics::retire_images(model);
+    Ok(match result {
+        Ok(status) if status.success() => RuntimeMessage::Message {
+            req,
+            title: crate::i18n::UiStrings::detect()
+                .text("Playback finished", "播放结束")
+                .to_owned(),
+            lines: Vec::new(),
+        },
+        Err(error)
+            if error.kind() == io::ErrorKind::NotFound
+                && config.video_playback == crate::config::VideoPlayback::Auto =>
+        {
+            external()
+        }
+        Err(error) => failure(format!("mpv: {error}")),
+        Ok(status) => failure(format!("mpv: {status}")),
+    })
+}
+
 /// Applies one runtime reply; returns `true` when the session may close.
 /// Observational variants are classified explicitly — a newly added message
 /// must name its delivery side-effect here instead of landing in a wildcard.
@@ -838,6 +903,7 @@ fn deliver(
         | RuntimeMessage::DraftStored { .. }
         | RuntimeMessage::Saved { .. }
         | RuntimeMessage::Tags { .. }
+        | RuntimeMessage::VideoReady { .. }
         | RuntimeMessage::Message { .. }
         | RuntimeMessage::History { .. }
         | RuntimeMessage::Date { .. }

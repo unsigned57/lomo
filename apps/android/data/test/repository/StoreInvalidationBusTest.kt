@@ -1,68 +1,9 @@
 package com.lomo.data.repository
 
-/*
- * Behavior Contract:
- * - Unit under test: StoreInvalidationBus.
- * - Owning layer: data.
- * - Priority tier: P0.
- * - Capability: publish Rust store commits as one monotonic, scoped projection-version stream.
- *
- * Scenarios:
- * - Given memo-list and trash consumers, when any accepted commit is published, then every
- *   paging consumer invalidates because every commit advances the high-water revision used by
- *   every opaque cursor; Rust scopes remain publication labels for non-paging observers.
- * - Given an already-published commit, when its idempotent replay or an older commit arrives, then
- *   no publication regresses and a newly registered consumer remains valid.
- * - Given a missing event sequence, when the later commit arrives, then its scopes are promoted to
- *   Full and every registered projection consumer invalidates.
- * - Given a completed rebuild, when its higher high-water revision is published, then consumers
- *   full-invalidate once; a stale rebuild result is ignored.
- * - Given a mid-flight pending create, when the durable commit publishes, then its new revision
- *   invalidates paging again so rows and cursors reflect the committed state.
- * - Given a replaced projection (archive import) whose high-water is lower, when it is re-anchored,
- *   then the next commit on the new projection publishes instead of being silently dropped.
- * - Given a high-water workspace clock, when reanchor installs a lower-water generation, then the
- *   next commit on the new store publishes instead of being silently dropped.
- * - Given event sequence advances without core revision, or regresses while revision advances,
- *   when the publication is accepted, then scopes promote to Full instead of crashing the caller.
- * - Given a receipt with a non-positive revision or sequence, when it is published, then a
- *   structured ProtocolFailure is raised instead of an unclassifiable IllegalArgumentException.
- *
- * Observable outcomes:
- * - PagingSource invalid state and StoreProjectionPublication revision, sequence, and scopes.
- *
- * TDD proof:
- * - RED on 2026-08-09: StoreInvalidationBus exposed only an untyped bump counter, so commit order,
- *   replay identity, lost-event gaps, rebuild high-water revisions, and scoped invalidation were
- *   impossible to represent.
- * - RED on 2026-09-12: native-owned projection events had no bus entry that invalidates paging
- *   without fabricating a per-memo StoreMemoCommit.
- * - RED on 2026-09-12: switching to a lower-water workspace left lastCoreRevision high, so
- *   acceptPublication dropped every new-store commit; monotonic contradictions threw.
- *
- * Excludes:
- * - Store query contents, JNI transport, Compose rendering, and native event subscription.
- * Test Change Justification:
- * - Reason category: accepted creates become visible before durability.
- * - Old behavior/assertion being replaced: confirm advanced the clock without invalidating paging.
- * - Why old assertion is no longer correct: pending status and cursor revision change on commit.
- * - Coverage preserved by: both ordered publications, replay and stale receipt assertions.
- * - Why this is not fitting the test to the implementation: visible row state must match its revision.
- * Test Change Justification:
- * - Reason category: domain contract change (publication clock, reanchor, structured failure).
- * - Old behavior/assertion being replaced: register(scope-set) API and revision-only acceptance.
- * - Why old assertion is no longer correct: publication now tracks the workspace generation
- *   high-water with reanchor; scope-set registration was removed.
- * - Coverage preserved by: existing invalidation scenarios plus new cases for pending-create
- *   skip, lower-water reanchor, monotonic-contradiction promotion, and malformed receipts.
- * - Why this is not fitting the test to the implementation: assertions pin observable
- *   publish/drop/promote outcomes.
- */
-
 import androidx.paging.PagingSource
 import androidx.paging.PagingState
+import com.lomo.data.engine.store.StoreCommit
 import com.lomo.data.engine.store.StoreInvalidationScope
-import com.lomo.data.engine.store.StoreMemoCommit
 import io.kotest.assertions.throwables.shouldThrow
 import io.kotest.core.spec.style.FunSpec
 import io.kotest.matchers.collections.shouldContainExactly
@@ -80,13 +21,9 @@ private fun commit(
     sequence: Long,
     scopes: List<StoreInvalidationScope>,
     idempotentReplay: Boolean = false,
-): StoreMemoCommit = StoreMemoCommit(
-    operationId = "op-$revision-$sequence",
-    memoId = "memo-1",
+): StoreCommit = StoreCommit(
     coreRevision = revision,
     eventSequence = sequence,
-    contentRevision = revision,
-    fileFingerprint = "fp-$revision",
     scopes = scopes,
     idempotentReplay = idempotentReplay,
 )

@@ -5,6 +5,7 @@ import android.net.Uri
 import com.lomo.app.R
 import com.lomo.app.provider.MediaLocations
 import com.lomo.domain.model.DraftId
+import com.lomo.domain.model.MemoEditSession
 import com.lomo.ui.component.input.InputEditorCommand
 import com.lomo.ui.component.input.InputToolbarActionId
 import com.lomo.ui.component.input.InputToolbarTool
@@ -14,8 +15,8 @@ import com.lomo.ui.icon.LomoIcons
 import kotlinx.collections.immutable.ImmutableList
 import kotlinx.collections.immutable.ImmutableSet
 import kotlinx.collections.immutable.persistentListOf
-import kotlinx.collections.immutable.persistentSetOf
 import kotlinx.collections.immutable.toImmutableList
+import kotlinx.collections.immutable.toPersistentSet
 import kotlinx.coroutines.flow.StateFlow
 
 data class MemoEditorSessionState(
@@ -79,9 +80,7 @@ data class MemoEditorOperations(
     /** The effective draft whose leases must be released on dismissal. */
     val onDismiss: ((DraftId) -> Unit)?,
     val onToolbarOrderChanged: (List<InputToolbarActionId>) -> Unit,
-) {
-    companion object
-}
+)
 
 data class MemoEditorSurface(
     val session: MemoEditorSessionState,
@@ -90,14 +89,13 @@ data class MemoEditorSurface(
     val operations: MemoEditorOperations,
 )
 
-fun memoEditorToolbarTools(recording: Boolean): ImmutableSet<InputToolbarActionId> =
-    memoEditorToolbarActionSet(recording = recording)
-
 object MemoEditorToolbarActionIds {
+    val video = InputToolbarActionId("video")
     val camera = InputToolbarActionId("camera")
     val image = InputToolbarActionId("image")
     val record = InputToolbarActionId("record")
     val tag = InputToolbarActionId("tag")
+    val reference = InputToolbarActionId("reference")
     val backfill = InputToolbarActionId("backfill")
     val clearBackfill = InputToolbarActionId("clear-backfill")
     val todo = InputToolbarActionId("todo")
@@ -110,9 +108,11 @@ object MemoEditorToolbarActionIds {
 
 fun defaultMemoEditorToolbarOrder(): List<InputToolbarActionId> = listOf(
     MemoEditorToolbarActionIds.camera,
+    MemoEditorToolbarActionIds.video,
     MemoEditorToolbarActionIds.image,
     MemoEditorToolbarActionIds.record,
     MemoEditorToolbarActionIds.tag,
+    MemoEditorToolbarActionIds.reference,
     MemoEditorToolbarActionIds.backfill,
     MemoEditorToolbarActionIds.todo,
     MemoEditorToolbarActionIds.reminder,
@@ -180,12 +180,9 @@ fun existingMemoEditorSurface(
     ),
 )
 
-private fun memoEditorToolbarActionSet(recording: Boolean): ImmutableSet<InputToolbarActionId> {
-    val actions = defaultMemoEditorToolbarOrder().toMutableSet()
-    if (!recording) {
-        actions -= MemoEditorToolbarActionIds.record
-    }
-    return actions.fold(persistentSetOf()) { result, actionId -> result.adding(actionId) }
+fun memoEditorToolbarTools(recording: Boolean): ImmutableSet<InputToolbarActionId> {
+    val tools = defaultMemoEditorToolbarOrder().toPersistentSet()
+    return if (recording) tools else tools.removing(MemoEditorToolbarActionIds.record)
 }
 
 private fun memoEditorToolbarTool(
@@ -199,6 +196,13 @@ private fun memoEditorToolbarTool(
             actionId = actionId,
             contentDescriptionRes = R.string.cd_memo_editor_take_photo,
             icon = LomoIcons.PhotoCamera,
+        )
+
+    MemoEditorToolbarActionIds.video ->
+        toolbarTool(
+            actionId = actionId,
+            contentDescriptionRes = R.string.memo_record_video,
+            icon = LomoIcons.Videocam,
         )
 
     MemoEditorToolbarActionIds.image ->
@@ -223,6 +227,13 @@ private fun memoEditorToolbarTool(
             contentDescriptionRes = R.string.cd_memo_editor_add_tag,
             command = InputEditorCommand.ToggleTagSelector,
             enabled = true,
+        )
+
+    MemoEditorToolbarActionIds.reference ->
+        toolbarTool(
+            actionId = actionId,
+            contentDescriptionRes = R.string.reference_search,
+            icon = LomoIcons.AlternateEmail,
         )
 
     MemoEditorToolbarActionIds.backfill ->
@@ -295,7 +306,7 @@ private fun memoEditorToolbarTool(
 private fun toolbarTool(
     actionId: InputToolbarActionId,
     contentDescriptionRes: Int,
-    icon: com.lomo.ui.icon.LomoIconSpec,
+    icon: com.lomo.ui.icon.LomoIcons,
     enabled: Boolean = true,
     tintRole: InputToolbarToolTintRole = InputToolbarToolTintRole.Default,
     placement: InputToolbarToolPlacement = InputToolbarToolPlacement.Primary,

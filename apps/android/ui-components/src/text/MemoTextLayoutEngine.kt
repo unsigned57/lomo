@@ -29,31 +29,16 @@ internal data class MemoTextLayout(val text: String, val lines: List<MemoTextLin
 
 internal data class MemoTextLine(
     val runs: List<MemoTextRun>,
-    val expansionSlots: List<MemoTextExpansionSlot>,
     val ellipsis: MemoTextEllipsis?,
-    val naturalWidthPx: Float,
     val visualWidthPx: Float,
     val topPx: Float,
     val baselinePx: Float,
     val bottomPx: Float,
-    val isJustified: Boolean,
-    val wasForcedBreak: Boolean,
 )
 
 internal data class MemoTextEllipsis(val xPx: Float, val widthPx: Float)
 
-internal data class MemoTextRun(
-    val start: Int,
-    val end: Int,
-    val text: String,
-    val xPx: Float,
-    val naturalWidthPx: Float,
-    val extraAfterWidthPx: Float,
-    val kind: MemoTextRunKind,
-) {
-    val isWhitespace: Boolean
-        get() = kind == MemoTextRunKind.Whitespace
-}
+internal data class MemoTextRun(val start: Int, val end: Int, val xPx: Float, val kind: MemoTextRunKind)
 
 internal enum class MemoTextRunKind {
     Cjk,
@@ -62,15 +47,6 @@ internal enum class MemoTextRunKind {
     Punctuation,
     Other,
 }
-
-internal data class MemoTextExpansionSlot(
-    val boundaryOffset: Int,
-    val kind: MemoTextExpansionSlotKind,
-    val extraWidthPx: Float,
-    val leftText: String,
-    val rightText: String,
-    val afterRunIndex: Int,
-)
 
 internal enum class MemoTextExpansionSlotKind {
     CjkCharacter,
@@ -206,7 +182,7 @@ internal class MemoTextLayoutEngine(private val measurer: MemoTextMeasurer) {
         kind: MemoTextRunKind,
         baseLetterSpacingPx: Float,
     ): LayoutToken {
-        val graphemeCount = countCodePoints(text, start, end)
+        val graphemeCount = text.codePointCount(start, end)
         val spacing = (graphemeCount - 1).coerceAtLeast(0) * baseLetterSpacingPx
         return LayoutToken(
             source = text,
@@ -224,13 +200,12 @@ internal class MemoTextLayoutEngine(private val measurer: MemoTextMeasurer) {
         var currentWidth = 0f
         var index = 0
 
-        fun flush(hardBreak: Boolean, forcedBreak: Boolean) {
+        fun flush(hardBreak: Boolean) {
             trimTrailingWhitespace(current)
             if (current.isNotEmpty() || hardBreak) {
                 lines +=
                     NaturalLine(
                         tokens = current.toList(),
-                        forcedBreak = forcedBreak,
                         endsWithHardBreak = hardBreak,
                     )
             }
@@ -240,20 +215,14 @@ internal class MemoTextLayoutEngine(private val measurer: MemoTextMeasurer) {
 
         while (index < tokens.size) {
             val token = tokens[index]
-            if (token.hardBreak) {
-                flush(hardBreak = true, forcedBreak = false)
-                index += 1
-                continue
-            }
-
             val tokenFitsEmptyLine = token.widthPx <= input.maxWidthPx
             val candidateWidth = currentWidth + token.widthWithLeadingBoundary(current, input.baseLetterSpacingPx)
             when {
+                token.hardBreak -> flush(hardBreak = true)
+
                 current.isEmpty() && !tokenFitsEmptyLine -> {
                     val forced = splitOversizedToken(token, input)
                     lines += forced.lines
-                    current.clear()
-                    currentWidth = 0f
                     forced.remainder?.let { remainder ->
                         current += remainder
                         currentWidth = remainder.widthPx
@@ -265,43 +234,26 @@ internal class MemoTextLayoutEngine(private val measurer: MemoTextMeasurer) {
                     currentWidth = candidateWidth
                 }
 
-                token.startsWithLineStartForbiddenPunctuation -> {
-                    // Kinsoku: closing/neutral punctuation must not open a line, so it hangs
-                    // onto the overflowing line instead of wrapping.
-                    current += token
-                    currentWidth = candidateWidth
-                }
-
                 else -> {
-                    // Kinsoku: an opening mark must not end a line, so carry it onto the new
-                    // line together with the token that follows it.
-                    val carried =
-                        current.lastOrNull()?.takeIf {
-                            it.endsWithLineEndForbiddenPunctuation && current.size > 1
-                        }
-                    if (carried != null) {
-                        current.removeAt(current.lastIndex)
+                    // Keep closing marks with their preceding glyph and opening marks with
+                    // the following text. The canvas cannot draw past its measured right edge.
+                    val split = current.lastLegalBreakBefore(token)
+                    val carry = if (split == 0) emptyList() else current.drop(split)
+                    if (carry.isNotEmpty()) current.subList(split, current.size).clear()
+                    flush(hardBreak = false)
+                    for (moved in carry) {
+                        currentWidth += moved.widthWithLeadingBoundary(current, input.baseLetterSpacingPx)
+                        current += moved
                     }
-                    flush(hardBreak = false, forcedBreak = false)
-                    if (carried != null) {
-                        current += carried
-                        currentWidth = carried.widthPx
-                    }
-                    if (!token.isWhitespace) {
-                        current += token
-                        currentWidth += token.widthPx +
-                            if (current.size > 1) {
-                                input.baseLetterSpacingPx
-                            } else {
-                                0f
-                            }
-                    }
+                    // Retry on the shorter line. An indivisible cluster wider than the entire
+                    // column uses a forced break, keeping all source offsets and making progress.
+                    if (!token.isWhitespace) continue
                 }
             }
             index += 1
         }
 
-        flush(hardBreak = false, forcedBreak = false)
+        flush(hardBreak = false)
         return lines
     }
 
@@ -316,12 +268,12 @@ internal class MemoTextLayoutEngine(private val measurer: MemoTextMeasurer) {
             val piece = createToken(input.text, index, next, token.kind, input.baseLetterSpacingPx)
             val candidateWidth = currentWidth + piece.widthWithLeadingBoundary(current, input.baseLetterSpacingPx)
             if (current.isNotEmpty() && candidateWidth > input.maxWidthPx) {
-                lines += NaturalLine(tokens = current.toList(), forcedBreak = true, endsWithHardBreak = false)
+                lines += NaturalLine(tokens = current.toList(), endsWithHardBreak = false)
                 current.clear()
                 currentWidth = 0f
             }
+            currentWidth += piece.widthWithLeadingBoundary(current, input.baseLetterSpacingPx)
             current += piece
-            currentWidth += piece.widthWithLeadingBoundary(current.dropLast(1), input.baseLetterSpacingPx)
             index = next
         }
         return ForcedSplitResult(lines = lines, remainder = current.singleOrWhole())
@@ -335,89 +287,34 @@ internal class MemoTextLayoutEngine(private val measurer: MemoTextMeasurer) {
         shouldJustify: Boolean,
     ): MemoTextLine {
         val ellipsisWidth = input.ellipsisWidthPx.takeIf { hasEllipsis }
-        val naturalWidth =
-            tokens.sumOf { it.widthPx.toDouble() }.toFloat() +
-                input.baseLetterSpacingPx * (tokens.size - 1).coerceAtLeast(0) +
-                if (ellipsisWidth != null) {
-                    ellipsisWidth +
-                        if (tokens.isNotEmpty()) {
-                            input.baseLetterSpacingPx
-                        } else {
-                            0f
-                        }
-                } else {
-                    0f
-                }
-        val extra = (input.maxWidthPx - naturalWidth).coerceAtLeast(0f)
-        val selectedSlots =
-            if (shouldJustify && extra > 0f) {
-                selectExpansionSlots(tokens, input.protectedRanges)
-            } else {
-                emptyList()
-            }
-        val requiredPerSlot =
-            if (selectedSlots.isNotEmpty()) {
-                extra / selectedSlots.size
-            } else {
-                0f
-            }
-        // Justification may widen each slot by at most 0.15em; beyond the cap the line stays
-        // ragged instead of over-stretching CJK glyphs.
-        val slotsWithExtra =
-            if (requiredPerSlot > 0f &&
-                requiredPerSlot <= input.fontSizePx * JUSTIFICATION_SLOT_EXPANSION_LIMIT_EM
-            ) {
-                selectedSlots.map { it.copy(extraWidthPx = requiredPerSlot) }
-            } else {
-                emptyList()
-            }
-        val extrasByRunIndex = slotsWithExtra.associate { it.afterRunIndex to it.extraWidthPx }
+        val boundaries = if (ellipsisWidth == null) (tokens.size - 1).coerceAtLeast(0) else tokens.size
+        val textWidth = tokens.sumOf { it.widthPx.toDouble() }.toFloat()
+        val naturalWidth = textWidth + input.baseLetterSpacingPx * (tokens.size - 1).coerceAtLeast(0) +
+            if (ellipsisWidth == null) 0f else ellipsisWidth + if (tokens.isEmpty()) 0f else input.baseLetterSpacingPx
+        val slack = input.maxWidthPx - naturalWidth
+        val slots = if (shouldJustify && slack > 0f) {
+            expansionBoundaries(tokens, input.protectedRanges)
+        } else {
+            emptySet()
+        }
+        // Above 0.15em the line remains ragged.
+        val stretch = if (slots.isEmpty()) 0f else slack / slots.size
+        val justify = stretch > 0f && stretch <= input.fontSizePx * JUSTIFICATION_SLOT_EXPANSION_LIMIT_EM
         val runs = mutableListOf<MemoTextRun>()
         var x = 0f
         tokens.forEachIndexed { index, token ->
-            val extraAfter = extrasByRunIndex[index] ?: 0f
-            val baseSpacingAfter =
-                if (index < tokens.lastIndex || ellipsisWidth != null) {
-                    input.baseLetterSpacingPx
-                } else {
-                    0f
-                }
-            runs +=
-                MemoTextRun(
-                    start = token.start,
-                    end = token.end,
-                    text = input.text.substring(token.start, token.end),
-                    xPx = x,
-                    naturalWidthPx = token.widthPx,
-                    extraAfterWidthPx = baseSpacingAfter + extraAfter,
-                    kind = token.kind,
-                )
+            val extraAfter = if (justify && index in slots) stretch else 0f
+            val baseSpacingAfter = if (index < boundaries) input.baseLetterSpacingPx else 0f
+            runs += MemoTextRun(token.start, token.end, x, token.kind)
             x += token.widthPx + baseSpacingAfter + extraAfter
         }
-        val ellipsis =
-            ellipsisWidth?.let { width ->
-                MemoTextEllipsis(
-                    xPx = x,
-                    widthPx = width,
-                )
-            }
-        val visualWidth =
-            if (slotsWithExtra.isNotEmpty()) {
-                input.maxWidthPx
-            } else {
-                naturalWidth
-            }
         return MemoTextLine(
             runs = runs,
-            expansionSlots = slotsWithExtra,
-            ellipsis = ellipsis,
-            naturalWidthPx = naturalWidth,
-            visualWidthPx = visualWidth,
+            ellipsis = ellipsisWidth?.let { MemoTextEllipsis(x, it) },
+            visualWidthPx = if (justify) input.maxWidthPx else naturalWidth,
             topPx = topPx,
             baselinePx = baselinePx,
             bottomPx = bottomPx,
-            isJustified = slotsWithExtra.isNotEmpty(),
-            wasForcedBreak = forcedBreak,
         )
     }
 
@@ -427,7 +324,6 @@ internal class MemoTextLayoutEngine(private val measurer: MemoTextMeasurer) {
         } else {
             copy(
                 tokens = tokens.fitBeforeEllipsis(input),
-                forcedBreak = false,
                 hasEllipsis = true,
             )
         }
@@ -438,38 +334,25 @@ internal class MemoTextLayoutEngine(private val measurer: MemoTextMeasurer) {
 
         val fitted = mutableListOf<LayoutToken>()
         var width = 0f
-        var shouldFitMoreTokens = true
         for (token in this) {
-            if (shouldFitMoreTokens) {
-                val tokenWidth = token.widthWithLeadingBoundary(fitted, input.baseLetterSpacingPx)
-                if (canFitTokenBeforeEllipsis(width, tokenWidth, fitted + token, input, ellipsisWidth)) {
-                    fitted += token
-                    width += tokenWidth
-                } else {
-                    width = fitTokenPiecesBeforeEllipsis(token, input, fitted, width)
-                    shouldFitMoreTokens = false
-                }
+            val tokenWidth = token.widthWithLeadingBoundary(fitted, input.baseLetterSpacingPx)
+            if (width + tokenWidth + input.baseLetterSpacingPx + ellipsisWidth > input.maxWidthPx) {
+                fitTokenPiecesBeforeEllipsis(token, input, fitted, width, ellipsisWidth)
+                break
             }
+            fitted += token
+            width += tokenWidth
         }
         return fitted
     }
-
-    private fun canFitTokenBeforeEllipsis(
-        currentWidthPx: Float,
-        tokenWidthPx: Float,
-        tokensWithCandidate: List<LayoutToken>,
-        input: MemoTextLayoutInput,
-        ellipsisWidthPx: Float,
-    ): Boolean = currentWidthPx + tokenWidthPx +
-        ellipsisSpacingAfter(tokensWithCandidate, input.baseLetterSpacingPx) +
-        ellipsisWidthPx <= input.maxWidthPx
 
     private fun fitTokenPiecesBeforeEllipsis(
         token: LayoutToken,
         input: MemoTextLayoutInput,
         fitted: MutableList<LayoutToken>,
         initialWidth: Float,
-    ): Float {
+        ellipsisWidth: Float,
+    ) {
         var width = initialWidth
         var index = token.start
         while (index < token.end) {
@@ -477,49 +360,35 @@ internal class MemoTextLayoutEngine(private val measurer: MemoTextMeasurer) {
             val next = index + Character.charCount(codePoint)
             val piece = createToken(input.text, index, next, token.kind, input.baseLetterSpacingPx)
             val pieceWidth = piece.widthWithLeadingBoundary(fitted, input.baseLetterSpacingPx)
-            val widthWithEllipsis =
-                width + pieceWidth + ellipsisSpacingAfter(fitted + piece, input.baseLetterSpacingPx) +
-                    input.ellipsisWidthPx
+            val widthWithEllipsis = width + pieceWidth + input.baseLetterSpacingPx + ellipsisWidth
             if (widthWithEllipsis > input.maxWidthPx) break
             fitted += piece
             width += pieceWidth
             index = next
         }
-        return width
     }
 
     private val MemoTextLayoutInput.ellipsisWidthPx: Float
         get() = measurer.measureText(MEMO_TEXT_ELLIPSIS, 0, MEMO_TEXT_ELLIPSIS.length)
 
-    private fun selectExpansionSlots(
+    private fun expansionBoundaries(
         tokens: List<LayoutToken>,
         protectedRanges: List<MemoTextProtectedRange>,
-    ): List<MemoTextExpansionSlot> {
-        val candidates =
-            tokens
-                .windowed(size = 2, partialWindows = false)
-                .mapIndexedNotNull { index, pair ->
-                    val left = pair[0]
-                    val right = pair[1]
-                    val boundaryOffset = left.end
-                    val kind = expansionKind(left, right) ?: return@mapIndexedNotNull null
-                    if (protectedRanges.any { range -> range.containsInteriorBoundary(boundaryOffset) }) {
-                        return@mapIndexedNotNull null
-                    }
-                    MemoTextExpansionSlot(
-                        boundaryOffset = boundaryOffset,
-                        kind = kind,
-                        extraWidthPx = 0f,
-                        leftText = leftText(left),
-                        rightText = rightText(right),
-                        afterRunIndex = index,
-                    )
+    ): Set<Int> {
+        val selected = mutableSetOf<Int>()
+        var preferred: MemoTextExpansionSlotKind? = null
+        for (index in 0 until tokens.lastIndex) {
+            val left = tokens[index]
+            val kind = expansionKind(left, tokens[index + 1]) ?: continue
+            if (protectedRanges.none { it.containsInteriorBoundary(left.end) }) {
+                if (preferred == null || kind < preferred) {
+                    preferred = kind
+                    selected.clear()
                 }
-        val preferredKind =
-            MemoTextExpansionSlotKind.entries.firstOrNull { kind ->
-                candidates.any { it.kind == kind }
-            } ?: return emptyList()
-        return candidates.filter { it.kind == preferredKind }
+                if (kind == preferred) selected += index
+            }
+        }
+        return selected
     }
 
     private companion object {

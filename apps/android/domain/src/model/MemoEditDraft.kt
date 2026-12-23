@@ -31,14 +31,19 @@ data class MemoEditDraft(
         }
     }
 
-    /** Returns whether this draft can be reopened against the supplied current snapshot. */
-    fun matchesBaseline(currentMemoId: String, currentRevision: Long, currentFingerprint: String): Boolean =
-        memoId == currentMemoId &&
-            baselineRevision == currentRevision &&
-            baselineFingerprint == currentFingerprint
+    fun matchesBaseline(baseline: EditBaseline): Boolean = memoId == baseline.memoId &&
+        baselineRevision == baseline.contentRevision &&
+        baselineFingerprint == baseline.fileFingerprint
 
     private companion object {
         const val MAX_MEMO_ID_LENGTH = 512
         const val MAX_FINGERPRINT_LENGTH = 256
     }
 }
+
+/** Only the buffer can be recovered. The persisted revision and fingerprint come from the full snapshot. */
+data class MemoEditSession(
+    val snapshot: EditableMemoSnapshot,
+    val draftId: DraftId,
+    val initialContent: String = snapshot.memo.content,
+)

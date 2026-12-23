@@ -11,23 +11,6 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 
-/*
- * Behavior Contract:
- * Capability: an expanded memo keeps its geometry while a committed todo update reloads;
- * owning layer: app; priority: P1.
- * Scenarios:
- * - Given an expanded full snapshot, when a newer revision starts loading, then the row
- *   keeps presenting the last confirmed full body until its replacement arrives.
- * - Given refresh is pending, when collapsed, then only the current bounded preview is shown.
- * - Given refresh completes, when the row is presented, then the newer full body replaces it.
- * - Given the workspace changes, when its first load waits, then no old full body is retained.
- * Observable outcomes: presented full/preview content during refresh and after replacement.
- * TDD proof: RED refresh-red.log (bounded preview replaced full body); GREEN app-green.log,
- * under target/lomo/reports/manual/interaction-latency/.
- * Production scope: apps/android/app/src/feature/main/MemoListExpandCoordinator.kt
- * Production scope: apps/android/app/src/feature/main/MemoExpansionState.kt
- * Excludes: durable write correctness and physical-device frame timing.
- */
 @OptIn(ExperimentalCoroutinesApi::class)
 class MemoRefreshContinuityTest :
     FunSpec({

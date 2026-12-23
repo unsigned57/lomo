@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Format (all|staged|files) or verify (check) Kotlin sources with the detekt ktlint wrapper.
+# Format (all|files) or verify (check) Kotlin sources with the detekt ktlint wrapper.
 # Every run first proves the ktlint rule set is active: an unformatted canary must be reported.
 set -euo pipefail
 
@@ -14,42 +14,34 @@ mode="${1:-all}"
 shift || true
 
 inputs=()
-case "$mode" in
-  all|check)
-    for module in app domain data ui-components quality/detekt-rules; do
-      mod_dir="apps/android/$module"
-      if [ ! -d "$mod_dir" ]; then
-        echo "kotlin-detekt-format: missing expected module directory: $mod_dir" >&2
-        exit 1
-      fi
-      [ -d "$mod_dir/src" ] && inputs+=("$mod_dir/src")
-      [ -d "$mod_dir/test" ] && inputs+=("$mod_dir/test")
-      [ -d "$mod_dir/test@android" ] && inputs+=("$mod_dir/test@android")
-    done
-    ;;
-  staged)
-    while IFS= read -r file; do
-      [ -n "$file" ] || continue
-      [ -f "$file" ] || continue
-      inputs+=("$file")
-    done < <(git -C "$repo_root" diff --cached --name-only --diff-filter=ACMR -- '*.kt' '*.kts')
-    if [ "${#inputs[@]}" -eq 0 ]; then
-      echo "kotlin-detekt-format: no staged Kotlin files"
-      exit 0
-    fi
-    ;;
-  files)
-    inputs=("$@")
-    if [ "${#inputs[@]}" -eq 0 ]; then
-      echo "kotlin-detekt-format: no files provided" >&2
+if [ "$mode" = files ] || { [ "$mode" = check ] && [ "$#" -gt 0 ]; }; then
+  if [ "$#" -eq 0 ]; then
+    echo "kotlin-detekt-format: no files provided" >&2
+    exit 1
+  fi
+  for file in "$@"; do
+    # A colon would split a single path into multiple detekt inputs.
+    if [[ ! -f "$file" || "$file" == *:* || "$file" != *.kt && "$file" != *.kts ]]; then
+      echo "kotlin-detekt-format: invalid Kotlin input: $file" >&2
       exit 1
     fi
-    ;;
-  *)
-    echo "Usage: quality/scripts/kotlin_detekt_format.sh [all|check|staged|files <paths...>]" >&2
-    exit 1
-    ;;
-esac
+    inputs+=("$file")
+  done
+elif [ "$mode" = all ] || [ "$mode" = check ]; then
+  for module in app domain data ui-components quality/detekt-rules; do
+    mod_dir="apps/android/$module"
+    if [ ! -d "$mod_dir" ]; then
+      echo "kotlin-detekt-format: missing expected module directory: $mod_dir" >&2
+      exit 1
+    fi
+    [ -d "$mod_dir/src" ] && inputs+=("$mod_dir/src")
+    [ -d "$mod_dir/test" ] && inputs+=("$mod_dir/test")
+    [ -d "$mod_dir/test@android" ] && inputs+=("$mod_dir/test@android")
+  done
+else
+  echo "Usage: quality/scripts/kotlin_detekt_format.sh [all|check [paths...]|files <paths...>]" >&2
+  exit 1
+fi
 
 echo "kotlin-detekt-format: formatting ${#inputs[@]} path(s) ($mode)"
 
@@ -60,14 +52,7 @@ export LOMO_DETEKT_INCLUDE_CUSTOM_RULES=0
 # The ktlint wrapper/repackage jars are this script's own resolved plugins — passed
 # as explicit detekt CLI arguments, not through an ambient environment channel.
 #
-# Resolve and verify the pinned engine AND every plugin jar once up front: the
-# per-batch `|| true` below exists for detekt's residual-finding exit codes only
-# — engine/plugin integrity is not a finding. Without this, a jar that fails
-# verification inside `lomo_detekt_run` would make every tolerated batch a
-# silent no-op instead of aborting the format run.
-# (`lomo_detekt_extra_plugin_jars` is verified too because `lomo_detekt_run`
-# still loads that channel per batch even with custom rules disabled; the
-# rules jar is NOT on this script's load path and stays unverified here.)
+# Verify the pinned engine and plugins before processing any batch.
 lomo_detekt_cli_jar >/dev/null
 lomo_detekt_extra_plugin_jars >/dev/null
 

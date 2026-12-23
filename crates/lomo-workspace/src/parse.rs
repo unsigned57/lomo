@@ -10,14 +10,12 @@ use std::collections::{BTreeMap, HashMap};
 use lomo_core::LomoError;
 
 use crate::document::{
-    DocumentBuild, DocumentFormat, MemoBuild, WorkspaceDocument, WorkspaceMemo, memo_from_build,
+    DocumentFormat, MemoBuild, WorkspaceDocument, WorkspaceMemo, memo_from_build,
 };
 use crate::header::{parse_memo_header_line, validate_filename_stem};
 use crate::limits::validation;
 use crate::reminder::ReminderRef;
-use crate::render::{
-    RenderBlock, RenderDocumentV1, RenderInline, SemanticFactKind, project_markdown_facts,
-};
+use crate::render::{RenderBlock, RenderDocumentV1, SemanticFactKind, project_markdown_facts};
 use crate::source::{ByteSpan, SourceBytes};
 use crate::types::MemoIdentity;
 
@@ -62,7 +60,6 @@ pub fn parse_workspace_document(
     // Single semantic body projection for the whole source. Workspace render IR is this value —
     // callers must not re-tokenize the same body for RenderDocumentV1.
     let render = project_markdown_facts(source)?;
-    let gfm = count_gfm_facts(&render);
 
     let lines = build_line_table(source.as_str());
     let protected_spans = protected_document_spans(source, &render, &lines)?;
@@ -141,16 +138,12 @@ pub fn parse_workspace_document(
     };
     project_document_facts(source, &render, &mut memos)?;
 
-    Ok(WorkspaceDocument::from_build(DocumentBuild {
-        source: source.clone(),
+    Ok(WorkspaceDocument::new(
+        source.clone(),
         format,
         memos,
         render,
-        offset_events: gfm.offset,
-        heading_events: gfm.heading,
-        image_events: gfm.image,
-        link_events: gfm.link,
-    }))
+    ))
 }
 
 struct OpenMemo {
@@ -159,13 +152,6 @@ struct OpenMemo {
     end_line: usize,
     body_start: usize,
     content: String,
-}
-
-struct GfmEventFacts {
-    offset: u32,
-    heading: u32,
-    image: u32,
-    link: u32,
 }
 
 /// Logical line with absolute byte offsets into the source string.
@@ -495,74 +481,6 @@ fn collect_protected_blocks(blocks: &[RenderBlock], inside_list: bool, spans: &m
             | RenderBlock::Heading { .. }
             | RenderBlock::ThematicBreak { .. }
             | RenderBlock::Table { .. } => {}
-        }
-    }
-}
-
-/// GFM structural facts projected from the owned render IR (same node stream, not a second pass).
-fn count_gfm_facts(render: &RenderDocumentV1) -> GfmEventFacts {
-    let mut heading = 0u32;
-    let mut image = 0u32;
-    let mut link = 0u32;
-    count_blocks(render.blocks(), &mut heading, &mut image, &mut link);
-    GfmEventFacts {
-        // Node count is the IR-side event budget from the single projection.
-        offset: render.node_count().max(1),
-        heading,
-        image,
-        link,
-    }
-}
-
-fn count_blocks(blocks: &[RenderBlock], heading: &mut u32, image: &mut u32, link: &mut u32) {
-    for block in blocks {
-        match block {
-            RenderBlock::Heading { inlines, .. } => {
-                *heading = heading.saturating_add(1);
-                count_inlines(inlines, image, link);
-            }
-            RenderBlock::Paragraph { inlines, .. } => count_inlines(inlines, image, link),
-            RenderBlock::BlockQuote { blocks, .. } => count_blocks(blocks, heading, image, link),
-            RenderBlock::List { items, .. } => {
-                for item in items {
-                    count_blocks(&item.blocks, heading, image, link);
-                }
-            }
-            RenderBlock::Table { header, rows, .. } => {
-                for cell in header.iter().chain(rows.iter().flatten()) {
-                    count_inlines(&cell.inlines, image, link);
-                }
-            }
-            RenderBlock::CodeBlock { .. }
-            | RenderBlock::ThematicBreak { .. }
-            | RenderBlock::HtmlBlock { .. } => {}
-        }
-    }
-}
-
-fn count_inlines(inlines: &[RenderInline], image: &mut u32, link: &mut u32) {
-    for inline in inlines {
-        match inline {
-            RenderInline::Image { .. } => *image = image.saturating_add(1),
-            RenderInline::Link { children, .. } => {
-                *link = link.saturating_add(1);
-                count_inlines(children, image, link);
-            }
-            RenderInline::Strong { children, .. }
-            | RenderInline::Emphasis { children, .. }
-            | RenderInline::Strikethrough { children, .. }
-            | RenderInline::Underline { children, .. }
-            | RenderInline::Highlight { children, .. }
-            | RenderInline::WikiReference { children, .. } => {
-                count_inlines(children, image, link);
-            }
-            RenderInline::Text { .. }
-            | RenderInline::Code { .. }
-            | RenderInline::Tag { .. }
-            | RenderInline::Reminder { .. }
-            | RenderInline::SoftBreak { .. }
-            | RenderInline::HardBreak { .. }
-            | RenderInline::HtmlInline { .. } => {}
         }
     }
 }

@@ -1,214 +1,77 @@
 package com.lomo.app.feature.synccenter
 
-import com.lomo.domain.model.RemoteSyncBinaryConflictFacts
-import com.lomo.domain.model.RemoteSyncConfigSummary
+import com.lomo.app.feature.synccenter.SyncCenterLoadState.Ready
 import com.lomo.domain.model.RemoteSyncConflictPage
-import com.lomo.domain.model.RemoteSyncMarkdownConflictFacts
-import com.lomo.domain.model.RemoteSyncSessionProgress
-import kotlinx.collections.immutable.persistentListOf
-import kotlinx.collections.immutable.persistentMapOf
+import com.lomo.domain.model.RemoteSyncConflictPathStatus
+import com.lomo.domain.model.RemoteSyncConflictResolution
+import com.lomo.domain.model.RemoteSyncConflictResolveResult
+import kotlinx.collections.immutable.minus
 import kotlinx.collections.immutable.toImmutableList
-import kotlinx.collections.immutable.toImmutableMap
 
-/** Result of an initial or refresh load from the repository. */
-fun applySyncCenterLoadSuccess(
-    state: SyncCenterUiState,
-    config: RemoteSyncConfigSummary,
-    session: RemoteSyncSessionProgress,
-    page: RemoteSyncConflictPage,
-): SyncCenterUiState = state.copy(
-    load =
-    SyncCenterLoadState.Ready(
-        config = config,
-        session = session,
-        conflictPage = page,
-        items = page.items.toImmutableList(),
-        selectedPath = null,
-        perPathResolutionKind = persistentMapOf(),
-        mergedDrafts = persistentMapOf(),
-        markdownDetailByPath = persistentMapOf(),
-        binaryDetailByPath = persistentMapOf(),
-        isLoadingDetail = false,
+internal fun Ready.append(page: RemoteSyncConflictPage): Ready {
+    val items = (conflictPage.items + page.items).distinctBy { it.path }.toImmutableList()
+    return copy(conflictPage = page.copy(items = items), lastError = null)
+}
+
+internal fun Ready.resolved(result: RemoteSyncConflictResolveResult): Ready {
+    val applied = result.appliedPaths.toSet()
+    val remaining = conflictPage.items.filterNot { it.path in applied }.toImmutableList()
+    val selected = selectedPath?.takeUnless { it in applied }
+    val closed = conflictPage.items.count { it.path in applied && it.status == RemoteSyncConflictPathStatus.Open }
+    val knownOpen = remaining.count { it.status == RemoteSyncConflictPathStatus.Open }
+    val totalOpen = if (conflictPage.nextCursor == null) {
+        knownOpen
+    } else {
+        maxOf(
+            knownOpen,
+            overview.attentionCount - closed,
+        )
+    }
+    return copy(
+        overview = overview.copy(attentionCount = totalOpen),
+        conflictPage = conflictPage.copy(
+            sessionId = result.sessionId,
+            conflictRevision = result.conflictRevision,
+            items = remaining,
+        ),
+        selectedPath = selected,
+        perPathResolutionKind = perPathResolutionKind - applied,
+        mergedDrafts = mergedDrafts - applied,
+        markdownDetailByPath = markdownDetailByPath - applied,
+        binaryDetailByPath = binaryDetailByPath - applied,
+        isLoadingDetail = selected != null && isLoadingDetail,
         isResolving = false,
         lastError = null,
-        appliedPaths = persistentListOf(),
-    ),
-)
-
-fun applySyncCenterLoadFailure(state: SyncCenterUiState, message: String): SyncCenterUiState =
-    state.copy(load = SyncCenterLoadState.Failed(message = message))
-
-fun applySyncCenterPageAppend(state: SyncCenterUiState, page: RemoteSyncConflictPage): SyncCenterUiState {
-    val ready = state.load as? SyncCenterLoadState.Ready ?: return state
-    val mergedItems = (ready.items + page.items).distinctBy { it.path }.toImmutableList()
-    return state.copy(
-        load =
-        ready.copy(
-            conflictPage = page.copy(items = mergedItems),
-            items = mergedItems,
-        ),
     )
 }
 
-fun applySyncCenterResolveSuccess(
-    state: SyncCenterUiState,
-    sessionId: String,
-    conflictRevision: Long,
-    appliedPaths: List<String>,
-): SyncCenterUiState {
-    val ready = state.load as? SyncCenterLoadState.Ready ?: return state
-    val applied = appliedPaths.toSet()
-    val remaining = ready.items.filterNot { it.path in applied }.toImmutableList()
-    val nextKinds =
-        ready.perPathResolutionKind
-            .filterKeys { it !in applied }
-            .toImmutableMap()
-    val nextDrafts =
-        ready.mergedDrafts
-            .filterKeys { it !in applied }
-            .toImmutableMap()
-    val nextMarkdown =
-        ready.markdownDetailByPath
-            .filterKeys { it !in applied }
-            .toImmutableMap()
-    val nextBinary =
-        ready.binaryDetailByPath
-            .filterKeys { it !in applied }
-            .toImmutableMap()
-    val nextSelected =
-        ready.selectedPath?.takeIf { path -> remaining.any { it.path == path } }
-    return state.copy(
-        load =
-        ready.copy(
-            conflictPage =
-            ready.conflictPage.copy(
-                sessionId = sessionId,
-                conflictRevision = conflictRevision,
-                items = remaining,
-            ),
-            items = remaining,
-            selectedPath = nextSelected,
-            perPathResolutionKind = nextKinds,
-            mergedDrafts = nextDrafts,
-            markdownDetailByPath = nextMarkdown,
-            binaryDetailByPath = nextBinary,
-            isLoadingDetail = false,
-            isResolving = false,
-            lastError = null,
-            appliedPaths = appliedPaths.toImmutableList(),
-            config =
-            ready.config.copy(
-                attentionCount =
-                remaining.count {
-                    it.status == com.lomo.domain.model.RemoteSyncConflictPathStatus.Open
-                },
-            ),
-        ),
-        pane =
-        when {
-            nextSelected == null && !state.layout.isListDetail -> SyncCenterPane.Conflicts
-            else -> state.pane
+internal fun SyncCenterUiState.resized(expanded: Boolean): SyncCenterUiState {
+    val hasSelection = (load as? Ready)?.selectedPath != null
+    return copy(
+        isListDetail = expanded,
+        pane = when {
+            expanded && pane == SyncCenterPane.ConflictDetail -> SyncCenterPane.Conflicts
+            !expanded && pane == SyncCenterPane.Conflicts && hasSelection -> SyncCenterPane.ConflictDetail
+            else -> pane
         },
     )
 }
 
-/**
- * Apply a successful markdown detail load for [path].
- *
- * Ignores stale completions when [path] is no longer selected.
- */
-fun applySyncCenterMarkdownDetailSuccess(
-    state: SyncCenterUiState,
-    path: String,
-    facts: RemoteSyncMarkdownConflictFacts,
-): SyncCenterUiState {
-    val ready = state.load as? SyncCenterLoadState.Ready ?: return state
-    if (ready.selectedPath != path) {
-        return state.copy(load = ready.copy(isLoadingDetail = false))
-    }
-    val nextMap =
-        ready.markdownDetailByPath
-            .toMutableMap()
-            .apply { put(path, facts) }
-            .toImmutableMap()
-    return state.copy(
-        load =
-        ready.copy(
-            markdownDetailByPath = nextMap,
-            isLoadingDetail = false,
-            lastError = null,
-        ),
+internal fun Ready.choose(path: String, kind: String): Ready {
+    if (isResolving || selectedPath != path) return this
+    val merging = kind == RemoteSyncConflictResolution.KIND_MERGED_BODY
+    return copy(
+        perPathResolutionKind = perPathResolutionKind.putting(path, kind),
+        mergedDrafts = if (merging) mergedDrafts else mergedDrafts.removing(path),
+        lastError = null,
     )
 }
 
-/**
- * Apply a successful binary detail load for [path].
- *
- * Ignores stale completions when [path] is no longer selected. Never invents text bodies.
- */
-fun applySyncCenterBinaryDetailSuccess(
-    state: SyncCenterUiState,
-    path: String,
-    facts: RemoteSyncBinaryConflictFacts,
-): SyncCenterUiState {
-    val ready = state.load as? SyncCenterLoadState.Ready ?: return state
-    if (ready.selectedPath != path) {
-        return state.copy(load = ready.copy(isLoadingDetail = false))
-    }
-    val nextMap =
-        ready.binaryDetailByPath
-            .toMutableMap()
-            .apply { put(path, facts) }
-            .toImmutableMap()
-    return state.copy(
-        load =
-        ready.copy(
-            binaryDetailByPath = nextMap,
-            isLoadingDetail = false,
-            lastError = null,
-        ),
-    )
-}
-
-/**
- * Detail load failed closed: clear loading flag and surface structured lastError.
- *
- * Stale failures for a deselected path only clear the loading flag.
- */
-fun applySyncCenterDetailFailure(state: SyncCenterUiState, path: String, message: String): SyncCenterUiState {
-    val ready = state.load as? SyncCenterLoadState.Ready ?: return state
-    if (ready.selectedPath != path) {
-        return state.copy(load = ready.copy(isLoadingDetail = false))
-    }
-    return state.copy(
-        load =
-        ready.copy(
-            isLoadingDetail = false,
-            lastError = message,
-        ),
-    )
-}
-
-/**
- * Applies the post-write durable session projection after a cancel request.
- *
- * The record is authoritative — `Cancelling`/`Cancelled` arrive from Rust, not from a
- * presentation flag.
- */
-fun applySyncCenterSessionUpdate(state: SyncCenterUiState, session: RemoteSyncSessionProgress): SyncCenterUiState {
-    val ready = state.load as? SyncCenterLoadState.Ready ?: return state
-    return state.copy(
-        load =
-        ready.copy(
-            session = session,
-            lastError = null,
-        ),
-    )
-}
-
-fun applySyncCenterResolveFailure(state: SyncCenterUiState, message: String): SyncCenterUiState {
-    val ready = state.load as? SyncCenterLoadState.Ready ?: return state
-    return state.copy(
-        load = ready.copy(isResolving = false, lastError = message),
+internal fun Ready.edit(path: String, draft: String): Ready {
+    if (isResolving || selectedPath != path) return this
+    val kind = perPathResolutionKind[path] ?: RemoteSyncConflictResolution.KIND_MERGED_BODY
+    return copy(
+        mergedDrafts = mergedDrafts.putting(path, draft),
+        perPathResolutionKind = perPathResolutionKind.putting(path, kind),
     )
 }

@@ -1,6 +1,8 @@
 package com.lomo.domain.model
 
-data class MemoRevisionCursor(val createdAt: Long, val revisionId: String)
+/** Only the history owner can interpret or validate this continuation. */
+@JvmInline
+value class MemoRevisionCursor(val encoded: String)
 
 data class MemoRevisionPage(val items: List<MemoRevision>, val nextCursor: MemoRevisionCursor?) {
     val hasMore: Boolean

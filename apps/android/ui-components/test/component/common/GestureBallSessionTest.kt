@@ -4,23 +4,6 @@ import com.lomo.domain.model.QuickBallGesture
 import com.lomo.ui.testing.UiComponentsFunSpec
 import io.kotest.matchers.shouldBe
 
-/*
- * Behavior Contract:
- * Capability: select at most one quick-ball action per touch sequence; owning layer: ui-components;
- * priority: P1.
- * Scenarios:
- * - Given a stationary touch, when released before/after the timeout, then tap/long press is returned.
- * - Given a long-press candidate, when dragged and released, then only the swipe is committed.
- * - Given a swipe, when returned to the center or diagonal, then release does not become a tap.
- * - Given cancellation or a completed sequence, when released again, then no action is returned.
- * Observable outcomes: preview candidates and the single committed gesture.
- * TDD proof: companion domain QuickBallConfigTest RED failed with NoSuchElementException for the
- * missing quick-ball descriptor; this state machine covers gesture scenarios in the GREEN suite.
- * GREEN: ./kotlin test --include-module=app --include-module=data --include-module=domain
- * --include-module=ui-components; all 2598 discovered tests passed (including both domain targets),
- * evidence: /tmp/lomo-quick-ball-final-tests.stdout.
- * Excludes: Compose pointer delivery, layout, haptic hardware and Android permissions.
- */
 class GestureBallSessionTest : UiComponentsFunSpec() {
     init {
         test("given a short stationary touch when released then one tap is committed") {

@@ -1,22 +1,16 @@
 package com.lomo.data.testing.fakes
 
-import com.lomo.data.reminder.MemoMutationReminderScheduler
 import com.lomo.domain.model.ReminderInterval
 import com.lomo.domain.repository.ReminderCoordinator
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 
-/**
- * Recording fake for [ReminderCoordinator]. Captures the (memoId, content) pairs passed to
- * [syncForMemo] and the number of [rebuildAll] reconciliations so tests can assert deterministic
- * scheduling without a real AlarmManager.
- */
-class FakeReminderCoordinator :
-    ReminderCoordinator,
-    MemoMutationReminderScheduler {
+class FakeReminderCoordinator : ReminderCoordinator {
     override val globalInterval: StateFlow<ReminderInterval> = MutableStateFlow(ReminderInterval.ONE_MINUTE)
 
-    val syncForMemoCalls = mutableListOf<Pair<String, String>>()
+    val syncForMemoCalls = mutableListOf<String>()
     val cancelForMemoCalls = mutableListOf<Pair<String, Set<String>>>()
     var rebuildAllCount = 0
         private set
@@ -24,10 +18,11 @@ class FakeReminderCoordinator :
     override suspend fun setGlobalInterval(interval: ReminderInterval) = Unit
 
     override suspend fun syncForMemo(memoId: String) {
-        syncForMemoCalls += memoId to ""
+        syncForMemoCalls += memoId
     }
 
     override suspend fun cancelForMemo(memoId: String, reminderIds: Set<String>) {
+        currentCoroutineContext().ensureActive()
         cancelForMemoCalls += memoId to reminderIds
     }
 

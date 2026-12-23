@@ -2,263 +2,140 @@ package com.lomo.app.feature.statistics
 
 import com.lomo.app.testing.AppFunSpec
 import com.lomo.app.testing.MainDispatcherExtension
-import com.lomo.app.testing.fakes.FakeAppConfigRepository
-import com.lomo.app.testing.fakes.FakeCustomFontStore
 import com.lomo.app.testing.fakes.FakeEngineDiagnosticsRecorder
+import com.lomo.app.testing.fakes.FakeEngineReadinessRepository
+import com.lomo.app.testing.fakes.FakeMemoStatisticsRepository
+import com.lomo.app.testing.fakes.FakeMemoStore
+import com.lomo.app.testing.screen
+import com.lomo.app.testing.testAppConfig
 import com.lomo.domain.model.MemoStatistics
+import com.lomo.domain.repository.MemoStatisticsRepository
 import com.lomo.domain.usecase.MemoStatisticsUseCase
 import com.lomo.domain.usecase.PersistShareImageUseCase
+import com.lomo.domain.usecase.SharePngSource
 import io.kotest.matchers.shouldBe
 import io.kotest.matchers.types.shouldBeInstanceOf
-import io.mockk.coEvery
-import io.mockk.coVerify
-import io.mockk.every
-import io.mockk.mockk
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.flow.MutableSharedFlow
-import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
-import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.IOException
 import java.io.OutputStream
 import java.time.LocalDate
 import java.time.LocalTime
+import java.time.ZoneId
 
-/*
- * Behavior Contract:
- * - Unit under test: StatisticsViewModel
- * - Owning layer: app
- * - Priority tier: P1
- * - Capability: statistics screenshot sharing persists rendered PNG data through the streaming share-image contract.
- *
- * Scenarios:
- * - Given a screenshot source, when sharing statistics succeeds, then the source output is passed
- *   to share-image persistence with the stats prefix and a share event is emitted.
- * - Given the streaming persistence fails before consuming the source, when sharing statistics,
- *   then the source is still closed and a user-visible error is exposed.
- * - Given statistics publications, when the view model is created, then memo statistics state is
- *   exposed without an explicit load command.
- * - Given a later statistics emission, when the view model is collecting, then Ready is replaced.
- * - Given the statistics stream fails, when the view model surfaces the failure, then the state is
- *   a retryable Error without raw exception text, and retry recollects the stream.
- *
- * Observable outcomes:
- * - UiState, share image event path/id, error message state, persistence prefix, streamed bytes,
- *   writer calls, and source close calls.
- *
- * TDD proof:
- * - RED: the streaming share scenario failed to compile before the first fix because
- *   StatisticsViewModel.shareStatisticsImage accepted a ByteArray instead of a writer.
- * - RED: the source-close scenario fails before this follow-up because shareStatisticsImage
- *   accepts a plain writer with no closeable source ownership.
- *
- * Excludes:
- * - Compose screenshot capture, Android FileProvider URI creation, share sheet dispatch, and
- *   MemoStatisticsUseCase calculations.
- *
- * Test Change Justification:
- * - Reason category: App preference contract expansion.
- * - Old behavior/assertion being replaced: StatisticsViewModel tests constructed the view model
- *   without an app config state provider because statistics UI state did not consume app-level
- *   heatmap preferences.
- * - Why old assertion is no longer correct: the statistics screen now receives calendar heatmap
- *   thresholds through the app preference snapshot, so the view model constructor contract needs
- *   a real fake-backed config state provider.
- * - Coverage preserved by: the existing loading and share-image observable assertions remain
- *   unchanged while the fake provider supplies default app preferences.
- * - Why this is not fitting the test to the implementation: the added collaborator models the
- *   public app configuration boundary used by the screen, not a private view-model detail.
- */
 @OptIn(ExperimentalCoroutinesApi::class)
 class StatisticsViewModelTest : AppFunSpec() {
-    private val testDispatcher = StandardTestDispatcher()
-    private lateinit var memoStatisticsUseCase: MemoStatisticsUseCase
-    private lateinit var persistShareImageUseCase: PersistShareImageUseCase
+    private val summary = MemoStatistics.empty(LocalDate.of(2026, 5, 8))
+        .copy(totalMemos = 2, earliestDailyMemoTime = LocalTime.of(8, 15))
+    private val reports = MutableStateFlow(summary)
+    private var offline = false
+    private var failure: Exception? = null
+    private lateinit var cache: File
+    private val repository = object : MemoStatisticsRepository by FakeMemoStatisticsRepository(FakeMemoStore()) {
+        override fun observeMemoStatistics(zone: ZoneId, today: LocalDate) = flow {
+            if (offline) throw IOException("unavailable")
+            emitAll(reports)
+        }
+    }
+    private val images = PersistShareImageUseCase { prefix, write ->
+        failure?.let { throw it }
+        val file = File(cache, "$prefix.png")
+        file.outputStream().use { write(it) }
+        file.absolutePath
+    }
 
     init {
-        extension(MainDispatcherExtension(testDispatcher))
+        extension(MainDispatcherExtension(StandardTestDispatcher()))
+        beforeTest { cache = kotlin.io.path.createTempDirectory("stats-share").toFile() }
+        afterTest { cache.deleteRecursively() }
 
-        beforeTest {
-            memoStatisticsUseCase = mockk()
-            persistShareImageUseCase = mockk()
-            every { memoStatisticsUseCase.observe() } returns flowOf(sampleStatistics())
+        test("the share event points to the saved screenshot and disappears when consumed") {
+            runTest {
+                val page = statisticsPage()
+                val image = Screenshot()
+                page.shareStatisticsImage(image)
+                advanceUntilIdle()
+
+                val event = page.shareImageEvents.value.single()
+                val file = File(event.payload)
+                file.name shouldBe "stats_share.png"
+                file.readBytes().toList() shouldBe listOf<Byte>(1, 2, 3)
+                image.closed shouldBe true
+                page.shareErrorMessage.value shouldBe null
+                page.consumeShareImageEvent(event.id)
+                page.shareImageEvents.value shouldBe emptyList()
+            }
         }
 
-        test("given screenshot source when share succeeds then streamed bytes are persisted with stats prefix") {
-            runTest {
-                val expectedBytes = byteArrayOf(1, 2, 3)
-                val source = TestStatisticsPngSource(expectedBytes)
-                var persistedBytes = byteArrayOf()
-                coEvery {
-                    persistShareImageUseCase(fileNamePrefix = "stats_share", writer = any())
-                } coAnswers {
-                    val writer = secondArg<suspend (OutputStream) -> Unit>()
-                    val output = ByteArrayOutputStream()
-                    writer(output)
-                    persistedBytes = output.toByteArray()
-                    "/tmp/stats_share_1.png"
+        for ((cause, message) in listOf(
+            IOException("/private/cache/card.png") to "io_failed",
+            IllegalStateException("disk full") to "disk full",
+        )) {
+            test("a failed save reports $message without offering a broken share") {
+                runTest {
+                    failure = cause
+                    val page = statisticsPage()
+                    val image = Screenshot()
+                    page.shareStatisticsImage(image)
+                    advanceUntilIdle()
+                    image.closed shouldBe true
+                    page.shareErrorMessage.value shouldBe "Failed to share statistics: $message"
+                    page.shareImageEvents.value shouldBe emptyList()
+                    page.clearShareError()
+                    page.shareErrorMessage.value shouldBe null
                 }
-                val viewModel = createViewModel()
-                advanceUntilIdle()
-
-                viewModel.shareStatisticsImage(source)
-                advanceUntilIdle()
-
-                val event = viewModel.shareImageEvents.value.single()
-                event.id shouldBe 1L
-                event.payload shouldBe "/tmp/stats_share_1.png"
-                (viewModel.shareErrorMessage.value) shouldBe null
-                persistedBytes.toList() shouldBe expectedBytes.toList()
-                source.writeCallCount shouldBe 1
-                source.closeCallCount shouldBe 1
-                coVerify(exactly = 1) {
-                    persistShareImageUseCase(fileNamePrefix = "stats_share", writer = any())
-                }
-
-                viewModel.consumeShareImageEvent(event.id)
-
-                viewModel.shareImageEvents.value shouldBe emptyList()
             }
         }
 
-        test(
-            "given persistence fails before consuming source when sharing statistics then source is closed and error is exposed",
-        ) {
+        test("the first published statistics and subsequent changes appear without a manual refresh") {
             runTest {
-                val source = TestStatisticsPngSource(byteArrayOf(9, 8, 7))
-                coEvery {
-                    persistShareImageUseCase(fileNamePrefix = "stats_share", writer = any())
-                } throws IllegalStateException("disk full")
-                val viewModel = createViewModel()
+                val page = statisticsPage()
                 advanceUntilIdle()
-
-                viewModel.shareStatisticsImage(source)
+                page.uiState.value.shouldBeInstanceOf<StatisticsScreenState.Ready>().statistics shouldBe summary
+                reports.value = summary.copy(totalMemos = 9)
                 advanceUntilIdle()
-
-                (viewModel.shareErrorMessage.value) shouldBe ("Failed to share statistics: disk full")
-                viewModel.shareImageEvents.value shouldBe emptyList()
-                source.writeCallCount shouldBe 0
-                source.closeCallCount shouldBe 1
-
-                viewModel.clearShareError()
-
-                (viewModel.shareErrorMessage.value) shouldBe null
+                page.uiState.value.shouldBeInstanceOf<StatisticsScreenState.Ready>().statistics.totalMemos shouldBe 9
             }
         }
 
-        test("collecting statistics publications exposes ready state without an explicit load") {
+        test("retry restores the report after the workspace becomes available") {
             runTest {
-                val viewModel = createViewModel()
+                offline = true
+                val page = statisticsPage()
                 advanceUntilIdle()
-
-                val state = viewModel.uiState.value.shouldBeInstanceOf<StatisticsScreenState.Ready>()
-                (state.statistics.earliestDailyMemoTime) shouldBe (LocalTime.of(8, 15))
-            }
-        }
-
-        test("given statistics stream fails when retry is invoked then the stream is recollected") {
-            runTest {
-                var observeCalls = 0
-                every { memoStatisticsUseCase.observe() } answers {
-                    observeCalls += 1
-                    if (observeCalls == 1) {
-                        kotlinx.coroutines.flow.flow { throw IllegalStateException("length=0; index=0") }
-                    } else {
-                        flowOf(sampleStatistics())
-                    }
-                }
-                val viewModel = createViewModel()
+                page.uiState.value shouldBe StatisticsScreenState.Error
+                offline = false
+                page.retry()
                 advanceUntilIdle()
-
-                viewModel.uiState.value shouldBe StatisticsScreenState.Error
-                viewModel.retry()
-                advanceUntilIdle()
-
-                observeCalls shouldBe 2
-                viewModel.uiState.value.shouldBeInstanceOf<StatisticsScreenState.Ready>()
-            }
-        }
-
-        test("a later statistics emission replaces the ready snapshot") {
-            runTest {
-                val emissions = MutableSharedFlow<MemoStatistics>(replay = 1)
-                emissions.tryEmit(sampleStatistics())
-                every { memoStatisticsUseCase.observe() } returns emissions
-                val viewModel = createViewModel()
-                advanceUntilIdle()
-
-                val updated = sampleStatistics().copy(totalMemos = 9)
-                emissions.emit(updated)
-                advanceUntilIdle()
-
-                val state = viewModel.uiState.value.shouldBeInstanceOf<StatisticsScreenState.Ready>()
-                state.statistics.totalMemos shouldBe 9
+                page.uiState.value.shouldBeInstanceOf<StatisticsScreenState.Ready>().statistics shouldBe summary
             }
         }
     }
 
-    private fun createViewModel(): StatisticsViewModel = StatisticsViewModel(
-        diagnostics = FakeEngineDiagnosticsRecorder(),
-        memoStatisticsUseCase = memoStatisticsUseCase,
-        persistShareImageUseCase = persistShareImageUseCase,
-        appConfigStateProvider = createAppConfigStateProvider(),
-    )
-
-    private fun createAppConfigStateProvider(): com.lomo.app.feature.common.AppConfigStateProvider {
-        val appConfigRepository = FakeAppConfigRepository()
-        return com.lomo.app.feature.common.AppConfigStateProvider(
-            workspaceSession = com.lomo.domain.usecase.ObserveWorkspaceSessionUseCase(
-                com.lomo.app.testing.fakes.FakeEngineReadinessRepository(),
-            ),
-            appConfigUiCoordinator = com.lomo.app.feature.common.AppConfigUiCoordinator(appConfigRepository),
-            appPreferencesSnapshotRepository = appConfigRepository,
-            customFontStore = FakeCustomFontStore(),
-            customFontHost = com.lomo.app.testing.fakes.testCustomFontHost(FakeCustomFontStore()),
-            preferencesHealthRepository = com.lomo.app.testing.fakes.FakePreferencesHealthRepository(),
-            appScope = CoroutineScope(SupervisorJob() + testDispatcher),
+    private fun TestScope.statisticsPage() = screen {
+        StatisticsViewModel(
+            FakeEngineDiagnosticsRecorder(),
+            MemoStatisticsUseCase(repository),
+            images,
+            testAppConfig(FakeEngineReadinessRepository()),
         )
     }
 
-    private class TestStatisticsPngSource(private val bytes: ByteArray) : StatisticsPngSource {
-        var writeCallCount = 0
-            private set
-        var closeCallCount = 0
+    private class Screenshot : SharePngSource {
+        var closed = false
             private set
 
-        override suspend fun writeTo(output: OutputStream) {
-            writeCallCount += 1
-            output.write(bytes)
-        }
+        override suspend fun writeTo(output: OutputStream) = output.write(byteArrayOf(1, 2, 3))
 
         override fun close() {
-            closeCallCount += 1
+            closed = true
         }
     }
-
-    private fun sampleStatistics(): MemoStatistics = MemoStatistics(
-        asOfDate = LocalDate.of(2026, 5, 8),
-        totalMemos = 2,
-        totalWords = 4,
-        totalCharacters = 20,
-        averageWordsPerMemo = 2.0,
-        totalTags = 0,
-        activeDays = 1,
-        currentStreak = 1,
-        longestStreak = 1,
-        memoCountByDate = emptyMap(),
-        hourlyDistribution = emptyMap(),
-        weeklyHourDistribution = emptyMap(),
-        earliestDailyMemoTime = LocalTime.of(8, 15),
-        latestDailyMemoTime = LocalTime.of(23, 40),
-        thisWeekCount = 1,
-        lastWeekCount = 0,
-        thisMonthCount = 1,
-        lastMonthCount = 0,
-        thisYearCount = 2,
-        lastYearCount = 0,
-        tagCounts = emptyList(),
-    )
 }

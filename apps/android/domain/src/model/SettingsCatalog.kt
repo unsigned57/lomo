@@ -331,7 +331,7 @@ object SettingsCatalog {
     )
 
     fun appPreferenceSnapshotFrom(valuesByField: Map<AppPreferenceSnapshotField, SettingValue>): AppPreferenceSnapshot {
-        val fields = appPreferenceDescriptors().associateBy { descriptor -> descriptor.snapshotField }
+        val fields = appPreferenceDescriptorsByField
         return AppPreferenceSnapshot(
             themeMode = ThemeMode.fromValue(valuesByField.requireText(fields, AppPreferenceSnapshotField.THEME_MODE)),
             pureBlackDark = valuesByField.requireBool(fields, AppPreferenceSnapshotField.PURE_BLACK_DARK),
@@ -361,7 +361,7 @@ object SettingsCatalog {
             autoOpenInputOnForeground =
             valuesByField.requireBool(fields, AppPreferenceSnapshotField.AUTO_OPEN_INPUT_ON_FOREGROUND),
             inputToolbarToolOrder =
-            PreferenceValueCodecs.decodeInputToolbarToolOrder(
+            PreferenceValueCodecs.decodeOrder(
                 valuesByField.requireText(fields, AppPreferenceSnapshotField.INPUT_TOOLBAR_TOOL_ORDER),
             ),
             quickSaveOnBackEnabled =

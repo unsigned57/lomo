@@ -17,7 +17,6 @@ internal object SidebarDrawerTokens {
     val RowHeight = 48.dp
     val NavigationIconSize = 20.dp
     val TagLeadingIconSize = 20.dp
-    val TagExpandButtonSize = 36.dp
     val TagExpandIconSize = 18.dp
     val TagRowStartPadding = AppSpacing.Medium
     val TagRowEndPadding = AppSpacing.Small
@@ -28,7 +27,6 @@ internal object SidebarDrawerTokens {
 
     private const val HubCardContainerAlpha = 0.25f
     private const val StatCardLabelAlpha = 0.7f
-    private const val HubTitleAlpha = 0.8f
     private const val SelectedContainerAlpha = 0.5f
     private const val DividerAlpha = 0.2f
 
@@ -37,8 +35,6 @@ internal object SidebarDrawerTokens {
 
     fun statCardLabelColor(colorScheme: ColorScheme): Color =
         colorScheme.onSurfaceVariant.copy(alpha = StatCardLabelAlpha)
-
-    fun hubTitleColor(colorScheme: ColorScheme): Color = colorScheme.onSurfaceVariant.copy(alpha = HubTitleAlpha)
 
     fun selectedContainerColor(colorScheme: ColorScheme): Color =
         colorScheme.primaryContainer.copy(alpha = SelectedContainerAlpha)

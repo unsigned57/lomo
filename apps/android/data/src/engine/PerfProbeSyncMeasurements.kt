@@ -6,8 +6,12 @@ import com.lomo.data.engine.sync.RemoteSyncBoundaryFailure
 import com.lomo.data.engine.sync.RemoteSyncCyclePlanSummary
 import com.lomo.data.engine.sync.RemoteSyncCycleRequest
 import com.lomo.data.engine.sync.RemoteSyncCycleStatus
+import com.lomo.domain.model.StorageLocation
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
+import java.nio.file.Files
+import java.nio.file.LinkOption
 
 /** Optional provider fields are absent extras for backends that do not use them. */
 private fun Intent.syncCycleRequest(
@@ -31,6 +35,21 @@ private fun Intent.syncCycleRequest(
     applyRemote = true,
 )
 
+private fun EnginePerfProbe.requireSyncFixture(workspace: String) {
+    check(session.mount.value.location == StorageLocation(workspace)) {
+        "Sync probe requires the currently mounted workspace"
+    }
+    val fixture = context.filesDir.toPath().resolve("lomo-perf-direct")
+    val requested = File(workspace).toPath()
+    check(
+        requested.fileName == fixture.fileName &&
+            Files.isDirectory(fixture, LinkOption.NOFOLLOW_LINKS) &&
+            Files.isSameFile(requested, fixture),
+    ) {
+        "Sync probe requires the private Direct benchmark directory"
+    }
+}
+
 internal suspend fun EnginePerfProbe.syncCycle(intent: Intent, run: String): JSONObject {
     requireReadySession()
     val workspace =
@@ -43,6 +62,9 @@ internal suspend fun EnginePerfProbe.syncCycle(intent: Intent, run: String): JSO
         intent.getStringExtra("endpoint")
             ?: return errorPayload(run, "sync_cycle requires --es endpoint")
     val samples = intent.probeCount("samples", 1)
+    requireSyncFixture(workspace)
+    // Each backend starts with its own first takeover. The second cycle reuses its baseline.
+    remoteSync.resetControlTree(workspace)
     val secret = intent.getStringExtra("secret")
     val lease =
         secret?.let {
@@ -99,6 +121,7 @@ internal suspend fun EnginePerfProbe.syncCycle(intent: Intent, run: String): JSO
         // The durable record is the authority — read it however the cycles went.
         val status = remoteSync.cycleStatus(workspace)
         check(probe is SyncBackendObservation.Connected) { "Sync backend probe failed: ${probe.toPayload()}" }
+        check(failures.length() == 0) { "Sync cycles failed: $failures" }
         requireSyncTransferEvidence(status.localEntryCount, samples, observedCycles)
         return SyncProbeMeasurement(
             run,

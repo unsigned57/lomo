@@ -1,30 +1,3 @@
-/*
- * Behavior Contract:
- * - Unit under test: AppConfigStateProvider
- * - Owning layer: app
- * - Priority tier: P1
- * - Capability: expose app configuration state while sharing upstream subscriptions across collectors.
- *
- * Scenarios:
- * - Given a root directory upstream flow, when multiple collectors subscribe, then a single upstream subscription is shared.
- *
- * Observable outcomes:
- * - Upstream subscription count and emitted storage locations.
- *
- * TDD proof:
- * - Fails before the fix because upstream subscription count was not observable under the previous direct-flow design.
- *
- * Excludes:
- * - DataStore I/O, Compose rendering, and directory picker UI.
- *
- * Test Change Justification:
- * - Reason category: App layer restructuring replaced page-based memo retention and viewport delete animations with LomoList system.
- * - Old behavior/assertion being replaced: previous tests relied on monolithic state holders and pre-LomoList animation contracts.
- * - Why old assertion is no longer correct: the app layer now uses new collection state holders and LomoList animation components.
- * - Coverage preserved by: all observable state provider scenarios retained.
- * - Why this is not fitting the test to the implementation: tests verify observable upstream subscription behavior, not internal widget layout.
- */
-
 package com.lomo.app.feature.common
 
 import app.cash.turbine.testIn
@@ -64,7 +37,6 @@ class AppConfigStateProviderTest : AppFunSpec() {
                         ),
                         appConfigUiCoordinator = AppConfigUiCoordinator(appConfigRepository),
                         appPreferencesSnapshotRepository = appConfigRepository,
-                        customFontStore = com.lomo.app.testing.fakes.FakeCustomFontStore(),
                         customFontHost = com.lomo.app.testing.fakes.testCustomFontHost(
                             com.lomo.app.testing.fakes.FakeCustomFontStore(),
                         ),

@@ -6,43 +6,6 @@ import io.kotest.assertions.assertSoftly
 import io.kotest.matchers.shouldBe
 import io.kotest.matchers.types.shouldBeInstanceOf
 
-/*
- * Behavior Contract:
- * - Unit under test: verifyDownloadedApkMetadata and AppUpdateApkSignerPolicy
- * - Owning layer: data
- * - Priority tier: P0
- * - Capability: downloaded app update APKs are rejected before installer launch unless manifest metadata and release signer match the expected installed app update.
- *
- * Scenarios:
- * - Given an APK whose package name differs from the expected update, when metadata verification runs, then installation is rejected.
- * - Given an APK whose versionName differs from the expected update, when metadata verification runs, then installation is rejected.
- * - Given an APK whose versionCode differs from the expected update, when metadata verification runs, then installation is rejected.
- * - Given update metadata is missing required expected package or versionName values, when metadata verification runs, then installation is rejected.
- * - Given the archive signer differs from the installed app signer, when metadata verification runs, then installation is rejected.
- * - Given the archive or installed signer cannot be read, when metadata verification runs, then installation is rejected.
- * - Given package name, versionName, versionCode, and signer digests all match, when metadata verification runs, then the APK is accepted.
- *
- * Observable outcomes:
- * - DownloadedApkVerificationResult.Valid or Invalid with the configured failure message.
- *
- * TDD proof:
- * - RED observed with `./kotlin test --include-classes='com.lomo.data.repository.AppUpdateDownloadedApkMetadataVerificationTest'`.
- * - The new tests failed to compile because downloaded APK verification had no installed signer input, signer metadata, or signer comparison policy.
- *
- * Excludes:
- * - Android PackageManager archive parsing flags, certificate byte extraction, FileProvider URI generation, and actual PackageInstaller UI.
- *
- * Test Change Justification:
- * Reason category: Mechanical formatting and import alignment for AppUpdateDownloadedApkMetadataVerification.
- * Old behavior/assertion being replaced: None; existing scenario bodies and expected results are retained.
- * Why old assertion is no longer correct: Existing assertions remain correct. Layout, imports, and equivalent
- * fixture declaration syntax do not change their behavior.
- * Coverage preserved by: The existing scenarios, including given wrong package metadata when verifying
- * downloaded apk then install is rejected; given wrong version name metadata when verifying downloaded apk
- * then install is rejected.
- * Why this is not fitting the test to the implementation: No expected result is relaxed or replaced; the
- * original behavior locks remain executable.
- */
 class AppUpdateDownloadedApkMetadataVerificationTest : DataFunSpec() {
     init {
         test("given wrong package metadata when verifying downloaded apk then install is rejected") {

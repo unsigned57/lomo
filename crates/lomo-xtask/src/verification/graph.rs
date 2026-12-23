@@ -37,11 +37,7 @@ pub struct ImpactGraph {
 }
 
 impl ImpactGraph {
-    /// Loads declared Cargo edges (including optional/target edges) and Amper module scopes.
-    ///
-    /// # Errors
-    /// Missing, malformed or unowned modules and unresolved project edges fail closed.
-    pub fn load(root: &Path) -> Result<Self> {
+    fn cargo(root: &Path) -> Result<Self> {
         let output = Command::new("cargo")
             .current_dir(root)
             .args(["metadata", "--no-deps", "--format-version", "1", "--locked"])
@@ -69,9 +65,21 @@ impl ImpactGraph {
                 .context("manifest parent")?
                 .strip_prefix(root)?
                 .to_owned();
-            let dependencies = package["dependencies"]
+            let declared = package["dependencies"]
                 .as_array()
-                .context("declared dependencies")?
+                .context("declared dependencies")?;
+            for dependency in declared.iter().filter(|dep| dep["path"].is_string()) {
+                ensure!(
+                    names.contains(
+                        dependency["name"]
+                            .as_str()
+                            .context("path dependency name")?
+                    ),
+                    "{name} has a path dependency outside the workspace: {}",
+                    dependency["path"]
+                );
+            }
+            let dependencies = declared
                 .iter()
                 .filter_map(|dependency| dependency["name"].as_str())
                 .filter(|name| names.contains(name))
@@ -87,6 +95,15 @@ impl ImpactGraph {
                 },
             );
         }
+        Ok(Self { owners })
+    }
+
+    /// Loads declared Cargo edges (including optional/target edges) and Amper module scopes.
+    ///
+    /// # Errors
+    /// Missing, malformed or unowned modules and unresolved project edges fail closed.
+    pub fn load(root: &Path) -> Result<Self> {
+        let mut owners = Self::cargo(root)?.owners;
         let project = load_yaml_document(&root.join("apps/android/project.yaml"))?;
         let modules = project["modules"]
             .as_vec()
@@ -143,22 +160,39 @@ impl ImpactGraph {
     /// # Errors
     /// Rejects unknown or non-Kotlin owners instead of shrinking the closure.
     pub fn kotlin_product_closure(&self, module: &str) -> Result<BTreeSet<String>> {
-        let mut pending = vec![module.to_owned()];
+        let mut modules = self.kotlin_closure(&BTreeSet::from([module.to_owned()]))?;
+        modules.retain(|name| !matches!(name.as_str(), "native-bindings" | "detekt-rules"));
+        Ok(modules)
+    }
+
+    pub(super) fn kotlin_closure(&self, selected: &BTreeSet<String>) -> Result<BTreeSet<String>> {
+        self.closure(selected, OwnerKind::Kotlin)
+    }
+
+    pub(crate) fn cargo_package_directories(root: &Path, package: &str) -> Result<Vec<PathBuf>> {
+        let graph = Self::cargo(root)?;
+        let included = graph.closure(&BTreeSet::from([package.to_owned()]), OwnerKind::Rust)?;
+        Ok(graph
+            .owners
+            .into_values()
+            .filter(|owner| included.contains(&owner.name))
+            .map(|owner| root.join(owner.path))
+            .collect())
+    }
+
+    fn closure(&self, selected: &BTreeSet<String>, kind: OwnerKind) -> Result<BTreeSet<String>> {
+        let mut pending: Vec<_> = selected.iter().cloned().collect();
         let mut modules = BTreeSet::new();
         while let Some(name) = pending.pop() {
             let owner = self
                 .owners
                 .get(&name)
-                .with_context(|| format!("unknown Kotlin product owner: {name}"))?;
-            ensure!(
-                owner.kind == OwnerKind::Kotlin,
-                "non-Kotlin product owner: {name}"
-            );
+                .with_context(|| format!("unknown {kind:?} product owner: {name}"))?;
+            ensure!(owner.kind == kind, "non-{kind:?} product owner: {name}");
             if modules.insert(name) {
                 pending.extend(owner.dependencies.iter().cloned());
             }
         }
-        modules.retain(|name| !matches!(name.as_str(), "native-bindings" | "detekt-rules"));
         Ok(modules)
     }
 
@@ -208,11 +242,7 @@ impl ImpactGraph {
                 );
                 continue;
             }
-            if let Some(owner) = self
-                .owners
-                .values()
-                .find(|owner| path.starts_with(&owner.path))
-            {
+            if let Some(owner) = self.owner_of(path) {
                 affected.insert(owner.name.clone());
                 let relative = path.strip_prefix(&owner.path)?;
                 let api_change = relative.file_name().is_some_and(|name| {
@@ -268,6 +298,25 @@ impl ImpactGraph {
         }
     }
 
+    pub(super) fn owner_of(&self, path: &Path) -> Option<&Owner> {
+        self.owners
+            .values()
+            .find(|owner| path.starts_with(&owner.path))
+    }
+
+    pub(super) fn kotlin_tests_only(&self, changes: &ChangeInventory) -> bool {
+        !changes.complete
+            && !changes.paths.is_empty()
+            && changes.paths.iter().all(|path| {
+                self.owner_of(path).is_some_and(|owner| {
+                    owner.kind == OwnerKind::Kotlin
+                        && path.strip_prefix(&owner.path).is_ok_and(|relative| {
+                            relative.starts_with("test") || relative.starts_with("test@android")
+                        })
+                })
+            })
+    }
+
     pub(super) fn binding_input(path: &Path) -> bool {
         path.starts_with("crates/lomo-native/src")
             || path.starts_with("crates/boltffi-facade")
@@ -284,20 +333,21 @@ impl ImpactGraph {
             }
             TaskAction::KotlinTests { module } => BTreeSet::from([module.clone()]),
             TaskAction::KotlinRules => BTreeSet::from(["detekt-rules".to_owned()]),
-            TaskAction::KotlinFormat | TaskAction::KotlinTestStyle => {
-                ["app", "data", "domain", "ui-components", "detekt-rules"]
-                    .map(str::to_owned)
-                    .into_iter()
-                    .collect()
+            TaskAction::KotlinFormat { .. } => self
+                .owners
+                .values()
+                .filter(|owner| owner.kind == OwnerKind::Kotlin)
+                .map(|owner| owner.name.clone())
+                .collect(),
+            TaskAction::KotlinTestStyle { modules } => {
+                let mut owners = modules.clone();
+                owners.insert("detekt-rules".to_owned());
+                owners
             }
             TaskAction::BaselineProfile => BTreeSet::from(["app".to_owned()]),
             TaskAction::KotlinLight { modules }
             | TaskAction::KotlinFull { modules }
             | TaskAction::AnalysisInput { modules } => modules.clone(),
-            TaskAction::UseCaseReachability => ["app", "data", "domain", "ui-components"]
-                .map(str::to_owned)
-                .into_iter()
-                .collect(),
             TaskAction::Architecture { .. }
             | TaskAction::FfiContract
             | TaskAction::RustFmt
@@ -333,6 +383,7 @@ impl ImpactGraph {
                 "quality/tools.toml",
                 ".cargo/config.toml",
                 ".cargo/local.toml",
+                ".editorconfig",
                 ".clippy.toml",
                 ".rustfmt.toml",
                 ".config/nextest.toml",

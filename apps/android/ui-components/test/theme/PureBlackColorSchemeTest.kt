@@ -6,18 +6,6 @@ import androidx.compose.ui.graphics.Color
 import com.lomo.ui.testing.UiComponentsFunSpec
 import io.kotest.matchers.shouldBe
 
-/*
- * Behavior Contract:
- * Capability: opt-in OLED surfaces; owner: ui-components; priority: P1.
- * Scenarios:
- * Given a dark palette when pure black is enabled then background and base surfaces are black,
- * while accents and readable foreground colors are preserved. Light mode and disabled opt-in
- * retain their original palettes.
- * Production scope: apps/android/ui-components/src/theme/PureBlackColorScheme.kt
- * TDD proof: ui-components test run RED on background black assertion; same suite GREEN after fix.
- * Excludes: preference persistence and physical OLED energy measurements.
- * Observable outcomes: black base surfaces with preserved accents and foreground; unchanged disabled/light palettes.
- */
 class PureBlackColorSchemeTest : UiComponentsFunSpec() {
     init {
         test("given dark mode when OLED is enabled then base surfaces are black and accents survive") {

@@ -1,13 +1,3 @@
-/*
- * Behavior Contract:
- * Capability: keep link-only memo bodies visible; owner ui-components; priority P1.
- * Scenarios:
- * - Given an empty link label, when projected, then its destination supplies visible clickable text.
- * - Given an authored label, when projected, then its label and destination remain intact.
- * Observable outcomes: visible text and Compose URL annotation ranges.
- * TDD proof: interaction-fixes/link-label-red.log and link-label-green.log in target/lomo/reports/manual.
- * Excludes: URI launching and upstream Markdown parsing.
- */
 package com.lomo.ui.component.markdown
 
 import androidx.compose.ui.text.LinkAnnotation
@@ -27,6 +17,23 @@ class MarkdownEmptyLinkLabelTest : UiComponentsFunSpec() {
                 text.text shouldBe destination
                 text.getLinkAnnotations(0, text.length).single().item shouldBe LinkAnnotation.Url(destination)
             }
+        }
+
+        test("adjacent wiki links keep separate targets while a titled Markdown link stays a URL") {
+            val span = MarkdownSourceSpan(0uL, 32uL)
+            val label = listOf(MarkdownRenderInline.Text(span, "run"))
+            val text = listOf(
+                MarkdownRenderInline.WikiReference(span, "day#09:10", label),
+                MarkdownRenderInline.WikiReference(span, "day#11:15", label),
+                MarkdownRenderInline.Link(span, "day.md", "09:10", label),
+            ).toAnnotatedText()
+            val links = text.getLinkAnnotations(0, text.length)
+            links.map { it.start to it.end } shouldBe listOf(0 to 3, 3 to 6, 6 to 9)
+            links.map { it.item } shouldBe listOf(
+                LinkAnnotation.Clickable("day#09:10", linkInteractionListener = null),
+                LinkAnnotation.Clickable("day#11:15", linkInteractionListener = null),
+                LinkAnnotation.Url("day.md"),
+            )
         }
 
         test("given an authored label when projected then label and destination are preserved") {

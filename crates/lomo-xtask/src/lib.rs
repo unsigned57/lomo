@@ -16,7 +16,6 @@ mod toolchain_parity;
 mod tools;
 mod tui;
 mod tui_uitest;
-mod usecase_reachability;
 mod util;
 pub mod verification;
 mod workspace;
@@ -45,15 +44,14 @@ pub use profiles::{
     ProfileCapture, publish_measured_profiles, validate_measured_profiles,
     validate_profile_with_profgen,
 };
-pub use quality::kotlin_build_command;
+pub use quality::{FormatMode, format, kotlin_build_command};
 pub use rust_pin::{RustPin, parse_channel, replace_toml_assignment};
 pub use toolchain_parity::{
     PinViolation, ToolchainParity, check_kotlin_toolchain_parity,
     kotlin_toolchain_parity_violations,
 };
 pub use tools::pinned_tool_version;
-pub use tui_uitest::{TUI_UITEST_FLOW_DIR, TuiUitestOptions, tui_flow_files};
-pub use usecase_reachability::check_usecase_reachability;
+pub use tui_uitest::{TUI_UITEST_FLOW_DIR, TuiFlow, TuiUitestOptions, tui_flows};
 pub use workspace::{ANDROID_API, NDK_VERSION, Workspace};
 
 /// Canonical repository root discovered the same way as the xtask CLI.

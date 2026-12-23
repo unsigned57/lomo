@@ -110,8 +110,8 @@ private fun scaleBitmapToWidth(rawBitmap: Bitmap, targetWidth: Int): Bitmap {
     return scaledBitmap
 }
 
-private fun parseUriPath(value: String): String? =
-    // behavior-contract: silent-result-ok: URISyntaxException on malformed input falls back to plain file path
+internal fun parseUriPath(value: String): String? =
+    // behavior-contract: silent-result-ok: URISyntaxException on malformed input means "no path component"
     runCatching {
         URI(value).path
     }.getOrNull()

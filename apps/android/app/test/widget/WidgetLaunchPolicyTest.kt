@@ -1,26 +1,3 @@
-/*
- * Behavior Contract:
- * - Unit under test: WidgetLaunchTarget resolution and tap-time intent minting helpers.
- * - Owning layer: app
- * - Priority tier: P0
- * - Capability: classify home-screen widget trampoline intents and mint fresh single-use
- *   TrustedLaunchIntents / MainActivity destination intents only at tap time, eliminating
- *   composition-time PendingIntent expiry and tombstone collisions.
- *
- * Scenarios:
- * - Given each WidgetLaunchTarget encoded in a trampoline intent, when parsed, then the exact
- *   typed target (CreateMemo, StartRecording, Search, Statistics, DailyReview, OpenMemo) resolves.
- * - Given a missing or invalid trampoline extra, when parsed, then DefaultMain is returned safely.
- * - Given distinct WidgetLaunchTarget values, when building trampoline route keys, then every
- *   action and memo identity maps to a unique PendingIntent filter key.
- * - Given CreateMemo or StartRecording target, when resolving final launch intent, then a fresh
- *   trusted factory lambda runs at tap time.
- *
- * Observable outcomes: WidgetLaunchTarget variant, route key uniqueness, selected Intent.
- * TDD proof:
- * - RED before WidgetLaunchActivity / WidgetLaunchTarget exists.
- * Excludes: Android Activity lifecycle and Keystore crypto execution.
- */
 package com.lomo.app.widget
 
 import android.content.Intent

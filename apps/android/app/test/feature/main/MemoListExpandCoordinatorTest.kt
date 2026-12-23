@@ -11,60 +11,9 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.yield
 
-/*
- * Behavior Contract:
- * - Unit under test: MemoListExpandCoordinator
- * - Owning layer: app
- * - Priority tier: P1
- * - Capability: drive row expansion as an explicit Collapsed/Loading/Expanded(snapshot)/Failed
- *   state machine bound to memo identity, content revision, and workspace epoch, with bounded
- *   concurrency and a byte-bounded full-body cache.
- *
- * Scenarios:
- * - Given a long preview row is expanded, when the full snapshot arrives, then the row exposes
- *   Expanded with the full model — never the preview body at unlimited height.
- * - Given an expand request is in flight, when states are observed, then Loading is explicit
- *   rather than the preview pretending to be the full body.
- * - Given a row is collapsed and re-expanded under the same revision, when expansion completes,
- *   then the cached full snapshot is reused without a second load.
- * - Given the content revision moves while a load is in flight, when the stale result lands,
- *   then it is rejected and the newer revision is loaded instead.
- * - Given the workspace epoch changes, when sync runs, then snapshots from the old epoch are
- *   cleared.
- * - Given a read failure, when the row retries, then the full snapshot loads again and no stale
- *   body was ever published.
- * - Given expanded full bodies exceed the byte budget, when more loads complete, then cached
- *   snapshots for rows no longer requested are evicted first.
- * - Given more expand requests than the concurrency bound, when sync runs, then only the bound
- *   number of loads run at once.
- *
- * Observable outcomes:
- * - states map transitions (Loading → Expanded/Failed), load call counts, eviction order.
- *
- * TDD proof:
- * - Fails while expansion is a bare id→model cache without revision/epoch binding, explicit
- *   states, concurrency or byte bounds.
- *
- * Excludes:
- * - Compose effects, koin wiring, and pixel rendering of the loading/failure affordances.
- *
- * Test Change Justification:
- * - Reason category: expansion request key bound to content identity.
- * - Old behavior/assertion being replaced: fixtures keyed requests on Memo.updatedAt only.
- * - Why old assertion is no longer correct: two distinct contents sharing updatedAt
- *   (preserved-mtime sync writes, same-ms edits) resolved to one snapshot; the key now binds
- *   Memo.contentRevision, so fixtures carry a real store revision like a production full read.
- * - Coverage preserved by: every expansion/eviction scenario unchanged; only fixture identity
- *   fields moved.
- * - Why this is not fitting the test to the implementation: assertions still check published
- *   states and eviction outcomes, not the key's internal encoding.
- */
 class MemoListExpandCoordinatorTest :
     FunSpec({
 
-        // Test Change Justification: the request revision is now bound to Memo.contentRevision
-        // (content identity) instead of updatedAt, so fixtures carry a real store revision like a
-        // production full read does.
         fun memo(id: String, revision: Long, body: String = "body-$id"): Memo = Memo(
             id = id,
             timestamp = 1L,

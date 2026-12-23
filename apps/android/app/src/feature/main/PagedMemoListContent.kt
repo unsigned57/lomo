@@ -33,7 +33,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
-import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.paging.compose.LazyPagingItems
 import com.lomo.app.R
 import com.lomo.app.feature.image.ImageViewerRequest
@@ -251,9 +250,6 @@ private fun MemoPagedListColumn(
             isProvisional = { it.memo.isPending },
         )
 
-    val activeExits by exitAnimationRegistry.entries.collectAsStateWithLifecycle()
-    val deletingIds = remember(activeExits) { activeExits.keys.toPersistentSet() }
-
     val renderWindow = remember(rawLoadedSnapshot, visiblePagedMemos, pagedMemos.itemCount) {
         LomoListRenderWindow(
             sourceItemCount = pagedMemos.itemCount,
@@ -285,8 +281,6 @@ private fun MemoPagedListColumn(
         listState = listState,
         scrollbarEnabled = scrollbarEnabled,
         listContentPadding = listContentPadding,
-        deletingIds = deletingIds,
-        snapshotMemos = snapshotMemos,
         doubleTapEditEnabled = doubleTapEditEnabled,
         freeTextCopyEnabled = freeTextCopyEnabled,
         onTodoClick = onTodoClick,
@@ -571,8 +565,6 @@ private fun PagedMemoLazyColumn(
     listState: LazyListState,
     scrollbarEnabled: Boolean,
     listContentPadding: PaddingValues?,
-    deletingIds: ImmutableSet<String>,
-    snapshotMemos: List<MemoUiModel>,
     doubleTapEditEnabled: Boolean,
     freeTextCopyEnabled: Boolean,
     onTodoClick: (Memo, com.lomo.domain.model.markdown.MarkdownSourceSpan) -> Unit,
@@ -586,12 +578,6 @@ private fun PagedMemoLazyColumn(
     enterState: LomoListEnterState,
     renderWindow: LomoListRenderWindow,
 ) {
-    val scrollbarContentGeneration =
-        rememberMemoListScrollbarContentGeneration(
-            snapshotMemos = snapshotMemos,
-            deletingIds = deletingIds,
-            scrollbarItemCount = scrollbarItemCount,
-        )
     val displayConfig =
         remember(doubleTapEditEnabled, freeTextCopyEnabled) {
             MemoPagedListDisplayConfig(
@@ -625,7 +611,6 @@ private fun PagedMemoLazyColumn(
         state = listState,
         modifier = Modifier.fillMaxSize(),
         enabled = scrollbarEnabled,
-        contentGeneration = scrollbarContentGeneration,
         totalItemsCountOverride = scrollbarItemCount,
         scrollTargetItemsCountOverride = scrollTargetItemCount,
     ) {

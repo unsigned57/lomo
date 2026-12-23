@@ -1,18 +1,13 @@
-//! Reminder business state owner (P3-07).
-//!
-//! Owns next-trigger planning, DST floating-local policy, catch-up storm prevention,
-//! mark-done/record-fired token mutation planning, and app-private snooze binding.
-//! Canonical fired/done/recurrence rewrite targets Markdown via planned tokens; snooze never
-//! rewrites the body and never enters `.lomo`/sync/archive.
+//! Bounded alarm selection, floating-local time resolution, and app-private snooze state.
 
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use jiff::tz::{AmbiguousOffset, TimeZone};
-use lomo_core::{ErrorCategory, InvalidationScope, LomoError, RetryDisposition};
+use lomo_core::{ErrorCategory, LomoError, RetryDisposition};
 use lomo_workspace::{
-    ReminderRecurrence, ReminderTokenMutation, plan_reminder_token_mutation, reminder_token_facts,
+    ReminderReference, ReminderTokenFacts, ReminderTokenMutation, reminder_token_facts,
 };
 use serde::{Deserialize, Serialize};
 
@@ -23,24 +18,6 @@ use serde::{Deserialize, Serialize};
 /// discarded.
 pub const REMINDER_ROLLING_WINDOW: usize = 64;
 
-/// One reminder occurrence projected from Markdown/scan (typed facts, no regex authority here).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReminderSessionInput {
-    pub opaque_id: String,
-    pub memo_identity: String,
-    pub memo_revision: String,
-    pub token: String,
-    pub due_at_local: String,
-    pub repeat_count: u32,
-    pub fired_count: u32,
-    pub done: bool,
-    pub interval_minutes: u32,
-    /// Owner recurrence vocabulary; serialized as the grammar code so payloads keep the
-    /// string shape while planning compares a closed enum.
-    #[serde(rename = "recurrence_code")]
-    pub recurrence: ReminderRecurrence,
-}
-
 /// Query for a rolling-window reminder plan.
 #[derive(Debug, Clone)]
 pub struct ReminderQuery {
@@ -49,7 +26,6 @@ pub struct ReminderQuery {
     /// entry (not a platform-supplied transition slice) so resolution coverage is the zone's
     /// entire history, not a bounded window.
     pub zone: TimeZone,
-    pub sessions: Vec<ReminderSessionInput>,
     /// Maximum alarms to emit across all sessions (rolling window).
     pub rolling_window: usize,
     /// Durable workspace generation (`WorkspaceGenerationId` hex) the plan is issued under.
@@ -84,40 +60,6 @@ pub struct ReminderPlan {
     pub workspace_generation: String,
 }
 
-/// Commands that mutate reminder business state.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ReminderCommand {
-    MarkDone {
-        session: ReminderSessionInput,
-        expected_revision: String,
-    },
-    RecordFired {
-        session: ReminderSessionInput,
-        expected_revision: String,
-    },
-    Snooze {
-        opaque_id: String,
-        /// Durable workspace generation the binding is scoped to.
-        workspace_generation: String,
-        snooze_until_utc_ms: i64,
-    },
-    ClearSnooze {
-        opaque_id: String,
-        /// Durable workspace generation the binding is scoped to.
-        workspace_generation: String,
-    },
-}
-
-/// Result of applying a reminder command (Markdown mutation is planned, not applied here).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ReminderCommandResult {
-    /// Replacement token for Markdown write-back. Always `None` for snooze.
-    pub replacement_token: Option<String>,
-    pub scopes: Vec<InvalidationScope>,
-    /// True when the body must not be rewritten (snooze path).
-    pub snooze_only: bool,
-}
-
 /// Maximum persisted snooze bindings; the store refuses new bindings past this bound.
 const MAX_SNOOZE_ENTRIES: usize = 1024;
 
@@ -137,28 +79,14 @@ fn occurrence_id(workspace_generation: &str, opaque_id: &str, trigger_at_utc_ms:
 /// A corrupt payload never blocks workspace reads/writes: the file is kept in place as evidence,
 /// the store reports [`SnoozeStore::recovery_pending`], and planning/snooze commands fail closed
 /// with `reminder_recovery_needed` until [`SnoozeStore::recover`] quarantines the evidence.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct SnoozeStore {
-    path: Option<PathBuf>,
+    path: PathBuf,
     entries: BTreeMap<String, i64>,
     recovery_pending: bool,
 }
 
 impl SnoozeStore {
-    /// In-memory store (unit tests / ephemeral).
-    #[must_use]
-    #[expect(
-        clippy::missing_const_for_fn,
-        reason = "BTreeMap::new is not usable in const fn on this toolchain without unstable traits"
-    )]
-    pub fn memory() -> Self {
-        Self {
-            path: None,
-            entries: BTreeMap::new(),
-            recovery_pending: false,
-        }
-    }
-
     /// Opens or creates snooze state under an **application-private** directory (never `.lomo`).
     ///
     /// # Errors
@@ -182,7 +110,7 @@ impl SnoozeStore {
         })?;
         let path = dir.join("reminder_snooze.v1.json");
         let mut store = Self {
-            path: Some(path.clone()),
+            path: path.clone(),
             entries: BTreeMap::new(),
             recovery_pending: false,
         };
@@ -228,9 +156,8 @@ impl SnoozeStore {
         if !self.recovery_pending {
             return Ok(());
         }
-        if let Some(path) = &self.path
-            && path.exists()
-        {
+        let path = &self.path;
+        if path.exists() {
             let name = path.file_name().map_or_else(
                 || "reminder_snooze.v1.json".to_owned(),
                 |n| n.to_string_lossy().into_owned(),
@@ -277,7 +204,11 @@ impl SnoozeStore {
         Ok(())
     }
 
-    fn put(
+    /// Binds one reminder to an app-private deadline in its workspace generation.
+    ///
+    /// # Errors
+    /// Reports an exhausted live-entry budget, pending recovery or storage failure.
+    pub fn bind_until(
         &mut self,
         workspace_generation: &str,
         opaque_id: &str,
@@ -302,17 +233,8 @@ impl SnoozeStore {
         self.persist()
     }
 
-    fn remove(&mut self, workspace_generation: &str, opaque_id: &str) -> Result<(), LomoError> {
-        self.ensure_writable()?;
-        self.entries
-            .remove(&snooze_key(workspace_generation, opaque_id));
-        self.persist()
-    }
-
     fn persist(&self) -> Result<(), LomoError> {
-        let Some(path) = &self.path else {
-            return Ok(());
-        };
+        let path = &self.path;
         if let Some(parent) = path.parent()
             && dir_is_under_lomo(parent)
         {
@@ -448,247 +370,154 @@ fn displays_wall(zone: &TimeZone, ts: jiff::Timestamp, wall: jiff::civil::DateTi
     ts.to_zoned(zone.clone()).datetime() == wall
 }
 
-/// Builds a rolling-window reminder plan.
-///
-/// Missed moments yield **at most one catch-up** fire per session, then the next future trigger.
-/// Snooze, when bound to generation+opaque id, overrides the next trigger until cleared.
-///
-/// # Errors
-///
-/// Validation for empty window, invalid tokens/sessions, or unresolvable local times.
-pub fn query_reminder_plan(
+/// At most one catch-up per definition, followed by its next future occurrence.
+/// A deadline outside the retained window can still affect the omitted count.
+#[derive(Debug)]
+pub struct ReminderWindow {
+    pub plan: ReminderPlan,
+    planned_at: i64,
+    next_change: Option<i64>,
+    limit: usize,
+}
+
+impl ReminderWindow {
+    /// Reuse only for the same revision, generation, zone and snooze bindings.
+    #[must_use]
+    pub fn at(&self, now: i64) -> Option<ReminderPlan> {
+        if now < self.planned_at || self.next_change.is_some_and(|deadline| now >= deadline) {
+            return None;
+        }
+        let mut plan = self.plan.clone();
+        for alarm in &mut plan.alarms {
+            if alarm.is_catch_up {
+                alarm.trigger_at_utc_ms = now;
+            }
+        }
+        Some(plan)
+    }
+
+    fn offer(&mut self, memo_id: &str, opaque_id: &str, trigger: i64) {
+        if trigger > self.planned_at {
+            self.next_change = Some(self.next_change.map_or(trigger, |old| old.min(trigger)));
+        }
+        let due = trigger.max(self.planned_at);
+        let pending = &mut self.plan.alarms;
+        let position = pending.partition_point(|alarm| {
+            (alarm.trigger_at_utc_ms, alarm.opaque_id.as_str()) <= (due, opaque_id)
+        });
+        if pending.len() == self.limit {
+            self.plan.dropped_count = self.plan.dropped_count.saturating_add(1);
+            if position == self.limit {
+                return;
+            }
+            pending.pop();
+        }
+        pending.insert(
+            position,
+            PlannedAlarm {
+                occurrence_id: occurrence_id(&self.plan.workspace_generation, opaque_id, trigger),
+                opaque_id: opaque_id.to_owned(),
+                memo_identity: memo_id.to_owned(),
+                trigger_at_utc_ms: due,
+                is_catch_up: trigger <= self.planned_at,
+            },
+        );
+    }
+
+    fn consider(
+        &mut self,
+        memo_id: &str,
+        marker: &ReminderReference,
+        zone: &TimeZone,
+        snooze: &SnoozeStore,
+    ) -> Result<(), LomoError> {
+        if marker.done || marker.fired_count >= marker.repeat_count {
+            return Ok(());
+        }
+        if let Some(until) = snooze.snooze_until(&self.plan.workspace_generation, &marker.opaque_id)
+            && until > self.planned_at
+        {
+            self.offer(memo_id, &marker.opaque_id, until);
+            return Ok(());
+        }
+        let facts = reminder_token_facts(&marker.token)?;
+        if facts.due_at_local != marker.due_at_local
+            || facts.repeat_count != marker.repeat_count
+            || facts.fired_count != marker.fired_count
+            || facts.done != marker.done
+            || facts.interval_minutes != marker.interval_minutes
+            || facts.recurrence != marker.recurrence
+        {
+            return Err(reminder_validation(
+                "reminder_session_fact_mismatch",
+                "session typed facts do not match canonical token",
+            ));
+        }
+
+        let trigger = trigger_utc_ms(&facts, zone)?;
+        self.offer(memo_id, &marker.opaque_id, trigger);
+        if trigger <= self.planned_at {
+            let next = facts.advance(ReminderTokenMutation::RecordFired)?;
+            if !next.done {
+                let following = trigger_utc_ms(&next, zone)?;
+                if following > self.planned_at {
+                    self.offer(memo_id, &marker.opaque_id, following);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+pub fn read_window(
+    connection: &rusqlite::Connection,
     query: &ReminderQuery,
     snooze: &SnoozeStore,
-) -> Result<ReminderPlan, LomoError> {
+) -> Result<ReminderWindow, LomoError> {
     if query.rolling_window == 0 {
         return Err(reminder_validation(
             "invalid_rolling_window",
             "rolling_window must be positive",
         ));
     }
-    if snooze.recovery_pending() {
-        return Err(reminder_recovery_needed(
-            "snooze state is quarantined pending explicit recovery",
-        ));
-    }
-    let mut alarms: Vec<PlannedAlarm> = Vec::new();
-    for session in &query.sessions {
-        if session.done || session.fired_count >= session.repeat_count {
-            // Terminal either way: an explicit `.done`, or a fully consumed count that the
-            // strict grammar still accepts without the flag. Neither may emit an alarm, and
-            // neither may consult a live snooze binding left behind for the definition.
-            continue;
+    snooze.ensure_writable()?;
+    let mut window = ReminderWindow {
+        plan: ReminderPlan {
+            alarms: Vec::new(),
+            dropped_count: 0,
+            workspace_generation: query.workspace_generation.clone(),
+        },
+        planned_at: query.now_utc_ms,
+        next_change: None,
+        limit: query.rolling_window,
+    };
+    let mut statement = connection
+        .prepare(
+            "SELECT memo_id,reminders_json FROM memo INDEXED BY idx_memo_reminders \
+         WHERE is_trashed=0 AND pending_operation_id IS NULL AND reminders_json!='[]'",
+        )
+        .map_err(|error| crate::error::from_sqlite(&error))?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .map_err(|error| crate::error::from_sqlite(&error))?;
+    for row in rows {
+        let (memo_id, json) = row.map_err(|error| crate::error::from_sqlite(&error))?;
+        let markers: Vec<ReminderReference> = serde_json::from_str(&json).map_err(|error| {
+            crate::error::corruption("invalid_reminder_projection", &error.to_string())
+        })?;
+        for marker in &markers {
+            window.consider(&memo_id, marker, &query.zone, snooze)?;
         }
-        if let Some(until) = snooze.snooze_until(&query.workspace_generation, &session.opaque_id)
-            && until > query.now_utc_ms
-        {
-            alarms.push(PlannedAlarm {
-                occurrence_id: occurrence_id(
-                    &query.workspace_generation,
-                    &session.opaque_id,
-                    until,
-                ),
-                opaque_id: session.opaque_id.clone(),
-                memo_identity: session.memo_identity.clone(),
-                trigger_at_utc_ms: until,
-                is_catch_up: false,
-            });
-            continue;
-        }
-        let planned = plan_session_triggers(
-            session,
-            &query.zone,
-            query.now_utc_ms,
-            &query.workspace_generation,
-        )?;
-        alarms.extend(planned);
     }
-    alarms.sort_by_key(|a| (a.trigger_at_utc_ms, a.opaque_id.clone()));
-    let dropped_count = alarms.len().saturating_sub(query.rolling_window);
-    alarms.truncate(query.rolling_window);
-    Ok(ReminderPlan {
-        alarms,
-        dropped_count: u32::try_from(dropped_count).unwrap_or(u32::MAX),
-        workspace_generation: query.workspace_generation.clone(),
-    })
+    Ok(window)
 }
 
-/// Applies a reminder command: Markdown mutation planning for done/fired; app-private for snooze.
-///
-/// # Errors
-///
-/// - `stale_snapshot` when expected revision does not match the session.
-/// - validation for invalid tokens/commands.
-/// - storage for snooze persist failures.
-pub fn apply_reminder_command(
-    command: &ReminderCommand,
-    snooze: &mut SnoozeStore,
-) -> Result<ReminderCommandResult, LomoError> {
-    match command {
-        ReminderCommand::MarkDone {
-            session,
-            expected_revision,
-        } => {
-            ensure_revision(session, expected_revision)?;
-            let replacement =
-                plan_reminder_token_mutation(&session.token, ReminderTokenMutation::MarkDone)
-                    .map_err(map_workspace_err)?;
-            Ok(ReminderCommandResult {
-                replacement_token: Some(replacement),
-                scopes: vec![InvalidationScope::Reminder, InvalidationScope::MemoList],
-                snooze_only: false,
-            })
-        }
-        ReminderCommand::RecordFired {
-            session,
-            expected_revision,
-        } => {
-            ensure_revision(session, expected_revision)?;
-            let replacement =
-                plan_reminder_token_mutation(&session.token, ReminderTokenMutation::RecordFired)
-                    .map_err(map_workspace_err)?;
-            Ok(ReminderCommandResult {
-                replacement_token: Some(replacement),
-                scopes: vec![InvalidationScope::Reminder],
-                snooze_only: false,
-            })
-        }
-        ReminderCommand::Snooze {
-            opaque_id,
-            workspace_generation,
-            snooze_until_utc_ms,
-        } => {
-            snooze.put(workspace_generation, opaque_id, *snooze_until_utc_ms)?;
-            Ok(ReminderCommandResult {
-                replacement_token: None,
-                scopes: vec![InvalidationScope::Reminder],
-                snooze_only: true,
-            })
-        }
-        ReminderCommand::ClearSnooze {
-            opaque_id,
-            workspace_generation,
-        } => {
-            snooze.remove(workspace_generation, opaque_id)?;
-            Ok(ReminderCommandResult {
-                replacement_token: None,
-                scopes: vec![InvalidationScope::Reminder],
-                snooze_only: true,
-            })
-        }
-    }
-}
-
-/// Next theoretical base trigger for a session (due + `fired_count` * interval), resolved to UTC.
-///
-/// # Errors
-///
-/// Validation for malformed due-at or zone resolution failure.
-pub fn session_base_trigger_utc_ms(
-    session: &ReminderSessionInput,
-    zone: &TimeZone,
-) -> Result<i64, LomoError> {
-    let base = resolve_floating_local_to_utc_ms(&session.due_at_local, zone)?;
-    if session.repeat_count > 1 && session.fired_count > 0 {
-        let step = i64::from(session.interval_minutes).saturating_mul(60_000);
-        let add = i64::from(session.fired_count).saturating_mul(step);
-        Ok(base.saturating_add(add))
-    } else {
-        Ok(base)
-    }
-}
-
-fn plan_session_triggers(
-    session: &ReminderSessionInput,
-    zone: &TimeZone,
-    now_utc_ms: i64,
-    workspace_generation: &str,
-) -> Result<Vec<PlannedAlarm>, LomoError> {
-    // Validate token facts match session payload (fail closed on drift).
-    let facts = reminder_token_facts(&session.token).map_err(map_workspace_err)?;
-    if facts.due_at_local != session.due_at_local
-        || facts.repeat_count != session.repeat_count
-        || facts.fired_count != session.fired_count
-        || facts.done != session.done
-        || facts.interval_minutes != session.interval_minutes
-        || facts.recurrence != session.recurrence
-    {
-        return Err(reminder_validation(
-            "reminder_session_fact_mismatch",
-            "session typed facts do not match canonical token",
-        ));
-    }
-
-    let mut out = Vec::new();
-    let mut working = session.clone();
-    let mut catch_up_emitted = false;
-
-    // Emit at most one catch-up, then one future (storm prevention).
-    for _ in 0..2 {
-        if working.done || working.fired_count >= working.repeat_count {
-            break;
-        }
-        let trigger = session_base_trigger_utc_ms(&working, zone)?;
-        if trigger <= now_utc_ms {
-            if catch_up_emitted {
-                // Already used the single catch-up slot; advance state without more catch-ups.
-                working = advance_after_fire(&working)?;
-                continue;
-            }
-            out.push(PlannedAlarm {
-                // The occurrence identity anchors to the missed trigger instant, not the plan
-                // clock: re-planning the same overdue moment must reproduce the same identity
-                // so the platform ledger does not cancel/reschedule the PendingIntent.
-                occurrence_id: occurrence_id(workspace_generation, &session.opaque_id, trigger),
-                opaque_id: session.opaque_id.clone(),
-                memo_identity: session.memo_identity.clone(),
-                trigger_at_utc_ms: now_utc_ms,
-                is_catch_up: true,
-            });
-            catch_up_emitted = true;
-            working = advance_after_fire(&working)?;
-        } else {
-            out.push(PlannedAlarm {
-                occurrence_id: occurrence_id(workspace_generation, &session.opaque_id, trigger),
-                opaque_id: session.opaque_id.clone(),
-                memo_identity: session.memo_identity.clone(),
-                trigger_at_utc_ms: trigger,
-                is_catch_up: false,
-            });
-            break;
-        }
-    }
-    Ok(out)
-}
-
-/// Advances session facts as if one fire was recorded (for plan catch-up storm prevention).
-fn advance_after_fire(session: &ReminderSessionInput) -> Result<ReminderSessionInput, LomoError> {
-    let new_token =
-        plan_reminder_token_mutation(&session.token, ReminderTokenMutation::RecordFired)
-            .map_err(map_workspace_err)?;
-    let facts = reminder_token_facts(&new_token).map_err(map_workspace_err)?;
-    Ok(ReminderSessionInput {
-        opaque_id: session.opaque_id.clone(),
-        memo_identity: session.memo_identity.clone(),
-        memo_revision: session.memo_revision.clone(),
-        token: new_token,
-        due_at_local: facts.due_at_local,
-        repeat_count: facts.repeat_count,
-        fired_count: facts.fired_count,
-        done: facts.done,
-        interval_minutes: facts.interval_minutes,
-        recurrence: facts.recurrence,
-    })
-}
-
-fn ensure_revision(session: &ReminderSessionInput, expected: &str) -> Result<(), LomoError> {
-    if session.memo_revision != expected {
-        return Err(crate::error::conflict(
-            "stale_snapshot",
-            "reminder command holds a stale memo revision",
-        ));
-    }
-    Ok(())
+fn trigger_utc_ms(facts: &ReminderTokenFacts, zone: &TimeZone) -> Result<i64, LomoError> {
+    let base = resolve_floating_local_to_utc_ms(&facts.due_at_local, zone)?;
+    let step = i64::from(facts.interval_minutes).saturating_mul(60_000);
+    Ok(base.saturating_add(i64::from(facts.fired_count).saturating_mul(step)))
 }
 
 /// Strict `yyyy-MM-dd-HH:mm` grammar gate → jiff civil datetime.
@@ -741,10 +570,6 @@ fn slice_ascii(bytes: &[u8], start: usize, end: usize) -> Result<&str, LomoError
     })?;
     std::str::from_utf8(slice)
         .map_err(|_e| reminder_validation("invalid_due_at_local", "due_at_local slice is not utf8"))
-}
-
-const fn map_workspace_err(err: LomoError) -> LomoError {
-    err
 }
 
 fn reminder_validation(code: &str, diagnostic: &str) -> LomoError {

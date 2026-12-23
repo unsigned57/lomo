@@ -44,7 +44,12 @@ impl WorkspaceLayoutPlan {
                     destination TEXT NOT NULL UNIQUE, digest TEXT NOT NULL
                  ) WITHOUT ROWID;
                  CREATE INDEX media_exact ON media(normalized, source DESC);
-                 CREATE INDEX media_basename ON media(basename, destination);",
+                 CREATE INDEX media_basename ON media(basename, destination);
+                 CREATE TABLE document(
+                    source TEXT PRIMARY KEY, destination TEXT NOT NULL UNIQUE,
+                    source_digest TEXT NOT NULL, destination_digest TEXT NOT NULL,
+                    payload BLOB NOT NULL
+                 ) WITHOUT ROWID;",
             )
             .map_err(|err| from_sqlite(&err))?;
         Ok(Self {
@@ -78,6 +83,22 @@ impl WorkspaceLayoutPlan {
             }
         }
         tx.commit().map_err(|err| from_sqlite(&err))
+    }
+
+    /// Returns the number of staged input files of the given kind.
+    ///
+    /// # Errors
+    /// Reports database failures.
+    pub fn input_count(&self, media: bool) -> Result<u64, LomoError> {
+        let count: i64 = self
+            .connection
+            .query_row(
+                "SELECT count(*) FROM input WHERE media = ?1",
+                [media],
+                |row| row.get(0),
+            )
+            .map_err(|err| from_sqlite(&err))?;
+        Ok(u64::try_from(count).unwrap_or(0))
     }
 
     /// Visits staged paths in canonical path order.
@@ -189,22 +210,46 @@ impl WorkspaceLayoutPlan {
         Ok(())
     }
 
-    /// Publishes all verified media entries and lazily produced document entries in one transaction.
+    /// Stages a document after the caller checks its identity transition. The complete
+    /// preflight runs before taking the durable control transaction.
     ///
     /// # Errors
-    /// Reports preflight failures from either cursor, the document callback or the control journal.
-    pub fn publish(
-        &self,
-        control: &mut ControlStore,
-        mut rewrite: impl FnMut(String) -> Result<Option<WorkspaceLayoutMigrationFile>, LomoError>,
-    ) -> Result<(), LomoError> {
+    /// Reports conflicting destinations or private storage failures.
+    pub fn add_document(&self, file: &WorkspaceLayoutMigrationFile) -> Result<(), LomoError> {
+        if file.action != WorkspaceLayoutMigrationAction::WriteDocument {
+            return Err(validation(
+                "invalid_migration_action",
+                "expected document rewrite",
+            ));
+        }
+        self.connection
+            .execute(
+                "INSERT INTO document(source,destination,source_digest,destination_digest,payload)
+             VALUES (?1,?2,?3,?4,?5)",
+                params![
+                    file.source_path,
+                    file.destination_path,
+                    file.source_digest,
+                    file.destination_digest,
+                    file.destination_payload
+                ],
+            )
+            .map_err(|err| from_sqlite(&err))?;
+        Ok(())
+    }
+
+    /// Publishes the complete verified plan in one control transaction.
+    ///
+    /// # Errors
+    /// Reports failures reading staged evidence or committing the durable journal.
+    pub fn publish(&self, control: &mut ControlStore) -> Result<(), LomoError> {
         let mut media = self
             .connection
             .prepare("SELECT source, destination, digest FROM media ORDER BY source")
             .map_err(|err| from_sqlite(&err))?;
         let mut documents = self
             .connection
-            .prepare("SELECT path FROM input WHERE media = 0 ORDER BY path")
+            .prepare("SELECT source,destination,source_digest,destination_digest,payload FROM document ORDER BY source")
             .map_err(|err| from_sqlite(&err))?;
         let media = media
             .query_map([], |row| {
@@ -220,16 +265,21 @@ impl WorkspaceLayoutPlan {
             })
             .map_err(|err| from_sqlite(&err))?;
         let documents = documents
-            .query_map([], |row| row.get(0))
+            .query_map([], |row| {
+                Ok(WorkspaceLayoutMigrationFile {
+                    source_path: row.get(0)?,
+                    destination_path: row.get(1)?,
+                    source_digest: row.get(2)?,
+                    destination_digest: row.get(3)?,
+                    destination_payload: Some(row.get(4)?),
+                    action: WorkspaceLayoutMigrationAction::WriteDocument,
+                })
+            })
             .map_err(|err| from_sqlite(&err))?;
         control.begin_workspace_layout_migration(
             media
-                .map(|row| row.map_err(|err| from_sqlite(&err)))
-                .chain(documents.filter_map(|row| {
-                    row.map_err(|err| from_sqlite(&err))
-                        .and_then(&mut rewrite)
-                        .transpose()
-                })),
+                .chain(documents)
+                .map(|row| row.map_err(|err| from_sqlite(&err))),
         )
     }
 }

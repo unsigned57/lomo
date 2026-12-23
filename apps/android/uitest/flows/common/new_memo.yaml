@@ -1,0 +1,9 @@
+# Refuse to type into an existing draft or a pending quote.
+appId: com.lomo.app
+---
+- assertNotVisible:
+    id: "benchmark_input_sheet_root"
+- tapOn:
+    id: "benchmark_main_create_fab"
+- waitForAnimationToEnd
+- runFlow: assert_empty_editor.yaml

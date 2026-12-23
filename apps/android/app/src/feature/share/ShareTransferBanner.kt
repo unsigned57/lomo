@@ -25,7 +25,6 @@ import com.lomo.ui.benchmark.benchmarkAnchor
 import com.lomo.ui.component.common.ExpressiveContainedLoadingIndicator
 import com.lomo.ui.component.common.ExpressiveLoadingIndicator
 import com.lomo.ui.icon.LomoIcon
-import com.lomo.ui.icon.LomoIconSpec
 import com.lomo.ui.icon.LomoIcons
 import com.lomo.ui.theme.AppShapes
 import com.lomo.ui.theme.AppSpacing
@@ -38,19 +37,14 @@ private const val TRANSFER_BANNER_PROGRESS_ALPHA = 0.2f
 private data class TransferBannerState(
     val containerColor: Color,
     val contentColor: Color,
-    val icon: LomoIconSpec?,
+    val icon: LomoIcons?,
     val text: String,
 )
 
 @Composable
-fun TransferStateBanner(
-    state: ShareTransferState,
-    isTechnicalMessage: (String) -> Boolean,
-    onDismiss: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
+fun TransferStateBanner(state: ShareTransferState, onDismiss: () -> Unit, modifier: Modifier = Modifier) {
     val motionScheme = LocalLomoMotion.current.layout
-    val bannerState = transferBannerState(state, isTechnicalMessage) ?: return
+    val bannerState = transferBannerState(state) ?: return
 
     Surface(
         modifier = modifier.benchmarkAnchor(
@@ -94,10 +88,7 @@ fun TransferStateBanner(
 }
 
 @Composable
-private fun transferBannerState(
-    state: ShareTransferState,
-    isTechnicalMessage: (String) -> Boolean,
-): TransferBannerState? = when (state) {
+private fun transferBannerState(state: ShareTransferState): TransferBannerState? = when (state) {
     is ShareTransferState.Sending ->
         TransferBannerState(
             containerColor = MaterialTheme.colorScheme.primaryContainer,
@@ -143,7 +134,7 @@ private fun transferBannerState(
             containerColor = MaterialTheme.colorScheme.errorContainer,
             contentColor = MaterialTheme.colorScheme.onErrorContainer,
             icon = LomoIcons.ErrorFilled,
-            text = ShareErrorPresenter.message(state.error, isTechnicalMessage),
+            text = ShareErrorPresenter.message(state.error),
         )
 
     else -> null

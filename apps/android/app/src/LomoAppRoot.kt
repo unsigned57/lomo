@@ -4,12 +4,14 @@ import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
 import android.provider.Settings
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalUriHandler
@@ -23,10 +25,13 @@ import com.lomo.app.feature.update.AppUpdateViewModel
 import com.lomo.app.feature.update.LomoAppUpdateDialog
 import com.lomo.app.feature.update.LomoAppUpdateProgressDialog
 import com.lomo.app.navigation.LomoNavHost
+import com.lomo.app.presentation.markdown.FullscreenVideoPlayerHost
 import com.lomo.app.util.injectedKoinViewModel
+import com.lomo.domain.model.PreferenceDefaults
 import com.lomo.domain.repository.LanShareService
 import com.lomo.ui.benchmark.benchmarkAnchorRoot
 import com.lomo.ui.component.common.LocalLomoHazeState
+import com.lomo.ui.component.media.GlobalAudioMiniPlayerBar
 import dev.chrisbanes.haze.hazeSource
 import dev.chrisbanes.haze.rememberHazeState
 
@@ -45,6 +50,9 @@ internal fun LomoAppRoot(
 ) {
     val updateDialogState by appUpdateViewModel.dialogState.collectAsStateWithLifecycle()
     val progressDialogState by appUpdateViewModel.progressDialogState.collectAsStateWithLifecycle()
+    val lanShareEnabled by shareServiceManager.lanShareEnabled.collectAsStateWithLifecycle(
+        PreferenceDefaults.LAN_SHARE_ENABLED,
+    )
     val incomingBatches by shareServiceManager.incomingBatches.collectAsStateWithLifecycle()
     val pendingPairing by shareServiceManager.pendingPairing.collectAsStateWithLifecycle()
     val uriHandler = LocalUriHandler.current
@@ -79,28 +87,33 @@ internal fun LomoAppRoot(
                 .benchmarkAnchorRoot(BenchmarkAnchorContract.APP_ROOT),
             color = MaterialTheme.colorScheme.background,
         ) {
-            LomoNavHost(
-                navController = rememberNavController(),
-                foregroundEntryId = foregroundEntryId,
-                suppressForegroundAutoInput = suppressForegroundAutoInput,
-                pendingLaunchNavigation = pendingLaunchNavigation,
-                onConsumeLaunchNavigation = onConsumeLaunchNavigation,
-            )
-            pendingPairing?.let { pairing ->
-                LanPairingConfirmationDialog(
-                    request = pairing,
-                    onConfirm = shareServiceManager::confirmPairing,
-                    onDecline = shareServiceManager::declinePairing,
+            Box(modifier = Modifier.fillMaxSize()) {
+                LomoNavHost(
+                    lanShareEnabled = lanShareEnabled,
+                    navController = rememberNavController(),
+                    foregroundEntryId = foregroundEntryId,
+                    suppressForegroundAutoInput = suppressForegroundAutoInput,
+                    pendingLaunchNavigation = pendingLaunchNavigation,
+                    onConsumeLaunchNavigation = onConsumeLaunchNavigation,
                 )
-            }
-            incomingBatches.forEach { batch ->
-                androidx.compose.runtime.key(batch.batchId) {
-                    LanBatchApprovalDialog(
-                        batch = batch,
-                        onApprove = shareServiceManager::approveIncoming,
-                        onReject = shareServiceManager::rejectIncoming,
+                GlobalAudioMiniPlayerBar(modifier = Modifier.align(Alignment.BottomCenter))
+                pendingPairing?.let { pairing ->
+                    LanPairingConfirmationDialog(
+                        request = pairing,
+                        onConfirm = shareServiceManager::confirmPairing,
+                        onDecline = shareServiceManager::declinePairing,
                     )
                 }
+                incomingBatches.forEach { batch ->
+                    androidx.compose.runtime.key(batch.batchId) {
+                        LanBatchApprovalDialog(
+                            batch = batch,
+                            onApprove = shareServiceManager::approveIncoming,
+                            onReject = shareServiceManager::rejectIncoming,
+                        )
+                    }
+                }
+                FullscreenVideoPlayerHost()
             }
         }
     }

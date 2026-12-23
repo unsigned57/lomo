@@ -1,6 +1,7 @@
 package com.lomo.ui.component.input
 
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.Orientation
 import androidx.compose.foundation.gestures.draggable
@@ -40,9 +41,11 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
 import com.lomo.ui.benchmark.benchmarkAnchor
+import com.lomo.ui.component.common.ElevatedCapsuleTokens
 import com.lomo.ui.component.common.LomoIconButton
 import com.lomo.ui.component.common.lomoCompactInteractiveHeight
 import com.lomo.ui.generated.resources.Res
@@ -52,10 +55,12 @@ import com.lomo.ui.generated.resources.input_mode_edit
 import com.lomo.ui.generated.resources.input_mode_preview
 import com.lomo.ui.icon.LomoIcon
 import com.lomo.ui.icon.LomoIcons
+import com.lomo.ui.theme.AppShapes
 import com.lomo.ui.theme.AppSpacing
 import com.lomo.ui.theme.LocalLomoMotion
 import com.lomo.ui.util.AppHapticFeedback
 import kotlinx.collections.immutable.ImmutableList
+import kotlinx.collections.immutable.persistentListOf
 import org.jetbrains.compose.resources.stringResource
 import kotlin.math.roundToInt
 
@@ -74,12 +79,20 @@ internal fun InputEditorPanel(
 ) {
     val motion = presentation.motion
     val expansion = motion.expansion
-    val inputValue = presentation.inputValue
-    val hintText = presentation.hintText
-    val visibleText =
-        remember(inputValue.text, presentation.surface.hiddenTextRanges) {
-            inputEditorVisibleText(inputValue.text, presentation.surface.hiddenTextRanges)
-        }
+    val search = presentation.slots.picker as? InputSheetPicker.Search
+    val field = search?.query ?: presentation.surface.inputState
+    val inputValue = if (search == null) {
+        presentation.inputValue
+    } else {
+        TextFieldValue(
+            field.text.toString(),
+            field.selection,
+            field.composition,
+        )
+    }
+    val hintText = search?.hint ?: presentation.hintText
+    val hidden = if (search == null) presentation.surface.hiddenTextRanges else persistentListOf()
+    val visibleText = remember(inputValue.text, hidden) { inputEditorVisibleText(inputValue.text, hidden) }
     val (inputTextStyle, hintTextStyle) = rememberInputEditorTextStyles(visibleText, hintText)
     val chrome =
         rememberInputEditorChrome(
@@ -108,16 +121,22 @@ internal fun InputEditorPanel(
         expansion = expansion,
         canvasBounds = canvasBounds,
         textMetrics = textMetrics,
+        picker = presentation.slots.picker,
         header = {
-            InputEditorHeader(
-                chrome = chrome,
-                expansion = expansion,
-                badges = presentation.surface.actionBadges,
-                headerEndTools = headerEndTools,
-                callbacks = callbacks,
-                benchmarkExpandTag = benchmarkTags.expand,
-                haptic = haptic,
-            )
+            if (search == null) {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    InputEditorHeader(
+                        chrome = chrome,
+                        expansion = expansion,
+                        badges = presentation.surface.actionBadges,
+                        headerEndTools = headerEndTools,
+                        callbacks = callbacks,
+                        benchmarkExpandTag = benchmarkTags.expand,
+                        haptic = haptic,
+                    )
+                    presentation.slots.topAttachment?.invoke()
+                }
+            }
         },
         canvas = {
             InputEditorCanvas(
@@ -126,29 +145,35 @@ internal fun InputEditorPanel(
                 state =
                 InputEditorTextFieldState(
                     showsPlaceholder = chrome.showsPlaceholder,
+                    search = search,
                     inputValue = inputValue,
                     hintText = hintText,
                     focusRequester = presentation.focusRequester,
                     textStyle = inputTextStyle,
                     placeholderTextStyle = hintTextStyle,
-                    benchmarkEditorTag = benchmarkTags.editor,
-                    hiddenTextRanges = presentation.surface.hiddenTextRanges,
-                    inputState = presentation.surface.inputState,
-                    inputTransformation = presentation.surface.inputTransformation,
+                    benchmarkEditorTag = search?.benchmarkTag ?: benchmarkTags.editor,
+                    links = if (search == null) presentation.surface.links else persistentListOf(),
+                    hiddenTextRanges = hidden,
+                    inputState = field,
+                    inputTransformation = if (search == null) presentation.surface.inputTransformation else null,
                 ),
                 previewState = presentation.surface.previewState,
                 onContentHeightChanged = { textMetrics.contentHeightPx = it },
             )
         },
         footer = {
-            InputEditorFooter(
-                presentation = presentation,
-                callbacks = callbacks,
-                chrome = chrome,
-                toolbarTools = toolbarTools,
-                benchmarkSubmitTag = benchmarkTags.submit,
-                haptic = haptic,
-            )
+            if (search != null) {
+                search.content()
+            } else {
+                InputEditorFooter(
+                    presentation = presentation,
+                    callbacks = callbacks,
+                    chrome = chrome,
+                    toolbarTools = toolbarTools,
+                    benchmarkSubmitTag = benchmarkTags.submit,
+                    haptic = haptic,
+                )
+            }
         },
     )
 }
@@ -165,12 +190,15 @@ private fun InputEditorPanelLayout(
     expansion: InputSheetExpansionState,
     canvasBounds: InputEditorCanvasBounds,
     textMetrics: InputEditorTextMetrics,
+    picker: InputSheetPicker?,
     header: @Composable () -> Unit,
     canvas: @Composable () -> Unit,
     footer: @Composable () -> Unit,
 ) {
+    val searching = picker is InputSheetPicker.Search
+    val reserveField = picker != null
     val measurePolicy =
-        remember(expansion, canvasBounds, textMetrics) {
+        remember(expansion, canvasBounds, textMetrics, searching, reserveField) {
             MultiContentMeasurePolicy { (headerSlot, canvasSlot, footerSlot), constraints ->
                 val horizontalPx = InputSheetTokens.PanelHorizontalPadding.roundToPx()
                 val gapPx = InputSheetTokens.HeaderCanvasGap.roundToPx()
@@ -178,18 +206,28 @@ private fun InputEditorPanelLayout(
                 val innerWidth = (constraints.maxWidth - horizontalPx * 2).coerceAtLeast(0)
                 val slotConstraints =
                     Constraints(minWidth = innerWidth, maxWidth = innerWidth, maxHeight = constraints.maxHeight)
-                val headers = headerSlot.map { it.measure(slotConstraints) }
-                val footers = footerSlot.map { it.measure(slotConstraints) }
-                val chromeHeight = headers.sumOf { it.height } + gapPx + footers.sumOf { it.height } + bottomPx
                 check(constraints.hasBoundedHeight) { "The input sheet panel morphs inside its bounded window" }
+                val headers = headerSlot.map { it.measure(slotConstraints) }
+                val available = (constraints.maxHeight - headers.sumOf { it.height } - gapPx - bottomPx).coerceAtLeast(
+                    0,
+                )
+                val fieldHeight = if (searching) 56.dp.roundToPx() else canvasBounds.compactMinPx
+                val footerHeight = (available - fieldHeight).coerceAtLeast(0)
+                val footerConstraints = if (reserveField) {
+                    slotConstraints.copy(maxHeight = footerHeight)
+                } else {
+                    slotConstraints
+                }
+                val footers = footerSlot.map { it.measure(footerConstraints) }
+                val chromeHeight = headers.sumOf { it.height } + gapPx + footers.sumOf { it.height } + bottomPx
                 val availablePx = constraints.maxHeight - chromeHeight
                 // Read during the morph so a text change re-runs this layout with the new natural height.
                 val contentPx = textMetrics.contentHeightPx
                 val range =
                     resolveInputEditorCanvasHeightRange(
-                        expansion = expansion.fraction,
-                        compactMinPx = canvasBounds.compactMinPx,
-                        compactMaxPx = canvasBounds.compactMaxPx,
+                        expansion = if (searching) 0f else expansion.fraction,
+                        compactMinPx = fieldHeight,
+                        compactMaxPx = if (searching) fieldHeight else canvasBounds.compactMaxPx,
                         contentPx = contentPx,
                         availablePx = availablePx,
                     )
@@ -448,16 +486,20 @@ private fun InputEditorCanvas(
 ) {
     val displayProgress = motion.displayProgress
     val previewPresent by remember(displayProgress) { derivedStateOf { displayProgress.value > 0f } }
+    val search = state.search
+    val colors = MaterialTheme.colorScheme
     Surface(
         modifier = Modifier.fillMaxWidth(),
-        shape = InputSheetTokens.EditorCanvasShape,
-        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        shape = if (search == null) InputSheetTokens.EditorCanvasShape else AppShapes.Full,
+        color = colors.surfaceContainerHigh,
+        shadowElevation = if (search == null) 0.dp else 6.dp,
+        border = if (search == null) null else BorderStroke(1.dp, ElevatedCapsuleTokens.outline(colors)),
     ) {
         Box(propagateMinConstraints = true) {
             InputEditorTextField(
                 enabled = chrome.editorAcceptsFocus,
                 state = state,
-                placeholderAlpha = { chrome.hintAlpha(motion.expansion.fraction) },
+                placeholderAlpha = { if (search == null) chrome.hintAlpha(motion.expansion.fraction) else 1f },
                 onContentHeightChanged = onContentHeightChanged,
                 modifier = Modifier.graphicsLayer { alpha = 1f - displayProgress.value },
             )

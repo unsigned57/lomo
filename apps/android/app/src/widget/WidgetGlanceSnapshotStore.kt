@@ -1,5 +1,6 @@
 package com.lomo.app.widget
 
+import com.lomo.domain.model.MemoTask
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -26,7 +27,7 @@ private const val WIDGET_PREVIEW_MAX_LENGTH = 4096
 private const val WIDGET_TAG_MAX_LENGTH = 64
 private const val WIDGET_DATE_KEY_MAX_LENGTH = 64
 private const val WIDGET_HEATMAP_THRESHOLD_MAX = 99
-internal const val WIDGET_SNAPSHOT_SCHEMA_VERSION = 3
+internal const val WIDGET_SNAPSHOT_SCHEMA_VERSION = 4
 
 @Serializable
 internal data class WidgetGlanceSnapshotItem(
@@ -38,9 +39,21 @@ internal data class WidgetGlanceSnapshotItem(
 )
 
 @Serializable
-internal data class WidgetGlanceTaskItem(
+internal data class WidgetTaskKey(
     val memoId: String,
     val lineIndex: Int,
+    val revision: Long,
+    val fingerprint: String,
+) {
+    companion object {
+        fun from(task: MemoTask) =
+            WidgetTaskKey(task.memoId, task.lineIndex, task.target.contentRevision, task.target.fileFingerprint)
+    }
+}
+
+@Serializable
+internal data class WidgetGlanceTaskItem(
+    val key: WidgetTaskKey,
     val done: Boolean,
     val text: String,
     val dateKey: String,
@@ -285,9 +298,12 @@ internal class WidgetGlanceSnapshotStore(
         require(tasks.size <= WIDGET_TASK_LIMIT) { "Widget snapshot exceeds its task budget" }
         require(
             tasks.all { task ->
-                task.memoId.isNotBlank() &&
-                    task.memoId.length <= WIDGET_ITEM_ID_MAX_LENGTH &&
-                    task.lineIndex >= 0 &&
+                task.key.memoId.isNotBlank() &&
+                    task.key.memoId.length <= WIDGET_ITEM_ID_MAX_LENGTH &&
+                    task.key.lineIndex >= 0 &&
+                    task.key.revision > 0 &&
+                    task.key.fingerprint.isNotBlank() &&
+                    task.key.fingerprint.length <= WIDGET_ITEM_ID_MAX_LENGTH &&
                     task.text.length <= WIDGET_PREVIEW_MAX_LENGTH &&
                     task.dateKey.length <= WIDGET_DATE_KEY_MAX_LENGTH
             },

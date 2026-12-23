@@ -1,38 +1,5 @@
 package com.lomo.app.widget
 
-/*
- * Behavior Contract:
- * - Unit under test: WidgetGlanceSnapshotStore
- * - Owning layer: app
- * - Priority tier: P0
- * - Capability: the persisted Glance snapshot binds workspace identity, a durable projection stamp
- *   and a generation state; absence, availability and corruption stay distinguishable so a widget
- *   never renders an empty vault for a missing or broken file.
- *
- * Scenarios:
- * - Given a ready snapshot with items, when written and read, then identity, stamp, availability
- *   and items round-trip.
- * - Given no snapshot file, when read, then the store returns Absent — never a fake empty vault.
- * - Given a corrupt snapshot file, when read, then corruption is surfaced for the host to render
- *   an unavailable state.
- * - Given an unavailable generation, when written and read, then the state is preserved with no
- *   items.
- * - Given a redacted generation when written then no body text, task text, review text, or
- *   stats counts reach the file.
- * - Given a task/review/stats budget exceeded when written then validation rejects oversize state.
- *
- * Observable outcomes: typed WidgetGlanceSnapshot results from a real file.
- * TDD proof:
- * - Fails before the fix because the schema v3 snapshot fields and validation do not exist.
- * Excludes: Glance layout, JNI, and widget process isolation wiring.
- * Test Change Justification:
- * - Reason category: product/domain contract changed.
- * - Old behavior/assertion being replaced: schema v2 snapshots only stored 3 memo previews without tasks, stats, or review cards.
- * - Why old assertion is no longer correct: schema v3 supports multi-widget projections (recent memos with tags/pin, tasks, statistics heatmap, and daily review cards) with privacy redaction across all four widgets.
- * - Coverage preserved by: round-trip, absent, corruption, unavailable, and redaction cases across the extended snapshot.
- * - Why this is not fitting the test to the implementation: typed schema v3 fields and redaction guarantees are the widget security and multi-widget contract.
- */
-
 import com.lomo.app.testing.AppFunSpec
 import io.kotest.assertions.throwables.shouldThrow
 import io.kotest.matchers.shouldBe
@@ -40,7 +7,7 @@ import kotlin.io.path.createTempDirectory
 
 class WidgetGlanceSnapshotStoreTest : AppFunSpec() {
     init {
-        test("given schema v3 snapshot payloads when written then a later read recovers all widget sections") {
+        test("reopening the published snapshot recovers all widget sections including task versions") {
             val directory = createTempDirectory("widget-glance-snapshot").toFile()
             try {
                 val store = WidgetGlanceSnapshotStore(directory.resolve(WIDGET_GLANCE_SNAPSHOT_FILE_NAME))
@@ -64,15 +31,13 @@ class WidgetGlanceSnapshotStoreTest : AppFunSpec() {
                 val tasks =
                     listOf(
                         WidgetGlanceTaskItem(
-                            memoId = "memo-1",
-                            lineIndex = 2,
+                            key = WidgetTaskKey("memo-1", 2, 1L, "sample-source"),
                             done = false,
                             text = "Ship widget redesign",
                             dateKey = "2026-11-14",
                         ),
                         WidgetGlanceTaskItem(
-                            memoId = "memo-2",
-                            lineIndex = 0,
+                            key = WidgetTaskKey("memo-2", 0, 1L, "sample-source"),
                             done = true,
                             text = "Review blur spec",
                             dateKey = "2026-11-13",
@@ -230,8 +195,7 @@ class WidgetGlanceSnapshotStoreTest : AppFunSpec() {
                         tasks =
                         listOf(
                             WidgetGlanceTaskItem(
-                                memoId = "memo-1",
-                                lineIndex = 0,
+                                key = WidgetTaskKey("memo-1", 0, 1L, "sample-source"),
                                 done = false,
                                 text = "secret task",
                                 dateKey = "2026-11-14",

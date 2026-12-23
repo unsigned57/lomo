@@ -7,7 +7,7 @@
 //!
 //! Production composition: `lomo-native` constructs this adapter at the conversion edge
 //! (`connect_workspace_git`) and injects it into
-//! [`lomo_sync::run_composed_sync_cycle_with_remote_port`]. `lomo-sync` production must **not**
+//! [`lomo_sync::run_composed_sync_cycle_with_ports`]. `lomo-sync` production must **not**
 //! depend on this crate (planner stays provider-neutral; Git is a `RemoteSyncPort` only).
 //!
 //! Never force-pushes, never checkout/resets user worktrees, never writes user files except via
@@ -36,5 +36,5 @@ pub use lock::{
     DEFAULT_STALE_LOCK_THRESHOLD, LockReclaimOutcome, ensure_index_lock_clear, process_alive,
     try_reclaim_stale_index_lock, write_index_lock,
 };
-pub use mirror::{open_local_repository, path_is_under, rebuild_app_private_mirror};
+pub use mirror::{open_local_repository, rebuild_app_private_mirror};
 pub use redaction::redact_diagnostic;

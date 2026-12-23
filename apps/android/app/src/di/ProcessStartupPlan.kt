@@ -38,18 +38,3 @@ internal fun appProcessModules(): List<Module> = listOf(
     domainWorkspaceModule,
     viewModelModule,
 )
-
-internal fun processStartupPlan(
-    duty: WorkspaceProcessDuty,
-    processName: String,
-    dataModules: List<Module>,
-): ProcessStartupPlan = ProcessStartupPlan(
-    duty = duty,
-    processName = processName,
-    modules =
-    if (duty.ownsNativeEngine) {
-        dataModules + appProcessModules()
-    } else {
-        emptyList()
-    },
-)

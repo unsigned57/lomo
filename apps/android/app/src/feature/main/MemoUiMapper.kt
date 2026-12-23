@@ -9,122 +9,56 @@ import com.lomo.domain.model.MemoPreviewRenderState
 import com.lomo.domain.model.WorkspaceAuthority
 import com.lomo.domain.model.markdown.MarkdownRenderDocument
 import com.lomo.domain.repository.MarkdownWorkspaceRepository
-import com.lomo.domain.usecase.DefaultDispatcherProvider
 import com.lomo.domain.usecase.DispatcherProvider
 import com.lomo.ui.component.card.buildMemoCardCollapsedSummary
 import kotlinx.collections.immutable.toImmutableList
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
-import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import java.util.LinkedHashMap
-import java.util.concurrent.atomic.AtomicLong
 
 class MemoUiMapper(
-    dispatcherProvider: DispatcherProvider = DefaultDispatcherProvider(),
+    dispatcherProvider: DispatcherProvider = DispatcherProvider.Default,
     private val markdownWorkspaceRepository: MarkdownWorkspaceRepository,
     private val workspaceAuthorityProvider: () -> WorkspaceAuthority? = { null },
 ) {
     private val backgroundDispatcher = dispatcherProvider.default
 
     private val imageContentResolver = MemoUiImageContentResolver()
-    private val cacheMutex = Mutex()
-    private val rawCacheLock = Any()
-    private val cacheHits = AtomicLong()
-    private val cacheMisses = AtomicLong()
-    private val cacheEvictions = AtomicLong()
-    private val rawRenderHits = AtomicLong()
-    private val rawRenderMisses = AtomicLong()
-    private val preRenderedHits = AtomicLong()
-    private val imageDependencyRemaps = AtomicLong()
 
-    /**
-     * Layer 1 cache: raw owner Markdown IR keyed independently of image-map / path resolution so
-     * media inventory refreshes only re-run image presentation without re-rendering Markdown.
-     */
+    // A media refresh invalidates the card without re-rendering its Markdown.
     private val rawRenderCache = LruCache<RawRenderCacheKey, CachedRawRenderDocument>(DEFAULT_CACHE_SIZE)
-
-    /**
-     * Capacity alone decides which rows leave the cache: mapping one screen's collection must
-     * never purge rows another screen still renders, so there is no list-driven removal. LRU
-     * eviction under [DEFAULT_CACHE_SIZE] is the only shrink path and is counted through
-     * `entryRemoved` for observability.
-     */
-    private val cachedModels =
-        object : LruCache<String, CachedMemoUiModel>(DEFAULT_CACHE_SIZE) {
-            override fun entryRemoved(
-                evicted: Boolean,
-                key: String,
-                oldValue: CachedMemoUiModel,
-                newValue: CachedMemoUiModel?,
-            ) {
-                if (evicted) {
-                    cacheEvictions.incrementAndGet()
-                }
-            }
-        }
-
-    /**
-     * Point-in-time cache counters. Hits and misses count every probe (`peek` and the guarded
-     * lookup in [mapToCachedUiModel]), so a peek-miss that falls through to a full map records
-     * two misses; races can skew totals slightly but never lose a count.
-     */
-    fun cacheStats(): MemoUiMapperCacheStats = MemoUiMapperCacheStats(
-        hits = cacheHits.get(),
-        misses = cacheMisses.get(),
-        evictions = cacheEvictions.get(),
-        size = cachedModels.size(),
-        rawRenderHits = rawRenderHits.get(),
-        rawRenderMisses = rawRenderMisses.get(),
-        preRenderedHits = preRenderedHits.get(),
-        imageDependencyRemaps = imageDependencyRemaps.get(),
-        rawCacheSize = synchronized(rawCacheLock) { rawRenderCache.size() },
-    )
+    private val cachedModels = LruCache<String, CachedMemoUiModel>(DEFAULT_CACHE_SIZE)
 
     suspend fun prefetchPreviews(memos: List<Memo>) {
-        if (memos.isEmpty()) return
         val authority = workspaceAuthorityProvider()
-        val pendingMemos = ArrayList<Memo>()
-        synchronized(rawCacheLock) {
-            for (memo in memos) {
-                if (memo.contentKind != MemoContentKind.Preview ||
-                    memo.previewRenderState !is MemoPreviewRenderState.OnDemand ||
-                    memo.contentRevision == null
-                ) {
-                    continue
-                }
-                val rawKey = buildRawRenderKey(memo, authority)
-                val cached = rawRenderCache[rawKey]
-                if (cached == null || cached.exactContent != memo.content) {
-                    pendingMemos += memo
-                }
-            }
+        // The batch API returns documents by ID. Distinct versions of one ID must render independently.
+        val pending = memos.filter { memo ->
+            memo.contentKind == MemoContentKind.Preview &&
+                memo.previewRenderState is MemoPreviewRenderState.OnDemand &&
+                memo.contentRevision != null &&
+                rawRenderCache[buildRawRenderKey(memo, authority)]?.exactContent != memo.content
+        }.distinctBy { Triple(it.id, it.contentRevision, it.content) }
+            .groupBy(Memo::id).values.mapNotNull { it.singleOrNull() }
+        if (pending.isEmpty()) return
+        val requests = pending.map { memo ->
+            MemoPreviewRenderRequest(
+                memoId = memo.id,
+                contentRevision = checkNotNull(memo.contentRevision),
+                expectedBodyPreview = memo.content,
+                contentKind = memo.contentKind,
+            )
         }
-        if (pendingMemos.isEmpty()) return
-        val distinctRequests =
-            pendingMemos
-                .distinctBy { memo -> buildRawRenderKey(memo, authority) }
-                .map { memo ->
-                    MemoPreviewRenderRequest(
-                        memoId = memo.id,
-                        contentRevision = checkNotNull(memo.contentRevision),
-                        expectedBodyPreview = memo.content,
-                        contentKind = memo.contentKind,
-                    )
-                }
-        val rendered = markdownWorkspaceRepository.loadMemoPreviews(distinctRequests)
-        if (rendered.isEmpty() || workspaceAuthorityProvider() != authority) return
-        synchronized(rawCacheLock) {
-            for (memo in pendingMemos) {
-                val doc = rendered[memo.id] ?: continue
-                rawRenderCache.put(
-                    buildRawRenderKey(memo, authority),
-                    CachedRawRenderDocument(exactContent = memo.content, document = doc),
-                )
-            }
+        val rendered = markdownWorkspaceRepository.loadMemoPreviews(requests)
+        if (workspaceAuthorityProvider() != authority) return
+        for (memo in pending) {
+            val document = rendered[memo.id] ?: continue
+            rawRenderCache.put(buildRawRenderKey(memo, authority), CachedRawRenderDocument(memo.content, document))
         }
+    }
+
+    /** Picker rows need preview text only. Skip attachment probes and card measurement. */
+    internal suspend fun plainTextPreview(memo: Memo): String = withContext(backgroundDispatcher) {
+        resolveRawRenderDocument(memo, workspaceAuthorityProvider()).plainText
     }
 
     suspend fun mapToUiModels(
@@ -133,64 +67,49 @@ class MemoUiMapper(
         imagePath: String?,
         imageMap: MediaLocations,
     ): List<MemoUiModel> = withContext(backgroundDispatcher) {
-        if (memos.isEmpty()) {
-            return@withContext emptyList()
-        }
         prefetchPreviews(memos)
-
-        coroutineScope {
-            val startupParallelDispatcher = backgroundDispatcher.limitedParallelism(2)
-            val startupMappedById =
-                memos
-                    .take(INITIAL_PARALLEL_PRECOMPUTE_COUNT)
-                    .map { memo ->
-                        async(startupParallelDispatcher) {
-                            memo.id to
-                                mapCachedModelInBackground(
-                                    memo = memo,
-                                    rootPath = rootPath,
-                                    imagePath = imagePath,
-                                    imageMap = imageMap,
-                                    reminders = memo.reminders,
-                                )
-                        }
-                    }.awaitAll()
-                    .toMap(LinkedHashMap(INITIAL_PARALLEL_PRECOMPUTE_COUNT))
-
-            val results = ArrayList<MemoUiModel>(memos.size)
-            memos.take(INITIAL_PARALLEL_PRECOMPUTE_COUNT).forEach { memo ->
-                results += checkNotNull(startupMappedById[memo.id])
-            }
-            memos.drop(INITIAL_PARALLEL_PRECOMPUTE_COUNT).forEach { memo ->
-                results +=
-                    mapCachedModelInBackground(
-                        memo = memo,
-                        rootPath = rootPath,
-                        imagePath = imagePath,
-                        imageMap = imageMap,
-                        reminders = memo.reminders,
-                    )
-            }
-            results
-        }
+        val initial = backgroundDispatcher.limitedParallelism(2)
+        fun render(memo: Memo) = mapCachedModelInBackground(memo, rootPath, imagePath, imageMap)
+        val results = ArrayList<MemoUiModel>(memos.size)
+        val first = memos.take(INITIAL_PARALLEL_PRECOMPUTE_COUNT)
+        results += first.map { memo -> async(initial) { render(memo) } }.awaitAll()
+        for (i in first.size until memos.size) results += render(memos[i])
+        results
     }
 
-    fun mapToUiModel(
+    /** Cache hits for text-only rows need no dispatcher hop. Image lookups and parsing stay off the UI lane. */
+    suspend fun mapToUiModel(
         memo: Memo,
         rootPath: String?,
         imagePath: String?,
         imageMap: MediaLocations,
-        reminders: List<com.lomo.domain.model.ReminderMarker> = memo.reminders,
     ): MemoUiModel {
-        val rawDocument = resolveRawRenderDocument(memo, workspaceAuthorityProvider())
-        return assembleUiModel(
-            memo = memo,
-            rawDocument = rawDocument,
-            rootPath = rootPath,
-            imagePath = imagePath,
-            imageMap = imageMap,
-            reminders = reminders,
+        if (memo.imageUrls.isEmpty()) {
+            val inputs = memo.renderInputs(rootPath, imagePath, imageMap, workspaceAuthorityProvider())
+            cachedModels[memo.id]?.reuseFor(memo, inputs)?.let { return it }
+        }
+        return withContext(backgroundDispatcher) {
+            mapCachedModelInBackground(memo, rootPath, imagePath, imageMap)
+        }
+    }
+
+    private fun mapCachedModelInBackground(
+        memo: Memo,
+        rootPath: String?,
+        imagePath: String?,
+        imageMap: MediaLocations,
+    ): MemoUiModel {
+        val authority = workspaceAuthorityProvider()
+        val inputs = memo.renderInputs(rootPath, imagePath, imageMap, authority)
+        val model = cachedModels[memo.id]?.reuseFor(memo, inputs) ?: assembleUiModel(
+            memo,
+            resolveRawRenderDocument(memo, authority),
+            rootPath,
+            imagePath,
+            imageMap,
         )
+        cachedModels.put(memo.id, CachedMemoUiModel(inputs, model))
+        return model
     }
 
     private fun assembleUiModel(
@@ -199,7 +118,6 @@ class MemoUiMapper(
         rootPath: String?,
         imagePath: String?,
         imageMap: MediaLocations,
-        reminders: List<com.lomo.domain.model.ReminderMarker>,
     ): MemoUiModel {
         val processedContent = memo.content
         val resolvedImages =
@@ -235,7 +153,7 @@ class MemoUiMapper(
             imageUrls = imageUrls,
             shouldShowExpand = shouldShowExpand,
             collapsedSummary = collapsedSummary,
-            reminders = reminders.toImmutableList(),
+            reminders = memo.reminders.toImmutableList(),
         )
     }
 
@@ -252,135 +170,14 @@ class MemoUiMapper(
         imageContentResolver.resolveProjectedImageUrls(imageUrls, rootPath, imagePath, imageMap)
     }
 
-    /**
-     * Synchronous cache probe for paging transforms. A hit returns the row without a dispatcher
-     * hop and without touching the disk-backed parse; a miss falls through to
-     * [mapToCachedUiModel], which performs the parse on the background dispatcher.
-     */
-    internal fun peekCachedUiModel(
-        memo: Memo,
-        rootPath: String?,
-        imagePath: String?,
-        imageMap: MediaLocations,
-        reminders: List<com.lomo.domain.model.ReminderMarker>,
-    ): MemoUiModel? {
-        val authority = workspaceAuthorityProvider()
-        val cacheKey = buildCacheKey(memo, rootPath, imagePath, imageMap, reminders, authority)
-        // LruCache point reads are internally synchronized; key equality is the
-        // consistency guard, so a torn read can only degrade to a miss.
-        val cached = cachedModels[memo.id]
-        return cached
-            ?.reuseFor(cacheKey)
-            ?.also { cacheHits.incrementAndGet() }
-            ?: run {
-                cacheMisses.incrementAndGet()
-                null
-            }
-    }
-
-    /**
-     * The single cache-aware mapping path for every paging transform. A synchronous peek serves
-     * cached rows without a dispatcher hop; a miss performs the parse on the background
-     * dispatcher so Paging collection never runs the mapping on the caller's lane.
-     */
-    internal suspend fun peekOrMapToCachedUiModel(
-        memo: Memo,
-        rootPath: String?,
-        imagePath: String?,
-        imageMap: MediaLocations,
-        reminders: List<com.lomo.domain.model.ReminderMarker>,
-    ): MemoUiModel {
-        if (memo.imageUrls.isEmpty()) {
-            peekCachedUiModel(memo, rootPath, imagePath, imageMap, reminders)?.let { return it }
-        }
-        return mapToCachedUiModel(memo, rootPath, imagePath, imageMap, reminders)
-    }
-
-    internal suspend fun mapToCachedUiModel(
-        memo: Memo,
-        rootPath: String?,
-        imagePath: String?,
-        imageMap: MediaLocations,
-        reminders: List<com.lomo.domain.model.ReminderMarker>,
-    ): MemoUiModel = withContext(backgroundDispatcher) {
-        mapCachedModelInBackground(memo, rootPath, imagePath, imageMap, reminders)
-    }
-
-    // Batch mapping already owns its dispatcher, including the two-worker startup bound.
-    // Keep its workers on that lane instead of escaping back to the unrestricted dispatcher.
-    private suspend fun mapCachedModelInBackground(
-        memo: Memo,
-        rootPath: String?,
-        imagePath: String?,
-        imageMap: MediaLocations,
-        reminders: List<com.lomo.domain.model.ReminderMarker>,
-    ): MemoUiModel {
-        val authority = workspaceAuthorityProvider()
-        val cacheKey = buildCacheKey(memo, rootPath, imagePath, imageMap, reminders, authority)
-        val cached = cacheMutex.withLock { cachedModels[memo.id] }
-        val reused = cached?.reuseFor(cacheKey)
-        if (reused != null) {
-            cacheHits.incrementAndGet()
-            cacheMutex.withLock { cachedModels.put(memo.id, CachedMemoUiModel(cacheKey, reused)) }
-            return reused
-        }
-        if (cached != null && cached.key.renderInputs.hasOnlyImageDependencyChange(cacheKey.renderInputs)) {
-            imageDependencyRemaps.incrementAndGet()
-        }
-        cacheMisses.incrementAndGet()
-        val rawDocument = resolveRawRenderDocument(memo, authority)
-        val uiModel =
-            assembleUiModel(
-                memo = memo,
-                rawDocument = rawDocument,
-                rootPath = rootPath,
-                imagePath = imagePath,
-                imageMap = imageMap,
-                reminders = reminders,
-            )
-        cacheMutex.withLock {
-            cachedModels.put(
-                memo.id,
-                CachedMemoUiModel(
-                    key = cacheKey,
-                    model = uiModel,
-                ),
-            )
-        }
-        return uiModel
-    }
-
     private fun resolveRawRenderDocument(memo: Memo, authority: WorkspaceAuthority?): MarkdownRenderDocument {
-        val rawKey = buildRawRenderKey(memo, authority)
-        val preRendered = memo.previewRenderState as? MemoPreviewRenderState.Ready
-        if (preRendered != null) {
-            preRenderedHits.incrementAndGet()
-            rawRenderHits.incrementAndGet()
-            synchronized(rawCacheLock) {
-                rawRenderCache.put(
-                    rawKey,
-                    CachedRawRenderDocument(exactContent = memo.content, document = preRendered.document),
-                )
-            }
-            return preRendered.document
-        }
-        synchronized(rawCacheLock) {
-            rawRenderCache[rawKey]
-                ?.takeIf { entry -> entry.exactContent == memo.content }
-                ?.let { hit ->
-                    rawRenderHits.incrementAndGet()
-                    return hit.document
-                }
-        }
-        rawRenderMisses.incrementAndGet()
-        val rendered = markdownWorkspaceRepository.renderMarkdown(memo.content)
-        synchronized(rawCacheLock) {
-            rawRenderCache.put(
-                rawKey,
-                CachedRawRenderDocument(exactContent = memo.content, document = rendered),
-            )
-        }
-        return rendered
+        val key = buildRawRenderKey(memo, authority)
+        val ready = memo.previewRenderState as? MemoPreviewRenderState.Ready
+        val document = ready?.document
+            ?: rawRenderCache[key]?.takeIf { it.exactContent == memo.content }?.document
+            ?: markdownWorkspaceRepository.renderMarkdown(memo.content)
+        rawRenderCache.put(key, CachedRawRenderDocument(memo.content, document))
+        return document
     }
 
     private companion object {
@@ -398,32 +195,23 @@ private fun buildRawRenderKey(memo: Memo, authority: WorkspaceAuthority?): RawRe
     schemaVersion = MarkdownRenderDocument.SCHEMA_VERSION,
 )
 
-private fun buildCacheKey(
-    memo: Memo,
+private fun Memo.renderInputs(
     rootPath: String?,
     imagePath: String?,
     imageMap: MediaLocations,
-    reminders: List<com.lomo.domain.model.ReminderMarker>,
     authority: WorkspaceAuthority?,
-): MemoUiCacheKey = MemoUiCacheKey(
-    memo = memo,
-    reminders = reminders.toList(),
-    renderInputs = MemoUiRenderInputs(
-        workspaceId = authority?.workspaceId,
-        generation = authority?.generation,
-        content = memo.content,
-        contentKind = memo.contentKind,
-        contentRevision = memo.contentRevision,
-        schemaVersion = MarkdownRenderDocument.SCHEMA_VERSION,
-        imageUrls = memo.imageUrls.toList(),
-        rootPath = rootPath,
-        imagePath = imagePath,
-        projectedCharCount = memo.projectedCharCount,
-        imageDependencySignature = buildImageMapDependencySignatureForPaths(
-            imagePaths = memo.imageUrls.toSet(),
-            imageMap = imageMap,
-            dedicatedRoot = hasDedicatedImageRoot(rootPath, imagePath),
-        ),
+): MemoUiRenderInputs = MemoUiRenderInputs(
+    raw = buildRawRenderKey(this, authority),
+    content = content,
+    imageUrls = imageUrls.toList(),
+    rootPath = rootPath,
+    imagePath = imagePath,
+    projectedCharCount = projectedCharCount,
+    imageLocations = imageDependencies(
+        imageUrls.toSet(),
+        imageMap,
+        rootPath,
+        imagePath,
     ),
 )
 
@@ -433,19 +221,6 @@ private fun buildCacheKey(
  */
 private fun Memo.isTruncatedPreview(): Boolean = contentKind == MemoContentKind.Preview &&
     projectedCharCount?.let { total -> total > content.length } == true
-
-/** Cache observability surface: hits, misses, LRU evictions and split raw-IR metrics. */
-data class MemoUiMapperCacheStats(
-    val hits: Long,
-    val misses: Long,
-    val evictions: Long,
-    val size: Int,
-    val rawRenderHits: Long = 0,
-    val rawRenderMisses: Long = 0,
-    val preRenderedHits: Long = 0,
-    val imageDependencyRemaps: Long = 0,
-    val rawCacheSize: Int = 0,
-)
 
 private data class RawRenderCacheKey(
     val workspaceId: String?,
@@ -458,47 +233,26 @@ private data class RawRenderCacheKey(
 
 private data class CachedRawRenderDocument(val exactContent: String, val document: MarkdownRenderDocument)
 
-private data class MemoUiCacheKey(
-    val memo: Memo,
-    val reminders: List<com.lomo.domain.model.ReminderMarker>,
-    val renderInputs: MemoUiRenderInputs,
-)
-
-/** Only inputs consumed by Markdown/media rendering; metadata never invalidates this layer. */
 private data class MemoUiRenderInputs(
-    val workspaceId: String?,
-    val generation: Long?,
+    val raw: RawRenderCacheKey,
     val content: String,
-    val contentKind: MemoContentKind,
-    val contentRevision: Long?,
-    val schemaVersion: UInt,
     val imageUrls: List<String>,
     val rootPath: String?,
     val imagePath: String?,
     val projectedCharCount: Long?,
-    val imageDependencySignature: String,
-) {
-    fun hasOnlyImageDependencyChange(other: MemoUiRenderInputs): Boolean = workspaceId == other.workspaceId &&
-        generation == other.generation &&
-        content == other.content &&
-        contentKind == other.contentKind &&
-        contentRevision == other.contentRevision &&
-        schemaVersion == other.schemaVersion &&
-        projectedCharCount == other.projectedCharCount &&
-        this != other
-}
+    val imageLocations: Map<String, String>,
+)
 
-private data class CachedMemoUiModel(val key: MemoUiCacheKey, val model: MemoUiModel)
+private data class CachedMemoUiModel(val inputs: MemoUiRenderInputs, val model: MemoUiModel) {
+    fun reuseFor(memo: Memo, current: MemoUiRenderInputs): MemoUiModel? = when {
+        inputs != current -> null
 
-/** Rendering identity is independent of the persistence fingerprint carried by row actions. */
-private fun CachedMemoUiModel.reuseFor(current: MemoUiCacheKey): MemoUiModel? = when {
-    key == current -> model
+        model.memo == memo -> model
 
-    key.renderInputs != current.renderInputs -> null
-
-    else -> model.copy(
-        memo = current.memo,
-        tags = current.memo.tags.toImmutableList(),
-        reminders = current.reminders.toImmutableList(),
-    )
+        else -> model.copy(
+            memo = memo,
+            tags = memo.tags.toImmutableList(),
+            reminders = memo.reminders.toImmutableList(),
+        )
+    }
 }

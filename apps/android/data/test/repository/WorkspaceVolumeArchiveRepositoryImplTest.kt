@@ -7,38 +7,20 @@ import com.lomo.data.engine.CapabilityRegistry
 import com.lomo.data.engine.CapabilityRegistryException
 import com.lomo.data.engine.ManagedEngineSession
 import com.lomo.data.engine.SafCapabilityGrant
-import com.lomo.data.source.StorageRootType
-import com.lomo.data.source.WorkspaceConfigSource
-import com.lomo.data.testing.DataFunSpec
-import com.lomo.domain.usecase.SingleDispatcherProvider
+import com.lomo.data.testing.documentProviderApi
+import com.lomo.domain.usecase.DispatcherProvider
 import io.kotest.assertions.throwables.shouldThrow
+import io.kotest.core.spec.style.FunSpec
 import io.kotest.matchers.shouldBe
 import io.kotest.matchers.types.shouldBeInstanceOf
 import io.mockk.every
 import io.mockk.mockk
-import io.mockk.mockkStatic
-import io.mockk.unmockkStatic
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.test.runTest
 
-/*
- * Behavior Contract:
- * Capability: give annual backups temporary media-root access.
- * Scenarios: when backup succeeds or fails, the engine can resolve each grant
- * during export and the repository revokes every grant on exit.
- * Observable outcomes: file count, retained failure, unpublished folder cleanup
- * and unknown-capability errors.
- * TDD proof: removing revocation makes the capability lookups after export succeed.
- * Excludes: SAF byte streams and archive format.
- * Test Change Justification: the annual-volume repository replaces the ZIP
- * adapter and inherits responsibility for the same grant lifetime.
- */
-class WorkspaceVolumeArchiveRepositoryImplTest : DataFunSpec() {
+class WorkspaceVolumeArchiveRepositoryImplTest : FunSpec() {
     init {
-        afterTest {
-            unmockkStatic(Uri::class, DocumentFile::class)
-        }
+        documentProviderApi(Uri::class, DocumentFile::class)
 
         test("given independent media roots when backed up then file count survives grant revocation") {
             runTest {
@@ -95,22 +77,25 @@ private fun volumeArchiveFixture(): VolumeArchiveFixture {
     val parent = mockk<DocumentFile>()
     val directory = mockk<DocumentFile>()
     val selected = mockk<Uri>()
-    mockkStatic(Uri::class, DocumentFile::class)
     every { Uri.parse(BACKUP_TREE) } returns selected
     every { DocumentFile.fromTreeUri(context, selected) } returns parent
     every { parent.isDirectory } returns true
     every { parent.createDirectory(any()) } returns directory
-    val roots = mockk<WorkspaceConfigSource>()
-    every { roots.getRootFlow(StorageRootType.IMAGE) } returns flowOf(MEDIA_ROOTS.first())
-    every { roots.getRootFlow(StorageRootType.VOICE) } returns flowOf(MEDIA_ROOTS.last())
     val registry = CapabilityRegistry()
     val engine = mockk<ManagedEngineSession>()
+    every { engine.mount } returns kotlinx.coroutines.flow.MutableStateFlow(
+        com.lomo.domain.model.WorkspaceMount.Opening.copy(
+            attachments = com.lomo.domain.model.WorkspaceAttachmentDirectories(
+                com.lomo.domain.model.StorageLocation(MEDIA_ROOTS.first()),
+                com.lomo.domain.model.StorageLocation(MEDIA_ROOTS.last()),
+            ),
+        ),
+    )
     val repository = WorkspaceVolumeArchiveRepositoryImpl(
         context,
         engine,
         registry,
-        roots,
-        SingleDispatcherProvider(Dispatchers.Unconfined),
+        DispatcherProvider(Dispatchers.Unconfined),
     )
     return VolumeArchiveFixture(repository, engine, registry, directory)
 }

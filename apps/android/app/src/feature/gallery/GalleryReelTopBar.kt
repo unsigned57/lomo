@@ -20,7 +20,6 @@ import androidx.compose.ui.unit.dp
 import com.lomo.app.R
 import com.lomo.ui.component.common.LomoIconButton
 import com.lomo.ui.icon.LomoIcon
-import com.lomo.ui.icon.LomoIconSpec
 import com.lomo.ui.icon.LomoIcons
 import com.lomo.ui.theme.AppShapes
 import com.lomo.ui.util.LocalAppHapticFeedback
@@ -83,7 +82,7 @@ internal fun GalleryReelTopBar(
 @Composable
 private fun GalleryReelTopBarPillButton(
     hazeState: HazeState,
-    icon: LomoIconSpec,
+    icon: LomoIcons,
     contentDescription: String,
     onClick: () -> Unit,
 ) {

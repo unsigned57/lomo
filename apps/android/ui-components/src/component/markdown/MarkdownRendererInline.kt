@@ -10,7 +10,6 @@ import androidx.compose.ui.text.TextStyle
 import com.lomo.ui.text.MemoParagraphText
 import com.lomo.ui.text.MemoTextSelectionRegistrar
 import com.lomo.ui.theme.memoBodyTextStyle
-import kotlinx.collections.immutable.ImmutableList
 
 @Composable
 internal fun MDText(
@@ -48,24 +47,5 @@ internal fun MDText(
         onBodyClick = onBodyClick,
         onDoubleClick = onDoubleClick,
         onLongClick = onLongClick,
-    )
-}
-
-@Composable
-internal fun MDImage(image: MarkdownPresentationImage, onImageClick: ((String) -> Unit)? = null) {
-    MarkdownImageBlock(
-        image = image,
-        onImageClick = onImageClick,
-    )
-}
-
-@Composable
-internal fun MDImageGallery(
-    images: ImmutableList<MarkdownPresentationImage>,
-    onImageClick: ((String) -> Unit)? = null,
-) {
-    MarkdownImagePager(
-        images = images,
-        onImageClick = onImageClick,
     )
 }

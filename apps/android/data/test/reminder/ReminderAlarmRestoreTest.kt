@@ -1,29 +1,15 @@
 package com.lomo.data.reminder
 
-/*
- * Behavior Contract:
- * Capability: full reminder restoration re-registers OS alarms even when the durable ledger
- * survives their removal; owning layer: data; priority: P0.
- * Scenarios:
- * - Given a retained ledger after the OS clears alarms, when a new scheduler rebuilds, then
- *   the unchanged future occurrence is registered again.
- * - Given an existing alarm and an unavailable plan, when rebuild fails, then the existing
- *   registration and cancellation authority are preserved.
- * Observable outcomes: platform registrations and persisted ledger entries across instances.
- * TDD proof: RED/GREEN command and logs under target/lomo/reports/manual/reminder-alarm/.
- * Excludes: Rust recurrence planning, physical sound and Android notification settings.
- */
-
-import android.content.Context
 import com.lomo.data.engine.store.StorePlannedAlarm
 import com.lomo.data.engine.store.StorePort
 import com.lomo.data.engine.store.StoreReminderPlan
 import com.lomo.data.local.datastore.LomoReminderPreferencesStore
+import com.lomo.data.repository.alwaysWritableWorkspaceMutationLease
 import com.lomo.data.testing.DataFunSpec
 import com.lomo.data.testing.fakes.FakeEngineReadinessRepository
 import com.lomo.domain.model.EngineReadiness
 import com.lomo.domain.model.ReminderInterval
-import com.lomo.domain.usecase.SingleDispatcherProvider
+import com.lomo.domain.usecase.DispatcherProvider
 import io.kotest.assertions.throwables.shouldThrow
 import io.kotest.matchers.collections.shouldContainExactly
 import io.kotest.matchers.shouldBe
@@ -36,7 +22,7 @@ import kotlinx.coroutines.test.runTest
 import java.io.File
 import kotlin.io.path.createTempDirectory
 
-private class FakeRestorableAlarmPlatform : AlarmSchedulePort {
+internal class FakeRestorableAlarmPlatform : AlarmSchedulePort {
     val registrations = mutableMapOf<String, AlarmScheduleRequest>()
 
     override fun exactAlarmCapability() = ExactAlarmCapability(true, 35)
@@ -103,22 +89,22 @@ class ReminderAlarmRestoreTest : DataFunSpec() {
     }
 
     private fun ledger(directory: File, dispatcher: kotlinx.coroutines.CoroutineDispatcher) =
-        ReminderExecutionLedger(directory, SingleDispatcherProvider(dispatcher))
+        ReminderExecutionLedger(directory, DispatcherProvider(dispatcher))
 
     private fun scheduler(
         store: StorePort,
         platform: FakeRestorableAlarmPlatform,
         ledger: ReminderExecutionLedger,
         scope: CoroutineScope,
-    ) = AlarmManagerReminderScheduler(
-        context = mockk<Context>(),
+    ) = AlarmManagerReminderCoordinator(
+        mutationLease = alwaysWritableWorkspaceMutationLease(),
+        dispatcherProvider = DispatcherProvider.Default,
         storePort = store,
         readiness = FakeEngineReadinessRepository(EngineReadiness.Ready),
         reminderPreferences = mockk<LomoReminderPreferencesStore> {
             every { reminderInterval } returns flowOf(ReminderInterval.DEFAULT)
         },
         appScope = scope,
-        schedulePort = platform,
         rollingWindow = ReminderRollingWindowScheduler(platform, ledger),
     )
 

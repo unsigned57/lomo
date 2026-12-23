@@ -1,7 +1,6 @@
 package com.lomo.app.feature.preferences
 
 import androidx.compose.ui.text.font.FontFamily
-import com.lomo.app.feature.common.appWhileSubscribed
 import com.lomo.domain.model.AppPreferenceSnapshot
 import com.lomo.domain.model.CalendarHeatmapThresholds
 import com.lomo.domain.model.ColorSource
@@ -10,15 +9,10 @@ import com.lomo.domain.model.FontPreference
 import com.lomo.domain.model.QuickBallConfig
 import com.lomo.domain.model.ThemeMode
 import com.lomo.domain.repository.AppPreferencesSnapshotRepository
-import com.lomo.domain.repository.CustomFontStore
-import com.lomo.domain.repository.MemoStatisticsRepository
 import kotlinx.collections.immutable.ImmutableList
 import kotlinx.collections.immutable.toImmutableList
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.flow.stateIn
 
 /*
  * Aggregated UI preferences consumed by multiple screens.
@@ -42,7 +36,6 @@ data class AppPreferencesState(
     val colorSource: ColorSource,
     val contrastLevel: ContrastLevel,
     val fontPreference: FontPreference,
-    val customFontPath: String?,
     val customFontFamily: FontFamily,
     val customFontStatus: CustomFontStatus,
     val hapticFeedbackEnabled: Boolean,
@@ -65,84 +58,45 @@ data class AppPreferencesState(
     companion object {
         fun defaults(): AppPreferencesState = AppPreferenceSnapshot
             .defaults()
-            .toAppPreferencesState(FontResolution(FontPreference.default(), null, null))
+            .toAppPreferencesState(null)
     }
 }
 
-fun AppPreferencesSnapshotRepository.observeAppPreferences(
-    customFontStore: CustomFontStore,
-    customFontHost: CustomFontHost,
-): Flow<AppPreferencesState> = observeAppPreferenceSnapshot().map { snapshot ->
-    snapshot.toAppPreferencesState(snapshot.resolveFontPreference(customFontStore, customFontHost))
-}
-
-private suspend fun AppPreferenceSnapshot.resolveFontPreference(
-    customFontStore: CustomFontStore,
-    customFontHost: CustomFontHost,
-): FontResolution {
-    val preference = fontPreference
-    if (preference !is FontPreference.UserImported) {
-        return FontResolution(preference, null, null)
+fun AppPreferencesSnapshotRepository.observeAppPreferences(customFontHost: CustomFontHost): Flow<AppPreferencesState> =
+    observeAppPreferenceSnapshot().map { snapshot ->
+        val selected = snapshot.fontPreference as? FontPreference.UserImported
+        val family = selected?.let { customFontHost.familyOrNull(it) }
+        snapshot.toAppPreferencesState(family)
     }
-    val resolved = customFontStore.resolveFontPath(preference.id)
-    if (resolved == null) {
-        // The persisted selection stays the fact; the missing file is an explicit status, not a
-        // silently rewritten preference. The theme still falls back to the system family.
-        return FontResolution(preference, null, null)
-    }
-    // The host is the only place that knows whether the bytes actually parse: a file that exists
-    // but fails font construction is "unusable", which CustomFontStatus.MISSING covers — never
-    // report READY while the rendered family silently degraded to SansSerif.
-    return FontResolution(preference, resolved, customFontHost.familyOrNull(preference))
-}
 
-private fun AppPreferenceSnapshot.toAppPreferencesState(fontResolution: FontResolution): AppPreferencesState =
-    AppPreferencesState(
-        themeMode = themeMode,
-        pureBlackDark = pureBlackDark,
-        calendarHeatmapThresholds = calendarHeatmapThresholds,
-        colorSource = colorSource,
-        contrastLevel = contrastLevel,
-        fontPreference = fontResolution.preference,
-        customFontPath = fontResolution.resolvedPath,
-        customFontFamily = fontResolution.family ?: FontFamily.SansSerif,
-        customFontStatus =
-        when {
-            fontResolution.preference !is FontPreference.UserImported -> CustomFontStatus.NONE_SELECTED
-            fontResolution.family == null -> CustomFontStatus.MISSING
-            else -> CustomFontStatus.READY
-        },
-        hapticFeedbackEnabled = hapticFeedbackEnabled,
-        showInputHints = showInputHints,
-        doubleTapEditEnabled = doubleTapEditEnabled,
-        freeTextCopyEnabled = freeTextCopyEnabled,
-        autoOpenInputOnForeground = autoOpenInputOnForeground,
-        inputToolbarToolOrder = inputToolbarToolOrder.toImmutableList(),
-        quickSaveOnBackEnabled = quickSaveOnBackEnabled,
-        scrollbarEnabled = scrollbarEnabled,
-        quickBallConfig = quickBallConfig,
-        shareCardShowTime = shareCardShowTime,
-        shareCardShowBrand = shareCardShowBrand,
-        shareCardSignatureText = shareCardSignatureText,
-        typographyFontSizeScale = typographyFontSizeScale,
-        typographyLineHeightScale = typographyLineHeightScale,
-        typographyLetterSpacingScale = typographyLetterSpacingScale,
-        typographyParagraphSpacingScale = typographyParagraphSpacingScale,
-    )
-
-private data class FontResolution(
-    val preference: FontPreference,
-    val resolvedPath: String?,
-    /** `null` for system selection or an unresolvable file; the caller reads [CustomFontStatus]. */
-    val family: FontFamily?,
+private fun AppPreferenceSnapshot.toAppPreferencesState(family: FontFamily?): AppPreferencesState = AppPreferencesState(
+    themeMode = themeMode,
+    pureBlackDark = pureBlackDark,
+    calendarHeatmapThresholds = calendarHeatmapThresholds,
+    colorSource = colorSource,
+    contrastLevel = contrastLevel,
+    fontPreference = fontPreference,
+    customFontFamily = family ?: FontFamily.SansSerif,
+    customFontStatus =
+    when {
+        fontPreference !is FontPreference.UserImported -> CustomFontStatus.NONE_SELECTED
+        family == null -> CustomFontStatus.MISSING
+        else -> CustomFontStatus.READY
+    },
+    hapticFeedbackEnabled = hapticFeedbackEnabled,
+    showInputHints = showInputHints,
+    doubleTapEditEnabled = doubleTapEditEnabled,
+    freeTextCopyEnabled = freeTextCopyEnabled,
+    autoOpenInputOnForeground = autoOpenInputOnForeground,
+    inputToolbarToolOrder = inputToolbarToolOrder.toImmutableList(),
+    quickSaveOnBackEnabled = quickSaveOnBackEnabled,
+    scrollbarEnabled = scrollbarEnabled,
+    quickBallConfig = quickBallConfig,
+    shareCardShowTime = shareCardShowTime,
+    shareCardShowBrand = shareCardShowBrand,
+    shareCardSignatureText = shareCardSignatureText,
+    typographyFontSizeScale = typographyFontSizeScale,
+    typographyLineHeightScale = typographyLineHeightScale,
+    typographyLetterSpacingScale = typographyLetterSpacingScale,
+    typographyParagraphSpacingScale = typographyParagraphSpacingScale,
 )
-
-fun AppPreferencesSnapshotRepository.appPreferencesState(
-    scope: CoroutineScope,
-    customFontStore: CustomFontStore,
-    customFontHost: CustomFontHost,
-): StateFlow<AppPreferencesState> = observeAppPreferences(customFontStore, customFontHost)
-    .stateIn(scope, appWhileSubscribed(), AppPreferencesState.defaults())
-
-fun MemoStatisticsRepository.activeDayCountState(scope: CoroutineScope): StateFlow<Int> = getActiveDayCount()
-    .stateIn(scope, appWhileSubscribed(), 0)

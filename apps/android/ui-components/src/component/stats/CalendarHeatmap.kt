@@ -4,11 +4,13 @@ import android.graphics.Paint
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
@@ -19,6 +21,7 @@ import com.lomo.domain.model.CalendarHeatmapThresholds
 import com.lomo.ui.generated.resources.Res
 import com.lomo.ui.generated.resources.calendar_heatmap_date_format
 import kotlinx.collections.immutable.ImmutableMap
+import kotlinx.coroutines.flow.distinctUntilChanged
 import org.jetbrains.compose.resources.stringResource
 import java.time.LocalDate
 import java.time.format.DateTimeFormatter
@@ -59,6 +62,23 @@ fun CalendarHeatmap(
         initialFirstVisibleItemIndex = window.years.lastIndex,
         initialFirstVisibleItemScrollOffset = lastYearWidthPx,
     )
+    var pinnedToLatest by remember { mutableStateOf(true) }
+
+    LaunchedEffect(listState) {
+        snapshotFlow { listState.isScrollInProgress }
+            .distinctUntilChanged()
+            .collect { scrolling ->
+                if (!scrolling) {
+                    pinnedToLatest = !listState.canScrollForward
+                }
+            }
+    }
+
+    LaunchedEffect(window.years.size, lastYearWidthPx) {
+        if (pinnedToLatest && !listState.isScrollInProgress) {
+            listState.scrollToItem(window.years.lastIndex, lastYearWidthPx)
+        }
+    }
 
     HeatmapInteractiveContent(
         modifier = modifier,

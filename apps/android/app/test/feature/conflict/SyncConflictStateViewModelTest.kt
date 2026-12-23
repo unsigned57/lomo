@@ -1,29 +1,5 @@
 package com.lomo.app.feature.conflict
 
-/*
- * Behavior Contract:
- * - Unit under test: SyncConflictStateViewModel
- * - Owning layer: app conflict orchestration
- * - Priority tier: P1
- * - Capability: gate Direct workspace conflict polling on mounted writable readiness and dispatch
- *   remote open-session queries onto DispatcherProvider.io.
- *
- * Scenarios:
- * - Given Opening, Retained, or ReadOnlyRecovery mount states, when collecting workspaceRoot,
- *   then workspaceRoot stays null; once Ready and Verified with Direct root, canonical path emits.
- * - Given loadRemoteOpenSession is invoked, when configSummary runs, then it executes on the
- *   injected IO dispatcher thread rather than the Main dispatcher thread.
- *
- * Observable outcomes: workspaceRoot StateFlow emissions and observed execution thread name.
- * TDD proof:
- * - Target: ./kotlin test --include-module=app
- *   --include-classes='com.lomo.app.feature.conflict.SyncConflictStateViewModelTest'
- * - RED: polling launched on Main and observed unmounted DataStore Direct paths, crashing on cold start.
- * - GREEN: workspaceRoot gates on mounted Verified Direct state and loadRemoteOpenSession hops to IO.
- *
- * Excludes: Compose UI hosts and real Rust FFI execution.
- */
-
 import com.lomo.app.feature.common.APP_FLOW_STOP_TIMEOUT_MILLIS
 import com.lomo.app.testing.AppFunSpec
 import com.lomo.app.testing.MainDispatcherExtension
@@ -38,13 +14,13 @@ import com.lomo.domain.model.ProjectionFreshness
 import com.lomo.domain.model.RemoteSyncBackendLabel
 import com.lomo.domain.model.RemoteSyncBinaryConflictFacts
 import com.lomo.domain.model.RemoteSyncCenterFailure
-import com.lomo.domain.model.RemoteSyncConfigSummary
 import com.lomo.domain.model.RemoteSyncConflictPage
 import com.lomo.domain.model.RemoteSyncConflictPath
 import com.lomo.domain.model.RemoteSyncConflictResolution
 import com.lomo.domain.model.RemoteSyncConflictResolveResult
 import com.lomo.domain.model.RemoteSyncConflictSessionState
 import com.lomo.domain.model.RemoteSyncMarkdownConflictFacts
+import com.lomo.domain.model.RemoteSyncOverview
 import com.lomo.domain.model.RemoteSyncSessionPhase
 import com.lomo.domain.model.RemoteSyncSessionProgress
 import com.lomo.domain.model.StorageLocation
@@ -275,15 +251,10 @@ class SyncConflictStateViewModelTest : AppFunSpec() {
         RemoteSyncConflictDialogUseCase(
             remoteSyncCenterRepository = remoteRepo,
             memoRepository = FakeMemoMutationRepository(FakeMemoStore()),
+            backups = { error("Loading the conflict indicator cannot publish backups") },
         ),
         observeDirectWorkspaceRootUseCase = ObserveDirectWorkspaceRootUseCase(readiness),
-        dispatcherProvider =
-        object : DispatcherProvider {
-            override val main: CoroutineDispatcher get() = mainDispatcher
-            override val io: CoroutineDispatcher get() = ioDispatcher
-            override val default: CoroutineDispatcher get() = mainDispatcher
-            override val unconfined: CoroutineDispatcher get() = mainDispatcher
-        },
+        dispatcherProvider = DispatcherProvider(mainDispatcher, io = ioDispatcher),
     )
 
     private class RecordingThreadRemoteSyncRepository(private val onConfigSummary: suspend () -> Unit = {}) :
@@ -291,11 +262,12 @@ class SyncConflictStateViewModelTest : AppFunSpec() {
         var configThreadName: String = ""
         var configCalls: Int = 0
 
-        override suspend fun configSummary(workspaceRoot: String): RemoteSyncConfigSummary {
+        override suspend fun overview(workspaceRoot: String): RemoteSyncOverview {
             configCalls += 1
             configThreadName = Thread.currentThread().name
             onConfigSummary()
-            return RemoteSyncConfigSummary(
+            return RemoteSyncOverview(
+                session = RemoteSyncSessionProgress(RemoteSyncSessionPhase.Idle, 0, null, false),
                 backend = RemoteSyncBackendLabel.Git,
                 attentionCount = 0,
                 lastVerifiedAtEpochMillis = null,
@@ -303,16 +275,8 @@ class SyncConflictStateViewModelTest : AppFunSpec() {
             )
         }
 
-        override suspend fun sessionProgress(workspaceRoot: String): RemoteSyncSessionProgress =
-            RemoteSyncSessionProgress(
-                phase = RemoteSyncSessionPhase.Idle,
-                completedActions = 0,
-                totalActions = null,
-                canCancel = false,
-            )
-
         override suspend fun requestCancel(workspaceRoot: String): RemoteSyncSessionProgress =
-            sessionProgress(workspaceRoot)
+            overview(workspaceRoot).session
 
         override fun listConflicts(workspaceRoot: String, cursor: Int, limit: Int): RemoteSyncConflictPage =
             RemoteSyncConflictPage(

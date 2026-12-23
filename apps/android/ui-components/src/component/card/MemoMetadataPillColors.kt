@@ -22,3 +22,16 @@ internal fun memoReminderPillColors(isExhausted: Boolean, colorScheme: ColorSche
             contentColor = colorScheme.onPrimaryContainer,
         )
     }
+
+internal fun memoSupplementaryPillColors(isError: Boolean, colorScheme: ColorScheme): MemoMetadataPillColors =
+    if (isError) {
+        MemoMetadataPillColors(
+            containerColor = colorScheme.errorContainer,
+            contentColor = colorScheme.onErrorContainer,
+        )
+    } else {
+        MemoMetadataPillColors(
+            containerColor = colorScheme.surfaceContainerHigh,
+            contentColor = colorScheme.primary,
+        )
+    }

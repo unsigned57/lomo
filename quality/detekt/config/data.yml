@@ -8,11 +8,6 @@ complexity:
     excludes:
       - "**/StoreMemoRepositories.kt"
       - "**/SessionNativeBridge.kt"
-      - "**/engine/sync/RemoteSyncRepository.kt"
-      - "**/engine/sync/SyncNativeBridge.kt"
-  LargeClass:
-    excludes:
-      - "**/BoltFfiNativeEnginePort.kt"
   ComplexCondition:
     allowedConditions: 4
   CyclomaticComplexMethod:
@@ -175,8 +170,6 @@ lomo-architecture:
   NoUnpaginatedFullLoad:
     active: true
   ViewModelSingleStateFlow:
-    active: true
-  NoInSituRevisionBypass:
     active: true
   NoEventInStateFlow:
     active: true

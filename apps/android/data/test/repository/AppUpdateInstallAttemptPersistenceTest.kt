@@ -19,41 +19,6 @@ import java.io.File
 import java.io.IOException
 import java.nio.file.Files
 
-/*
- * Behavior Contract:
- * - Unit under test: AppUpdateDownloadRepositoryImpl persistent install attempt process
- * - Owning layer: data
- * - Priority tier: P0
- * - Capability: in-app update install attempts are persisted as a trusted state machine before permission, download, installer, or terminal work can proceed.
- *
- * Scenarios:
- * - Given unknown-source install permission is missing, when an update install is requested, then the persisted attempt records the update identity and permission-waiting recovery phase before returning to the app.
- * - Given the repository is recreated after a permission-waiting attempt, when the attempt is observed, then the same recovery phase and update metadata are restored from durable state.
- * - Given a downloaded APK verifies successfully, when the installer is launched and terminal result is awaited, then verified APK metadata and file path are persisted before installer wait/completion state.
- * - Given download fails after an install attempt is persisted, when downloadAndInstall exits with the original failure, then the durable attempt is terminal Failed with update identity, APK metadata, and failure evidence.
- * - Given installer launch fails after verified APK metadata is persisted, when downloadAndInstall exits with the original failure, then the durable attempt is terminal Failed and retains the verified APK metadata instead of remaining Installing.
- * - Given cancellation occurs during download orchestration, when downloadAndInstall exits, then cancellation is propagated and is not converted into an ordinary terminal Failed attempt.
- *
- * Observable outcomes:
- * - Emitted AppUpdateInstallState values, propagated failure/cancellation, and persisted AppUpdateInstallAttempt phase, update identity, APK file metadata, verified package metadata, installer outcome, and failure evidence.
- *
- * TDD proof:
- * - Fails before the fix because download and installer-launch exceptions leave the stored attempt in Preparing/Installing instead of terminal Failed.
- *
- * Excludes:
- * - GitHub release discovery, HTTP streaming internals, Android PackageManager archive parsing, FileProvider URI permissions, and actual PackageInstaller UI.
- *
- * Test Change Justification:
- * Reason category: Mechanical formatting and an equivalent Unit-returning throwing installer fixture.
- * Old behavior/assertion being replaced: None; existing scenario bodies and expected results are retained.
- * Why old assertion is no longer correct: Existing assertions remain correct. Layout, imports, and equivalent
- * fixture declaration syntax do not change their behavior.
- * Coverage preserved by: The existing scenarios, including given missing install permission when repository
- * is recreated then permission-waiting attempt metadata is restored; given verified apk when installer wait
- * starts then verified metadata is persisted before terminal completion.
- * Why this is not fitting the test to the implementation: No expected result is relaxed or replaced; the
- * original behavior locks remain executable.
- */
 class AppUpdateInstallAttemptPersistenceTest : DataFunSpec() {
     init {
         test(

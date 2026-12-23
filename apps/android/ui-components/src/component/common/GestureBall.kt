@@ -32,7 +32,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import com.lomo.domain.model.QuickBallGesture
 import com.lomo.ui.icon.LomoIcon
-import com.lomo.ui.icon.LomoIconSpec
+import com.lomo.ui.icon.LomoIcons
 import com.lomo.ui.theme.LocalLomoMotion
 import com.lomo.ui.util.LocalAppHapticFeedback
 import kotlinx.collections.immutable.ImmutableMap
@@ -41,7 +41,7 @@ import kotlinx.collections.immutable.ImmutableMap
 @Composable
 fun GestureBall(
     labels: ImmutableMap<QuickBallGesture, String>,
-    icons: ImmutableMap<QuickBallGesture, LomoIconSpec>,
+    icons: ImmutableMap<QuickBallGesture, LomoIcons>,
     onGesture: (QuickBallGesture) -> Unit,
     modifier: Modifier = Modifier,
     appearanceFraction: Float = 1f,

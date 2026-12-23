@@ -33,10 +33,10 @@ import com.lomo.app.feature.memo.MemoEditorSubmissionId
 import com.lomo.app.feature.memo.MemoEditorViewModel
 import com.lomo.app.feature.memo.MemoInteractionHost
 import com.lomo.app.feature.memo.MemoMenuContextAction
-import com.lomo.app.feature.memo.MemoMenuLanShareRequest
 import com.lomo.app.feature.memo.MemoMenuPresentationState
 import com.lomo.app.feature.memo.MemoMenuSelection
 import com.lomo.app.feature.memo.appendImageMarkdown
+import com.lomo.app.feature.memo.attachQuote
 import com.lomo.app.feature.memo.captureMarkdownInsertion
 import com.lomo.app.feature.memo.receiveExternalText
 import com.lomo.app.feature.memo.rememberFullMemoEditorOpener
@@ -110,7 +110,7 @@ internal fun MainScreen(
 
     MainScreenDraftAutosaveEffect(
         editorController = hostState.editorController,
-        onSaveDraft = editorViewModel.hostBindings.actions.onSaveDraft,
+        onSaveDraft = editorViewModel::saveDraft,
     )
     MainScreenPendingNewMemoCreationEffect(
         listState = hostState.listState,
@@ -380,8 +380,6 @@ private fun MainScreenPendingNewMemoCreationEffect(
     }
 }
 
-internal data class DraftAutosaveState(val editingMemoId: String?, val text: String, val isVisible: Boolean)
-
 @Stable
 internal data class MainScreenUiSnapshot(
     val searchQuery: String,
@@ -396,10 +394,7 @@ internal data class MainScreenUiSnapshot(
     val quickSaveOnBackEnabled: Boolean,
     val scrollbarEnabled: Boolean,
     val quickBallConfig: QuickBallConfig,
-    val shareCardShowTime: Boolean,
-    val shareCardShowSignature: Boolean,
-    val shareCardSignatureText: String,
-    val customFontPath: String?,
+    val menuPreferences: MemoMenuPresentationState,
     val uiState: MainViewModel.MainScreenState,
     val pendingNewMemoCreationEvent: PendingUiEvent<PendingNewMemoCreationRequest>?,
 )
@@ -525,7 +520,7 @@ private fun MainScreenEventEffectsSurface(
         is ImageLocationSnapshot.Unavailable -> stringResource(R.string.image_directory_scan_failed)
         ImageLocationSnapshot.Loading, is ImageLocationSnapshot.Ready -> null
     }
-    val editorErrorMessage by editorBindings.flows.errorMessage.collectAsStateWithLifecycle()
+    val editor by editorBindings.state.collectAsStateWithLifecycle()
     val recordingErrorMessage by recordingErrorFlow.collectAsStateWithLifecycle()
     val sharedContentEvents by eventFlows.sharedContentEvents.collectAsStateWithLifecycle()
     val pendingSharedImageEvents by eventFlows.pendingSharedImageEvents.collectAsStateWithLifecycle()
@@ -575,10 +570,10 @@ private fun MainScreenEventEffectsSurface(
     val onSaveImage: (Uri, (String) -> Unit, () -> Unit) -> Unit =
         remember(editorBindings) {
             { uri, onResult, onError ->
-                editorBindings.actions.onSaveImage(
-                    uri,
-                    editorBindings.flows.getOwnerDraftId(),
-                    onResult,
+                editorBindings.actions.onSaveImages(
+                    listOf(uri),
+                    editorBindings.state.value.draftId,
+                    { saved -> onResult(saved.single()) },
                     onError,
                 )
             }
@@ -586,12 +581,7 @@ private fun MainScreenEventEffectsSurface(
 
     val onReceiveSharedText: (String) -> Unit =
         remember(editorController, editorBindings) {
-            { text ->
-                editorController.receiveExternalText(
-                    text = text,
-                    createDraftText = editorBindings.flows.draftText.value,
-                )
-            }
+            { text -> editorController.receiveExternalText(text, editorBindings.state.value.draftText) }
         }
 
     MainScreenEventEffectsHost(
@@ -600,7 +590,7 @@ private fun MainScreenEventEffectsSurface(
         pendingSharedImageEvents = remember(pendingSharedImageEvents) { pendingSharedImageEvents.toImmutableList() },
         imageDirectory = imageDirectory,
         errorMessage = errorMessage ?: imageLocationError,
-        editorErrorMessage = editorErrorMessage,
+        editorErrorMessage = editor.errorMessage,
         recordingErrorMessage = recordingErrorMessage,
         snackbarHostState = snackbarHostState,
         unknownErrorMessage = unknownErrorMessage,
@@ -609,6 +599,7 @@ private fun MainScreenEventEffectsSurface(
         onAppendImageMarkdown = editorController::appendImageMarkdown,
         onEnsureEditorVisible = editorController::ensureVisible,
         onOpenEditMemo = openFullMemoEditor,
+        onQuoteMemo = { quote -> editorController.attachQuote(quote, editorBindings.state.value.draftText) },
         onFocusMemoInList = onFocusMemoInList,
         onMainListFocusConsumed = eventActions.onClearMainListFocusReanchor,
         focusRetryKey = focusRetryKey,
@@ -635,10 +626,7 @@ internal fun MainScreenInteractionBindings(
     scope: CoroutineScope,
     snackbarHostState: SnackbarHostState,
     unknownErrorMessage: String,
-    shareCardShowTime: Boolean,
-    shareCardShowSignature: Boolean,
-    shareCardSignatureText: String,
-    customFontPath: String?,
+    menuPreferences: MemoMenuPresentationState,
     quickSaveOnBackEnabled: Boolean,
     inputToolbarToolOrder: ImmutableList<String>,
     availableTags: ImmutableList<String>,
@@ -668,26 +656,12 @@ internal fun MainScreenInteractionBindings(
         )
     val openFullMemoEditor =
         rememberFullMemoEditorOpener(editorController, editorBindings.actions.onReportError)
-    val onLanShare: ((MemoMenuLanShareRequest) -> Unit)? =
-        remember(lanShareEnabled, onNavigateToShare) {
-            if (lanShareEnabled) {
-                { request -> onNavigateToShare(request.content, request.timestamp) }
-            } else {
-                null
-            }
-        }
     val memoMenuCommandHandler =
         rememberMemoMenuCommandHandler(
-            presentationState =
-            MemoMenuPresentationState(
-                shareCardShowTime = shareCardShowTime,
-                shareCardShowSignature = shareCardShowSignature,
-                shareCardSignatureText = shareCardSignatureText,
-                customFontPath = customFontPath,
-            ),
+            presentationState = menuPreferences,
             onEditMemo = openFullMemoEditor,
             onDeleteMemo = memoInteractions.onDeleteMemo,
-            onLanShare = onLanShare,
+            onLanShare = onNavigateToShare.takeIf { lanShareEnabled },
             contextAction = MemoMenuContextAction.TogglePin(memoInteractions.onSetMemoPinned),
             onVersionHistory = interactionCallbacks.onVersionHistory,
         )
@@ -774,7 +748,7 @@ private fun rememberMainScreenInteractionCallbacks(
                 onRequireVoiceDirectory()
             } else {
                 recordingActions.onStartRecording(
-                    editorController.editingSession?.draftId ?: editorBindings.flows.getOwnerDraftId(),
+                    editorController.editingSession?.draftId ?: editorBindings.state.value.draftId,
                 )
             }
         },
@@ -783,7 +757,6 @@ private fun rememberMainScreenInteractionCallbacks(
             recordingActions.onStopRecording { markdown ->
                 markdown?.let { block ->
                     insertRecording(block)
-                    editorBindings.actions.onTrackVoiceMarkdown(block)
                 }
             }
         },

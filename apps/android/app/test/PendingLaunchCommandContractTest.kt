@@ -11,33 +11,6 @@ import com.lomo.app.testing.AppFunSpec
 import io.kotest.matchers.shouldBe
 import io.kotest.matchers.shouldNotBe
 
-/*
- * Behavior Contract:
- * - Unit under test: pending launch command extraction/restoration boundary.
- * - Owning layer: app.
- * - Priority tier: P0.
- * - Capability: the saved-state queue is the sole replay channel for restored activities;
- *   re-extraction can only duplicate commands, restored ids never collide with new enqueues,
- *   and restore merges rather than drops earlier commands.
- *
- * Scenarios:
- * - Given a restored activity without the task-history flag, when its intent is offered, then it
- *   is not re-extracted.
- * - Given a trusted launch intent whose original completed, when re-delivered, then the store
- *   re-accepts it.
- * - Given a restored queue, when new commands enqueue, then their ids never collide with
- *   restored ids.
- * - Given commands enqueued before restore, when the queue restores, then it merges instead of
- *   silently dropping them.
- *
- * Observable outcomes: extracted/queued command sets, id uniqueness, merge results.
- *
- * TDD proof:
- * - The no-re-extract and merge arms fail RED while re-extraction or replace-on-restore ran.
- *
- * Excludes:
- * - The commands' downstream effects and intent-flag plumbing outside the queue contract.
- */
 class PendingLaunchCommandContractTest : AppFunSpec() {
     init {
         test("a restored activity without the task-history flag must not re-extract its initial intent") {

@@ -4,34 +4,17 @@ import androidx.lifecycle.Lifecycle
 import com.lomo.app.testing.AppFunSpec
 import io.kotest.matchers.shouldBe
 
-/*
- * Behavior Contract:
- * - Unit under test: ForegroundEntryPolicy.
- * - Owning layer: app
- * - Priority tier: P1
- * - Capability: converts Activity resume lifecycle edges into monotonic foreground entry ids.
- *
- * Scenarios:
- * - Given the Activity is already resumed when observation starts, when state is initialized, then
- *   the first foreground entry is already available for cold-start UI commands.
- * - Given the Activity observer receives the lifecycle's synchronized initial resume event, when
- *   the app is already resumed, then the cold-start entry is not counted twice.
- * - Given the Activity is paused and later resumed, when the resume event arrives, then the next
- *   foreground entry id is emitted.
- * - Given non-resume lifecycle events arrive, when state is updated, then the entry id is stable.
- *
- * Observable outcomes:
- * - ForegroundEntryPolicy.State entryId and ignoreNextResume values.
- *
- * TDD proof:
- * - RED: before foreground entry generation was modeled as Activity resume state, release builds
- *   could rely on ProcessLifecycleOwner ON_START and miss later foreground returns after cold start.
- *
- * Excludes:
- * - Compose recomposition, ProcessLifecycleOwner internals, keyboard rendering, and editor effects.
- */
 class ForegroundEntryPolicyTest : AppFunSpec() {
     init {
+        test("return from system capture consumes just the camera resume") {
+            val paused = ForegroundEntryPolicy.State(entryId = 7L, ignoreNextResume = false)
+            val returning = ForegroundEntryPolicy.cameraResult(paused)
+            val resumed = ForegroundEntryPolicy.applyLifecycleEvent(returning, Lifecycle.Event.ON_RESUME)
+            resumed shouldBe paused
+            val background = ForegroundEntryPolicy.applyLifecycleEvent(resumed, Lifecycle.Event.ON_PAUSE)
+            ForegroundEntryPolicy.applyLifecycleEvent(background, Lifecycle.Event.ON_RESUME).entryId shouldBe 8L
+        }
+
         test("given activity already resumed when initialized then cold start entry is available once") {
             val initialState = ForegroundEntryPolicy.initialState(Lifecycle.State.RESUMED)
             val afterSynchronizedResume =

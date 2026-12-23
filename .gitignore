@@ -69,6 +69,10 @@ google-services.json
 hs_err_pid*
 replay_pid*
 
+# JVM attach triggers appear briefly in a test worker's current directory.
+/apps/android/**/.attach_pid[0-9]*
+!/apps/android/**/.attach_pid*[!0-9]*
+
 # Rust workspace build output (Cargo.lock at root is versioned for reproducible gates)
 /.cargo/*
 !/.cargo/config.toml

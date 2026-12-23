@@ -1,33 +1,112 @@
-// Dependency upgrade — Test Change Justification:
-// Reason category: mechanical migration.
-// Old behavior/assertion being replaced: old dependency API spelling and boolean empty checks.
-// Why old assertion is no longer correct: updated APIs and Rust 1.99 diagnostics require explicit
-// byte encoding, image geometry types and equality assertions that print failing collections.
-// Coverage preserved by: the same scenarios, input bytes, expected values, ordering and failures.
-// Why this is not fitting the test to the implementation: observable behavior and golden vectors
-// are unchanged; only equivalent API/assertion syntax and fixture construction are migrated.
-//
-//! Behavior Contract:
-//! Capability: check explicit Rust exports against generated declarations and resolved consumers;
-//! owning layer: lomo-architecture-tests; priority: P0.
-//! Scenarios:
-//! - Given an internal public Store API, when exports are collected, then it adds no FFI obligation.
-//! - Given moved exports, missing generation, dead forwarding chains or test-only calls, then the
-//!   explicit foreign contract still rejects omissions and accepts reachable callbacks.
-//! - Given the app reflectively installs data Koin modules, when the one module-level contract
-//!   edge is applied, then a data-side FFI consumer becomes reachable from `LomoApplication.onCreate`.
-//!
-//! Observable outcomes: parsed export identities and precise generated/consumer violations.
-//! TDD proof: the original live parity test failed on three internal projection methods;
-//! these parser/graph controls replace its invalid public-Store-equals-FFI assertion.
-//! Test Change Justification:
-//! Reason category: domain contract correction.
-//! Old behavior/assertion being replaced: every Store public method requires a foreign facade.
-//! Why old assertion is no longer correct: internal projection collaboration is not a foreign capability.
-//! Coverage preserved by: explicit-export AST and resolved graph negative/positive controls.
-//! Why this is not fitting the test to the implementation: legal new internal APIs and dead exports
-//! are tested independently of the live facade's current method names.
-//! Excludes: arbitrary dynamic reachability and JNI execution.
+use crate::policy::ffi::{Export, exports};
+use sha2::{Digest as _, Sha256};
+use std::{
+    collections::BTreeSet,
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
+use tempfile::TempDir;
+
+pub fn surface(source: &str) -> BTreeSet<Export> {
+    exports(source).expect("fixture parses")
+}
+
+pub fn dead_export_surface() -> (BTreeSet<Export>, BTreeSet<String>) {
+    (
+        surface("#[export] pub fn dead_export() {}"),
+        BTreeSet::from(["com.lomo.nativebridge.deadExport".to_owned()]),
+    )
+}
+
+pub fn git_init(root: &Path) {
+    let output = Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(root)
+        .output()
+        .expect("git init");
+    assert!(output.status.success(), "git init must succeed");
+}
+
+pub fn write(root: &Path, relative: &str, content: &str) -> PathBuf {
+    let path = root.join(relative);
+    fs::create_dir_all(path.parent().expect("fixture parent")).expect("fixture mkdir");
+    fs::write(&path, content).expect("fixture file");
+    path
+}
+
+pub fn write_facts(root: &Path, facts_root: &Path) {
+    let sha = |path: &Path| -> String {
+        lomo_core::hex_encode(&Sha256::digest(fs::read(path).expect("fixture read")))
+    };
+    let bridge = root.join("apps/android/native-bindings/src/LomoNativeBridge.kt");
+    let generated = serde_json::json!({
+        "schema_version": 4, "path": bridge, "source_digest": sha(&bridge),
+        "declarations": ["com.lomo.nativebridge.deadExport"]
+    });
+    for module in ["app", "data", "domain", "ui-components"] {
+        let mut facts = vec![generated.clone()];
+        if module == "app" {
+            for (file, name, method) in [
+                ("LomoApplication.kt", "LomoApplication", "onCreate"),
+                ("Zombie.kt", "ZombieActivity", "leak"),
+            ] {
+                let source = root.join("apps/android/app/src").join(file);
+                let class = format!("com.lomo.app.{name}");
+                let member = format!("{class}.{method}");
+                let mut edges = vec![(&class, member.as_str())];
+                if name == "ZombieActivity" {
+                    edges.push((&member, "com.lomo.nativebridge.deadExport"));
+                }
+                facts.push(serde_json::json!({
+                    "schema_version": 4, "path": source, "source_digest": sha(&source),
+                    "declarations": [class, member], "classes": [class], "roots": [class],
+                    "edges": edges, "references": [], "arguments": [], "invoked_parameters": []
+                }));
+            }
+        }
+        fs::write(
+            facts_root.join(format!("index-{module}.json")),
+            serde_json::to_vec(&facts).expect("symbol facts"),
+        )
+        .expect("write module snapshot");
+    }
+}
+
+pub fn ffi_fixture(manifest_inner: &str) -> (TempDir, PathBuf) {
+    let dir = tempfile::tempdir().expect("fixture");
+    let root = dir.path();
+    write(
+        root,
+        "apps/android/app/module.yaml",
+        "product: android/app\nsettings:\n  android:\n    namespace: com.lomo.app\n",
+    );
+    write(
+        root,
+        "apps/android/app/src/AndroidManifest.xml",
+        manifest_inner,
+    );
+    write(
+        root,
+        "apps/android/app/src/LomoApplication.kt",
+        "package com.lomo.app\nclass LomoApplication {\n  fun onCreate() {\n    \
+         Class.forName(\"com.lomo.data.di.DataModulesKt\").getMethod(\"getDataModules\")\n  }\n}\n",
+    );
+    write(
+        root,
+        "apps/android/app/src/Zombie.kt",
+        "package com.lomo.app\nclass ZombieActivity { fun leak() = Unit }\n",
+    );
+    write(
+        root,
+        "apps/android/native-bindings/src/LomoNativeBridge.kt",
+        "package com.lomo.nativebridge\nfun deadExport() = Unit\n",
+    );
+    git_init(root);
+    let facts_root = root.join("facts");
+    fs::create_dir_all(&facts_root).expect("facts root");
+    (dir, facts_root)
+}
 
 #[cfg(test)]
 mod tests {
@@ -37,21 +116,40 @@ mod tests {
     };
     use std::collections::BTreeSet;
 
-    fn parsed(source: &str) -> BTreeSet<crate::policy::ffi::Export> {
-        exports(source).unwrap_or_else(|error| panic!("invalid fixture: {error}"))
+    use super::surface;
+
+    #[test]
+    fn an_analysis_snapshot_cannot_certify_a_different_source_set_or_revision() {
+        use super::{ffi_fixture, write, write_facts};
+        use crate::policy::ffi::load_graph;
+        let (dir, facts) = ffi_fixture("<manifest><application /></manifest>");
+        let root = dir.path();
+        write_facts(root, &facts);
+        load_graph(root, &facts).expect("matching sources");
+        let extra = write(root, "apps/android/app/src/Extra.kt", "class Extra");
+        assert!(
+            load_graph(root, &facts).is_err(),
+            "new file requires fresh analysis"
+        );
+        std::fs::remove_file(extra).expect("remove added file");
+        write(root, "apps/android/app/src/Zombie.kt", "class Replacement");
+        assert!(
+            load_graph(root, &facts).is_err(),
+            "edited source requires fresh analysis"
+        );
     }
 
     #[test]
     fn internal_projection_methods_do_not_create_foreign_obligations() {
         assert_eq!(
-            parsed("impl Store { pub fn another_internal_projection(&self) {} }"),
+            surface("impl Store { pub fn another_internal_projection(&self) {} }"),
             BTreeSet::new()
         );
     }
 
     #[test]
     fn exported_impls_functions_callbacks_and_nested_modules_are_collected() {
-        let surface = parsed(
+        let surface = surface(
             "#[boltffi::export] impl Engine { pub fn load_page(&self) {} pub fn open() -> Self { loop {} } } mod moved { #[export] pub fn decode() {} } #[export] pub trait Host { fn execute(&self); }",
         );
         let kotlin: BTreeSet<_> = surface
@@ -71,7 +169,7 @@ mod tests {
 
     #[test]
     fn dead_transitive_forwarders_and_missing_generated_symbols_are_rejected() {
-        let surface = parsed("#[export] pub fn load_page() {}");
+        let surface = surface("#[export] pub fn load_page() {}");
         let generated = BTreeSet::from(["com.lomo.nativebridge.loadPage".to_owned()]);
         let mut graph = ResolvedGraph::default();
         graph.edges.extend([
@@ -101,7 +199,7 @@ mod tests {
     // TDD proof: dependency-upgrade/ffi-new-surface-{red,green}.log.
     #[test]
     fn current_boltffi_scaffolding_and_classes_keep_explicit_obligations() {
-        let surface = parsed(
+        let surface = surface(
             "::boltffi::scaffolding!(); #[export] pub struct Engine; #[export] impl Engine { pub fn load(&self) {} }",
         );
         let names: BTreeSet<_> = surface
@@ -159,7 +257,7 @@ mod tests {
 
     #[test]
     fn callback_requires_a_real_reachable_override() {
-        let surface = parsed("#[export] pub trait Host { fn execute(&self); }");
+        let surface = surface("#[export] pub trait Host { fn execute(&self); }");
         let generated = BTreeSet::from(["com.lomo.nativebridge.Host.execute".to_owned()]);
         let mut graph = ResolvedGraph::default();
         // The implementation holder is a manifest-registered entry point, but without
@@ -180,8 +278,45 @@ mod tests {
     }
 
     #[test]
+    fn only_live_consumers_can_anchor_a_domain_use_case_cycle() {
+        let host = "com.lomo.app.LomoApplication";
+        let first = "com.lomo.domain.feature.ReadUseCase";
+        let second = "com.lomo.domain.feature.ResolveUseCase";
+        let mut graph = ResolvedGraph::default();
+        graph
+            .classes
+            .extend([host, first, second].map(str::to_owned));
+        graph.roots.insert(host.to_owned());
+        graph.manifest.insert(host.to_owned());
+        graph.edges.extend([
+            (host.to_owned(), "com.lomo.app.di.module".to_owned()),
+            ("com.lomo.app.di.module".to_owned(), first.to_owned()),
+            (host.to_owned(), "other.ReadUseCase.invoke".to_owned()),
+            ("unreachable".to_owned(), format!("{first}.invoke")),
+            (first.to_owned(), format!("{first}.invoke")),
+            (format!("{first}.invoke"), format!("{second}.load")),
+            (second.to_owned(), format!("{second}.load")),
+            (format!("{second}.load"), format!("{first}.invoke")),
+        ]);
+        graph.references.insert((host.to_owned(), first.to_owned()));
+        let missing = |graph: &ResolvedGraph| {
+            contract_violations(&BTreeSet::new(), &BTreeSet::new(), graph)
+                .into_iter()
+                .map(|violation| violation.subject)
+                .collect::<BTreeSet<_>>()
+        };
+        assert_eq!(missing(&graph), [first, second].map(str::to_owned).into());
+        let call = (host.to_owned(), format!("{first}.invoke"));
+        graph.edges.insert(call.clone());
+        assert!(missing(&graph).is_empty());
+        graph.edges.remove(&call);
+        graph.references.insert(call);
+        assert!(missing(&graph).is_empty());
+    }
+
+    #[test]
     fn app_runtime_koin_install_edge_makes_data_export_reachable() {
-        let surface = parsed("#[export] pub fn session_get_memo() {}");
+        let surface = surface("#[export] pub fn session_get_memo() {}");
         let generated = BTreeSet::from(["com.lomo.nativebridge.sessionGetMemo".to_owned()]);
         let mut graph = ResolvedGraph::default();
         // The manifest-declared Application holder is the entry point; its

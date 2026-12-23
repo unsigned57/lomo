@@ -3,13 +3,14 @@ package com.lomo.domain.usecase
 import com.lomo.domain.model.SyncBackendType
 import com.lomo.domain.model.SyncConflictSet
 import com.lomo.domain.model.UnifiedSyncOperation
-import com.lomo.domain.repository.MemoMutationRepository
 import com.lomo.domain.repository.SyncPolicyRepository
+import com.lomo.domain.repository.UnifiedSyncProvider
+import com.lomo.domain.repository.WorkspaceStateResolver
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.first
 
 class SyncAndRebuildUseCase(
-    private val memoRepository: MemoMutationRepository,
+    private val memoRepository: WorkspaceStateResolver,
     private val syncProviderRegistry: SyncProviderRegistry,
     private val syncPolicyRepository: SyncPolicyRepository,
 ) {
@@ -20,48 +21,28 @@ class SyncAndRebuildUseCase(
             ?.toSyncFailureOrNull()
             ?.let { throw it }
 
-        val activeBackend = activeBackend()
-        val activeProvider = syncProviderRegistry.active(activeBackend)
+        val active = syncProviderRegistry.active(syncPolicyRepository.observeRemoteSyncBackend().first())
+        val failure = when {
+            active == null -> null
 
-        if (forceSync) {
-            val syncFailure =
-                if (activeProvider == null) {
-                    null
-                } else {
-                    syncFailureOrNull(
-                        backendType = activeBackend,
-                        operation = UnifiedSyncOperation.MANUAL_SYNC,
-                    )
-                }
-            memoRepository.refreshMemos()
-            syncFailure?.let { throw it }
-            return
+            forceSync -> active.failureOrNull(UnifiedSyncOperation.MANUAL_SYNC)
+
+            active.isSyncOnRefreshEnabled().first() && active.isEnabled().first() ->
+                active.failureOrNull(UnifiedSyncOperation.REFRESH_SYNC)
+
+            else -> null
         }
-
-        val syncOnRefresh = activeProvider?.let { provider -> provider.isSyncOnRefreshEnabled().first() } == true
-        val enabled = activeProvider?.let { provider -> provider.isEnabled().first() } == true
-        if (activeProvider != null && syncOnRefresh && enabled) {
-            syncFailureOrNull(
-                backendType = activeBackend,
-                operation = UnifiedSyncOperation.REFRESH_SYNC,
-            )
-        }
-
         memoRepository.refreshMemos()
+        if (forceSync && failure != null) throw failure
     }
 
-    private suspend fun activeBackend(): SyncBackendType = syncPolicyRepository.observeRemoteSyncBackend().first()
-
-    private suspend fun syncFailureOrNull(backendType: SyncBackendType, operation: UnifiedSyncOperation): Exception? =
-        try {
-            syncProviderRegistry
-                .get(backendType)
-                ?.let { provider -> provider.sync(operation).toSyncFailureOrNull() }
-        } catch (error: CancellationException) {
-            throw error
-        } catch (error: Exception) {
-            error
-        }
+    private suspend fun UnifiedSyncProvider.failureOrNull(operation: UnifiedSyncOperation): Exception? = try {
+        sync(operation).toSyncFailureOrNull()
+    } catch (error: CancellationException) {
+        throw error
+    } catch (error: Exception) {
+        error
+    }
 }
 
 class SyncConflictException(val conflicts: SyncConflictSet) :

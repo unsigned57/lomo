@@ -55,10 +55,7 @@ internal fun SnapshotPreferenceDialogs(
 }
 
 @Composable
-private fun SnapshotDisableConfirmDialog(
-    snapshotFeature: SettingsSnapshotFeatureViewModel,
-    dialogState: SettingsDialogState,
-) {
+private fun SnapshotDisableConfirmDialog(snapshotFeature: SettingsSnapshotActions, dialogState: SettingsDialogState) {
     val target = dialogState.pendingSnapshotDisableTarget ?: return
     AlertDialog(
         onDismissRequest = { dialogState.pendingSnapshotDisableTarget = null },

@@ -1,12 +1,3 @@
-// Dependency upgrade — Test Change Justification:
-// Reason category: mechanical migration.
-// Old behavior/assertion being replaced: old dependency API spelling and boolean empty checks.
-// Why old assertion is no longer correct: updated APIs and Rust 1.99 diagnostics require explicit
-// byte encoding, image geometry types and equality assertions that print failing collections.
-// Coverage preserved by: the same scenarios, input bytes, expected values, ordering and failures.
-// Why this is not fitting the test to the implementation: observable behavior and golden vectors
-// are unchanged; only equivalent API/assertion syntax and fixture construction are migrated.
-//
 use std::sync::Arc;
 
 use lomo_tui::error::TuiError;
@@ -16,6 +7,45 @@ use lomo_tui::model::{
 use lomo_workspace::MemoId;
 
 pub type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+#[must_use]
+pub fn version(id: MemoId) -> lomo_application::MemoVersion {
+    lomo_application::MemoVersion {
+        id,
+        revision: 1,
+        fingerprint: "version-1".to_owned(),
+    }
+}
+
+#[must_use]
+pub fn revision(revision: u64, stamp: &str, preview: &str) -> lomo_tui::model::RevisionRow {
+    lomo_tui::model::RevisionRow {
+        record_id: format!("record-{revision}"),
+        revision,
+        stamp: stamp.to_owned(),
+        preview: preview.to_owned(),
+    }
+}
+
+#[must_use]
+pub fn history(
+    id: MemoId,
+    revisions: Vec<lomo_tui::model::RevisionRow>,
+) -> lomo_tui::model::MemoHistory {
+    lomo_tui::model::MemoHistory {
+        version: version(id),
+        revisions,
+    }
+}
+
+#[must_use]
+pub fn task_target(memo_id: MemoId) -> lomo_application::TaskTarget {
+    lomo_application::TaskTarget {
+        version: version(memo_id),
+        start: 2,
+        end: 5,
+    }
+}
 
 /// # Errors
 /// Propagates fixture, session or expected-view failures.
@@ -62,6 +92,23 @@ pub fn feed(model: &AppModel) -> Result<&FeedState, &'static str> {
     } else {
         Err("expected the memo feed")
     }
+}
+
+/// Visible rows use the measured content area and the same scroll offset as drawing.
+///
+/// # Errors
+/// The current screen must be the feed.
+pub fn visible_feed(
+    model: &AppModel,
+) -> Result<Vec<lomo_tui::feed_layout::FeedLine>, &'static str> {
+    let area = lomo_tui::ui::layout_for(model).content;
+    let window = lomo_tui::feed_layout::feed_window(feed(model)?, area.width, area.height);
+    Ok(window
+        .rows
+        .into_iter()
+        .skip(window.top)
+        .take(usize::from(area.height))
+        .collect())
 }
 
 /// # Errors
@@ -134,12 +181,9 @@ pub fn runtime_at(
         home_dir: Some(root.join("home")),
     };
     let config = lomo_tui::config::AppConfig {
-        workspace: root.join(workspace),
-        media_dir: root.join(format!("{workspace}/media")),
-        time_zone: "UTC".to_owned(),
-        date_format: lomo_application::calendar::DateFormat::default(),
         editor: Some(vec!["scripted".to_owned()]),
         player: vec!["xdg-open".to_owned()],
+        ..lomo_tui::config::AppConfig::for_workspace(root.join(workspace), "UTC".to_owned())
     };
     // The fixture's explicit "create a library" step: opening must not create.
     std::fs::create_dir_all(&config.workspace).map_err(TuiError::from)?;

@@ -13,6 +13,7 @@ import org.jetbrains.kotlin.psi.KtBinaryExpression
 import org.jetbrains.kotlin.psi.KtBlockExpression
 import org.jetbrains.kotlin.psi.KtBreakExpression
 import org.jetbrains.kotlin.psi.KtCallExpression
+import org.jetbrains.kotlin.psi.KtCallableReferenceExpression
 import org.jetbrains.kotlin.psi.KtClassOrObject
 import org.jetbrains.kotlin.psi.KtConstantExpression
 import org.jetbrains.kotlin.psi.KtContinueExpression
@@ -28,6 +29,7 @@ import org.jetbrains.kotlin.psi.KtNamedFunction
 import org.jetbrains.kotlin.psi.KtPackageDirective
 import org.jetbrains.kotlin.psi.KtParenthesizedExpression
 import org.jetbrains.kotlin.psi.KtPrefixExpression
+import org.jetbrains.kotlin.psi.KtPsiFactory
 import org.jetbrains.kotlin.psi.KtReturnExpression
 import org.jetbrains.kotlin.psi.KtSimpleNameExpression
 import org.jetbrains.kotlin.psi.KtStringTemplateExpression
@@ -36,9 +38,16 @@ import org.jetbrains.kotlin.psi.KtWhenConditionWithExpression
 import org.jetbrains.kotlin.psi.KtWhenEntry
 import org.jetbrains.kotlin.psi.KtWhenExpression
 import org.jetbrains.kotlin.psi.KtWhileExpression
+import org.jetbrains.kotlin.psi.psiUtil.collectDescendantsOfType
+import java.nio.file.Files
+import java.nio.file.Path
 
 class LomoArchitectureRuleSetProvider : RuleSetProvider {
     override val ruleSetId: RuleSetId = RuleSetId("lomo-architecture")
+
+    // Detekt creates a fresh rule for each file. The provider lives for the module analysis.
+    private val seenByModule = mutableMapOf<String, MutableMap<TopLevelFunctionSignature, KtNamedFunction>>()
+    private val moduleStates = mutableMapOf<String, ModuleDeadDeclarationState>()
 
     override fun instance(): RuleSet = RuleSet(
         ruleSetId,
@@ -64,8 +73,10 @@ class LomoArchitectureRuleSetProvider : RuleSetProvider {
             RuleName("NoConstantBranchCondition") to ::NoConstantBranchConditionRule,
             RuleName("NoUnreachableBlockTail") to ::NoUnreachableBlockTailRule,
             RuleName("NoRedundantExhaustiveElse") to ::NoRedundantExhaustiveElseRule,
-            RuleName("NoCrossFileDuplicateTopLevel") to ::NoCrossFileDuplicateTopLevelRule,
-            RuleName("NoUnreferencedTopLevelDeclaration") to ::NoUnreferencedTopLevelDeclarationRule,
+            RuleName("NoCrossFileDuplicateTopLevel") to { NoCrossFileDuplicateTopLevelRule(it, seenByModule) },
+            RuleName(
+                "NoUnreferencedTopLevelDeclaration",
+            ) to { NoUnreferencedTopLevelDeclarationRule(it, moduleStates) },
             RuleName("NoSwallowedResult") to ::NoSwallowedResultRule,
             RuleName("NoDeprecatedKept") to ::NoDeprecatedKeptRule,
             RuleName("NoHardcodedVisibleText") to ::NoHardcodedVisibleTextRule,
@@ -83,7 +94,6 @@ class LomoArchitectureRuleSetProvider : RuleSetProvider {
             RuleName("NoUnconfinedIoOrNative") to ::NoUnconfinedIoOrNativeRule,
             RuleName("NoUnpaginatedFullLoad") to ::NoUnpaginatedFullLoadRule,
             RuleName("ViewModelSingleStateFlow") to ::ViewModelSingleStateFlowRule,
-            RuleName("NoInSituRevisionBypass") to ::NoInSituRevisionBypassRule,
             RuleName("NoEventInStateFlow") to ::NoEventInStateFlowRule,
             RuleName("NoMultipleEffectChannels") to ::NoMultipleEffectChannelsRule,
             RuleName("PagingDataCachedIn") to ::PagingDataCachedInRule,
@@ -565,14 +575,15 @@ private class NoRedundantExhaustiveElseRule(config: Config) :
     }
 }
 
-private class NoCrossFileDuplicateTopLevelRule(config: Config) :
-    LomoBaseRule(
-        config,
-        "Production source must not duplicate the same top-level helper signature across files in one module.",
-    ) {
+private class NoCrossFileDuplicateTopLevelRule(
+    config: Config,
+    private val seenByModule: MutableMap<String, MutableMap<TopLevelFunctionSignature, KtNamedFunction>>,
+) : LomoBaseRule(
+    config,
+    "Production source must not duplicate the same top-level helper signature across files in one module.",
+) {
     private val ignoreAnnotated = config.valueOrDefault("ignoreAnnotated", listOf("Composable", "Preview")).toSet()
     private val ignoreOperator = config.valueOrDefault("ignoreOperator", true)
-    private val seenByModule = mutableMapOf<String, MutableMap<TopLevelFunctionSignature, KtNamedFunction>>()
 
     override fun visitNamedFunction(function: KtNamedFunction) {
         super.visitNamedFunction(function)
@@ -601,11 +612,13 @@ private class NoCrossFileDuplicateTopLevelRule(config: Config) :
     }
 }
 
-private class NoUnreferencedTopLevelDeclarationRule(config: Config) :
-    LomoBaseRule(
-        config,
-        "Production source must not keep non-public top-level declarations with no reachable in-module references.",
-    ) {
+private class NoUnreferencedTopLevelDeclarationRule(
+    config: Config,
+    private val moduleStates: MutableMap<String, ModuleDeadDeclarationState>,
+) : LomoBaseRule(
+    config,
+    "Production source must not keep non-public top-level declarations with no reachable in-module references.",
+) {
     private val ignoreAnnotated =
         config.valueOrDefault(
             "ignoreAnnotated",
@@ -615,7 +628,6 @@ private class NoUnreferencedTopLevelDeclarationRule(config: Config) :
                 "Preview",
             ),
         ).toSet()
-    private val moduleStates = mutableMapOf<String, ModuleDeadDeclarationState>()
 
     override fun visitKtFile(file: KtFile) {
         if (!file.isProductionSource()) {
@@ -633,7 +645,7 @@ private class NoUnreferencedTopLevelDeclarationRule(config: Config) :
 
         state.visitedFiles += file.path()
         if (!state.flushed && state.visitedFiles.containsAll(state.expectedFiles)) {
-            flushFindings(state)
+            flushFindings(state, file, moduleRoot)
             state.flushed = true
         }
     }
@@ -646,8 +658,7 @@ private class NoUnreferencedTopLevelDeclarationRule(config: Config) :
         if (!function.isNonPublicTopLevelDeclaration(ignoreAnnotated)) return
 
         val moduleRoot = file.moduleRoot() ?: return
-        moduleStates
-            .getOrPut(moduleRoot) { ModuleDeadDeclarationState(expectedFiles = file.productionSourcePaths()) }
+        moduleStates.getValue(moduleRoot)
             .declarations += TrackedTopLevelDeclaration(
             TopLevelDeclarationKey.Function(function.name.orEmpty(), function.valueParameters.size),
             function,
@@ -662,8 +673,7 @@ private class NoUnreferencedTopLevelDeclarationRule(config: Config) :
         if (!classOrObject.isNonPublicTopLevelDeclaration(ignoreAnnotated)) return
 
         val moduleRoot = file.moduleRoot() ?: return
-        moduleStates
-            .getOrPut(moduleRoot) { ModuleDeadDeclarationState(expectedFiles = file.productionSourcePaths()) }
+        moduleStates.getValue(moduleRoot)
             .declarations += TrackedTopLevelDeclaration(
             TopLevelDeclarationKey.Type(classOrObject.name.orEmpty()),
             classOrObject,
@@ -679,8 +689,7 @@ private class NoUnreferencedTopLevelDeclarationRule(config: Config) :
             '.',
         )?.takeIf(String::isNotBlank) ?: return
         val moduleRoot = file.moduleRoot() ?: return
-        moduleStates
-            .getOrPut(moduleRoot) { ModuleDeadDeclarationState(expectedFiles = file.productionSourcePaths()) }
+        moduleStates.getValue(moduleRoot)
             .functionReferences += TopLevelDeclarationKey.Function(calleeName, expression.valueArguments.size)
     }
 
@@ -693,21 +702,62 @@ private class NoUnreferencedTopLevelDeclarationRule(config: Config) :
         if (nameReference.parent is KtPackageDirective) return
 
         val moduleRoot = file.moduleRoot() ?: return
-        moduleStates
-            .getOrPut(moduleRoot) { ModuleDeadDeclarationState(expectedFiles = file.productionSourcePaths()) }
-            .typeReferences += TopLevelDeclarationKey.Type(nameReference.getReferencedName())
+        val state = moduleStates.getValue(moduleRoot)
+        val name = nameReference.getReferencedName()
+        state.typeReferences += TopLevelDeclarationKey.Type(name)
+        if (nameReference.parent is KtCallableReferenceExpression) state.callableReferences += name
     }
 
-    private fun flushFindings(state: ModuleDeadDeclarationState) {
-        val referencedKeys = state.functionReferences + state.typeReferences
-        state.declarations
-            .filterNot { tracked -> tracked.key in referencedKeys }
-            .forEach { tracked ->
-                reportNamedDeclaration(
-                    tracked.declaration,
-                    "Unreferenced top-level declaration '${tracked.declaration.name.orEmpty()}'. Remove dead code or make the declaration reachable. Public declarations are intentionally out of scope for this rule.",
-                )
+    private fun flushFindings(state: ModuleDeadDeclarationState, file: KtFile, moduleRoot: String) {
+        val candidates = state.declarations.filterNot { tracked ->
+            val function = tracked.declaration as? KtNamedFunction
+            if (function == null) tracked.key in state.typeReferences else state.hasCallTo(function)
+        }
+        val testReferences by lazy { testReferences(file, moduleRoot, candidates) }
+        for ((_, declaration) in candidates) {
+            if (declaration.hasModifier(
+                    KtTokens.INTERNAL_KEYWORD,
+                ) && declaration.fqName?.asString() in testReferences
+            ) {
+                continue
             }
+            reportNamedDeclaration(
+                declaration,
+                "Unreferenced top-level declaration '${declaration.name}'. Remove dead code or make the declaration reachable.",
+            )
+        }
+    }
+
+    // Internal declarations can be called from the module's friend test sources. Only parse
+    // files mentioning a candidate, and count expression references, never comments or imports.
+    private fun testReferences(
+        file: KtFile,
+        moduleRoot: String,
+        candidates: List<TrackedTopLevelDeclaration>,
+    ): Set<String> {
+        val names = candidates.mapNotNull { it.declaration.name }.toSet()
+        val factory = KtPsiFactory(file.project)
+        val references = mutableSetOf<String>()
+        for (root in listOf("test", "test@android").map { Path.of(moduleRoot, it) }.filter(Files::isDirectory)) {
+            Files.walk(root).use { paths ->
+                paths.filter { it.toString().endsWith(".kt") }.forEach { path ->
+                    val text = Files.readString(path)
+                    if (names.none { text.contains(it) }) return@forEach
+                    val test = factory.createFile(text)
+                    val imports = test.importDirectives.mapNotNull { it.importedFqName?.asString() }
+                    for (element in test.declarations) {
+                        element.collectDescendantsOfType<KtNameReferenceExpression>().forEach { ref ->
+                            val name = ref.getReferencedName()
+                            if (name in names) {
+                                references += "${test.packageFqName.asString()}.$name"
+                                references += imports.filter { it.endsWith(".$name") }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return references
     }
 }
 
@@ -834,7 +884,7 @@ private class NoDeprecatedKeptRule(config: Config) :
     }
 }
 
-private fun KtExpression.evaluateBooleanConstant(): Boolean? = when (this) {
+internal fun KtExpression.evaluateBooleanConstant(): Boolean? = when (this) {
     is KtParenthesizedExpression -> expression?.evaluateBooleanConstant()
 
     is KtConstantExpression ->
@@ -865,13 +915,13 @@ private fun KtExpression.evaluateBooleanConstant(): Boolean? = when (this) {
     else -> null
 }
 
-private fun KtWhenEntry.singleBooleanCondition(): Boolean? {
+internal fun KtWhenEntry.singleBooleanCondition(): Boolean? {
     if (isElse || conditions.size != 1) return null
     val expression = (conditions.single() as? KtWhenConditionWithExpression)?.expression ?: return null
     return expression.evaluateBooleanConstant()
 }
 
-private fun KtExpression.isUnconditionalJump(): Boolean = this is KtReturnExpression ||
+internal fun KtExpression.isUnconditionalJump(): Boolean = this is KtReturnExpression ||
     this is KtThrowExpression ||
     this is KtBreakExpression ||
     this is KtContinueExpression
@@ -903,8 +953,18 @@ private data class ModuleDeadDeclarationState(
     val declarations: MutableList<TrackedTopLevelDeclaration> = mutableListOf(),
     val functionReferences: MutableSet<TopLevelDeclarationKey.Function> = mutableSetOf(),
     val typeReferences: MutableSet<TopLevelDeclarationKey.Type> = mutableSetOf(),
+    val callableReferences: MutableSet<String> = mutableSetOf(),
     var flushed: Boolean = false,
-)
+) {
+    fun hasCallTo(function: KtNamedFunction): Boolean {
+        val name = function.name ?: return false
+        if (name in callableReferences) return true
+        val parameters = function.valueParameters
+        val minimum = parameters.count { !it.hasDefaultValue() && !it.isVarArg }
+        val maximum = if (parameters.any { it.isVarArg }) Int.MAX_VALUE else parameters.size
+        return functionReferences.any { it.name == name && it.arity in minimum..maximum }
+    }
+}
 
 private val builtInTypeFqNames =
     mapOf(

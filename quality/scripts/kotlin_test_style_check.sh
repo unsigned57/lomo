@@ -24,7 +24,14 @@ fi
 config="quality/detekt/config/test-style.yml"
 failed=0
 
-for module in app domain data ui-components; do
+if [ "$#" -eq 0 ]; then
+  set -- app domain data ui-components
+fi
+for module in "$@"; do
+  if [[ ! "$module" =~ ^[[:alnum:]][[:alnum:]-]*$ ]]; then
+    echo "kotlin-test-style-check: invalid module name: $module" >&2
+    exit 1
+  fi
   inputs=()
   mod_dir="apps/android/$module"
   if [ ! -d "$mod_dir" ]; then

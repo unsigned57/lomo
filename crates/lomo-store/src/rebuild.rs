@@ -1,5 +1,7 @@
 //! Rebuild state machine: read-only → temp DB → batched checkpoint → integrity → atomic replace.
 
+pub mod publish;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -14,12 +16,12 @@ use crate::content_facts::{
     project_content_facts, project_reminder_references,
 };
 use crate::error::{busy, conflict, corruption, from_sqlite, storage, validation};
-use crate::lomo_format::{MemoCommandKind, WorkspaceLayout};
 use crate::open::{SQLITE_DIR_NAME, create_schema_db, database_path};
 use crate::purge::list_purged_memo_ids;
-use crate::transaction::{WriteGate, memo_command_scopes};
+use crate::transaction::WriteGate;
 use lomo_workspace::{
-    TrashRecordV1, canonical_attachment_keys, decode_trash_record, trash_record_relative_path,
+    TrashRecordV1, WorkspaceLayout, canonical_attachment_keys, decode_trash_record,
+    trash_record_relative_path,
 };
 
 /// Sidecar basename for the previous live DB during crash-safe replace.
@@ -399,1112 +401,6 @@ pub struct SafPermanentDeleteMemoResult {
     pub reminder_ids: Vec<String>,
 }
 
-/// Commits a verified SAF mutation into the app-private projection only.
-///
-/// This boundary deliberately has no workspace path and cannot write user Markdown, trash files,
-/// history records, media, or `.lomo` state. User bytes must already have been committed by the
-/// platform executor and represented by `projection` facts from a fresh Rust-owned scan.
-///
-/// # Errors
-/// Commits a SAF projection mutation using an already-open store connection.
-pub fn commit_saf_projection_mutation_on_connection(
-    connection: &Connection,
-    mutation: &SafProjectionMutation,
-) -> Result<SafProjectionCommitResult, lomo_core::LomoError> {
-    let history = legacy_history_projection(mutation)?;
-    let mutation_json = serde_json::to_string(mutation)
-        .map_err(|error| corruption("saf_mutation_digest_failed", &error.to_string()))?;
-    commit_projection_publication(
-        connection,
-        mutation,
-        history.as_ref(),
-        &fingerprint_content(&mutation_json),
-    )
-}
-
-pub fn commit_document_publication_on_connection(
-    connection: &Connection,
-    publication: &crate::DocumentPublication,
-) -> Result<SafProjectionCommitResult, lomo_core::LomoError> {
-    publication.validate()?;
-    let json = serde_json::to_string(publication)
-        .map_err(|error| corruption("publication_digest_failed", &error.to_string()))?;
-    commit_projection_publication(
-        connection,
-        &publication.mutation,
-        publication.history.as_ref(),
-        &fingerprint_content(&json),
-    )
-}
-
-fn legacy_history_projection(
-    mutation: &SafProjectionMutation,
-) -> Result<Option<ScannedHistoryProjection>, lomo_core::LomoError> {
-    if !matches!(
-        mutation.kind,
-        SafProjectionMutationKind::Create
-            | SafProjectionMutationKind::Update
-            | SafProjectionMutationKind::HistoryRestore
-    ) {
-        return Ok(None);
-    }
-    let Some(projection) = &mutation.projection else {
-        return Ok(None);
-    };
-    let revision = mutation
-        .expected_revision
-        .checked_add(1)
-        .ok_or_else(|| validation("revision_overflow", "content revision overflow"))?;
-    Ok(Some(ScannedHistoryProjection {
-        memo_id: mutation.memo_id.clone(),
-        record_id: format!("{}-r{revision}", mutation.memo_id),
-        revision,
-        created_at_ms: projection.chronology_epoch_ms,
-        content: projection.body.clone(),
-        file_fingerprint: projection.file_fingerprint.clone(),
-    }))
-}
-
-fn find_publication_receipt(
-    connection: &Connection,
-    mutation: &SafProjectionMutation,
-    mutation_digest: &str,
-) -> Result<Option<SafProjectionCommitResult>, lomo_core::LomoError> {
-    let prior = connection
-        .query_row(
-            "SELECT mutation_digest,memo_id,core_revision,event_sequence,content_revision,file_fingerprint \
-             FROM saf_mutation_operation WHERE operation_id = ?1",
-            params![&mutation.operation_id],
-            |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, i64>(2)?,
-                    row.get::<_, i64>(3)?,
-                    row.get::<_, i64>(4)?,
-                    row.get::<_, String>(5)?,
-                ))
-            },
-        )
-        .optional()
-        .map_err(|error| from_sqlite(&error))?;
-    if let Some((digest, memo_id, core_revision, event_sequence, content_revision, fingerprint)) =
-        prior
-    {
-        if digest != mutation_digest {
-            return Err(validation(
-                "saf_operation_conflict",
-                "SAF operation id is already bound to a different mutation",
-            ));
-        }
-        return Ok(Some(SafProjectionCommitResult {
-            operation_id: mutation.operation_id.clone(),
-            memo_id,
-            core_revision: stored_revision(core_revision)?,
-            event_sequence: stored_revision(event_sequence)?,
-            content_revision: stored_revision(content_revision)?,
-            file_fingerprint: fingerprint,
-            scopes: saf_projection_scopes(mutation.kind),
-            idempotent_replay: true,
-            deleted_memos: batch_deleted_facts(mutation),
-        }));
-    }
-    Ok(None)
-}
-
-/// Reports whether the committed-operation index already holds this operation id.
-///
-/// This is the durable terminal witness once the intent journal's bounded retired
-/// window has evicted the operation's receipt: a committed id must expire instead of
-/// re-entering planning as a fresh command.
-pub fn operation_is_witnessed(
-    connection: &Connection,
-    operation_id: &str,
-) -> Result<bool, lomo_core::LomoError> {
-    connection
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM saf_mutation_operation WHERE operation_id = ?1)",
-            params![operation_id],
-            |row| row.get::<_, bool>(0),
-        )
-        .map_err(|error| from_sqlite(&error))
-}
-
-/// Rebuilds per-target reminder facts from the frozen batch mutation.
-fn batch_deleted_facts(mutation: &SafProjectionMutation) -> Vec<SafPermanentDeleteMemoResult> {
-    if mutation.kind != SafProjectionMutationKind::PermanentDeleteMany {
-        return Vec::new();
-    }
-    mutation
-        .batch_targets
-        .iter()
-        .map(|target| SafPermanentDeleteMemoResult {
-            memo_id: target.memo_id.clone(),
-            reminder_ids: target.reminder_ids.clone(),
-        })
-        .collect()
-}
-
-#[expect(
-    clippy::too_many_lines,
-    reason = "the SAF mutation matrix is one atomic transaction boundary"
-)]
-fn commit_projection_publication(
-    connection: &Connection,
-    mutation: &SafProjectionMutation,
-    history: Option<&ScannedHistoryProjection>,
-    mutation_digest: &str,
-) -> Result<SafProjectionCommitResult, lomo_core::LomoError> {
-    if mutation.operation_id.trim().is_empty() || mutation.operation_id.len() > 256 {
-        return Err(validation(
-            "invalid_saf_operation_id",
-            "SAF projection operation id must be non-empty and bounded",
-        ));
-    }
-    if mutation.memo_id.trim().is_empty() || mutation.memo_id.len() > 512 {
-        return Err(validation(
-            "invalid_memo_id",
-            "SAF projection memo id must be non-empty and bounded",
-        ));
-    }
-    if mutation.kind != SafProjectionMutationKind::PermanentDeleteMany
-        && !mutation.batch_targets.is_empty()
-    {
-        return Err(validation(
-            "unexpected_batch_targets",
-            "batch targets are only valid for a permanent-delete batch",
-        ));
-    }
-    match mutation.kind {
-        SafProjectionMutationKind::Delete => {
-            if mutation
-                .trashed_at_ms
-                .is_none_or(|timestamp| timestamp <= 0)
-            {
-                return Err(validation(
-                    "invalid_trash_timestamp",
-                    "SAF delete requires a positive durable trash timestamp",
-                ));
-            }
-        }
-        SafProjectionMutationKind::Create
-        | SafProjectionMutationKind::Update
-        | SafProjectionMutationKind::HistoryRestore
-        | SafProjectionMutationKind::Restore
-        | SafProjectionMutationKind::PermanentDelete
-        | SafProjectionMutationKind::PermanentDeleteMany
-        | SafProjectionMutationKind::Pin
-        | SafProjectionMutationKind::Unpin => {
-            if mutation.trashed_at_ms.is_some() {
-                return Err(validation(
-                    "unexpected_trash_timestamp",
-                    "only SAF delete may publish a trash timestamp",
-                ));
-            }
-        }
-    }
-    let transaction = connection
-        .unchecked_transaction()
-        .map_err(|error| from_sqlite(&error))?;
-    if let Some(receipt) = find_publication_receipt(&transaction, mutation, mutation_digest)? {
-        return Ok(receipt);
-    }
-    let current = transaction
-        .query_row(
-            "SELECT content_revision, file_fingerprint, source_path FROM memo WHERE memo_id = ?1",
-            params![&mutation.memo_id],
-            |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                ))
-            },
-        )
-        .optional()
-        .map_err(|error| from_sqlite(&error))?;
-
-    let mut deleted_memos: Vec<SafPermanentDeleteMemoResult> = Vec::new();
-    let (content_revision, file_fingerprint) = match mutation.kind {
-        SafProjectionMutationKind::Create => {
-            let projection = mutation.projection.as_ref().ok_or_else(|| {
-                validation(
-                    "saf_projection_facts_missing",
-                    "create/update SAF projection commit requires scanned facts",
-                )
-            })?;
-            if projection.memo_id != mutation.memo_id {
-                return Err(validation(
-                    "saf_projection_memo_id_mismatch",
-                    "scanned projection memo id does not match mutation",
-                ));
-            }
-            let pending_owner: Option<Option<String>> = if current.is_some() {
-                Some(
-                    transaction
-                        .query_row(
-                            "SELECT pending_operation_id FROM memo WHERE memo_id = ?1",
-                            params![&mutation.memo_id],
-                            |row| row.get::<_, Option<String>>(0),
-                        )
-                        .map_err(|error| from_sqlite(&error))?,
-                )
-            } else {
-                None
-            };
-            let pending_completion = match (&current, pending_owner) {
-                (Some((_, _, source_path)), Some(owner))
-                    if owner.as_deref() == Some(mutation.operation_id.as_str()) =>
-                {
-                    if source_path != &projection.source_path {
-                        return Err(validation(
-                            "saf_projection_source_path_mismatch",
-                            "committed create facts do not match the begun source path",
-                        ));
-                    }
-                    true
-                }
-                (Some(_), _) => {
-                    return Err(validation(
-                        "saf_projection_create_conflict",
-                        "SAF projection create target already exists",
-                    ));
-                }
-                (None, _) => false,
-            };
-            if mutation.expected_revision != 0 {
-                return Err(validation(
-                    "saf_projection_create_conflict",
-                    "SAF projection create requires expected revision zero",
-                ));
-            }
-            validate_scanned_projection(projection)?;
-            let revision = mutation
-                .expected_revision
-                .checked_add(1)
-                .ok_or_else(|| validation("revision_overflow", "content revision overflow"))?;
-            upsert_saf_projection(&transaction, projection, revision)?;
-            transaction
-                .execute(
-                    "UPDATE memo SET file_fingerprint=?1 WHERE source_path=?2",
-                    params![&projection.file_fingerprint, &projection.source_path],
-                )
-                .map_err(|error| from_sqlite(&error))?;
-            if pending_completion {
-                transaction
-                    .execute(
-                        "UPDATE memo SET pending_operation_id = NULL WHERE memo_id = ?1",
-                        params![&mutation.memo_id],
-                    )
-                    .map_err(|error| from_sqlite(&error))?;
-            }
-            (revision, projection.file_fingerprint.clone())
-        }
-        SafProjectionMutationKind::Update | SafProjectionMutationKind::HistoryRestore => {
-            let projection = mutation.projection.as_ref().ok_or_else(|| {
-                validation(
-                    "saf_projection_facts_missing",
-                    "create/update SAF projection commit requires scanned facts",
-                )
-            })?;
-            if projection.memo_id != mutation.memo_id {
-                return Err(validation(
-                    "saf_projection_memo_id_mismatch",
-                    "scanned projection memo id does not match mutation",
-                ));
-            }
-            let (revision, fingerprint, _source_path) = current.as_ref().ok_or_else(|| {
-                validation("memo_not_found", "SAF projection update target is absent")
-            })?;
-            let expected_revision = i64::try_from(mutation.expected_revision)
-                .map_err(|_error| validation("revision_overflow", "revision overflow"))?;
-            if *revision != expected_revision
-                || mutation.expected_fingerprint.as_deref() != Some(fingerprint)
-            {
-                return Err(conflict(
-                    "stale_snapshot",
-                    "SAF projection update snapshot is stale",
-                ));
-            }
-            validate_scanned_projection(projection)?;
-            let next_revision = mutation
-                .expected_revision
-                .checked_add(1)
-                .ok_or_else(|| validation("revision_overflow", "content revision overflow"))?;
-            upsert_saf_projection(&transaction, projection, next_revision)?;
-            transaction
-                .execute(
-                    "UPDATE memo SET file_fingerprint=?1 WHERE source_path=?2",
-                    params![&projection.file_fingerprint, &projection.source_path],
-                )
-                .map_err(|error| from_sqlite(&error))?;
-            (next_revision, projection.file_fingerprint.clone())
-        }
-        SafProjectionMutationKind::Delete => {
-            let projection = mutation.projection.as_ref().ok_or_else(|| {
-                validation(
-                    "saf_projection_facts_missing",
-                    "delete SAF projection commit requires the verified result fingerprint",
-                )
-            })?;
-            if projection.memo_id != mutation.memo_id {
-                return Err(validation(
-                    "saf_projection_memo_id_mismatch",
-                    "scanned projection memo id does not match mutation",
-                ));
-            }
-            validate_scanned_projection(projection)?;
-            let (revision, fingerprint, source_path) = current.ok_or_else(|| {
-                validation("memo_not_found", "SAF projection delete target is absent")
-            })?;
-            let expected_revision = i64::try_from(mutation.expected_revision)
-                .map_err(|_error| validation("revision_overflow", "revision overflow"))?;
-            if revision != expected_revision
-                || mutation.expected_fingerprint.as_deref() != Some(fingerprint.as_str())
-            {
-                return Err(conflict(
-                    "stale_snapshot",
-                    "SAF projection delete snapshot is stale",
-                ));
-            }
-            if projection.source_path != source_path {
-                return Err(validation(
-                    "saf_projection_source_path_mismatch",
-                    "delete projection source path does not match the current memo",
-                ));
-            }
-            // The purge tombstone is the trash lane's suppression authority. The trash
-            // record this commit already wrote to durable state is suppressed by the
-            // standing tombstone, so no scan of the same facts can project a `memo_trash`
-            // row — the committed image is the row's retirement, not a second tombstone.
-            let tombstoned: bool = transaction
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM purged_memo WHERE memo_id=?1)",
-                    params![&mutation.memo_id],
-                    |row| row.get(0),
-                )
-                .map_err(|error| from_sqlite(&error))?;
-            if tombstoned {
-                delete_memo_row(&transaction, &mutation.memo_id)?;
-            } else {
-                transaction
-                    .execute(
-                        "UPDATE memo SET file_fingerprint=?1 WHERE source_path=?2",
-                        params![&projection.file_fingerprint, &source_path],
-                    )
-                    .map_err(|error| from_sqlite(&error))?;
-                let trashed_at_ms = mutation.trashed_at_ms.ok_or_else(|| {
-                    validation(
-                        "invalid_trash_timestamp",
-                        "SAF delete requires a durable trash timestamp",
-                    )
-                })?;
-                // Attest exactly the record this transaction wrote: the mutation
-                // projection carries the same recoverable facts the session encoded,
-                // so this digest is the one a later scan re-derives from the record.
-                let record_digest = ScannedTrashProjection {
-                    memo: projection.clone(),
-                    trashed_at_ms,
-                }
-                .attestation_digest()?;
-                transaction
-                    .execute(
-                        "INSERT OR REPLACE INTO memo_trash(memo_id, trashed_at_ms, record_digest) VALUES(?1, ?2, ?3)",
-                        params![&mutation.memo_id, trashed_at_ms, record_digest],
-                    )
-                    .map_err(|error| from_sqlite(&error))?;
-                transaction
-                    .execute(
-                        "UPDATE memo SET is_trashed=1 WHERE memo_id=?1",
-                        params![&mutation.memo_id],
-                    )
-                    .map_err(|error| from_sqlite(&error))?;
-            }
-            (
-                u64::try_from(revision)
-                    .map_err(|_error| validation("revision_overflow", "negative revision"))?,
-                projection.file_fingerprint.clone(),
-            )
-        }
-        SafProjectionMutationKind::Restore => {
-            let projection = mutation.projection.as_ref().ok_or_else(|| {
-                validation(
-                    "saf_projection_facts_missing",
-                    "restore SAF projection commit requires verified active memo facts",
-                )
-            })?;
-            if projection.memo_id != mutation.memo_id {
-                return Err(validation(
-                    "saf_projection_memo_id_mismatch",
-                    "restore projection memo id does not match mutation",
-                ));
-            }
-            validate_scanned_projection(projection)?;
-            let (revision, fingerprint, source_path) = current.ok_or_else(|| {
-                validation("memo_not_found", "SAF projection restore target is absent")
-            })?;
-            let expected_revision = i64::try_from(mutation.expected_revision)
-                .map_err(|_error| validation("revision_overflow", "revision overflow"))?;
-            if revision != expected_revision
-                || mutation.expected_fingerprint.as_deref() != Some(fingerprint.as_str())
-            {
-                return Err(conflict(
-                    "stale_snapshot",
-                    "SAF projection restore snapshot is stale",
-                ));
-            }
-            if projection.source_path != source_path {
-                return Err(validation(
-                    "saf_projection_source_path_mismatch",
-                    "restore projection source path does not match the current memo",
-                ));
-            }
-            let trashed: bool = transaction
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM memo_trash WHERE memo_id=?1)",
-                    params![&mutation.memo_id],
-                    |row| row.get(0),
-                )
-                .map_err(|error| from_sqlite(&error))?;
-            if !trashed {
-                return Err(validation(
-                    "memo_not_trashed",
-                    "SAF restore requires a memo currently projected in trash",
-                ));
-            }
-            let next_revision = mutation
-                .expected_revision
-                .checked_add(1)
-                .ok_or_else(|| validation("revision_overflow", "content revision overflow"))?;
-            upsert_saf_projection(&transaction, projection, next_revision)?;
-            transaction
-                .execute(
-                    "UPDATE memo SET file_fingerprint=?1 WHERE source_path=?2",
-                    params![&projection.file_fingerprint, &projection.source_path],
-                )
-                .map_err(|error| from_sqlite(&error))?;
-            transaction
-                .execute(
-                    "DELETE FROM memo_trash WHERE memo_id=?1",
-                    params![&mutation.memo_id],
-                )
-                .map_err(|error| from_sqlite(&error))?;
-            transaction
-                .execute(
-                    "UPDATE memo SET is_trashed=0 WHERE memo_id=?1",
-                    params![&mutation.memo_id],
-                )
-                .map_err(|error| from_sqlite(&error))?;
-            (next_revision, projection.file_fingerprint.clone())
-        }
-        SafProjectionMutationKind::PermanentDelete => {
-            let projection = mutation.projection.as_ref().ok_or_else(|| {
-                validation(
-                    "saf_projection_facts_missing",
-                    "permanent delete requires the verified result source fingerprint",
-                )
-            })?;
-            if projection.memo_id != mutation.memo_id {
-                return Err(validation(
-                    "saf_projection_memo_id_mismatch",
-                    "permanent delete projection memo id does not match mutation",
-                ));
-            }
-            validate_scanned_projection(projection)?;
-            let (revision, fingerprint, source_path) = current.ok_or_else(|| {
-                validation(
-                    "memo_not_found",
-                    "SAF projection permanent delete target is absent",
-                )
-            })?;
-            let expected_revision = i64::try_from(mutation.expected_revision)
-                .map_err(|_error| validation("revision_overflow", "revision overflow"))?;
-            if revision != expected_revision
-                || mutation.expected_fingerprint.as_deref() != Some(fingerprint.as_str())
-            {
-                return Err(conflict(
-                    "stale_snapshot",
-                    "SAF projection permanent delete snapshot is stale",
-                ));
-            }
-            if projection.source_path != source_path {
-                return Err(validation(
-                    "saf_projection_source_path_mismatch",
-                    "permanent delete source path does not match the current memo",
-                ));
-            }
-            let trashed: bool = transaction
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM memo_trash WHERE memo_id=?1)",
-                    params![&mutation.memo_id],
-                    |row| row.get(0),
-                )
-                .map_err(|error| from_sqlite(&error))?;
-            if !trashed {
-                return Err(validation(
-                    "memo_not_trashed",
-                    "permanent delete requires a memo currently projected in trash",
-                ));
-            }
-            transaction
-                .execute(
-                    "UPDATE memo SET file_fingerprint=?1 WHERE source_path=?2",
-                    params![&projection.file_fingerprint, &source_path],
-                )
-                .map_err(|error| from_sqlite(&error))?;
-            transaction
-                .execute(
-                    "DELETE FROM memo WHERE memo_id=?1",
-                    params![&mutation.memo_id],
-                )
-                .map_err(|error| from_sqlite(&error))?;
-            // `revision_index`/`history_attachment_ref` are file-owned rows: the durable
-            // history records survive the purge, so they stay exactly as a cold rescan
-            // leaves them.
-            // The purge tombstone file committed alongside this mutation is the durable
-            // suppression fact; project it now so `purged_memo` and `.lomo/purged/` never
-            // diverge between commit and the next reconcile.
-            transaction
-                .execute(
-                    "INSERT OR REPLACE INTO purged_memo(memo_id) VALUES(?1)",
-                    params![&mutation.memo_id],
-                )
-                .map_err(|error| from_sqlite(&error))?;
-            (
-                u64::try_from(revision)
-                    .map_err(|_error| validation("revision_overflow", "negative revision"))?,
-                projection.file_fingerprint.clone(),
-            )
-        }
-        SafProjectionMutationKind::PermanentDeleteMany => {
-            if mutation.projection.is_some() {
-                return Err(validation(
-                    "unexpected_projection_facts",
-                    "permanent delete batch carries per-target facts, not one projection",
-                ));
-            }
-            let targets = &mutation.batch_targets;
-            if targets.is_empty() {
-                return Err(validation(
-                    "empty_permanent_delete_batch",
-                    "permanent delete batch must contain at least one target",
-                ));
-            }
-            if targets.len() > MAX_PERMANENT_DELETE_BATCH_TARGETS {
-                return Err(validation(
-                    "permanent_delete_batch_too_large",
-                    "permanent delete batch exceeds the bounded target limit",
-                ));
-            }
-            if targets
-                .first()
-                .is_some_and(|first| first.memo_id != mutation.memo_id)
-            {
-                return Err(validation(
-                    "saf_batch_subject_mismatch",
-                    "batch memo identity must mirror its first target",
-                ));
-            }
-            validate_permanent_delete_targets(targets)?;
-            // Every target row is validated before any delete: a stale baseline fails the whole
-            // batch without touching the projection.
-            for target in targets {
-                let row = transaction
-                    .query_row(
-                        "SELECT content_revision, file_fingerprint, source_path, reminders_json FROM memo WHERE memo_id=?1",
-                        params![&target.memo_id],
-                        |row| {
-                            Ok((
-                                row.get::<_, i64>(0)?,
-                                row.get::<_, String>(1)?,
-                                row.get::<_, String>(2)?,
-                                row.get::<_, String>(3)?,
-                            ))
-                        },
-                    )
-                    .optional()
-                    .map_err(|error| from_sqlite(&error))?
-                    .ok_or_else(|| {
-                        validation(
-                            "memo_not_found",
-                            "permanent delete batch target is absent",
-                        )
-                    })?;
-                let expected_revision = i64::try_from(target.expected_revision)
-                    .map_err(|_error| validation("revision_overflow", "revision overflow"))?;
-                if row.0 != expected_revision || row.1 != target.expected_fingerprint {
-                    return Err(conflict(
-                        "stale_snapshot",
-                        "permanent delete batch snapshot is stale",
-                    ));
-                }
-                if row.2 != target.source_path {
-                    return Err(validation(
-                        "saf_projection_source_path_mismatch",
-                        "permanent delete source path does not match the current memo",
-                    ));
-                }
-                let trashed: bool = transaction
-                    .query_row(
-                        "SELECT EXISTS(SELECT 1 FROM memo_trash WHERE memo_id=?1)",
-                        params![&target.memo_id],
-                        |row| row.get(0),
-                    )
-                    .map_err(|error| from_sqlite(&error))?;
-                if !trashed {
-                    return Err(validation(
-                        "memo_not_trashed",
-                        "permanent delete requires a memo currently projected in trash",
-                    ));
-                }
-                let projected_reminders: Vec<lomo_workspace::ReminderReference> =
-                    serde_json::from_str(&row.3).map_err(|error| {
-                        corruption(
-                            "invalid_reminder_projection",
-                            &format!("cannot decode reminder projection: {error}"),
-                        )
-                    })?;
-                let projected_ids: BTreeSet<&str> = projected_reminders
-                    .iter()
-                    .map(|reminder| reminder.opaque_id.as_str())
-                    .collect();
-                let supplied_ids: BTreeSet<&str> =
-                    target.reminder_ids.iter().map(String::as_str).collect();
-                if projected_ids != supplied_ids {
-                    return Err(conflict(
-                        "stale_snapshot",
-                        "permanent delete reminder facts disagree with the projection",
-                    ));
-                }
-            }
-            delete_saf_projection_rows(&transaction, targets)?;
-            let mut last_revision = 0_u64;
-            let mut last_fingerprint = String::new();
-            for target in targets {
-                last_revision = target.expected_revision;
-                last_fingerprint.clone_from(&target.result_fingerprint);
-                deleted_memos.push(SafPermanentDeleteMemoResult {
-                    memo_id: target.memo_id.clone(),
-                    reminder_ids: target.reminder_ids.clone(),
-                });
-            }
-            (last_revision, last_fingerprint)
-        }
-        SafProjectionMutationKind::Pin | SafProjectionMutationKind::Unpin => {
-            let (revision, fingerprint, _source_path) = current.ok_or_else(|| {
-                validation("memo_not_found", "SAF projection pin target is absent")
-            })?;
-            let expected_revision = i64::try_from(mutation.expected_revision)
-                .map_err(|_error| validation("revision_overflow", "revision overflow"))?;
-            if revision != expected_revision
-                || mutation.expected_fingerprint.as_deref() != Some(fingerprint.as_str())
-            {
-                return Err(conflict(
-                    "stale_snapshot",
-                    "SAF projection pin snapshot is stale",
-                ));
-            }
-            if matches!(mutation.kind, SafProjectionMutationKind::Pin) {
-                transaction
-                    .execute(
-                        "INSERT OR REPLACE INTO memo_pin(memo_id, pinned_at_ms) VALUES(?1, ?2)",
-                        params![&mutation.memo_id, current_time_ms()?],
-                    )
-                    .map_err(|error| from_sqlite(&error))?;
-                transaction
-                    .execute(
-                        "UPDATE memo SET is_pinned=1 WHERE memo_id=?1",
-                        params![&mutation.memo_id],
-                    )
-                    .map_err(|error| from_sqlite(&error))?;
-            } else {
-                transaction
-                    .execute(
-                        "DELETE FROM memo_pin WHERE memo_id = ?1",
-                        params![&mutation.memo_id],
-                    )
-                    .map_err(|error| from_sqlite(&error))?;
-                transaction
-                    .execute(
-                        "UPDATE memo SET is_pinned=0 WHERE memo_id=?1",
-                        params![&mutation.memo_id],
-                    )
-                    .map_err(|error| from_sqlite(&error))?;
-            }
-            (
-                u64::try_from(revision)
-                    .map_err(|_error| validation("revision_overflow", "negative revision"))?,
-                fingerprint,
-            )
-        }
-    };
-    if let Some(history) = history {
-        // Same indexer the rebuild path runs: the durable revision lands with
-        // its materialized attachment references so media protection never
-        // waits for the next full scan.
-        index_scanned_history_revision(&transaction, history)?;
-    }
-
-    let core_revision = crate::read_meta_u64(&transaction, "high_water_revision")?
-        .checked_add(1)
-        .ok_or_else(|| validation("revision_overflow", "core revision overflow"))?;
-    let event_sequence = crate::read_meta_u64(&transaction, "event_sequence")?
-        .checked_add(1)
-        .ok_or_else(|| validation("event_sequence_overflow", "event sequence overflow"))?;
-    crate::write_meta_u64(&transaction, "high_water_revision", core_revision)?;
-    crate::write_meta_u64(&transaction, "event_sequence", event_sequence)?;
-    transaction
-        .execute(
-            "INSERT INTO saf_mutation_operation( \
-             operation_id,mutation_digest,memo_id,core_revision,event_sequence,content_revision,file_fingerprint \
-             ) VALUES(?1,?2,?3,?4,?5,?6,?7)",
-            params![
-                &mutation.operation_id,
-                mutation_digest,
-                &mutation.memo_id,
-                persisted_revision(core_revision)?,
-                persisted_revision(event_sequence)?,
-                persisted_revision(content_revision)?,
-                &file_fingerprint,
-            ],
-        )
-        .map_err(|error| from_sqlite(&error))?;
-    transaction.commit().map_err(|error| from_sqlite(&error))?;
-    Ok(SafProjectionCommitResult {
-        operation_id: mutation.operation_id.clone(),
-        memo_id: mutation.memo_id.clone(),
-        core_revision,
-        event_sequence,
-        content_revision,
-        file_fingerprint,
-        scopes: saf_projection_scopes(mutation.kind),
-        idempotent_replay: false,
-        deleted_memos,
-    })
-}
-
-pub fn acknowledge_rebuilt_publication(
-    connection: &Connection,
-    publication: &crate::DocumentPublication,
-    clock: crate::ProjectionClock,
-    evidence: crate::RebuiltPublicationEvidence<'_>,
-) -> Result<SafProjectionCommitResult, lomo_core::LomoError> {
-    publication.validate()?;
-    let json = serde_json::to_string(publication)
-        .map_err(|error| corruption("publication_digest_failed", &error.to_string()))?;
-    let digest = fingerprint_content(&json);
-    let transaction = connection
-        .unchecked_transaction()
-        .map_err(|error| from_sqlite(&error))?;
-    if let Some(receipt) = find_publication_receipt(&transaction, &publication.mutation, &digest)? {
-        return Ok(receipt);
-    }
-    if clock.core_revision == 0
-        || clock.event_sequence == 0
-        || clock.core_revision > crate::read_meta_u64(&transaction, "high_water_revision")?
-        || clock.event_sequence > crate::read_meta_u64(&transaction, "event_sequence")?
-    {
-        return Err(corruption(
-            "recovery_clock_mismatch",
-            "rebuild must retain the frozen operation publication clock",
-        ));
-    }
-    let (content_revision, file_fingerprint) =
-        verify_rebuilt_publication(&transaction, publication, evidence)?;
-    let mutation = &publication.mutation;
-    transaction.execute(
-        "INSERT INTO saf_mutation_operation(operation_id,mutation_digest,memo_id,core_revision,event_sequence,content_revision,file_fingerprint) VALUES(?1,?2,?3,?4,?5,?6,?7)",
-        params![&mutation.operation_id, &digest, &mutation.memo_id, persisted_revision(clock.core_revision)?,
-            persisted_revision(clock.event_sequence)?, persisted_revision(content_revision)?, &file_fingerprint],
-    ).map_err(|error| from_sqlite(&error))?;
-    transaction.commit().map_err(|error| from_sqlite(&error))?;
-    Ok(SafProjectionCommitResult {
-        operation_id: mutation.operation_id.clone(),
-        memo_id: mutation.memo_id.clone(),
-        core_revision: clock.core_revision,
-        event_sequence: clock.event_sequence,
-        content_revision,
-        file_fingerprint,
-        scopes: saf_projection_scopes(mutation.kind),
-        idempotent_replay: true,
-        deleted_memos: batch_deleted_facts(mutation),
-    })
-}
-
-fn publication_fingerprint(
-    publication: &crate::DocumentPublication,
-) -> Result<&str, lomo_core::LomoError> {
-    publication
-        .mutation
-        .projection
-        .as_ref()
-        .map(|memo| memo.file_fingerprint.as_str())
-        .or(publication.mutation.expected_fingerprint.as_deref())
-        .ok_or_else(|| {
-            corruption(
-                "recovery_facts_missing",
-                "publication has no source fingerprint",
-            )
-        })
-}
-fn verify_recovery_history(
-    connection: &Connection,
-    publication: &crate::DocumentPublication,
-) -> Result<(), lomo_core::LomoError> {
-    if let Some(history) = &publication.history {
-        let found: bool = connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM revision_index WHERE memo_id=?1 AND history_record_id=?2 AND revision=?3 AND created_at_ms=?4 AND lomo_read_body(content)=?5 AND file_fingerprint=?6)",
-            params![&history.memo_id, &history.record_id, persisted_revision(history.revision)?, history.created_at_ms, &history.content, &history.file_fingerprint],
-            |row| row.get(0),
-        ).map_err(|error| from_sqlite(&error))?;
-        if !found {
-            return Err(corruption(
-                "recovery_history_mismatch",
-                "rebuilt history differs from the committed immutable object",
-            ));
-        }
-    }
-    Ok(())
-}
-fn verify_rebuilt_publication(
-    connection: &Connection,
-    publication: &crate::DocumentPublication,
-    evidence: crate::RebuiltPublicationEvidence<'_>,
-) -> Result<(u64, String), lomo_core::LomoError> {
-    match evidence {
-        crate::RebuiltPublicationEvidence::Current => verify_current_publication(
-            connection,
-            publication,
-            publication_fingerprint(publication)?,
-        ),
-        crate::RebuiltPublicationEvidence::EditChain {
-            terminal_memo,
-            document_fingerprint,
-        } => {
-            terminal_memo.validate()?;
-            let earlier = &publication.mutation;
-            let terminal = &terminal_memo.mutation;
-            let earlier_source = earlier.projection.as_ref().ok_or_else(|| {
-                corruption("recovery_facts_missing", "edit has no source projection")
-            })?;
-            let terminal_source = terminal.projection.as_ref().ok_or_else(|| {
-                corruption(
-                    "recovery_facts_missing",
-                    "terminal edit has no source projection",
-                )
-            })?;
-            if earlier.kind != SafProjectionMutationKind::Update
-                || terminal.kind != SafProjectionMutationKind::Update
-                || earlier.memo_id != terminal.memo_id
-                || earlier_source.source_path != terminal_source.source_path
-                || earlier.expected_revision > terminal.expected_revision
-            {
-                return Err(corruption(
-                    "recovery_projection_mismatch",
-                    "edit chain does not attest this earlier publication",
-                ));
-            }
-            verify_current_publication(connection, terminal_memo, document_fingerprint)?;
-            verify_recovery_history(connection, publication)?;
-            let revision = earlier
-                .expected_revision
-                .checked_add(1)
-                .ok_or_else(|| validation("revision_overflow", "recovery revision overflow"))?;
-            Ok((revision, publication_fingerprint(publication)?.to_owned()))
-        }
-    }
-}
-
-fn verify_current_publication(
-    connection: &Connection,
-    publication: &crate::DocumentPublication,
-    desired_fingerprint: &str,
-) -> Result<(u64, String), lomo_core::LomoError> {
-    let mutation = &publication.mutation;
-    let current = crate::query::get_projected_memo(connection, &mutation.memo_id)?;
-    if mutation.kind == SafProjectionMutationKind::PermanentDelete && current.is_none() {
-        return Ok((mutation.expected_revision, desired_fingerprint.to_owned()));
-    }
-    if mutation.kind == SafProjectionMutationKind::PermanentDeleteMany {
-        for target in &mutation.batch_targets {
-            if crate::query::get_projected_memo(connection, &target.memo_id)?.is_some() {
-                return Err(corruption(
-                    "recovery_projection_mismatch",
-                    "rebuilt projection still contains a permanently deleted memo",
-                ));
-            }
-        }
-        let last = mutation.batch_targets.last().ok_or_else(|| {
-            corruption(
-                "invalid_operation_plan",
-                "permanent delete batch has no targets",
-            )
-        })?;
-        return Ok((last.expected_revision, last.result_fingerprint.clone()));
-    }
-    let current = current.ok_or_else(|| {
-        corruption(
-            "recovery_memo_missing",
-            "rebuild did not produce the committed memo",
-        )
-    })?;
-    let expected_revision = match mutation.kind {
-        SafProjectionMutationKind::Create
-        | SafProjectionMutationKind::Update
-        | SafProjectionMutationKind::HistoryRestore
-        | SafProjectionMutationKind::Restore => mutation
-            .expected_revision
-            .checked_add(1)
-            .ok_or_else(|| validation("revision_overflow", "recovery content revision overflow"))?,
-        SafProjectionMutationKind::Delete
-        | SafProjectionMutationKind::Pin
-        | SafProjectionMutationKind::Unpin
-        | SafProjectionMutationKind::PermanentDelete
-        | SafProjectionMutationKind::PermanentDeleteMany => mutation.expected_revision,
-    };
-    let lifecycle_matches = match mutation.kind {
-        SafProjectionMutationKind::Delete => current.summary.is_trashed,
-        SafProjectionMutationKind::Pin => current.summary.is_pinned && !current.summary.is_trashed,
-        SafProjectionMutationKind::Unpin => {
-            !current.summary.is_pinned && !current.summary.is_trashed
-        }
-        SafProjectionMutationKind::PermanentDelete
-        | SafProjectionMutationKind::PermanentDeleteMany => false,
-        SafProjectionMutationKind::Create
-        | SafProjectionMutationKind::Update
-        | SafProjectionMutationKind::HistoryRestore
-        | SafProjectionMutationKind::Restore => !current.summary.is_trashed,
-    };
-    if !lifecycle_matches
-        || current.summary.content_revision != expected_revision
-        || current.summary.file_fingerprint != desired_fingerprint
-    {
-        return Err(corruption(
-            "recovery_projection_mismatch",
-            "rebuilt memo differs from the frozen publication",
-        ));
-    }
-    if let Some(projection) = &mutation.projection
-        && (current.body != projection.body
-            || current.summary.source_path != projection.source_path)
-    {
-        return Err(corruption(
-            "recovery_projection_mismatch",
-            "rebuilt memo body or path differs from the frozen publication",
-        ));
-    }
-    verify_recovery_history(connection, publication)?;
-    Ok((expected_revision, desired_fingerprint.to_owned()))
-}
-
-/// Upper bound on targets in one permanent-delete batch. Session chunking stays far below this;
-/// the bound exists so a hostile or corrupt frozen plan cannot fan out unbounded work.
-const MAX_PERMANENT_DELETE_BATCH_TARGETS: usize = 4_096;
-/// Upper bound on one reminder identity string.
-const MAX_REMINDER_ID_LEN: usize = 512;
-
-fn validate_permanent_delete_targets(
-    targets: &[SafPermanentDeleteTarget],
-) -> Result<(), lomo_core::LomoError> {
-    if targets.is_empty() {
-        return Err(validation(
-            "empty_permanent_delete_batch",
-            "permanent delete batch must contain at least one target",
-        ));
-    }
-    if targets.len() > MAX_PERMANENT_DELETE_BATCH_TARGETS {
-        return Err(validation(
-            "permanent_delete_batch_too_large",
-            "permanent delete batch exceeds the bounded target limit",
-        ));
-    }
-    let mut seen = BTreeSet::new();
-    let mut source_results = BTreeMap::new();
-    for target in targets {
-        if target.memo_id.trim().is_empty() || target.memo_id.len() > 512 {
-            return Err(validation(
-                "invalid_memo_id",
-                "permanent delete memo identity must be non-empty and bounded",
-            ));
-        }
-        if !seen.insert(&target.memo_id) {
-            return Err(validation(
-                "duplicate_permanent_delete_target",
-                "permanent delete batch contains a duplicate memo identity",
-            ));
-        }
-        if target.source_path.trim().is_empty() || target.source_path.len() > 4_096 {
-            return Err(validation(
-                "invalid_source_path",
-                "permanent delete source path must be non-empty and bounded",
-            ));
-        }
-        if target.expected_fingerprint.is_empty() || target.result_fingerprint.is_empty() {
-            return Err(validation(
-                "invalid_source_fingerprint",
-                "permanent delete source fingerprints must be non-empty",
-            ));
-        }
-        let mut reminder_ids = BTreeSet::new();
-        for id in &target.reminder_ids {
-            if id.trim().is_empty() || id.len() > MAX_REMINDER_ID_LEN || !reminder_ids.insert(id) {
-                return Err(validation(
-                    "invalid_reminder_facts",
-                    "permanent delete reminder identities must be unique and bounded",
-                ));
-            }
-        }
-        if let Some(previous) =
-            source_results.insert(&target.source_path, &target.result_fingerprint)
-            && previous != &target.result_fingerprint
-        {
-            return Err(conflict(
-                "saf_batch_source_fingerprint_conflict",
-                "targets from one source document must share the final fingerprint",
-            ));
-        }
-    }
-    Ok(())
-}
-
-/// Removes every memo-owned projection row for a permanent-delete batch and projects the
-/// tombstone each target's durable `.lomo/purged/` record carries in the same commit.
-///
-/// `history_attachment_ref`/`revision_index` are file-owned rows — the durable history
-/// records survive the purge, so the projection keeps them exactly as a cold rescan would.
-fn delete_saf_projection_rows(
-    transaction: &Transaction<'_>,
-    targets: &[SafPermanentDeleteTarget],
-) -> Result<(), lomo_core::LomoError> {
-    for target in targets {
-        transaction
-            .execute(
-                "UPDATE memo SET file_fingerprint=?1 WHERE source_path=?2",
-                params![&target.result_fingerprint, &target.source_path],
-            )
-            .map_err(|error| from_sqlite(&error))?;
-        for table in [
-            "memo",
-            "memo_trash",
-            "memo_pin",
-            "memo_tag",
-            "attachment_ref",
-        ] {
-            let sql = format!("DELETE FROM {table} WHERE memo_id=?1");
-            transaction
-                .execute(&sql, params![&target.memo_id])
-                .map_err(|error| from_sqlite(&error))?;
-        }
-        transaction
-            .execute(
-                "INSERT OR REPLACE INTO purged_memo(memo_id) VALUES(?1)",
-                params![&target.memo_id],
-            )
-            .map_err(|error| from_sqlite(&error))?;
-    }
-    Ok(())
-}
-
 /// Begin facts for a SAF memo create whose workspace bytes are not yet durable.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SafMemoCreateBegin {
@@ -1577,7 +473,10 @@ pub fn begin_saf_memo_create_on_connection(
                 "SAF operation id is already bound to a different begin body",
             ));
         }
-        let (core_revision, event_sequence) = current_counters(&transaction)?;
+        let crate::ProjectionClock {
+            core_revision,
+            event_sequence,
+        } = crate::read_projection_clock(&transaction)?;
         return Ok(SafMemoCreateBeginResult {
             memo_id,
             core_revision,
@@ -1590,7 +489,10 @@ pub fn begin_saf_memo_create_on_connection(
     let memo_id = allocate_saf_create_identity(&transaction)?;
     insert_pending_memo_row(&transaction, begin, &memo_id)?;
 
-    let (core_revision, event_sequence) = bump_counters(&transaction)?;
+    let crate::ProjectionClock {
+        core_revision,
+        event_sequence,
+    } = bump_counters(&transaction)?;
     transaction.commit().map_err(|error| from_sqlite(&error))?;
     Ok(SafMemoCreateBeginResult {
         memo_id,
@@ -1621,11 +523,13 @@ fn validate_saf_memo_begin(begin: &SafMemoCreateBegin) -> Result<(), lomo_core::
     Ok(())
 }
 
-fn project_body_facts(body: &str) -> Result<(String, bool), lomo_core::LomoError> {
+fn project_body_facts(
+    body: &str,
+) -> Result<(String, bool, Vec<lomo_workspace::MemoReference>), lomo_core::LomoError> {
     let facts = project_content_facts(body)?;
     let image_urls_json = serde_json::to_string(&facts.image_urls)
         .map_err(|error| validation("invalid_image_urls_projection", &error.to_string()))?;
-    Ok((image_urls_json, facts.has_open_todo))
+    Ok((image_urls_json, facts.has_open_todo, facts.references))
 }
 
 fn insert_pending_memo_row(
@@ -1701,7 +605,10 @@ pub fn rollback_saf_memo_create_on_connection(
         return Ok(None);
     }
 
-    let (core_revision, event_sequence) = bump_counters(&transaction)?;
+    let crate::ProjectionClock {
+        core_revision,
+        event_sequence,
+    } = bump_counters(&transaction)?;
     transaction.commit().map_err(|error| from_sqlite(&error))?;
     Ok(Some(SafMemoPublication {
         core_revision,
@@ -1744,38 +651,28 @@ fn mint_opaque_memo_id() -> Result<String, lomo_core::LomoError> {
     lomo_workspace::MemoId::parse(&format!("m_{hex}")).map(|id| id.as_str().to_owned())
 }
 
-fn current_counters(transaction: &Transaction<'_>) -> Result<(u64, u64), lomo_core::LomoError> {
-    Ok((
-        crate::read_meta_u64(transaction, "high_water_revision")?,
-        crate::read_meta_u64(transaction, "event_sequence")?,
-    ))
-}
-
-fn bump_counters(transaction: &Transaction<'_>) -> Result<(u64, u64), lomo_core::LomoError> {
-    let (current_revision, current_sequence) = current_counters(transaction)?;
-    let core_revision = current_revision
-        .checked_add(1)
-        .ok_or_else(|| validation("revision_overflow", "core revision overflow"))?;
-    let event_sequence = current_sequence
-        .checked_add(1)
-        .ok_or_else(|| validation("event_sequence_overflow", "event sequence overflow"))?;
-    crate::write_meta_u64(transaction, "high_water_revision", core_revision)?;
-    crate::write_meta_u64(transaction, "event_sequence", event_sequence)?;
-    Ok((core_revision, event_sequence))
+pub fn bump_counters(
+    transaction: &Transaction<'_>,
+) -> Result<crate::ProjectionClock, lomo_core::LomoError> {
+    let next = crate::read_projection_clock(transaction)?.advance(1)?;
+    crate::write_projection_clock(transaction, next)?;
+    Ok(next)
 }
 
 fn saf_projection_scopes(kind: SafProjectionMutationKind) -> Vec<lomo_core::InvalidationScope> {
-    memo_command_scopes(match kind {
-        SafProjectionMutationKind::Create => MemoCommandKind::Create,
-        SafProjectionMutationKind::Update => MemoCommandKind::Update,
-        SafProjectionMutationKind::HistoryRestore => MemoCommandKind::HistoryRestore,
-        SafProjectionMutationKind::Delete => MemoCommandKind::Delete,
-        SafProjectionMutationKind::Restore => MemoCommandKind::Restore,
-        SafProjectionMutationKind::PermanentDelete
-        | SafProjectionMutationKind::PermanentDeleteMany => MemoCommandKind::PermanentDelete,
-        SafProjectionMutationKind::Pin => MemoCommandKind::Pin,
-        SafProjectionMutationKind::Unpin => MemoCommandKind::Unpin,
-    })
+    use lomo_core::InvalidationScope::{MemoList, Pin, Search, Stats, Tags, Trash};
+    match kind {
+        SafProjectionMutationKind::Create
+        | SafProjectionMutationKind::Update
+        | SafProjectionMutationKind::HistoryRestore => vec![MemoList, Search, Tags, Stats],
+        SafProjectionMutationKind::Delete
+        | SafProjectionMutationKind::Restore
+        | SafProjectionMutationKind::PermanentDelete
+        | SafProjectionMutationKind::PermanentDeleteMany => vec![MemoList, Trash, Search, Stats],
+        SafProjectionMutationKind::Pin | SafProjectionMutationKind::Unpin => {
+            vec![MemoList, Pin, Stats]
+        }
+    }
 }
 
 fn stored_revision(value: i64) -> Result<u64, lomo_core::LomoError> {
@@ -1788,17 +685,25 @@ fn persisted_revision(value: u64) -> Result<i64, lomo_core::LomoError> {
         .map_err(|_error| validation("revision_overflow", "revision exceeds SQLite"))
 }
 
+fn update_document_fingerprint(
+    connection: &Connection,
+    path: &str,
+    fingerprint: &str,
+) -> Result<(), lomo_core::LomoError> {
+    connection
+        .execute(
+            "UPDATE memo SET file_fingerprint=?1 WHERE source_path=?2 AND file_fingerprint<>?1",
+            params![fingerprint, path],
+        )
+        .map_err(|error| from_sqlite(&error))?;
+    Ok(())
+}
+
 fn upsert_saf_projection(
     connection: &Connection,
     projection: &ScannedMemoProjection,
     revision: u64,
 ) -> Result<(), lomo_core::LomoError> {
-    connection
-        .execute(
-            "UPDATE memo SET file_fingerprint=?1 WHERE source_path=?2",
-            params![&projection.file_fingerprint, &projection.source_path],
-        )
-        .map_err(|error| from_sqlite(&error))?;
     let existing: Option<i64> = connection
         .query_row(
             "SELECT rowid FROM memo WHERE memo_id = ?1",
@@ -1814,11 +719,11 @@ fn upsert_saf_projection(
         .map_err(|_error| validation("revision_overflow", "content revision overflow"))?;
     let reminders_json = serde_json::to_string(&projection.reminders)
         .map_err(|error| validation("invalid_reminder_projection", &error.to_string()))?;
-    let (image_urls_json, has_open_todo) = project_body_facts(&projection.body)?;
+    let (image_urls_json, has_open_todo, references) = project_body_facts(&projection.body)?;
     if existing.is_some() {
         connection
             .execute(
-                "UPDATE memo SET source_path=?1,time_part=?2,file_fingerprint=?3,has_todo=?4,has_open_todo=?5,has_url=?6,has_attachment=?7,updated_at_ms=?8,body_preview=?9,body=lomo_stage_body(?10),word_count=?11,char_count=?12,content_revision=?13,reminders_json=?14,image_urls_json=?15,is_trashed=0 WHERE memo_id=?16",
+                "UPDATE memo SET source_path=?1,time_part=?2,file_fingerprint=?3,has_todo=?4,has_open_todo=?5,has_url=?6,has_attachment=?7,created_at_ms=?8,body_preview=?9,body=lomo_stage_body(?10),word_count=?11,char_count=?12,content_revision=?13,reminders_json=?14,image_urls_json=?15,is_trashed=0 WHERE memo_id=?16",
                 params![
                     &projection.source_path,
                     &projection.time_part,
@@ -1871,6 +776,12 @@ fn upsert_saf_projection(
             params![&projection.memo_id],
         )
         .map_err(|error| from_sqlite(&error))?;
+    crate::memo_reference::replace(
+        connection,
+        &projection.memo_id,
+        &projection.source_path,
+        &references,
+    )?;
     for tag in &projection.tags {
         rehydrate_tag(connection, &projection.memo_id, tag)?;
     }
@@ -1937,22 +848,24 @@ fn write_workspace_evidence(
         validation("attachment_count_overflow", "attachment count exceeds i64")
     })?;
     connection
-        .execute(
+        .prepare_cached(
             "INSERT INTO rebuild_workspace_evidence VALUES(?1,?2,?3,?4,?5,?6)
              ON CONFLICT(memo_id) DO UPDATE SET
                 fingerprint=excluded.fingerprint, trashed=excluded.trashed,
                 attachment_count=excluded.attachment_count,
                 trashed_at_ms=excluded.trashed_at_ms,
                 trash_record_digest=excluded.trash_record_digest",
-            params![
+        )
+        .and_then(|mut stmt| {
+            stmt.execute(params![
                 memo_id,
                 evidence.fingerprint,
                 evidence.trashed,
                 attachment_count,
                 trashed_at_ms,
                 record_digest
-            ],
-        )
+            ])
+        })
         .map_err(|error| from_sqlite(&error))?;
     Ok(())
 }
@@ -2043,29 +956,13 @@ impl SafProjectionRebuild {
             .savepoint()
             .map_err(|error| from_sqlite(&error))?;
         crate::content_db::with_batch(&page, || {
-            let mut page_ids = BTreeSet::new();
             for memo in memos {
-                validate_scanned_projection(memo)?;
-                if !page_ids.insert(memo.memo_id.as_str()) {
-                    return Err(validation(
-                        "duplicate_saf_projection_memo",
-                        "SAF projection page contains a duplicate memo identity",
-                    ));
-                }
-                let exists: i64 = page
-                    .query_row(
-                        "SELECT COUNT(*) FROM memo WHERE memo_id=?1",
-                        params![&memo.memo_id],
-                        |row| row.get(0),
-                    )
-                    .map_err(|error| from_sqlite(&error))?;
-                if exists != 0 {
+                if !index_scanned_memo(&page, memo)? {
                     return Err(validation(
                         "duplicate_saf_projection_memo",
                         "SAF projection rebuild received a duplicate memo identity",
                     ));
                 }
-                index_scanned_memo(&page, memo)?;
                 write_workspace_evidence(
                     &page,
                     &memo.memo_id,
@@ -2741,46 +1638,47 @@ fn index_scanned_history_revision(
     connection: &Connection,
     revision: &ScannedHistoryProjection,
 ) -> Result<(), lomo_core::LomoError> {
+    let sequence = persisted_revision(revision.revision)?;
     connection
-        .execute(
+        .prepare_cached(
             "INSERT OR REPLACE INTO revision_index( \
              memo_id,revision,history_record_id,created_at_ms,content,file_fingerprint \
              ) VALUES(?1,?2,?3,?4,lomo_stage_body(?5),?6)",
-            params![
+        )
+        .and_then(|mut stmt| {
+            stmt.execute(params![
                 &revision.memo_id,
-                persisted_revision(revision.revision)?,
+                sequence,
                 &revision.record_id,
                 revision.created_at_ms,
                 &revision.content,
                 &revision.file_fingerprint,
-            ],
-        )
+            ])
+        })
         .map_err(|error| from_sqlite(&error))?;
     connection
-        .execute(
-            "UPDATE memo SET content_revision = MAX(content_revision, ?1) WHERE memo_id = ?2",
-            params![persisted_revision(revision.revision)?, &revision.memo_id],
+        .prepare_cached(
+            "UPDATE memo SET content_revision=?1, \
+                updated_at_ms=CASE WHEN ?1>1 THEN ?3 ELSE created_at_ms END \
+             WHERE memo_id=?2 AND content_revision<=?1",
         )
+        .and_then(|mut stmt| {
+            stmt.execute(params![sequence, &revision.memo_id, revision.created_at_ms])
+        })
         .map_err(|error| from_sqlite(&error))?;
     connection
-        .execute(
-            "DELETE FROM history_attachment_ref WHERE memo_id=?1 AND revision=?2",
-            params![&revision.memo_id, persisted_revision(revision.revision)?],
-        )
+        .prepare_cached("DELETE FROM history_attachment_ref WHERE memo_id=?1 AND revision=?2")
+        .and_then(|mut stmt| stmt.execute(params![&revision.memo_id, sequence]))
         .map_err(|error| from_sqlite(&error))?;
     for key in
         canonical_attachment_keys(&project_content_facts(&revision.content)?.attachment_paths)
     {
         connection
-            .execute(
+            .prepare_cached(
                 "INSERT OR IGNORE INTO history_attachment_ref(memo_id,revision,relative_path) \
                  VALUES(?1,?2,?3)",
-                params![
-                    &revision.memo_id,
-                    persisted_revision(revision.revision)?,
-                    key
-                ],
             )
+            .and_then(|mut stmt| stmt.execute(params![&revision.memo_id, sequence, key]))
             .map_err(|error| from_sqlite(&error))?;
     }
     Ok(())
@@ -2961,11 +1859,7 @@ pub fn apply_scanned_incremental(
     let clock = if before == after {
         None
     } else {
-        let (core_revision, event_sequence) = bump_counters(&transaction)?;
-        Some(crate::ProjectionClock {
-            core_revision,
-            event_sequence,
-        })
+        Some(bump_counters(&transaction)?)
     };
 
     transaction.commit().map_err(|error| from_sqlite(&error))?;
@@ -2976,6 +1870,19 @@ fn apply_incremental_rows(
     transaction: &Transaction<'_>,
     facts: &ScannedIncrementalFacts,
 ) -> Result<(), lomo_core::LomoError> {
+    let mut documents = BTreeMap::new();
+    for memo in &facts.memo_upserts {
+        let fingerprint = memo.file_fingerprint.as_str();
+        if documents
+            .insert(memo.source_path.as_str(), fingerprint)
+            .is_some_and(|prior| prior != fingerprint)
+        {
+            return Err(validation(
+                "inconsistent_source_document_fingerprint",
+                "scanned memos from one source document disagree on its fingerprint",
+            ));
+        }
+    }
     for memo_id in &facts.memo_removes {
         delete_memo_row(transaction, memo_id)?;
     }
@@ -2995,6 +1902,10 @@ fn apply_incremental_rows(
 
     for memo in &facts.memo_upserts {
         upsert_saf_projection(transaction, memo, 1)?;
+    }
+    // Only surviving siblings outside the fresh scan (e.g. trash) need propagation.
+    for (path, fingerprint) in documents {
+        update_document_fingerprint(transaction, path, fingerprint)?;
     }
 
     for trash in &facts.trash_upserts {
@@ -3053,10 +1964,36 @@ fn apply_incremental_rows(
     Ok(())
 }
 
+/// Only real edits have a separate time. Keep creation chronology when there is no
+/// later version. Break ties in the same order as the public history page.
+const EDIT_TIME: &str = "COALESCE((SELECT created_at_ms FROM revision_index \
+    WHERE memo_id=memo.memo_id AND revision>1 \
+    ORDER BY revision DESC, history_record_id ASC LIMIT 1), memo.created_at_ms)";
+
+/// Restore edit order for existing projections that stored the creation time in both fields.
+///
+/// # Errors
+/// Reports failure to read or update the projection.
+pub fn backfill_edit_times(connection: &Connection) -> Result<(), lomo_core::LomoError> {
+    connection
+        .execute(
+            &format!(
+                "UPDATE memo SET updated_at_ms={EDIT_TIME} \
+            WHERE memo_id IN (SELECT memo_id FROM revision_index WHERE revision>1) \
+            AND updated_at_ms<>{EDIT_TIME}"
+            ),
+            [],
+        )
+        .map_err(|error| from_sqlite(&error))?;
+    Ok(())
+}
+
 fn refresh_incremental_revisions(
     transaction: &Transaction<'_>,
     facts: &ScannedIncrementalFacts,
 ) -> Result<(), lomo_core::LomoError> {
+    const HEAD: &str = "COALESCE((SELECT MAX(revision) FROM revision_index \
+             WHERE revision_index.memo_id=memo.memo_id), 1)";
     let mut revision_affected: BTreeSet<&str> = BTreeSet::new();
     for memo in &facts.memo_upserts {
         revision_affected.insert(memo.memo_id.as_str());
@@ -3072,15 +2009,11 @@ fn refresh_incremental_revisions(
             .map_err(|error| validation("invalid_revision_batch", &error.to_string()))?;
         transaction
             .execute(
-                "UPDATE memo SET content_revision = MAX(1, COALESCE((\
-                     SELECT MAX(revision) FROM revision_index \
-                     WHERE revision_index.memo_id = memo.memo_id\
-                 ), 0)) \
-                 WHERE memo_id IN (SELECT value FROM json_each(?1)) \
-                   AND content_revision != MAX(1, COALESCE((\
-                     SELECT MAX(revision) FROM revision_index \
-                     WHERE revision_index.memo_id = memo.memo_id\
-                 ), 0))",
+                &format!(
+                    "UPDATE memo SET content_revision={HEAD}, updated_at_ms={EDIT_TIME} \
+                  WHERE memo_id IN (SELECT value FROM json_each(?1)) \
+                  AND (content_revision<>{HEAD} OR updated_at_ms<>{EDIT_TIME})"
+                ),
                 params![affected_json],
             )
             .map_err(|error| from_sqlite(&error))?;
@@ -3167,23 +2100,6 @@ fn refresh_incremental_lifecycle(
     Ok(())
 }
 
-/// Atomically replaces an app-private query projection from bounded SAF scan facts.
-///
-/// # Errors
-///
-/// Returns validation for malformed scan facts, storage/SQLite failures, or corruption when the
-/// rebuilt projection does not match the supplied memo fingerprints and attachment count.
-pub fn rebuild_scanned_projection(
-    projection_root: &Path,
-    memos: &[ScannedMemoProjection],
-) -> Result<RebuildResult, lomo_core::LomoError> {
-    let mut rebuild = SafProjectionRebuild::begin(projection_root)?;
-    for page in memos.chunks(MAX_SAF_PROJECTION_PAGE_SIZE) {
-        rebuild.append_page(page)?;
-    }
-    rebuild.finish()
-}
-
 fn projection_rebuild_counters(live_db: &Path) -> Result<(u64, u64, u64), lomo_core::LomoError> {
     let (current_revision, current_sequence) = if live_db.exists() {
         let connection = Connection::open_with_flags(live_db, OpenFlags::SQLITE_OPEN_READ_ONLY)
@@ -3245,7 +2161,7 @@ pub fn run_rebuild(
         ));
     }
 
-    let paths = WorkspaceLayout::for_workspace(workspace_root);
+    let paths = WorkspaceLayout::for_workspace(workspace_root)?;
     paths.ensure_layout()?;
 
     // Durable facts stay put even when SQLite is corrupt — we only touch rebuildable files.
@@ -4627,12 +3543,13 @@ fn index_memo_file(conn: &Connection, path: &Path) -> Result<(), lomo_core::Lomo
             reminders,
         },
     )
+    .map(|_| ())
 }
 
 fn index_scanned_memo(
     conn: &Connection,
     memo: &ScannedMemoProjection,
-) -> Result<(), lomo_core::LomoError> {
+) -> Result<bool, lomo_core::LomoError> {
     index_scanned_memo_with_lifecycle(conn, memo, memo.source_path.starts_with("trash/"))
 }
 
@@ -4640,7 +3557,7 @@ fn index_scanned_memo_with_lifecycle(
     conn: &Connection,
     memo: &ScannedMemoProjection,
     is_trashed: bool,
-) -> Result<(), lomo_core::LomoError> {
+) -> Result<bool, lomo_core::LomoError> {
     validate_scanned_projection(memo)?;
     let preview = body_preview(&memo.body);
     let word_count = count_words(&memo.body);
@@ -4651,26 +3568,16 @@ fn index_scanned_memo_with_lifecycle(
     let is_trashed = i64::from(is_trashed);
     let reminders_json = serde_json::to_string(&memo.reminders)
         .map_err(|error| validation("invalid_reminder_projection", &error.to_string()))?;
-    let (image_urls_json, has_open_todo) = project_body_facts(&memo.body)?;
+    let (image_urls_json, has_open_todo, references) = project_body_facts(&memo.body)?;
     let has_open_todo = i64::from(has_open_todo);
 
-    // Skip if already indexed (resume).
-    let exists: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM memo WHERE memo_id = ?1",
-            params![memo.memo_id],
-            |row| row.get(0),
-        )
-        .map_err(|err| from_sqlite(&err))?;
-    if exists > 0 {
-        return Ok(());
-    }
-
-    conn.execute(
-        "INSERT INTO memo(memo_id, source_path, time_part, file_fingerprint, has_todo, has_open_todo, has_url, has_attachment, \
+    let inserted = conn
+        .prepare_cached(
+            "INSERT INTO memo(memo_id, source_path, time_part, file_fingerprint, has_todo, has_open_todo, has_url, has_attachment, \
          created_at_ms, updated_at_ms, body_preview, body, word_count, char_count, content_revision, reminders_json, image_urls_json, is_pinned, is_trashed, review_hash) \
-         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?9,?10,lomo_stage_body(?11),?12,?13,1,?14,?15,0,?16,?17)",
-        params![
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?9,?10,lomo_stage_body(?11),?12,?13,1,?14,?15,0,?16,?17) ON CONFLICT(memo_id) DO NOTHING",
+        )
+        .and_then(|mut stmt| {stmt.execute(params![
             &memo.memo_id,
             &memo.source_path,
             &memo.time_part,
@@ -4688,22 +3595,25 @@ fn index_scanned_memo_with_lifecycle(
             image_urls_json,
             is_trashed,
             crate::search::collector::memo_review_hash(&memo.memo_id),
-        ],
-    )
+        ])})
     .map_err(|err| from_sqlite(&err))?;
+    if inserted == 0 {
+        return Ok(false);
+    }
+    crate::memo_reference::replace(conn, &memo.memo_id, &memo.source_path, &references)?;
     for tag in &memo.tags {
         rehydrate_tag(conn, &memo.memo_id, tag)?;
     }
     // Destinations that cannot name a workspace file (external objects, root escapes) carry no
     // attachment key and get no `attachment_ref` row.
     for key in canonical_attachment_keys(&memo.attachment_paths) {
-        conn.execute(
+        conn.prepare_cached(
             "INSERT OR IGNORE INTO attachment_ref(memo_id, relative_path) VALUES(?1, ?2)",
-            params![memo.memo_id, &key],
         )
+        .and_then(|mut stmt| stmt.execute(params![memo.memo_id, &key]))
         .map_err(|err| from_sqlite(&err))?;
     }
-    Ok(())
+    Ok(true)
 }
 
 fn validate_scanned_projection(memo: &ScannedMemoProjection) -> Result<(), lomo_core::LomoError> {
@@ -4741,17 +3651,13 @@ fn rehydrate_tag(conn: &Connection, memo_id: &str, tag: &str) -> Result<(), lomo
             "durable state tag is invalid",
         ));
     }
-    conn.execute("INSERT OR IGNORE INTO tag(name) VALUES(?1)", params![tag])
+    conn.prepare_cached("INSERT OR IGNORE INTO tag(name) VALUES(?1)")
+        .and_then(|mut stmt| stmt.execute(params![tag]))
         .map_err(|err| from_sqlite(&err))?;
-    let tag_id: i64 = conn
-        .query_row("SELECT id FROM tag WHERE name = ?1", params![tag], |row| {
-            row.get(0)
-        })
-        .map_err(|err| from_sqlite(&err))?;
-    conn.execute(
-        "INSERT OR IGNORE INTO memo_tag(memo_id, tag_id) VALUES(?1, ?2)",
-        params![memo_id, tag_id],
+    conn.prepare_cached(
+        "INSERT OR IGNORE INTO memo_tag(memo_id, tag_id) SELECT ?1, id FROM tag WHERE name = ?2",
     )
+    .and_then(|mut stmt| stmt.execute(params![memo_id, tag]))
     .map_err(|err| from_sqlite(&err))?;
     Ok(())
 }

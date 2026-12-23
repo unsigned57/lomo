@@ -32,19 +32,4 @@ object AppSpacing {
 
     /** Standard horizontal screen padding (16.dp) */
     val ScreenHorizontalPadding = 16.dp
-
-    /** Standard vertical screen padding (16.dp) */
-    val ScreenVerticalPadding = 16.dp
-
-    /** Padding inside cards (16.dp) */
-    val CardPadding = 16.dp
-
-    /** Vertical spacing between list items (12.dp) */
-    val ListItemSpacing = 12.dp
-
-    /** Spacing between section header and content (8.dp) */
-    val SectionHeaderSpacing = 8.dp
-
-    /** Bottom padding to account for FAB (88.dp = FAB height + spacing) */
-    val FabBottomPadding = 88.dp
 }

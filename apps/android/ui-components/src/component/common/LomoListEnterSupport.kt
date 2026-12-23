@@ -9,8 +9,6 @@ import kotlinx.collections.immutable.ImmutableSet
 import kotlinx.collections.immutable.persistentSetOf
 import kotlinx.collections.immutable.toImmutableSet
 
-object LomoListEnterSupport
-
 class LomoListEnterState(
     val enteringIds: ImmutableSet<String>,
     val heldIds: ImmutableSet<String>,

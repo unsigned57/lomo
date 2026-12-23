@@ -7,7 +7,6 @@ import com.lomo.domain.repository.WorkspaceCandidateValidator
 import com.lomo.domain.testing.fakes.FakeDirectorySettingsRepository
 import com.lomo.domain.testing.fakes.FakeEngineReadinessRepository
 import com.lomo.domain.testing.fakes.FakeWorkspaceMutationLease
-import com.lomo.domain.testing.fakes.FakeWorkspaceStateResolver
 import io.kotest.core.spec.style.FunSpec
 import io.kotest.matchers.shouldBe
 import io.kotest.matchers.shouldNotBe
@@ -16,29 +15,6 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
 
-/*
- * Behavior Contract:
- * Scenarios also cover cold recovery before new prepare, serial notes/voice requests and
- * uncommitted attachment configuration during candidate indexing.
- * TDD proof: target/lomo/reports/manual/directory-selection/startup-order-red.log observes a
- * live PREPARED journal before startup recovery settled; verification-green.log verifies ordering.
- * Test Change Justification:
- * Reason category: explicit activation input adaptation.
- * Old behavior/assertion being replaced: root-only activations implicitly read attachment candidates from a journal.
- * Why old assertion is no longer correct: activation now receives a prepared attachment change explicitly;
- * these existing root-only calls select the committed attachment configuration with a null change.
- * Coverage preserved by: every existing mount, state and failure assertion is retained without weakening.
- * Why this is not fitting the test to the implementation: stale pending candidates must not influence restoration.
- * TDD proof: Regression preservation - transaction-green-first.log and verification-green.log under
- * target/lomo/reports/manual/directory-selection/; index-validation-red.log exposes premature activation.
- * Capability: an admitted directory selection finishes independently of its screen; owner: domain; priority: P0.
- * Scenarios:
- * - Given any of the three storage areas, when its caller is cancelled during candidate validation,
- *   then a valid candidate still commits and the mounted workspace remains usable.
- * Observable outcomes: committed selection and engine readiness after the caller has joined.
- * TDD proof: directory-selection/domain-red.log, transaction-red.log and verification-green.log under target/lomo/reports/manual/.
- * Excludes: Android picker launch, provider I/O and process death.
- */
 class DirectorySelectionLifetimeTest :
     FunSpec({
         test(
@@ -62,7 +38,6 @@ class DirectorySelectionLifetimeTest :
                 }
                 val useCase = SwitchRootStorageUseCase(
                     directories,
-                    FakeWorkspaceStateResolver(),
                     FakeWorkspaceMutationLease(readiness),
                     readiness,
                 )
@@ -94,7 +69,7 @@ class DirectorySelectionLifetimeTest :
                     }
                 }
                 val lease = FakeWorkspaceMutationLease(engine)
-                val useCase = SwitchRootStorageUseCase(directories, FakeWorkspaceStateResolver(), lease, engine)
+                val useCase = SwitchRootStorageUseCase(directories, lease, engine)
                 val notesCaller = launch(start = CoroutineStart.UNDISPATCHED) { useCase.updateRootLocation(next) }
                 entered.await()
                 val voiceCaller = launch(start = CoroutineStart.UNDISPATCHED) {
@@ -131,7 +106,6 @@ class DirectorySelectionLifetimeTest :
                     }
                     SwitchRootStorageUseCase(
                         directories,
-                        FakeWorkspaceStateResolver(),
                         FakeWorkspaceMutationLease(engine),
                         engine,
                     ).updateMediaLocation(StorageAreaUpdate(area, candidate))
@@ -153,7 +127,6 @@ class DirectorySelectionLifetimeTest :
                     val release = CompletableDeferred<Unit>()
                     val useCase = SwitchRootStorageUseCase(
                         directories,
-                        FakeWorkspaceStateResolver(),
                         FakeWorkspaceMutationLease(engine),
                         engine,
                         WorkspaceCandidateValidator {

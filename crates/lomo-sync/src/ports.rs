@@ -1,20 +1,16 @@
-//! Fake-friendly local and remote ports for hermetic state-machine tests (P5-03/P5-04).
-//!
-//! Production provider adapters (`WebDAV` / S3 / Git) live in later packages. Durable user-document
-//! writes belong to `lomo-application::WorkspaceSession` at the host/FFI edge. This module only
-//! bridges coarse snapshot facts into the planner and never writes user Markdown/media.
+//! Snapshot and publication capabilities used by the sync planner.
+//! Durable user-document writes belong to the application workspace session.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Mutex;
 
 use sha2::{Digest, Sha256};
 
+use crate::PublishObjectSource;
 use crate::error::validation;
 use crate::limits::MAX_ACTION_PAGE_ITEMS;
 use crate::pipeline::{
-    BatchAtomicity, ContentDigest, PreparedRemoteBatch, ProviderNeutralIntent, PublishReceipt,
-    RemotePathEntry, RemoteSnapshot, SnapshotCompleteness, SyncPath, VerifiedRemoteState,
-    VerifyExpectation,
+    BatchAtomicity, ContentDigest, PreparedRemoteBatch, PublishReceipt, RemotePathEntry,
+    RemoteSnapshot, SnapshotCompleteness, SyncPath, VerifiedRemoteState, VerifyExpectation,
 };
 use lomo_core::LomoError;
 use lomo_store::{SyncLocalInventory, SyncStateStore};
@@ -614,11 +610,6 @@ impl RemoteListingStream {
             snapshot_revision,
         })
     }
-
-    /// Yields page results for [`crate::machine::plan_intents_streaming`].
-    pub fn into_page_iter(self) -> impl Iterator<Item = Result<Vec<RemotePathEntry>, LomoError>> {
-        self.pages.into_iter().map(Ok)
-    }
 }
 
 /// A remote object resolved on demand: proven content digest plus its body bytes.
@@ -630,31 +621,9 @@ pub struct RemoteResolvedObject {
     pub body: Vec<u8>,
 }
 
-/// In-memory fake local port for hermetic contracts.
-#[derive(Clone, Debug, Default)]
-pub struct FakeLocalPort {
-    pub entries: Vec<LocalPathEntry>,
-}
-
-impl LocalSyncPort for FakeLocalPort {
-    fn snapshot(&self) -> Result<LocalSnapshot, LomoError> {
-        Ok(LocalSnapshot {
-            entries: self.entries.clone(),
-            workspace_generation: None,
-        })
-    }
-}
-
 /// Read-only bridge from `lomo-store` coarse snapshot facts into the provider-neutral planner.
 ///
-/// The bridge deliberately owns copied path/digest facts only. It cannot open `SQLite`, read memo
-/// bodies, or mutate the workspace, so `lomo-store` remains the sole local authority.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct StoreLocalSnapshotPort {
-    snapshot: LocalSnapshot,
-}
-
-impl StoreLocalSnapshotPort {
+impl LocalSnapshot {
     /// Builds a local port from one generation-fenced store snapshot.
     ///
     /// # Errors
@@ -685,33 +654,25 @@ impl StoreLocalSnapshotPort {
             })
             .collect::<Result<Vec<_>, LomoError>>()?;
         Ok(Self {
-            snapshot: LocalSnapshot {
-                entries,
-                workspace_generation: Some(workspace_generation.to_owned()),
-            },
+            entries,
+            workspace_generation: Some(workspace_generation.to_owned()),
         })
-    }
-
-    /// Returns the copied planner snapshot without requiring callers to import the port trait.
-    ///
-    /// # Errors
-    ///
-    /// This in-memory bridge cannot fail after construction; the result type keeps the same
-    /// boundary as [`LocalSyncPort::snapshot`].
-    pub fn snapshot(&self) -> Result<LocalSnapshot, LomoError> {
-        Ok(self.snapshot.clone())
     }
 }
 
-impl LocalSyncPort for StoreLocalSnapshotPort {
+impl LocalSyncPort for LocalSnapshot {
     fn snapshot(&self) -> Result<LocalSnapshot, LomoError> {
-        Ok(self.snapshot.clone())
+        Ok(self.clone())
+    }
+
+    fn workspace_generation(&self) -> Result<Option<String>, LomoError> {
+        Ok(self.workspace_generation.clone())
     }
 }
 
 /// In-memory object source for hermetic `EnsurePresent` body binding (path → candidate bytes).
 ///
-/// Mirrors adapter `*ObjectSource` contracts: load fails closed when the path is unknown or when
+/// Loading fails closed when the path is unknown or when
 /// SHA-256(bytes) ≠ the intent digest.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct MapRemoteObjectSource {
@@ -745,13 +706,10 @@ impl MapRemoteObjectSource {
     pub fn insert(&mut self, path: impl Into<String>, bytes: Vec<u8>) {
         self.objects.insert(path.into(), bytes);
     }
+}
 
-    /// Loads body bytes only when SHA-256 matches the intent digest (fail-closed).
-    ///
-    /// # Errors
-    ///
-    /// Validation when the path is missing or the digest does not match the body.
-    pub fn load_bytes(
+impl PublishObjectSource for MapRemoteObjectSource {
+    fn load_bytes(
         &self,
         path: &SyncPath,
         expected_digest: &ContentDigest,
@@ -770,263 +728,5 @@ impl MapRemoteObjectSource {
             ));
         }
         Ok(bytes.clone())
-    }
-}
-
-/// One successful `EnsurePresent` publish observed by the fake remote (body-digest coupled).
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct FakePublishedBody {
-    pub path: String,
-    pub digest: String,
-    pub body: Vec<u8>,
-}
-
-/// In-memory fake remote port for hermetic contracts.
-///
-/// When `objects` is non-empty **or** `require_body_for_ensure_present` is true, every
-/// `EnsurePresent` intent must load body bytes whose SHA-256 equals the intent digest before the
-/// canned receipt is returned. Empty batches and non-present intents never require a body.
-///
-/// Host residual streaming: when `listing_pages` is set, [`RemoteSyncPort::list_remote_pages`]
-/// yields those pages (each ≤512) without multi-page materialize into one snapshot.
-#[derive(Debug)]
-pub struct FakeRemotePort {
-    pub snapshot: RemoteSnapshot,
-    pub publish_receipt: PublishReceipt,
-    pub verify_state: VerifiedRemoteState,
-    pub objects: MapRemoteObjectSource,
-    /// When true, `EnsurePresent` fails closed unless a digest-matched body is available even if
-    /// the object map is empty (explicit body-wire mode for conflict apply contracts).
-    pub require_body_for_ensure_present: bool,
-    /// Optional multi-page listing for host residual streaming cycle (pages already ≤512 each).
-    pub listing_pages: Option<RemoteListingStream>,
-    /// Capability facts reported by `remote_capabilities` (default: fully-capable reference).
-    pub capabilities: RemoteCapabilities,
-    pub publish_calls: Mutex<u32>,
-    pub verify_calls: Mutex<u32>,
-    pub list_pages_calls: Mutex<u32>,
-    pub published_bodies: Mutex<Vec<FakePublishedBody>>,
-}
-
-impl FakeRemotePort {
-    /// Builds a fake remote with fixed snapshot / receipt / verify fixtures (no body binding).
-    ///
-    /// Prefer [`Self::with_objects`] when exercising `EnsurePresent` publish paths that must bind
-    /// real candidate bodies (conflict KeepLocal/Merged apply).
-    #[must_use]
-    pub const fn new(
-        snapshot: RemoteSnapshot,
-        publish_receipt: PublishReceipt,
-        verify_state: VerifiedRemoteState,
-    ) -> Self {
-        Self {
-            snapshot,
-            publish_receipt,
-            verify_state,
-            objects: MapRemoteObjectSource::empty(),
-            require_body_for_ensure_present: false,
-            listing_pages: None,
-            capabilities: RemoteCapabilities::FULL,
-            publish_calls: Mutex::new(0),
-            verify_calls: Mutex::new(0),
-            list_pages_calls: Mutex::new(0),
-            published_bodies: Mutex::new(Vec::new()),
-        }
-    }
-
-    /// Builds a fake remote that validates `EnsurePresent` body digests against `objects`.
-    #[must_use]
-    pub fn with_objects(
-        snapshot: RemoteSnapshot,
-        publish_receipt: PublishReceipt,
-        verify_state: VerifiedRemoteState,
-        objects: MapRemoteObjectSource,
-    ) -> Self {
-        let mut port = Self::new(snapshot, publish_receipt, verify_state);
-        port.objects = objects;
-        port.require_body_for_ensure_present = true;
-        port
-    }
-
-    /// Attaches a multi-page listing stream (host residual streaming cycle).
-    ///
-    /// [`RemoteSyncPort::list_remote`] still returns the single-shot `snapshot` field (page-bounded).
-    /// Streaming residual cycle uses [`RemoteSyncPort::list_remote_pages`].
-    #[must_use]
-    pub fn with_listing_pages(mut self, stream: RemoteListingStream) -> Self {
-        self.listing_pages = Some(stream);
-        self
-    }
-
-    /// Pins capability facts (default [`RemoteCapabilities::FULL`]; use `Default` for a
-    /// remote that honours no conditional operation).
-    #[must_use]
-    pub const fn with_capabilities(mut self, capabilities: RemoteCapabilities) -> Self {
-        self.capabilities = capabilities;
-        self
-    }
-
-    /// Forces body validation for every `EnsurePresent` even when the object map is empty.
-    #[must_use]
-    pub const fn requiring_body(mut self) -> Self {
-        self.require_body_for_ensure_present = true;
-        self
-    }
-
-    #[must_use]
-    pub fn publish_call_count(&self) -> u32 {
-        self.publish_calls.lock().map_or(0, |guard| *guard)
-    }
-
-    #[must_use]
-    pub fn verify_call_count(&self) -> u32 {
-        self.verify_calls.lock().map_or(0, |guard| *guard)
-    }
-
-    #[must_use]
-    pub fn list_pages_call_count(&self) -> u32 {
-        self.list_pages_calls.lock().map_or(0, |guard| *guard)
-    }
-
-    /// Returns bodies accepted by the last successful `EnsurePresent` publishes (digest-coupled).
-    #[must_use]
-    pub fn published_bodies(&self) -> Vec<FakePublishedBody> {
-        self.published_bodies
-            .lock()
-            .map_or_else(|_| Vec::new(), |guard| guard.clone())
-    }
-}
-
-impl RemoteSyncPort for FakeRemotePort {
-    fn load_object(
-        &self,
-        path: &SyncPath,
-        expected_digest: &ContentDigest,
-    ) -> Result<Option<Vec<u8>>, LomoError> {
-        let Some(bytes) = self.objects.objects.get(path.as_str()) else {
-            return Ok(None);
-        };
-        let digest = lomo_core::hex_encode(&Sha256::digest(bytes));
-        if digest != expected_digest.as_str() {
-            return Err(validation(
-                "fake_remote_object_source_digest_mismatch",
-                "fake remote object source digest does not match the conflict candidate digest",
-            ));
-        }
-        Ok(Some(bytes.clone()))
-    }
-
-    fn list_remote(&self) -> Result<RemoteSnapshot, LomoError> {
-        Ok(self.snapshot.clone())
-    }
-
-    fn list_remote_pages(&self) -> Result<RemoteListingStream, LomoError> {
-        if let Ok(mut guard) = self.list_pages_calls.lock() {
-            *guard = guard.saturating_add(1);
-        }
-        if let Some(pages) = self.listing_pages.as_ref() {
-            return Ok(pages.clone());
-        }
-        Ok(RemoteListingStream::from_single_snapshot(
-            self.snapshot.clone(),
-        ))
-    }
-
-    fn remote_capabilities(&self) -> Result<RemoteCapabilities, LomoError> {
-        Ok(self.capabilities)
-    }
-
-    fn publish(&self, batch: &PreparedRemoteBatch) -> Result<PublishReceipt, LomoError> {
-        let must_bind_body =
-            self.require_body_for_ensure_present || !self.objects.objects.is_empty();
-        if must_bind_body {
-            let mut accepted = Vec::new();
-            for intent in &batch.intents {
-                if let ProviderNeutralIntent::EnsurePresent { path, digest, .. } = intent {
-                    // behavior-contract: loop-io-ok: FakeObjectSource is an in-memory map probe,
-                    // not boundary I/O; one lookup per distinct EnsurePresent is inherent.
-                    let body = self.objects.load_bytes(path, digest)?;
-                    accepted.push(FakePublishedBody {
-                        path: path.as_str().to_owned(),
-                        digest: digest.as_str().to_owned(),
-                        body,
-                    });
-                }
-            }
-            if let Ok(mut guard) = self.published_bodies.lock() {
-                *guard = accepted;
-            }
-        }
-        if let Ok(mut guard) = self.publish_calls.lock() {
-            *guard = guard.saturating_add(1);
-        }
-        // Page-scoped honesty: return only receipt rows whose path is in this batch.
-        // Full canned multi-page fixtures remain valid; each publish sees its page slice only.
-        let batch_paths: BTreeMap<&str, ()> = batch
-            .intents
-            .iter()
-            .map(|intent| match intent {
-                ProviderNeutralIntent::EnsurePresent { path, .. }
-                | ProviderNeutralIntent::EnsureAbsent { path, .. }
-                | ProviderNeutralIntent::PullPresent { path, .. }
-                | ProviderNeutralIntent::OpenConflict { path, .. }
-                | ProviderNeutralIntent::ReportUnrecognized { path }
-                | ProviderNeutralIntent::Hold { path, .. } => (path.as_str(), ()),
-            })
-            .collect();
-        let path_results = self
-            .publish_receipt
-            .path_results
-            .iter()
-            .filter(|(path, _status)| batch_paths.contains_key(path.as_str()))
-            .cloned()
-            .collect();
-        Ok(PublishReceipt { path_results })
-    }
-
-    fn resolve_remote_object(
-        &self,
-        path: &SyncPath,
-    ) -> Result<Option<RemoteResolvedObject>, LomoError> {
-        let Some(bytes) = self.objects.objects.get(path.as_str()) else {
-            return Ok(None);
-        };
-        Ok(Some(RemoteResolvedObject {
-            digest: ContentDigest::from_bytes(bytes),
-            body: bytes.clone(),
-        }))
-    }
-
-    fn verify(&self, expectations: &[VerifyExpectation]) -> Result<VerifiedRemoteState, LomoError> {
-        if let Ok(mut guard) = self.verify_calls.lock() {
-            *guard = guard.saturating_add(1);
-        }
-        // Page-scoped honesty: filter canned verify fixtures to the requested paths only.
-        // Empty request → empty results (domain-empty; not a silent full-fixture dump).
-        if expectations.is_empty() {
-            return Ok(VerifiedRemoteState {
-                results: Vec::new(),
-            });
-        }
-        let wanted: BTreeMap<&str, ()> = expectations
-            .iter()
-            .map(|expectation| (expectation.path.as_str(), ()))
-            .collect();
-        let results = self
-            .verify_state
-            .results
-            .iter()
-            .filter(|status| wanted.contains_key(verify_status_path(status)))
-            .cloned()
-            .collect();
-        Ok(VerifiedRemoteState { results })
-    }
-}
-
-fn verify_status_path(status: &crate::pipeline::VerifyStatus) -> &str {
-    match status {
-        crate::pipeline::VerifyStatus::Verified { path, .. }
-        | crate::pipeline::VerifyStatus::AbsentVerified { path }
-        | crate::pipeline::VerifyStatus::Failed { path, .. } => path.as_str(),
     }
 }

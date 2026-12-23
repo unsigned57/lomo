@@ -10,7 +10,6 @@ import com.lomo.ui.component.menu.ActionItemHaptic
 import com.lomo.ui.component.menu.ActionItemPlacement
 import com.lomo.ui.component.menu.ActionItemUi
 import com.lomo.ui.component.menu.MemoMenuActionLifecycle
-import com.lomo.ui.icon.LomoIconSpec
 import com.lomo.ui.icon.LomoIcons
 import kotlinx.collections.immutable.ImmutableList
 import kotlinx.collections.immutable.persistentListOf
@@ -18,6 +17,7 @@ import kotlinx.collections.immutable.toImmutableList
 
 enum class MemoActionId {
     EDIT,
+    QUOTE,
     COPY,
     PIN,
     JUMP,
@@ -37,7 +37,8 @@ internal data class MemoMenuActionSlot(
 
 /**
  * Fixed memo menu layout: four compact top tiles (edit, copy, screen context action, and grouped
- * share actions) followed by aligned bottom capsules for optional history and delete.
+ * share actions), followed by an optional full-width quote capsule and aligned bottom capsules for
+ * optional history and delete.
  */
 internal fun memoMenuActionLayout(handler: MemoMenuCommandHandler): List<MemoMenuActionSlot> = buildList {
     val contextActionId =
@@ -55,6 +56,9 @@ internal fun memoMenuActionLayout(handler: MemoMenuCommandHandler): List<MemoMen
     add(MemoMenuActionSlot(MemoActionId.COPY, ActionItemPlacement.Tile))
     add(MemoMenuActionSlot(contextActionId, ActionItemPlacement.Tile))
     add(MemoMenuActionSlot(MemoActionId.SHARE_MENU, ActionItemPlacement.Tile, subSlots = shareSubSlots))
+    if (handler.onQuote != null) {
+        add(MemoMenuActionSlot(MemoActionId.QUOTE, ActionItemPlacement.FeaturedCapsule))
+    }
     if (handler.hasVersionHistory) {
         add(MemoMenuActionSlot(MemoActionId.HISTORY, ActionItemPlacement.Capsule))
     }
@@ -71,6 +75,9 @@ internal fun rememberMemoMenuActions(
     val labels = rememberMemoMenuActionLabels(isPinned)
     return remember(selection, lifecycle, commandHandler, labels) {
         memoMenuActionLayout(commandHandler)
+            .filterNot {
+                it.id == MemoActionId.QUOTE && (selection.memo.isPending || selection.memo.isDeleted)
+            }
             .map { slot ->
                 memoMenuActionItem(
                     slot = slot,
@@ -86,6 +93,7 @@ internal fun rememberMemoMenuActions(
 @Composable
 @ReadOnlyComposable
 private fun rememberMemoMenuActionLabels(isPinned: Boolean): MemoMenuActionLabels = MemoMenuActionLabels(
+    quote = stringResource(R.string.reference_create),
     copy = stringResource(R.string.action_copy),
     shareMenu = stringResource(R.string.action_share_menu),
     shareImage = stringResource(R.string.action_share),
@@ -139,7 +147,7 @@ private fun memoMenuLeafItem(
     subActions: ImmutableList<ActionItemUi> = persistentListOf(),
 ): ActionItemUi {
     fun buildItem(
-        icon: LomoIconSpec,
+        icon: LomoIcons,
         label: String,
         onClick: () -> Unit,
         isDestructive: Boolean = false,
@@ -168,6 +176,13 @@ private fun memoMenuLeafItem(
                         commandHandler.edit(selection)
                     }
                 },
+            )
+
+        MemoActionId.QUOTE ->
+            buildItem(
+                LomoIcons.Link,
+                labels.quote,
+                { lifecycle.hideAndConsume { checkNotNull(commandHandler.onQuote)(selection.memo.id, null) } },
             )
 
         MemoActionId.COPY ->
@@ -256,17 +271,28 @@ private fun memoMenuLeafItem(
 
 private fun benchmarkMemoActionAnchor(actionId: MemoActionId): String? = when (actionId) {
     MemoActionId.COPY -> BenchmarkAnchorContract.MEMO_ACTION_COPY
+
     MemoActionId.SHARE_MENU -> BenchmarkAnchorContract.MEMO_ACTION_SHARE_MENU
+
     MemoActionId.SHARE_IMAGE -> BenchmarkAnchorContract.MEMO_ACTION_SHARE
+
     MemoActionId.PIN -> BenchmarkAnchorContract.MEMO_ACTION_PIN
+
     MemoActionId.HISTORY -> BenchmarkAnchorContract.MEMO_ACTION_HISTORY
+
     MemoActionId.EDIT -> BenchmarkAnchorContract.MEMO_ACTION_EDIT
+
     MemoActionId.DELETE -> BenchmarkAnchorContract.MEMO_ACTION_DELETE
+
     MemoActionId.LAN_SHARE -> BenchmarkAnchorContract.MEMO_ACTION_LAN_SHARE
-    MemoActionId.SHARE_TEXT, MemoActionId.JUMP -> null
+
+    MemoActionId.QUOTE,
+    MemoActionId.SHARE_TEXT, MemoActionId.JUMP,
+    -> null
 }
 
 private data class MemoMenuActionLabels(
+    val quote: String,
     val copy: String,
     val shareMenu: String,
     val shareImage: String,

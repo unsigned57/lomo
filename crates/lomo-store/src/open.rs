@@ -241,6 +241,12 @@ pub fn admit_schema(
         if user_version < 31 {
             crate::content_db::with_batch(&transaction, || migrate_inline_content(&transaction))?;
         }
+        if user_version < 34 {
+            crate::memo_reference::migrate(&transaction)?;
+        }
+        if user_version < 35 && has_history_table(&transaction)? {
+            crate::rebuild::backfill_edit_times(&transaction)?;
+        }
         transaction
             .pragma_update(None, "user_version", STORE_SCHEMA_VERSION)
             .map_err(|err| from_sqlite(&err))?;
@@ -305,16 +311,19 @@ fn open_content_writer(
     register_writer(connection, db_path, true)
 }
 
-fn migrate_inline_content(connection: &Connection) -> Result<(), lomo_core::LomoError> {
-    let has_history: bool = connection.query_row(
+fn has_history_table(connection: &Connection) -> Result<bool, lomo_core::LomoError> {
+    connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name = 'revision_index' AND type = 'table')",
         [],
         |row| row.get(0),
-    ).map_err(|error| from_sqlite(&error))?;
+    ).map_err(|error| from_sqlite(&error))
+}
+
+fn migrate_inline_content(connection: &Connection) -> Result<(), lomo_core::LomoError> {
     connection
         .execute_batch("UPDATE memo SET body = lomo_stage_body(body) WHERE body IS NOT NULL")
         .map_err(|error| from_sqlite(&error))?;
-    if has_history {
+    if has_history_table(connection)? {
         connection
             .execute_batch("UPDATE revision_index SET content = lomo_stage_body(content) WHERE content IS NOT NULL")
             .map_err(|error| from_sqlite(&error))?;
@@ -327,14 +336,7 @@ fn migrate_projection_indexes(
     user_version: u32,
 ) -> Result<(), lomo_core::LomoError> {
     if user_version < 23 {
-        let has_revision_index: bool = connection
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='revision_index')",
-                    [],
-                    |row| row.get(0),
-                )
-                .map_err(|err| from_sqlite(&err))?;
-        if has_revision_index {
+        if has_history_table(connection)? {
             connection
                 .execute_batch(MIGRATE_V22_TO_V23_REVISION_DDL)
                 .map_err(|err| from_sqlite(&err))?;

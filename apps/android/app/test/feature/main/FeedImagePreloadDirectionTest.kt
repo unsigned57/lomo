@@ -9,16 +9,6 @@ import io.kotest.matchers.shouldBe
 import kotlinx.collections.immutable.persistentListOf
 import kotlinx.collections.immutable.toImmutableList
 
-/*
- * Behavior Contract:
- * Capability: bounded image prefetch follows viewport travel; owner: app; P1.
- * Scenarios:
- * Given forward travel, when scrolling reverses, then visible images precede backward lookahead
- * and obsolete forward requests are cancelled. Given invalid viewport indices, reject them.
- * Observable outcomes: ordered requests, cancellation set and request budget.
- * TDD proof: RED/GREEN in target/lomo/reports/manual/startup-scroll-round2/red.log.
- * Excludes: Coil scheduling, bitmap decode duration and display frames.
- */
 class FeedImagePreloadDirectionTest : AppFunSpec() {
     init {
         test("given invalid viewport coordinates when planning then they are rejected") {

@@ -10,19 +10,15 @@ import com.lomo.domain.model.SyncConflictFile
 import com.lomo.domain.model.SyncConflictResolution
 import com.lomo.domain.model.SyncConflictResolutionChoice
 import com.lomo.domain.model.SyncConflictSet
-import com.lomo.domain.repository.MemoMutationRepository
 import com.lomo.domain.repository.RemoteSyncCenterRepository
+import com.lomo.domain.repository.SyncConflictBackupRepository
+import com.lomo.domain.repository.WorkspaceStateResolver
 
-/**
- * Presentation bridge: original conflict dialog models ↔ Rust [RemoteSyncCenterRepository].
- *
- * Sole remote-conflict authority for host UI resolve (expected-revision fence). Does not call
- * deleted Kotlin Git/S3/WebDAV engines. Sync Inbox review stays on [SyncReviewResolutionUseCase].
- */
+/** Builds the conflict dialog from the same versioned pages used by Sync Center. */
 class RemoteSyncConflictDialogUseCase(
     private val remoteSyncCenterRepository: RemoteSyncCenterRepository,
-    private val memoRepository: MemoMutationRepository,
-    private val pageLimit: Int = DEFAULT_PAGE_LIMIT,
+    private val memoRepository: WorkspaceStateResolver,
+    private val backups: SyncConflictBackupRepository,
     private val nowEpochMillis: () -> Long = { System.currentTimeMillis() },
 ) {
     data class OpenSession(
@@ -44,13 +40,13 @@ class RemoteSyncConflictDialogUseCase(
         if (root.isEmpty()) {
             return null
         }
-        val backend = remoteSyncCenterRepository.configSummary(root).backend.toSyncBackendType()
-        val pageWalk = walkOpenConflictPages(root)
-        if (pageWalk.openPaths.isEmpty()) {
+        val backend = remoteSyncCenterRepository.overview(root).backend.toSyncBackendType()
+        val conflicts = walkOpenConflictPages(root)
+        if (conflicts.items.isEmpty()) {
             return null
         }
         val files =
-            pageWalk.openPaths.map { path ->
+            conflicts.items.map { path ->
                 path.toSyncConflictFile(workspaceRoot = root, repository = remoteSyncCenterRepository)
             }
         return OpenSession(
@@ -61,48 +57,22 @@ class RemoteSyncConflictDialogUseCase(
                 files = files,
                 timestamp = nowEpochMillis(),
             ),
-            conflictRevision = pageWalk.conflictRevision,
-            sessionId = pageWalk.sessionId,
+            conflictRevision = conflicts.conflictRevision,
+            sessionId = conflicts.sessionId,
         )
     }
 
-    private data class OpenPageWalk(
-        val openPaths: List<RemoteSyncConflictPath>,
-        val conflictRevision: Long,
-        val sessionId: String,
-    )
-
-    private fun walkOpenConflictPages(root: String): OpenPageWalk {
-        val openPaths = ArrayList<RemoteSyncConflictPath>()
-        var cursor = 0
-        var conflictRevision = 0L
-        var sessionId = ""
-        var hasMore = true
-        while (hasMore) {
-            val page: RemoteSyncConflictPage =
-                // behavior-contract: loop-io-ok: no bulk conflict list API; each iteration is one bounded page
-                remoteSyncCenterRepository.listConflicts(
-                    workspaceRoot = root,
-                    cursor = cursor,
-                    limit = pageLimit,
-                )
-            conflictRevision = page.conflictRevision
-            sessionId = page.sessionId
-            page.items
-                .asSequence()
-                .filter { path -> path.status == RemoteSyncConflictPathStatus.Open }
-                .forEach(openPaths::add)
-            val next = page.nextCursor
-            hasMore = next != null && next > cursor
-            if (hasMore) {
-                cursor = checkNotNull(next)
+    private fun walkOpenConflictPages(root: String): RemoteSyncConflictPage {
+        val open = linkedMapOf<String, RemoteSyncConflictPath>()
+        var page = remoteSyncCenterRepository.conflictPage(root)
+        while (true) {
+            for (file in page.items) {
+                if (file.status == RemoteSyncConflictPathStatus.Open) open.putIfAbsent(file.path, file)
             }
+            if (page.nextCursor == null) return page.copy(items = open.values.toList())
+            // behavior-contract: loop-io-ok: Rust exposes bounded pages with a versioned continuation.
+            page = remoteSyncCenterRepository.conflictPage(root, page)
         }
-        return OpenPageWalk(
-            openPaths = openPaths,
-            conflictRevision = conflictRevision,
-            sessionId = sessionId,
-        )
     }
 
     sealed interface DialogResolveResult {
@@ -115,40 +85,31 @@ class RemoteSyncConflictDialogUseCase(
      * Apply dialog choices through Rust expected-revision resolve, then re-list open paths.
      *
      * Pending returns remaining open files only (SkipForNow is durable Rust status, not re-shown
-     * as Open). Empty open set after apply → Resolved (+ memo refresh in [resolveSuspending]).
+     * as Open). Refresh memo rows once the last open file has been resolved.
      */
     suspend fun resolve(session: OpenSession, resolution: SyncConflictResolution): DialogResolveResult {
+        val originals = linkedMapOf<String, String>()
         val resolutions =
             session.conflictSet.files.mapNotNull { file ->
                 val choice = resolution.perFileChoices[file.relativePath] ?: return@mapNotNull null
+                if (choice != SyncConflictResolutionChoice.SKIP_FOR_NOW && file.localContent != null) {
+                    originals[file.relativePath] = file.localContent
+                }
                 choice.toRemoteResolution(file)
             }
         if (resolutions.isEmpty()) {
             return DialogResolveResult.Pending(session)
         }
+        if (originals.isNotEmpty()) backups.backupFiles(originals)
         remoteSyncCenterRepository.resolveConflicts(
             workspaceRoot = session.workspaceRoot,
             expectedRevision = session.conflictRevision,
             resolutions = resolutions,
         )
         val remaining = loadOpenSession(session.workspaceRoot)
-        return if (remaining == null || remaining.conflictSet.files.isEmpty()) {
-            DialogResolveResult.Resolved
-        } else {
-            DialogResolveResult.Pending(remaining)
-        }
-    }
-
-    suspend fun resolveSuspending(session: OpenSession, resolution: SyncConflictResolution): DialogResolveResult {
-        val result = resolve(session, resolution)
-        if (result is DialogResolveResult.Resolved) {
-            memoRepository.refreshMemos()
-        }
-        return result
-    }
-
-    companion object {
-        const val DEFAULT_PAGE_LIMIT: Int = 100
+        if (remaining != null) return DialogResolveResult.Pending(remaining)
+        memoRepository.refreshMemos()
+        return DialogResolveResult.Resolved
     }
 }
 

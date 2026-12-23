@@ -1,18 +1,30 @@
 package com.lomo.app.feature.settings
 
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.unit.dp
 import com.lomo.app.R
-import com.lomo.domain.model.ThemeMode
+import com.lomo.ui.component.common.ExpressiveLoadingIndicator
 import com.lomo.ui.component.settings.PreferenceItem
 import com.lomo.ui.component.settings.SettingsGroup
 import com.lomo.ui.component.settings.SwitchPreferenceItem
 import com.lomo.ui.icon.LomoIcons
-import kotlinx.collections.immutable.ImmutableMap
+import com.lomo.ui.theme.AppSpacing
+
+private val MIGRATION_RUNNING_INDICATOR_SIZE = 18.dp
 
 @Composable
 fun FormatsSettingsSection(
@@ -48,19 +60,42 @@ fun MigrationSettingsSection(
     onImportNotesArchive: () -> Unit,
     onOpenExportSettingsPasswordDialog: () -> Unit,
     onOpenImportSettingsPasswordDialog: () -> Unit,
+    modifier: Modifier = Modifier,
     onOpenWorkspaceMirror: (() -> Unit)? = null,
     onImportLegacyNotesArchive: (() -> Unit)? = null,
     onExportIncrementalArchive: (() -> Unit)? = null,
 ) {
-    val running = operationState is SettingsMigrationOperationState.Running
-    SettingsGroup(title = stringResource(R.string.settings_group_migration)) {
-        item { WorkspaceLayoutPreference(enabled = !running) }
+    val runningState = operationState as? SettingsMigrationOperationState.Running
+    val running = runningState != null
+    SettingsGroup(title = stringResource(R.string.settings_group_migration), modifier = modifier) {
+        expandable(visible = running, label = "migration-running-banner") {
+            item {
+                val runningKind = runningState?.kind ?: SettingsMigrationOperationKind.EXPORT_NOTES
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = AppSpacing.Medium, vertical = AppSpacing.MediumSmall),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(AppSpacing.MediumSmall),
+                ) {
+                    ExpressiveLoadingIndicator(
+                        modifier = Modifier.size(MIGRATION_RUNNING_INDICATOR_SIZE),
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                    Text(
+                        text = stringResource(runningKind.runningLabelRes()),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                }
+            }
+        }
         if (onOpenWorkspaceMirror != null) {
             item {
                 PreferenceItem(
                     title = stringResource(R.string.workspace_mirror_title),
                     subtitle = stringResource(R.string.workspace_mirror_subtitle),
-                    icon = LomoIcons.ContentCopy,
+                    icon = LomoIcons.Devices,
                     enabled = !running,
                     onClick = onOpenWorkspaceMirror,
                 )
@@ -79,7 +114,8 @@ fun MigrationSettingsSection(
             item {
                 PreferenceItem(
                     title = stringResource(R.string.settings_migration_incremental_title),
-                    icon = LomoIcons.Download,
+                    subtitle = stringResource(R.string.settings_migration_incremental_subtitle),
+                    icon = LomoIcons.History,
                     enabled = !running,
                     onClick = onExportIncrementalArchive,
                 )
@@ -89,7 +125,7 @@ fun MigrationSettingsSection(
             PreferenceItem(
                 title = stringResource(R.string.settings_migration_import_notes),
                 subtitle = stringResource(R.string.settings_migration_import_notes_subtitle),
-                icon = LomoIcons.Description,
+                icon = LomoIcons.SettingsBackupRestore,
                 enabled = !running,
                 onClick = onImportNotesArchive,
             )
@@ -98,7 +134,8 @@ fun MigrationSettingsSection(
             item {
                 PreferenceItem(
                     title = stringResource(R.string.settings_migration_legacy_zip),
-                    icon = LomoIcons.Description,
+                    subtitle = stringResource(R.string.settings_migration_legacy_zip_subtitle),
+                    icon = LomoIcons.UploadFile,
                     enabled = !running,
                     onClick = onImportLegacyNotesArchive,
                 )
@@ -123,6 +160,13 @@ fun MigrationSettingsSection(
             )
         }
     }
+}
+
+private fun SettingsMigrationOperationKind.runningLabelRes(): Int = when (this) {
+    SettingsMigrationOperationKind.EXPORT_NOTES -> R.string.settings_migration_running_backup
+    SettingsMigrationOperationKind.IMPORT_NOTES -> R.string.settings_migration_running_restore
+    SettingsMigrationOperationKind.EXPORT_SETTINGS -> R.string.settings_migration_running_export_settings
+    SettingsMigrationOperationKind.IMPORT_SETTINGS -> R.string.settings_migration_running_import_settings
 }
 
 @Composable
@@ -359,5 +403,3 @@ fun AboutSettingsSection(
         )
     }
 }
-
-fun themeModeLabel(mode: ThemeMode, labels: ImmutableMap<ThemeMode, String>): String = labels[mode] ?: mode.value

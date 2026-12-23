@@ -2,7 +2,7 @@ package com.lomo.data.local.datastore
 
 import androidx.datastore.core.DataMigration
 import androidx.datastore.preferences.core.Preferences
-import com.lomo.data.util.PreferenceKeys
+import com.lomo.domain.model.PreferenceDefaults
 
 /**
  * One-time migration for the explicit Git branch preference.
@@ -22,7 +22,7 @@ internal object GitSyncPreferenceMigration : DataMigration<Preferences> {
         if (!prefs[LomoDataStoreKeys.GIT_REMOTE_URL].isNullOrBlank() &&
             prefs[LomoDataStoreKeys.GIT_BRANCH].isNullOrBlank()
         ) {
-            prefs[LomoDataStoreKeys.GIT_BRANCH] = PreferenceKeys.Defaults.GIT_BRANCH
+            prefs[LomoDataStoreKeys.GIT_BRANCH] = PreferenceDefaults.GIT_BRANCH
         }
         return prefs
     }

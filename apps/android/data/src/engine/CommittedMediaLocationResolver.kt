@@ -1,5 +1,6 @@
 package com.lomo.data.engine
 
+import com.lomo.data.source.MediaInventoryRoot
 import com.lomo.domain.model.StorageLocation
 import com.lomo.domain.model.WorkspaceMount
 import com.lomo.nativebridge.DocumentKind
@@ -14,17 +15,22 @@ internal class CommittedMediaLocationResolver(
     fun resolve(relativePath: String): StorageLocation? {
         require(isValidWorkspacePath(relativePath)) { "Invalid committed media path" }
         val mount = workspaceMount()
-        val selected = when (relativePath.substringBefore('/')) {
-            "images" -> mount.attachments.images
-            "voice" -> mount.attachments.recordings
+        val selected = when {
+            mount.attachments.yearly ->
+                mount.location?.takeIf { MediaInventoryRoot.WorkspaceMedia.includes(relativePath, false) }
+
+            relativePath.startsWith("images/") -> mount.attachments.images
+
+            relativePath.startsWith("voice/") -> mount.attachments.recordings
+
             else -> null
+        } ?: return null
+        val root = selected.raw
+        val path = if (mount.location?.let { storageDirectoryIdentity(it.raw) } == storageDirectoryIdentity(root)) {
+            relativePath
+        } else {
+            relativePath.substringAfter('/')
         }
-        val sameAsWorkspace = selected != null &&
-            mount.location?.let {
-                storageDirectoryIdentity(selected.raw) == storageDirectoryIdentity(it.raw)
-            } == true
-        val path = if (selected != null && !sameAsWorkspace) relativePath.substringAfter('/') else relativePath
-        val root = (selected ?: checkNotNull(mount.location) { "Media commit requires an active workspace" }).raw
         if (!root.startsWith("content:", ignoreCase = true)) {
             return File(root, path).takeIf(File::isFile)?.let { file ->
                 StorageLocation(file.toPath().toUri().toASCIIString())

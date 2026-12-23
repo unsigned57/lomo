@@ -9,7 +9,7 @@ import com.lomo.domain.model.CustomFontSource
 import com.lomo.domain.model.PreferencesCorruptionNotice
 import com.lomo.domain.repository.CustomFontStore
 import com.lomo.domain.repository.PreferencesHealthRepository
-import com.lomo.domain.usecase.SingleDispatcherProvider
+import com.lomo.domain.usecase.DispatcherProvider
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -54,7 +54,7 @@ open class FakeCustomFontStore : CustomFontStore {
 /** [CustomFontHost] for tests: no platform font construction; every id resolves to the fallback. */
 fun testCustomFontHost(store: CustomFontStore): CustomFontHost = CustomFontHost(
     customFontStore = store,
-    dispatcherProvider = SingleDispatcherProvider(Dispatchers.Unconfined),
+    dispatcherProvider = DispatcherProvider(Dispatchers.Unconfined),
     loader = FontFamilyLoader { null },
 )
 

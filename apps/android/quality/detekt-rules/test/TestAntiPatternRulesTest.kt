@@ -16,36 +16,6 @@ import java.nio.file.Files
 import kotlin.io.path.createDirectories
 import kotlin.io.path.writeText
 
-/*
- * Behavior Contract:
- * - Unit under test: Lomo test anti-pattern Detekt rules
- * - Owning layer: quality
- * - Priority tier: P1
- * - Capability: reject BDD+TDD test shapes that hide behavior behind mocks or timing.
- *
- * Scenarios:
- * - Given a relaxed repository mock, when test-style Detekt runs, then it reports a fake-first violation.
- * - Given a test sleeps a thread, when test-style Detekt runs, then it reports deterministic coroutine/test-clock guidance.
- * - Given a test only verifies collaborator calls, when test-style Detekt runs, then it requires an observable assertion.
- * - Given a ViewModel state flow uses first(), when test-style Detekt runs, then it asks for Turbine or explicit state assertions.
- *
- * Observable outcomes:
- * - registered rule names, finding counts, and actionable failure messages.
- *
- * TDD proof:
- * - Fails before the fix because the new test anti-pattern rules are not registered.
- *
- * Excludes:
- * - full Toolchain task integration and semantic type resolution.
- * Test Change Justification:
- * Reason category: source-input classification bug fix.
- * Old behavior/assertion being replaced: existing forbidden Kotlin-source cases remain unchanged.
- * Why old assertion is no longer correct: JSON byte assertions were wrongly classified as source tests.
- * Coverage preserved by: forbidden .kt input, architecture controls and the persisted JSON legal control.
- * Why this is not fitting the test to the implementation: a JSON file is durable product data.
- * Rule regression proof: quality-cleanup/rule-red.log fails the JSON legal control (18/19 pass);
- * quality-cleanup/rule-green.log passes all 19 tests after source classification is fixed.
- */
 class TestAntiPatternRulesTest :
     FunSpec({
         test("registers test anti-pattern guard rules") {
@@ -371,6 +341,62 @@ class TestAntiPatternRulesTest :
                 )
 
             findings shouldBe emptyList()
+        }
+
+        test("a callback assertion counts even when its fixture is declared in the same file") {
+            val source = """
+                package com.lomo.sample
+
+                import io.kotest.core.spec.style.FunSpec
+                import io.kotest.matchers.shouldBe
+
+                class LookupTest : FunSpec({
+                    test("the new title is visible") {
+                        withLibrary { title -> title shouldBe "New title" }
+                    }
+                })
+
+                private fun withLibrary(block: (String) -> Unit) { block("New title") }
+            """
+            rule("NoAssertionlessTest").findingsForTestSource(source) shouldBe emptyList()
+        }
+
+        test("assertion words in strings, comments or variable names cannot rescue a test") {
+            val source = """
+                package com.lomo.sample
+
+                import io.kotest.core.spec.style.FunSpec
+
+                class LookupTest : FunSpec({
+                    test("just words") {
+                        // shouldBe true
+                        val expected = "assertEquals"
+                        println(expected)
+                    }
+                    test("verify is just the title") { println("verify") }
+                })
+            """
+            rule("NoAssertionlessTest").findingsForTestSource(source).shouldHaveSize(2)
+        }
+
+        test("mock verification needs an outcome outside the verification block") {
+            val source = """
+                package com.lomo.sample
+
+                import io.kotest.core.spec.style.FunSpec
+                import io.kotest.matchers.shouldBe
+                import io.mockk.verify
+
+                class LookupTest : FunSpec({
+                    test("words") { verify { backend.lookup("a shouldBe b") } }
+                    test("argument matcher") { verify { backend.lookup(match { it shouldBe "a" }) } }
+                    test("observable rows") {
+                        verify { backend.lookup("a") }
+                        screen.rows shouldBe listOf("a")
+                    }
+                })
+            """
+            rule("NoInteractionOnlyTest").findingsForTestSource(source).shouldHaveSize(2)
         }
 
         test("allows a test that delegates assertions to a same-file scenario helper") {

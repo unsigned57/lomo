@@ -13,43 +13,6 @@ import java.nio.file.Files
 import kotlin.io.path.createDirectories
 import kotlin.io.path.writeText
 
-/*
- * Behavior Contract:
- * - Unit under test: NoSwallowedCancellationInPagingSourceRule
- * - Owning layer: quality (custom detekt rules)
- * - Priority tier: P0
- *
- * Capability:
- * - NoSwallowedCancellationInPagingSourceRule: ensure PagingSource.load rethrows CancellationException
- *   when handling errors rather than converting it to LoadResult.Error (Q2).
- *   (NoLazyFlowSharing was removed: NoUnboundedFlowSharing covers SharingStarted.Lazily already.)
- *
- * Scenarios:
- * - Given PagingSource.load converting errors to LoadResult.Error without rethrowing CancellationException,
- *   then 1 finding is reported.
- * - Given PagingSource.load explicitly rethrowing CancellationException before LoadResult.Error,
- *   then 0 findings are reported.
- * - Given a load that only observes a delegated Error result and uses finally for cleanup,
- *   cancellation escapes naturally and no finding is reported.
- * - Given a narrow IOException catch, cancellation is outside its handled type.
- * - Given cancellation words only in comments or an unrelated catch, swallowing still reports.
- * - Given a Result failure lambda, cancellation must propagate before error conversion.
- *
- * Observable outcomes: exact finding counts for parsed Kotlin failure boundaries.
- * TDD proof: the delegated try/finally and narrow catch initially produce false findings, while
- * a comment mentioning cancellation hides an actual swallowed exception from the text search.
- * Excludes: Android runtime, generated bindings and whole-program type resolution.
- *
- * Test Change Justification:
- * Reason category: Mechanical formatting and import alignment for PipelineSafetyRules.
- * Old behavior/assertion being replaced: None; existing scenario bodies and expected results are retained.
- * Why old assertion is no longer correct: Existing assertions remain correct. Layout, imports, and equivalent
- * fixture declaration syntax do not change their behavior.
- * Coverage preserved by: The existing scenarios, including registers NoSwallowedCancellationInPagingSource in
- * rule set; flags PagingSource.load when CancellationException is swallowed into LoadResult.Error.
- * Why this is not fitting the test to the implementation: No expected result is relaxed or replaced; the
- * original behavior locks remain executable.
- */
 class PipelineSafetyRulesTest :
     FunSpec({
         test("registers NoSwallowedCancellationInPagingSource in rule set") {

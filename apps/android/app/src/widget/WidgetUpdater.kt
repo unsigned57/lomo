@@ -5,17 +5,8 @@ import android.appwidget.AppWidgetProvider
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
-import com.lomo.domain.usecase.DefaultDispatcherProvider
 import com.lomo.domain.usecase.DispatcherProvider
 import kotlinx.coroutines.withContext
-
-private val LOMO_WIDGET_RECEIVERS: List<Class<out AppWidgetProvider>> =
-    listOf(
-        LomoWidgetReceiver::class.java,
-        LomoTasksWidgetReceiver::class.java,
-        LomoInsightsWidgetReceiver::class.java,
-        LomoReviewWidgetReceiver::class.java,
-    )
 
 internal fun buildWidgetProjectionUpdateIntent(context: Context, receiverClass: Class<out AppWidgetProvider>): Intent =
     Intent(ACTION_WIDGET_PROJECTION_UPDATED).apply {
@@ -31,23 +22,23 @@ object WidgetUpdater {
     fun hasBoundWidgets(context: Context): Boolean {
         val appContext = context.applicationContext ?: context
         val manager = AppWidgetManager.getInstance(appContext)
-        return LOMO_WIDGET_RECEIVERS.any { receiverClass ->
-            manager.getAppWidgetIds(ComponentName(appContext, receiverClass)).isNotEmpty()
+        return HomeWidget.entries.any { widget ->
+            manager.getAppWidgetIds(ComponentName(appContext, widget.receiver)).isNotEmpty()
         }
     }
 
     suspend fun updateAllWidgets(
         context: Context,
-        dispatcherProvider: DispatcherProvider = DefaultDispatcherProvider(),
+        dispatcherProvider: DispatcherProvider = DispatcherProvider.Default,
     ) {
         withContext(dispatcherProvider.io) {
             val appContext = context.applicationContext ?: context
             val manager = AppWidgetManager.getInstance(appContext)
-            LOMO_WIDGET_RECEIVERS.forEach { receiverClass ->
-                val boundIds = manager.getAppWidgetIds(ComponentName(appContext, receiverClass))
+            HomeWidget.entries.forEach { widget ->
+                val boundIds = manager.getAppWidgetIds(ComponentName(appContext, widget.receiver))
                 if (boundIds.isNotEmpty()) {
                     appContext.sendBroadcast(
-                        buildWidgetProjectionUpdateIntent(appContext, receiverClass),
+                        buildWidgetProjectionUpdateIntent(appContext, widget.receiver),
                     )
                 }
             }
@@ -58,7 +49,7 @@ object WidgetUpdater {
     suspend fun updateReviewWidget(
         context: Context,
         appWidgetId: Int,
-        dispatcherProvider: DispatcherProvider = DefaultDispatcherProvider(),
+        dispatcherProvider: DispatcherProvider = DispatcherProvider.Default,
     ) {
         if (appWidgetId == AppWidgetManager.INVALID_APPWIDGET_ID) return
         withContext(dispatcherProvider.io) {
@@ -66,11 +57,11 @@ object WidgetUpdater {
             val manager = AppWidgetManager.getInstance(appContext)
             val boundIds =
                 manager.getAppWidgetIds(
-                    ComponentName(appContext, LomoReviewWidgetReceiver::class.java),
+                    ComponentName(appContext, HomeWidget.REVIEW.receiver),
                 )
             if (appWidgetId in boundIds) {
                 appContext.sendBroadcast(
-                    buildWidgetProjectionUpdateIntent(appContext, LomoReviewWidgetReceiver::class.java),
+                    buildWidgetProjectionUpdateIntent(appContext, HomeWidget.REVIEW.receiver),
                 )
             }
         }

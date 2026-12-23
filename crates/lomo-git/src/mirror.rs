@@ -44,7 +44,8 @@ fn init_bare_mirror(mirror_dir: &Path) -> Result<Repository, LomoError> {
     }
     let mut opts = RepositoryInitOptions::new();
     opts.bare(true);
-    opts.initial_head("main");
+    opts.initial_head("main")
+        .map_err(|error| from_git2("git_init_bare_failed", &error))?;
     Repository::init_opts(mirror_dir, &opts)
         .map_err(|error| from_git2("git_init_bare_failed", &error))
 }
@@ -172,10 +173,4 @@ pub fn rebuild_app_private_mirror(mode: &GitLocalMode) -> Result<Repository, Lom
         })?;
     }
     open_local_repository(mode)
-}
-
-/// Returns true when `path` looks like it is inside an app-private mirror root (prefix check).
-#[must_use]
-pub fn path_is_under(root: &Path, candidate: &Path) -> bool {
-    candidate.starts_with(root)
 }

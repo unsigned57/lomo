@@ -1,36 +1,8 @@
-/*
- * Behavior Contract:
- * - Unit under test: MemoCurrentLocation policy helpers.
- * - Owning layer: app.
- * - Priority tier: P1.
- * - Capability: derive coordinate provider selection, recency validation, and failure messages directly.
- *
- * Scenarios:
- * - Given enabled providers and fine or coarse permissions, when candidates are resolved, then only permitted
- *   platform providers are selected.
- * - Given a platform without the public fused provider, when candidate names include fused, then that name is
- *   excluded.
- * - Given location timestamps or permission results, when eligibility is evaluated, then freshness, fallback,
- *   expiry, and permission boundaries are enforced.
- * - Given a location failure, when its message is resolved, then the corresponding string resource is
- *   returned.
- *
- * Observable outcomes:
- * - candidate provider lists, freshness and fallback booleans, permission grant decisions, resource ids.
- *
- * TDD proof:
- * - RED: fails before policy helpers exist; GREEN: passes when helpers enforce provider and cache boundaries.
- *
- * Excludes:
- * - Live OS positioning hardware and system permission dialogs.
- */
-
 package com.lomo.app.feature.memo
 
 import android.Manifest
 import android.location.Location
 import android.location.LocationManager
-import com.lomo.app.R
 import com.lomo.app.testing.AppFunSpec
 import io.kotest.matchers.shouldBe
 import java.util.concurrent.TimeUnit
@@ -119,13 +91,6 @@ class MemoLocationPolicyTest : AppFunSpec() {
                 permissionResults = emptyMap<String, Boolean>(),
                 hasCurrentPermission = true,
             ) shouldBe true
-        }
-
-        test("given failure reasons then message resources map correctly") {
-            MemoLocationFailure.PermissionDenied.messageResource() shouldBe R.string.memo_coordinates_permission_denied
-            MemoLocationFailure.Unavailable.messageResource() shouldBe R.string.memo_coordinates_unavailable
-            MemoLocationFailure.TimedOut.messageResource() shouldBe R.string.memo_coordinates_timeout
-            MemoLocationFailure.InvalidFix.messageResource() shouldBe R.string.memo_coordinates_invalid_fix
         }
     }
 }

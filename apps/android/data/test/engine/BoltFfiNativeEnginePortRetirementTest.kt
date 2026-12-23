@@ -14,16 +14,6 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
-/*
- * Behavior Contract:
- * Capability: retiring a native handle wakes its long-lived inbox reader before draining leases.
- * Scenarios:
- * Given an inbox call parked until service stop, when close starts, then the service is stopped,
- * the read exits, and shutdown/handle release finish without waiting for the inbox timeout.
- * Observable outcomes: both futures finish under a bounded deadline; the closed port rejects reads.
- * TDD proof: focused RED times out in close because stop/shutdown are behind the exclusive lease.
- * Excludes: Rust condvar implementation, network traffic and workspace mutation ordering.
- */
 class BoltFfiNativeEnginePortRetirementTest : DataFunSpec() {
     init {
         test("given a parked inbox wait when the port closes then retirement wakes the reader") {

@@ -46,7 +46,6 @@ import com.lomo.ui.component.common.LomoSheetTokens
 import com.lomo.ui.component.common.LomoStateContent
 import com.lomo.ui.component.common.rememberModalSheetPresentation
 import com.lomo.ui.icon.LomoIcon
-import com.lomo.ui.icon.LomoIconSpec
 import com.lomo.ui.icon.LomoIcons
 import com.lomo.ui.theme.AppShapes
 import com.lomo.ui.theme.AppSpacing
@@ -92,7 +91,7 @@ internal fun quickBallLabels(config: QuickBallConfig): ImmutableMap<QuickBallGes
         }
     }.toImmutableMap()
 
-internal fun QuickBallAction.icon(): LomoIconSpec = when (this) {
+internal fun QuickBallAction.icon(): LomoIcons = when (this) {
     QuickBallAction.NEW_MEMO -> LomoIcons.Add
     QuickBallAction.RECORD -> LomoIcons.Mic
     QuickBallAction.LONG_TEXT -> LomoIcons.Article
@@ -106,7 +105,7 @@ internal fun QuickBallAction.icon(): LomoIconSpec = when (this) {
     QuickBallAction.NONE -> LomoIcons.Block
 }
 
-internal fun QuickBallGesture.icon(): LomoIconSpec = when (this) {
+internal fun QuickBallGesture.icon(): LomoIcons = when (this) {
     QuickBallGesture.TAP -> LomoIcons.TouchApp
     QuickBallGesture.LONG_PRESS -> LomoIcons.RadioButtonChecked
     QuickBallGesture.UP -> LomoIcons.KeyboardArrowUp
@@ -115,7 +114,7 @@ internal fun QuickBallGesture.icon(): LomoIconSpec = when (this) {
     QuickBallGesture.RIGHT -> LomoIcons.KeyboardArrowRight
 }
 
-internal fun quickBallIcons(config: QuickBallConfig): ImmutableMap<QuickBallGesture, LomoIconSpec> =
+internal fun quickBallIcons(config: QuickBallConfig): ImmutableMap<QuickBallGesture, LomoIcons> =
     QuickBallGesture.entries.associateWith { config.action(it).icon() }.toImmutableMap()
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)

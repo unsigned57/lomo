@@ -93,6 +93,16 @@ Keep the repository clean:
 
 ## Complete the task and report evidence
 
+During iteration, run the affected behavior or module suite first. Use
+`just dev --scope <owner> --tests-only` for a module, or the focused command in its test guide.
+Keep acceptance scenarios stable across refactors. Test a module independently where another
+module relies on its observable contract. Merge or remove unused forwarding APIs with their
+delegation tests.
+
+Before delivery, exercise the affected user journeys on the real UI and run the wider checks
+selected below. Keep test-created notes and drafts in an isolated workspace on an explicitly
+selected test device. Preserve existing drafts and data.
+
 Use the [Quality matrix](quality/README.md#gate-selection-and-evidence) from the repository root.
 Report actual status, scope, and results; a plan or `--plan` is not execution evidence, and scoped
 runs establish results only within their scope. Keep stdout JSON separate from stderr logs.

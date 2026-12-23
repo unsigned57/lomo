@@ -91,7 +91,7 @@ internal fun MemoParagraphText(
                         onBodyClick != null ||
                         onDoubleClick != null ||
                         onLongClick != null,
-                    hasLinks = highlightedText.toMemoTextLinkRanges().isNotEmpty(),
+                    hasLinks = highlightedText.getLinkAnnotations(0, highlightedText.length).isNotEmpty(),
                     hasInlineStyles = text.spanStyles.isNotEmpty() || text.paragraphStyles.isNotEmpty(),
                     hasSearchHighlights = hasSearchHighlights,
                 ),

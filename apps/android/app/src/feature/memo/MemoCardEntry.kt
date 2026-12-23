@@ -9,6 +9,7 @@ import com.lomo.app.presentation.markdown.MemoMarkdownMediaAdapter
 import com.lomo.domain.model.Memo
 import com.lomo.ui.benchmark.benchmarkAnchor
 import com.lomo.ui.component.card.MemoCard
+import org.koin.compose.currentKoinScope
 
 @Composable
 fun MemoCardEntry(
@@ -56,35 +57,50 @@ fun MemoCardEntry(
             }
         }
 
-    MemoCard(
-        content = memo.content,
-        processedContent = uiModel.processedContent,
-        renderDocument = uiModel.renderDocument,
-        presentationPlan = uiModel.presentationPlan,
-        timestamp = memo.timestamp,
-        displayTimestamp = memo.displayTimestamp(),
-        isPinned = memo.isPinned,
-        isPending = memo.isPending,
-        tags = uiModel.tags,
-        reminders = uiModel.reminders,
-        modifier = modifier
-            .benchmarkAnchor(BenchmarkAnchorContract.memoCard(memo.id, isPending = memo.isPending)),
-        allowFreeTextCopy = freeTextCopyEnabled,
-        expandOnClick = true,
-        isExpanded = isExpanded,
-        onExpandedChange = onExpandedChange,
-        onClick = stableOnClick,
-        onDoubleClick = stableOnDoubleClick,
-        onTagClick = onTagClick,
-        onTodoClick = onTodoClick,
-        onImageClick = onImageClick,
-        onReminderClick = onReminderClick,
-        shouldShowExpand = uiModel.shouldShowExpand,
-        collapsedSummary = uiModel.collapsedSummary,
-        menuButtonModifier = Modifier.benchmarkAnchor(BenchmarkAnchorContract.memoMenu(memo.id)),
-        onMenuClick = stableOnMenuClick,
-        menuContent = {},
-        mediaPresentationResolver = MemoMarkdownMediaAdapter.resolver,
-        mediaContent = MemoMarkdownMediaAdapter.content,
-    )
+    val actions = currentKoinScope().getSource<MemoReferenceActions>()?.takeUnless { memo.isPending || memo.isDeleted }
+    val backlinkPills = rememberMemoBacklinkPills(memo.id, memo.backlinkCount, actions)
+    val quoteLabel = androidx.compose.ui.res.stringResource(com.lomo.app.R.string.reference_create)
+    val textActions = remember(actions, memo.id, quoteLabel) {
+        actions?.let {
+            com.lomo.ui.text.MemoTextActions(
+                open = { target -> it.open(memo.id, com.lomo.domain.repository.MemoReferenceLink(target)) },
+                quote = { selected -> it.quote(memo.id, selected) },
+                quoteLabel = quoteLabel,
+            )
+        }
+    }
+    androidx.compose.runtime.CompositionLocalProvider(com.lomo.ui.text.LocalMemoTextActions provides textActions) {
+        MemoCard(
+            content = memo.content,
+            processedContent = uiModel.processedContent,
+            renderDocument = uiModel.renderDocument,
+            presentationPlan = uiModel.presentationPlan,
+            timestamp = memo.timestamp,
+            displayTimestamp = memo.displayTimestamp(),
+            isPinned = memo.isPinned,
+            isPending = memo.isPending,
+            tags = uiModel.tags,
+            reminders = uiModel.reminders,
+            modifier = modifier
+                .benchmarkAnchor(BenchmarkAnchorContract.memoCard(memo.id, isPending = memo.isPending)),
+            allowFreeTextCopy = freeTextCopyEnabled,
+            expandOnClick = true,
+            isExpanded = isExpanded,
+            onExpandedChange = onExpandedChange,
+            onClick = stableOnClick,
+            onDoubleClick = stableOnDoubleClick,
+            onTagClick = onTagClick,
+            onTodoClick = onTodoClick,
+            onImageClick = onImageClick,
+            onReminderClick = onReminderClick,
+            shouldShowExpand = uiModel.shouldShowExpand,
+            collapsedSummary = uiModel.collapsedSummary,
+            menuButtonModifier = Modifier.benchmarkAnchor(BenchmarkAnchorContract.memoMenu(memo.id)),
+            onMenuClick = stableOnMenuClick,
+            menuContent = {},
+            supplementaryPills = backlinkPills,
+            mediaPresentationResolver = MemoMarkdownMediaAdapter.resolver,
+            mediaContent = MemoMarkdownMediaAdapter.content,
+        )
+    }
 }

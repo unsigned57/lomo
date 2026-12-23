@@ -28,15 +28,14 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.lomo.app.R
-import com.lomo.domain.model.RemoteSyncConfigSummary
 import com.lomo.domain.model.RemoteSyncConflictPage
 import com.lomo.domain.model.RemoteSyncConflictSessionState
+import com.lomo.domain.model.RemoteSyncOverview
 import com.lomo.domain.model.RemoteSyncSessionPhase
 import com.lomo.domain.model.RemoteSyncSessionProgress
 import com.lomo.ui.component.common.LomoButton
 import com.lomo.ui.component.common.LomoOutlinedButton
 import com.lomo.ui.icon.LomoIcon
-import com.lomo.ui.icon.LomoIconSpec
 import com.lomo.ui.icon.LomoIcons
 import com.lomo.ui.theme.AppShapes
 import com.lomo.ui.theme.AppSpacing
@@ -48,8 +47,7 @@ import com.lomo.ui.theme.AppSpacing
  */
 @Composable
 internal fun SyncCenterOverviewPane(
-    config: RemoteSyncConfigSummary,
-    session: RemoteSyncSessionProgress,
+    overview: RemoteSyncOverview,
     conflictPage: RemoteSyncConflictPage,
     onOpenConflicts: () -> Unit,
     onCancel: () -> Unit,
@@ -62,8 +60,8 @@ internal fun SyncCenterOverviewPane(
             .testTag("sync_center_overview"),
         verticalArrangement = Arrangement.spacedBy(AppSpacing.Medium),
     ) {
-        SyncCenterSessionCard(session = session, onCancel = onCancel)
-        SyncCenterConfigCard(config)
+        SyncCenterSessionCard(session = overview.session, onCancel = onCancel)
+        SyncCenterConfigCard(overview)
         SyncCenterConflictsCard(
             conflictPage = conflictPage,
             onOpenConflicts = onOpenConflicts,
@@ -92,7 +90,7 @@ private fun SyncCenterCard(
 
 @Composable
 private fun SyncCenterCardHeading(
-    icon: LomoIconSpec,
+    icon: LomoIcons,
     title: String,
     badgeColor: Color = MaterialTheme.colorScheme.primaryContainer,
     iconTint: Color = MaterialTheme.colorScheme.onPrimaryContainer,
@@ -128,7 +126,7 @@ private fun SyncCenterCardHeading(
 
 @Composable
 private fun SyncCenterFactRow(
-    icon: LomoIconSpec,
+    icon: LomoIcons,
     text: String,
     modifier: Modifier = Modifier,
     highlight: Boolean = false,
@@ -175,7 +173,7 @@ private fun SyncCenterFactRow(
 }
 
 @Composable
-private fun SyncCenterConfigCard(config: RemoteSyncConfigSummary) {
+private fun SyncCenterConfigCard(config: RemoteSyncOverview) {
     SyncCenterCard {
         SyncCenterCardHeading(
             icon = LomoIcons.Cloud,

@@ -114,13 +114,13 @@ private data class ColorPaletteActions(
 @Composable
 internal fun ColorPaletteSettingsPage(
     uiState: DisplaySectionState,
-    displayFeature: SettingsDisplayFeatureViewModel,
+    displayFeature: SettingsDisplayActions,
     onBack: () -> Unit,
 ) {
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
     val (editor, actions) = rememberColorPaletteEditor(
         uiState = uiState,
-        onUpdateColorSource = displayFeature::updateColorSource,
+        onUpdateColorSource = displayFeature.updateColorSource,
     )
 
     Scaffold(

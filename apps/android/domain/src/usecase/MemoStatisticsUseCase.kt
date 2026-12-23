@@ -1,5 +1,6 @@
 package com.lomo.domain.usecase
 
+import com.lomo.domain.model.MemoSidebarStatistics
 import com.lomo.domain.model.MemoStatistics
 import com.lomo.domain.repository.MemoStatisticsRepository
 import kotlinx.coroutines.flow.Flow
@@ -26,6 +27,8 @@ class MemoStatisticsUseCase(
             recentDays = recentDays,
         )
     }
+
+    fun sidebar(): Flow<MemoSidebarStatistics> = memoStatisticsRepository.getSidebarStatisticsFlow()
 
     fun observe(): Flow<MemoStatistics> {
         val dateSnapshot = dateSnapshotProvider()

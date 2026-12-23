@@ -56,11 +56,38 @@ if [ -n "$jdk_major" ]; then
 fi
 
 has_build_dir=false
+test_command=false
+all_modules=true
+with_data=false
+skip_engine=false
+previous=
 for argument in "$@"; do
   case "$argument" in
     --build-dir|--build-dir=*) has_build_dir=true ;;
+    test) test_command=true ;;
+    -m|-m?*|--include-module|--include-module=*) all_modules=false ;;
+    -h|--help) skip_engine=true ;;
   esac
+  case "$previous:$argument" in
+    *:--include-module=data|--include-module:data|*:-mdata|*:-m=data|-m:data) with_data=true ;;
+    *:--exclude-module=data|--exclude-module:data) skip_engine=true ;;
+  esac
+  previous=$argument
 done
+if [ "$test_command" = true ] && [ "$skip_engine" = false ] &&
+    { [ "$all_modules" = true ] || [ "$with_data" = true ]; }; then
+  # Use the running xtask during verification, even while Cargo is busy with Rust tests.
+  bindings="$(
+    cd "$script_dir"
+    if [ -n "${LOMO_XTASK:-}" ]; then
+      "$LOMO_XTASK" bindings --jvm-test
+    else
+      cargo run --quiet --locked -p lomo-xtask -- bindings --jvm-test
+    fi
+  )"
+  LOMO_TEST_ENGINE="$(printf '%s' "$bindings" | python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["library"])')"
+  export LOMO_TEST_ENGINE
+fi
 if [ "$has_build_dir" = false ]; then
   set -- "$@" --build-dir "${LOMO_KOTLIN_BUILD_DIR:-${LOMO_GENERATED_ROOT:-$script_dir/target/lomo}/build/kotlin}"
 fi

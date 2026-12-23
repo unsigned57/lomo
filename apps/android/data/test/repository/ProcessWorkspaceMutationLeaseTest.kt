@@ -1,49 +1,5 @@
 package com.lomo.data.repository
 
-/*
- * Behavior Contract:
- * - Unit under test: ProcessWorkspaceMutationLease.
- * - Owning layer: data.
- * - Priority tier: P0.
- * - Capability: admit workspace mutations as registered writers so a workspace switch can refuse
- *   new writers and drain the ones already admitted before the workspace changes.
- *
- * Scenarios:
- * - Given a Ready engine, when withWrite runs, then the block receives the published authority.
- * - Given a writer that is already admitted and still running, when a transition starts, then the
- *   transition body does not run until that writer releases.
- * - Given an active transition, when a new writer asks for admission, then withWrite fails closed
- *   and withWriteOrNull reports the refusal without running its block.
- * - Given a non-Ready engine, when withWrite runs, then it fails closed before the block runs.
- * - Given a newly promoted workspace whose first projection is still unavailable, when a writer asks
- *   for admission, then it fails closed until the projection is verified.
- * - Given a transition body that throws, when it fails, then admissions reopen.
- * - Given a writer that nests another withWrite, when the inner admission is requested, then it
- *   reuses the outer one instead of taking a second registration.
- *
- * Observable outcomes:
- * - Block execution order, thrown failures, admissibility after each phase.
- *
- * TDD proof:
- * - RED on 2026-07-27: the previous WorkspaceWriteAuthority only reported an instantaneous
- *   Ready+!frozen boolean, so a switch began while a writer that had already passed the check was
- *   still mutating the old workspace, and no drain existed to wait for.
- *
- * Excludes:
- * - Engine activation itself, durable selection persistence, and file writes.
- *
- * Test Change Justification:
- * - Reason category: authority contract expansion and A02 freshness collapse.
- * - Old behavior/assertion being replaced: workspace authority contained only identity and generation;
- *   first-projection unreadability used ProjectionFreshness.Building.
- * - Why old assertion is no longer correct: reads and mutations now bind to a verified projection
- *   revision, and Building is no longer a freshness state.
- * - Coverage preserved by: admission, drain, nesting, failure-recovery, and unverified-projection
- *   scenarios remain unchanged.
- * - Why this is not fitting the test to the implementation: the assertion verifies the published
- *   authority value and write-closed unverified freshness.
- */
-
 import com.lomo.data.testing.DataFunSpec
 import com.lomo.data.testing.fakes.FakeEngineReadinessRepository
 import com.lomo.domain.model.EngineFailureCategory

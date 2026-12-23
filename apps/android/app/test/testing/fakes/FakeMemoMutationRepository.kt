@@ -4,8 +4,11 @@ import com.lomo.domain.model.Memo
 import com.lomo.domain.model.MemoOperationId
 import com.lomo.domain.model.MemoRevision
 import com.lomo.domain.repository.MemoMutationRepository
+import com.lomo.domain.repository.WorkspaceStateResolver
 
-class FakeMemoMutationRepository(private val store: FakeMemoStore) : MemoMutationRepository {
+class FakeMemoMutationRepository(private val store: FakeMemoStore) :
+    MemoMutationRepository,
+    WorkspaceStateResolver {
     var restoreMemoRevisionCallCount: Int = 0
         private set
     var lastRestoredMemo: Memo? = null

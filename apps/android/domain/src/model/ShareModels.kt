@@ -11,15 +11,6 @@ data class DiscoveredDevice(
     val trusted: Boolean = false,
 )
 
-/**
- * Info about an attachment to be transferred.
- */
-data class ShareAttachmentInfo(
-    val name: String,
-    val type: String, // "image" | "audio"
-    val size: Long,
-)
-
 data class LanTrustedPeer(val deviceId: String, val displayName: String, val pairedAtMs: Long)
 
 data class LanPairingRequest(

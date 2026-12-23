@@ -90,11 +90,13 @@ impl<'a> WorkspaceIo<'a> {
 
     pub fn visit_workspace_files<T>(
         &self,
+        view: ListingView,
         state: T,
         descend: impl Fn(&str) -> bool,
         mut visit: impl FnMut(T, &[DocumentMetadata]) -> Result<T, LomoError>,
     ) -> Result<T, LomoError> {
         self.visit_workspace_directory(
+            view,
             &WorkspaceTarget::Root,
             state,
             &mut |path, _| Ok(descend(path)),
@@ -107,9 +109,13 @@ impl<'a> WorkspaceIo<'a> {
         &self,
         mut observe: impl FnMut(&str, &DocumentMetadata) -> Result<bool, LomoError>,
     ) -> Result<(), LomoError> {
-        self.visit_workspace_directory(&WorkspaceTarget::Root, (), &mut observe, &mut |(), _| {
-            Ok(ControlFlow::Continue(()))
-        })
+        self.visit_workspace_directory(
+            ListingView::Workspace,
+            &WorkspaceTarget::Root,
+            (),
+            &mut observe,
+            &mut |(), _| Ok(ControlFlow::Continue(())),
+        )
         .map(walk_value)
     }
 
@@ -121,6 +127,7 @@ impl<'a> WorkspaceIo<'a> {
         mut visit: impl FnMut(T, &[DocumentMetadata]) -> Result<T, LomoError>,
     ) -> Result<T, LomoError> {
         self.visit_workspace_directory(
+            ListingView::Workspace,
             &WorkspaceTarget::Relative(root.clone()),
             state,
             &mut |path, _| Ok(descend(path)),
@@ -131,6 +138,7 @@ impl<'a> WorkspaceIo<'a> {
 
     pub(crate) fn visit_workspace_directory<T, Stop>(
         &self,
+        view: ListingView,
         target: &WorkspaceTarget,
         mut state: T,
         descend: &mut impl FnMut(&str, &DocumentMetadata) -> Result<bool, LomoError>,
@@ -150,7 +158,7 @@ impl<'a> WorkspaceIo<'a> {
                 target.clone(),
                 cursor.clone(),
                 max_items,
-                ListingView::Workspace,
+                view,
             );
             let PlatformActionOutput::Listed { page } = self.execute(action)? else {
                 return Err(validation(
@@ -188,6 +196,7 @@ impl<'a> WorkspaceIo<'a> {
                             files.clear();
                         }
                         state = match self.visit_workspace_directory(
+                            view,
                             item.target(),
                             state,
                             descend,
@@ -591,10 +600,14 @@ impl<'a> WorkspaceIo<'a> {
         target: &RelativeWorkspacePath,
         observed: &DocumentMetadata,
     ) -> Result<(), LomoError> {
-        self.with_observed_artifact(source, observed, |artifact, evidence| {
-            self.copy_observed_artifact(target, artifact)?;
-            self.delete_observed(source, evidence)
-        })
+        self.with_source_artifact(
+            source,
+            ExpectedFingerprint::matching(observed.evidence().clone()),
+            |artifact, evidence| {
+                self.copy_observed_artifact(target, artifact)?;
+                self.delete_observed(source, evidence)
+            },
+        )
     }
 
     pub(crate) fn copy_observed(
@@ -603,9 +616,11 @@ impl<'a> WorkspaceIo<'a> {
         target: &RelativeWorkspacePath,
         observed: &DocumentMetadata,
     ) -> Result<(), LomoError> {
-        self.with_observed_artifact(source, observed, |artifact, _| {
-            self.copy_observed_artifact(target, artifact)
-        })
+        self.with_source_artifact(
+            source,
+            ExpectedFingerprint::matching(observed.evidence().clone()),
+            |artifact, _| self.copy_observed_artifact(target, artifact),
+        )
     }
 
     fn copy_observed_artifact(
@@ -613,21 +628,23 @@ impl<'a> WorkspaceIo<'a> {
         target: &RelativeWorkspacePath,
         artifact: &lomo_core::ExchangeArtifact,
     ) -> Result<(), LomoError> {
-        self.execute(PlatformAction::write_from_exchange(
-            ActionId::parse(&format!("relocate-write-{}", generate_hex_token(8)?))?,
-            self.config.capability.clone(),
-            artifact.clone(),
-            target.clone(),
-            WriteMode::Create,
-            ExpectedFingerprint::absent(),
-        ))?;
-        Ok(())
+        // The exchange file stays live for the entire synchronous write. Android's
+        // ordinary document write materializes a byte array, which is unbounded for media.
+        let staged = self.config.exchange_dir.join(artifact.token().as_str());
+        let path = staged.to_str().ok_or_else(|| {
+            validation(
+                "invalid_staged_artifact_source",
+                "exchange path is not UTF-8",
+            )
+        })?;
+        let source = StagedArtifactSource::new(path, artifact.length(), artifact.digest().clone())?;
+        self.write_artifact(target, &source, ExpectedFingerprint::absent())
     }
 
-    pub(crate) fn with_observed_artifact<T>(
+    pub(crate) fn with_source_artifact<T>(
         &self,
         source: &RelativeWorkspacePath,
-        observed: &DocumentMetadata,
+        expected: ExpectedFingerprint,
         visit: impl FnOnce(&lomo_core::ExchangeArtifact, &ActionEvidence) -> Result<T, LomoError>,
     ) -> Result<T, LomoError> {
         let token = format!("relocate-{}", generate_hex_token(16)?);
@@ -636,7 +653,7 @@ impl<'a> WorkspaceIo<'a> {
             self.config.capability.clone(),
             source.clone(),
             &token,
-            ExpectedFingerprint::matching(observed.evidence().clone()),
+            expected,
         )?)?;
         let PlatformActionOutput::ReadToExchange {
             source_metadata,

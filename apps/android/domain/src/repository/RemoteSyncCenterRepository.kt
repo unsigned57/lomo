@@ -1,12 +1,12 @@
 package com.lomo.domain.repository
 
 import com.lomo.domain.model.RemoteSyncBinaryConflictFacts
-import com.lomo.domain.model.RemoteSyncConfigSummary
 import com.lomo.domain.model.RemoteSyncConflictPage
 import com.lomo.domain.model.RemoteSyncConflictPath
 import com.lomo.domain.model.RemoteSyncConflictResolution
 import com.lomo.domain.model.RemoteSyncConflictResolveResult
 import com.lomo.domain.model.RemoteSyncMarkdownConflictFacts
+import com.lomo.domain.model.RemoteSyncOverview
 import com.lomo.domain.model.RemoteSyncSessionProgress
 
 /**
@@ -20,15 +20,8 @@ import com.lomo.domain.model.RemoteSyncSessionProgress
  * Binary detail never invents text preview bodies (MIME/size/digest/source only).
  */
 interface RemoteSyncCenterRepository {
-    /**
-     * Config snapshot + durable cycle-fact projection (attention count, last verified).
-     */
-    suspend fun configSummary(workspaceRoot: String): RemoteSyncConfigSummary
-
-    /**
-     * Durable cycle-record projection (`cycle_state.rec` is the sole status authority).
-     */
-    suspend fun sessionProgress(workspaceRoot: String): RemoteSyncSessionProgress
+    /** Attention count, last verification and progress must describe the same cycle. */
+    suspend fun overview(workspaceRoot: String): RemoteSyncOverview
 
     /**
      * Persists a durable cancel request bound to the running cycle's identity fence

@@ -1,38 +1,10 @@
 package com.lomo.data.engine.sync
 
-/*
- * Behavior Contract:
- * - Unit under test: RustSyncCycleStatusStore
- * - Owning layer: data
- * - Priority tier: P1
- * - Capability: read and observe durable sync cycle records while fencing concurrent workspace
- *   transitions and staying idle on unmounted/SAF mounts.
- *
- * Scenarios:
- * - Given a concurrent Direct -> SAF switch during cycleStatus (workspaceRoot flips to null with
- *   sync_local_pull_requires_direct_workspace), when refresh() runs, then null is returned.
- * - Given a concurrent Direct A -> Direct B switch (workspaceRoot flips to /ws/direct-b with
- *   sync_cycle_workspace_mismatch), when refresh() runs, then Direct B status is returned.
- * - Given a concurrent unmount throwing IllegalStateException after workspaceRoot flips to null,
- *   when refresh() runs, then null is returned.
- * - Given switch-shaped or I/O failures when workspaceRoot did not change, when refresh() runs,
- *   then the original failure is re-thrown without swallowing.
- * - Given workspaceMounts flow, when mount is unmounted/SAF, activates Direct, and switches back
- *   to SAF, then observe() stays idle without polling SAF and emits null immediately on switch.
- *
- * Observable outcomes: refresh() return values/exceptions and observe() Flow emissions/call counts.
- * TDD proof:
- * - Target: ./kotlin test --include-module=data
- *   --include-classes='com.lomo.data.engine.sync.RustSyncCycleStatusStoreTest'
- * - RED: refresh()/observe() crashed with sync_local_pull_requires_direct_workspace when switching
- *   from Direct to SAF between reading WorkspaceFilesystemRoot and calling cycleStatus.
- * - GREEN: mount-reactive observe() skips non-Direct mounts and refresh() retries once when root changed.
- *
- * Excludes: Rust JNI FFI execution and UI ViewModels.
- */
-
 import com.lomo.data.engine.media.WorkspaceFilesystemRoot
+import com.lomo.data.repository.GitSyncConfigurationRepositoryImpl
+import com.lomo.data.repository.S3SyncConfigurationRepositoryImpl
 import com.lomo.data.testing.DataFunSpec
+import com.lomo.data.testing.testLomoDataStore
 import com.lomo.domain.model.EngineReadiness
 import com.lomo.domain.model.ProjectionFreshness
 import com.lomo.domain.model.StorageLocation
@@ -54,6 +26,25 @@ import kotlinx.coroutines.test.runTest
 @OptIn(ExperimentalCoroutinesApi::class)
 class RustSyncCycleStatusStoreTest : DataFunSpec() {
     init {
+        test("the last successful sync uses the durable success time even after a newer attempt") {
+            runTest {
+                val preferences = testLomoDataStore(backgroundScope)
+                for (success in listOf(null, 1_700_000_000_000L)) {
+                    val latest = sampleCycleStatus("latest", 1_700_000_009_000L).copy(lastSuccessfulAtMs = success)
+                    val cycles = RustSyncCycleStatusStore(
+                        RecordingStatusRemoteSyncRepository { latest },
+                        WorkspaceFilesystemRoot { "/workspace" },
+                        backgroundScope,
+                        StandardTestDispatcher(testScheduler),
+                    )
+                    GitSyncConfigurationRepositoryImpl(preferences, cycles)
+                        .observeLastSyncTimeMillis().first() shouldBe success
+                    S3SyncConfigurationRepositoryImpl(preferences, cycles)
+                        .observeLastSyncTimeMillis().first() shouldBe success
+                }
+            }
+        }
+
         test("refresh returns null after concurrent switch from Direct to SAF") {
             var currentRoot: String? = "/ws/direct"
             val remote =
@@ -290,35 +281,11 @@ private fun sampleCycleStatus(cycleId: String, updatedAtMs: Long): RemoteSyncCyc
 )
 
 private class RecordingStatusRemoteSyncRepository(private val onCycleStatus: (String) -> RemoteSyncCycleStatus) :
-    RemoteSyncRepository {
+    SyncStatusReader {
     val requestedRoots = mutableListOf<String>()
 
     override fun cycleStatus(workspaceRoot: String): RemoteSyncCycleStatus {
         requestedRoots += workspaceRoot
         return onCycleStatus(workspaceRoot)
     }
-
-    override fun listConflicts(workspaceRoot: String, cursor: Int, limit: Int): RemoteSyncConflictPage = error("unused")
-
-    override fun resolveConflicts(
-        workspaceRoot: String,
-        expectedRevision: Long,
-        resolutions: List<RemoteSyncConflictResolution>,
-    ): RemoteSyncConflictResolveResult = error("unused")
-
-    override fun issueSecretLease(secretBytes: ByteArray, ttlMillis: Long): RemoteSyncSecretLease = error("unused")
-
-    override fun probeSecretLease(leaseId: String): Int = error("unused")
-
-    override fun revokeSecretLease(leaseId: String) = error("unused")
-
-    override fun runCycle(request: RemoteSyncCycleRequest): RemoteSyncCyclePlanSummary = error("unused")
-
-    override fun loadWorkspaceGeneration(workspaceRoot: String): String = error("unused")
-
-    override fun resetControlTree(workspaceRoot: String) = error("unused")
-
-    override fun requestCancel(workspaceRoot: String): RemoteSyncCycleStatus = error("unused")
-
-    override fun probeBackend(request: RemoteSyncCycleRequest): RemoteSyncBackendProbe = error("unused")
 }

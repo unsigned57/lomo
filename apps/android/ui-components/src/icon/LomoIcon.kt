@@ -19,22 +19,6 @@ import dev.tclement.fonticons.FontIcon
 import dev.tclement.fonticons.VariableIconFont
 import dev.tclement.fonticons.rememberVariableIconFont
 
-/**
- * Descriptor for an icon rendered from the bundled Google Material Symbols Rounded variable font.
- *
- * @property glyphName Official Material Symbols ligature name in `material_symbols_rounded.ttf`.
- * @property name Canonical Kotlin property name for diagnostics and tests.
- * @property filled Whether to select the `FILL = 1` font variation axis.
- * @property autoMirror Whether to mirror horizontally in RTL layouts.
- */
-@Immutable
-data class LomoIconSpec(
-    val glyphName: String,
-    val name: String,
-    val filled: Boolean = false,
-    val autoMirror: Boolean = false,
-)
-
 object LomoIconDefaults {
     val OutlinedWeight: FontWeight = FontWeight(350)
     val FilledWeight: FontWeight = FontWeight.Normal
@@ -62,37 +46,28 @@ val LocalLomoIconFontSet = staticCompositionLocalOf<LomoIconFontSet?> { null }
 @OptIn(ExperimentalFontIconsApi::class)
 @Composable
 fun rememberLomoIconFontSet(): LomoIconFontSet {
-    val outlined =
-        rememberVariableIconFont(
-            fontResource = Res.font.material_symbols_rounded,
-            weights = LomoIconDefaults.SupportedWeights,
-            fontVariationSettings =
-            FontVariation.Settings(
-                FontVariation.Setting("FILL", LomoIconDefaults.VARIATION_FILL_OUTLINED),
-                FontVariation.Setting("GRAD", LomoIconDefaults.VARIATION_GRADE_DEFAULT),
-            ),
-        )
-    val filled =
-        rememberVariableIconFont(
-            fontResource = Res.font.material_symbols_rounded,
-            weights = LomoIconDefaults.SupportedWeights,
-            fontVariationSettings =
-            FontVariation.Settings(
-                FontVariation.Setting("FILL", LomoIconDefaults.VARIATION_FILL_FILLED),
-                FontVariation.Setting("GRAD", LomoIconDefaults.VARIATION_GRADE_DEFAULT),
-            ),
-        )
-    return remember(outlined, filled) {
-        LomoIconFontSet(outlined = outlined, filled = filled)
-    }
+    val outlined = rememberIconFont(LomoIconDefaults.VARIATION_FILL_OUTLINED)
+    val filled = rememberIconFont(LomoIconDefaults.VARIATION_FILL_FILLED)
+    return remember(outlined, filled) { LomoIconFontSet(outlined, filled) }
 }
 
+@OptIn(ExperimentalFontIconsApi::class)
+@Composable
+private fun rememberIconFont(fill: Float) = rememberVariableIconFont(
+    fontResource = Res.font.material_symbols_rounded,
+    weights = LomoIconDefaults.SupportedWeights,
+    fontVariationSettings = FontVariation.Settings(
+        FontVariation.Setting("FILL", fill),
+        FontVariation.Setting("GRAD", LomoIconDefaults.VARIATION_GRADE_DEFAULT),
+    ),
+)
+
 /**
- * Renders a [LomoIconSpec] using Google Material Symbols Rounded variable font axes.
+ * Renders a [LomoIcons] using Google Material Symbols Rounded variable font axes.
  */
 @Composable
 fun LomoIcon(
-    icon: LomoIconSpec,
+    icon: LomoIcons,
     contentDescription: String?,
     modifier: Modifier = Modifier,
     tint: Color = LocalContentColor.current,

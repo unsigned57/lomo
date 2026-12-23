@@ -1,19 +1,5 @@
 package com.lomo.data.worker
 
-/*
- * Behavior Contract:
- * Capability: persist deferred remote-sync WorkData across process death without secrets;
- * owning layer: data; priority: P0.
- * Scenarios:
- * - Given saved WorkData, when take() runs, then the same keys return and the file is consumed.
- * - Given an empty store, when take() runs, then null.
- * - Given a file larger than WorkManager's Data byte budget, when take() runs, then the read is
- *   rejected as IOException before decoding and the poison file is removed.
- * Observable outcomes: Data keys/values, subsequent take() emptiness, typed oversize failure.
- * TDD proof: ./kotlin test --include-module=data --include-classes='com.lomo.data.worker.FileDeferredLockWorkStoreTest'
- * Excludes: WorkManager enqueue, security session machine.
- */
-
 import androidx.work.Data
 import androidx.work.workDataOf
 import com.lomo.data.testing.DataFunSpec

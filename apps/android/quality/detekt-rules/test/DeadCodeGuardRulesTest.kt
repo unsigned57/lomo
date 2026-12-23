@@ -17,29 +17,6 @@ import java.nio.file.Files
 import kotlin.io.path.createDirectories
 import kotlin.io.path.writeText
 
-/*
- * Behavior Contract:
- * - Unit under test: registered dead-code and source-suppression rules; owning layer: quality.
- * - Capability: reject constant/unreachable branches, duplicate or unreferenced declarations,
- *   and source suppressions that would bypass architecture checks.
- * Scenarios:
- * - Given dead code or duplicate declarations in production, when linted, then findings identify it.
- * - Given legal runtime branches, references or test sources, when linted, then they stay legal.
- * - Given a suppression inside a configured exclusion path, when linted, then it is still rejected.
- * Observable outcomes: finding counts, named declarations, diagnostics and source-only scope.
- * TDD proof: the configured-exclusion scenario failed with 0 findings before removing that bypass;
- * cross-file regression tests retain their original assertions.
- * Historical gate evidence: audit/03-客户端与工程门禁修复计划.md#history-evidence.
- * Excludes: public cross-module reachability, runtime behavior and compiler-native diagnostics.
- * Test Change Justification:
- * - Reason category: stronger ownership contract; source cannot exempt the anti-suppression policy.
- * - Old behavior/assertion being replaced: an excluded filename permitted arbitrary @Suppress annotations.
- * - Why old assertion is no longer correct: this let the same source silence structural checks; the two configured
- *   editor exceptions had no remaining suppression consumer (one file no longer exists).
- * - Coverage preserved by: the original outside-path assertion plus the strengthened inside-path
- *   assertion and the real CLI @file:Suppress activation contract.
- * - Why this is not fitting the test to the implementation: formerly admitted invalid input now produces a required finding.
- */
 class DeadCodeGuardRulesTest : FunSpec() {
     init {
         test("registers dead-code guard rules in the rule set") {

@@ -11,8 +11,8 @@ import com.lomo.domain.model.MemoQuerySpec
 import com.lomo.domain.model.MemoRevision
 import com.lomo.domain.model.MemoSearchMode
 import com.lomo.domain.model.MemoStatistics
-import com.lomo.domain.model.MemoTagCount
 import com.lomo.domain.model.MemoTask
+import com.lomo.domain.model.MemoTaskTarget
 import com.lomo.domain.model.TagSelection
 import kotlinx.coroutines.flow.Flow
 import java.time.LocalDate
@@ -36,7 +36,14 @@ interface MemoListQueryRepository {
     fun observeListProjection(): Flow<MemoProjectionPublication>
 }
 
-interface DailyReviewCandidateRepository {
+fun interface MemoLookup {
+    /**
+     * Returns one memo by id without forcing callers to reload the whole list.
+     */
+    suspend fun getMemoById(id: String): Memo?
+}
+
+interface DailyReviewCandidateRepository : MemoLookup {
     /** Rust owns filters, month/random ordering and query-coupled bounded cursors. */
     suspend fun getDailyReviewPage(
         options: com.lomo.domain.model.DailyReviewOptions,
@@ -46,14 +53,8 @@ interface DailyReviewCandidateRepository {
     ): DailyReviewCandidatePage
 }
 
-interface MainListQueryRepository {
+interface MainListQueryRepository : MemoLookup {
     fun getMainListPagingSource(spec: MemoQuerySpec): PagingSource<String, Memo>
-
-    /**
-     * Returns the zero-based rank of [id] in the repository's default main-list ordering.
-     * Missing or filtered-out identities return null; they must not be reported as head.
-     */
-    suspend fun rankInDefaultMainList(id: String): Int?
 
     /**
      * Returns the zero-based rank of [id] under [spec] evaluated by the owning query engine.
@@ -68,11 +69,6 @@ interface MainListQueryRepository {
      */
     fun reanchorMainListToIdentity(id: String)
 
-    /**
-     * Returns one memo by id without forcing callers to reload the whole list.
-     */
-    suspend fun getMemoById(id: String): Memo?
-
     fun isSyncing(): Flow<Boolean>
 }
 
@@ -82,8 +78,6 @@ interface MemoQueryRepository :
     MainListQueryRepository
 
 interface MemoMutationRepository {
-    suspend fun refreshMemos()
-
     /**
      * Durably creates a memo. [onAccepted] runs once, before durable I/O, when the engine admits
      * the create and its pending row becomes queryable under the returned memo id; a commit that
@@ -103,6 +97,7 @@ interface MemoMutationRepository {
 interface MemoSearchRepository {
     fun getMemosByTagPagingSource(selection: TagSelection): PagingSource<String, Memo>
 
+    /** Blank text browses the filtered journal without taking ownership of the main list's scroll anchor. */
     fun searchPagingSource(query: String, mode: MemoSearchMode, filter: MemoListFilter): PagingSource<String, Memo>
 
     suspend fun warmupSearchIndex()
@@ -113,15 +108,7 @@ interface MemoStatisticsRepository {
 
     fun observeMemoStatistics(zone: ZoneId, today: LocalDate): Flow<MemoStatistics>
 
-    fun getMemoCountFlow(): Flow<Int>
-
     fun getSidebarStatisticsFlow(): Flow<com.lomo.domain.model.MemoSidebarStatistics>
-
-    fun getMemoCountByDateFlow(): Flow<Map<String, Int>>
-
-    fun getTagCountsFlow(): Flow<List<MemoTagCount>>
-
-    fun getActiveDayCount(): Flow<Int>
 }
 
 interface MemoTrashRepository {
@@ -137,5 +124,9 @@ interface MemoTrashRepository {
 interface MemoTaskRepository {
     suspend fun listTasks(limit: Int? = null): List<MemoTask>
 
-    suspend fun toggleTask(task: MemoTask, done: Boolean)
+    suspend fun toggleTask(target: MemoTaskTarget)
+
+    suspend fun toggleTask(task: MemoTask, done: Boolean) {
+        if (task.done != done) toggleTask(task.target)
+    }
 }

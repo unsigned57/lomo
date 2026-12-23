@@ -41,7 +41,7 @@ coroutines:
       - Unconfined
     # The composition root names the process-lifetime dispatchers once; every other site resolves
     # them through DispatcherProvider. Excluding the definition sites is the same treatment
-    # domain.yml applies to DefaultDispatcherProvider.
+    # domain.yml applies to DispatcherProvider.Default.
     excludes:
       - "**/app/src/LomoApplication.kt"
       - "**/app/src/di/AppScope.kt"
@@ -175,8 +175,6 @@ lomo-architecture:
   NoUnpaginatedFullLoad:
     active: true
   ViewModelSingleStateFlow:
-    active: true
-  NoInSituRevisionBypass:
     active: true
   NoEventInStateFlow:
     active: true

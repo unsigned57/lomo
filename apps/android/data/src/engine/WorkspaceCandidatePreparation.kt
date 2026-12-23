@@ -1,7 +1,14 @@
 package com.lomo.data.engine
 
+import com.lomo.data.source.isContentStorageUri
 import com.lomo.domain.model.EngineReadiness
+import com.lomo.domain.model.EngineRetryDisposition
+import com.lomo.domain.model.MediaDirectoryChange
+import com.lomo.domain.model.StorageArea
 import com.lomo.domain.model.StorageLocation
+import com.lomo.domain.model.WorkspaceRootTransition
+import com.lomo.domain.model.WorkspaceRootTransitionPhase
+import com.lomo.domain.repository.DirectorySettingsRepository
 import kotlinx.coroutines.CancellationException
 import java.io.File
 
@@ -19,6 +26,8 @@ internal data class ManagedWorkspaceCandidate(
     val projectionVerified: Boolean,
     val configuredAttachments: com.lomo.domain.model.WorkspaceAttachmentDirectories =
         com.lomo.domain.model.WorkspaceAttachmentDirectories(),
+    val manualAttachments: com.lomo.domain.model.WorkspaceAttachmentDirectories =
+        com.lomo.domain.model.WorkspaceAttachmentDirectories(),
 ) {
     init {
         if (selection == null) {
@@ -32,21 +41,8 @@ internal data class ManagedWorkspaceCandidate(
         }
     }
 
-    val capabilityToken: String?
-        get() =
-            when (val workspace = selection) {
-                null -> null
-                is NativeWorkspaceSelection.Direct -> workspace.capabilityToken
-                is NativeWorkspaceSelection.Saf -> workspace.capabilityToken
-            }
-
-    val workspaceId: String?
-        get() =
-            when (val workspace = selection) {
-                null -> null
-                is NativeWorkspaceSelection.Direct -> workspace.stableWorkspaceId.value
-                is NativeWorkspaceSelection.Saf -> workspace.stableWorkspaceId.value
-            }
+    val capabilityToken: String? get() = selection?.capabilityToken
+    val workspaceId: String? get() = selection?.run { stableWorkspaceId.value }
 
     companion object {
         fun bootstrap(adapter: RustEngineAdapter): ManagedWorkspaceCandidate = ManagedWorkspaceCandidate(
@@ -59,23 +55,13 @@ internal data class ManagedWorkspaceCandidate(
 }
 
 /**
- * Reads the configured storage filename date token at candidate-open time so a format change
- * applies to the next session without caching a stale snapshot. The token is transported
- * verbatim; Rust `DateFormat` is the only resolver.
- */
-internal fun interface SessionDateFormatSource {
-    suspend fun token(): String
-}
-
-/**
  * Inputs the session forwards verbatim into every workspace-candidate open. The capability
  * registry stays session-owned so grant registration and token revoke share one instance.
  */
 internal data class CandidateOpenContext(
     val filesDir: File,
     val openAdapter: (NativeEngineOpenRequest) -> RustEngineAdapter,
-    val isContentUri: (String) -> Boolean,
-    val sessionDateFormat: SessionDateFormatSource,
+    val sessionDateFormat: suspend () -> String,
 )
 
 /**
@@ -87,15 +73,67 @@ internal data class CandidateOpenContext(
  * may promote a readable retained projection while the session schedules revalidation.
  */
 internal class WorkspaceCandidatePreparer(
-    private val filesDir: File,
+    private val context: CandidateOpenContext,
     private val capabilityRegistry: CapabilityRegistry,
-    private val openAdapter: (NativeEngineOpenRequest) -> RustEngineAdapter,
-    private val isContentUri: (String) -> Boolean,
-    private val sessionDateFormat: SessionDateFormatSource,
 ) {
     fun openBootstrap(): ManagedWorkspaceCandidate = ManagedWorkspaceCandidate.bootstrap(
-        openAdapter(NativeEngineOpenRequest.forAppFilesDir(filesDir)),
+        context.openAdapter(NativeEngineOpenRequest.forAppFilesDir(context.filesDir)),
     )
+
+    /** A pending first selection may resume. A later selection always supersedes a stale restore. */
+    suspend fun restore(
+        directories: DirectorySettingsRepository,
+        retryDelay: suspend (Long) -> Unit,
+        canRetry: () -> Boolean,
+        onRecovery: (EngineReadiness.ReadOnlyRecovery) -> Unit,
+        install: (ManagedWorkspaceCandidate, StorageLocation) -> Unit,
+    ) {
+        var retryLocation: StorageLocation? = null
+        try {
+            val pending = directories.pendingRootTransition()
+            if (pending != null && pending.previous == null && pending.mediaChange == null &&
+                directories.currentRootLocation() == null
+            ) {
+                val root = pending.candidate
+                retryLocation = root
+                val prepared = retryColdStartSaf(isContentStorageUri(root.raw), retryDelay, canRetry) {
+                    prepare(root, directories.mediaRootsFor(null))
+                }
+                commitInitialSelection(directories, pending, prepared)
+                install(prepared, root)
+                return
+            }
+            val root = directories.recoverRootLocation()?.takeIf { it.raw.isNotBlank() } ?: return
+            retryLocation = root
+            if (directories.currentRootLocation() != root || directories.pendingRootTransition() != null) return
+            val mediaRoots = directories.mediaRootsFor(null)
+            retryColdStartSaf(isContentStorageUri(root.raw), retryDelay, canRetry) {
+                install(prepare(root, mediaRoots, allowRetainedProjection = true), root)
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            val recovery = recoveryFromThrowable(failure)
+            onRecovery(if (retryLocation == null) recovery else recovery.copy(retryLocation = retryLocation))
+        }
+    }
+
+    private suspend fun commitInitialSelection(
+        directories: DirectorySettingsRepository,
+        pending: WorkspaceRootTransition,
+        prepared: ManagedWorkspaceCandidate,
+    ) {
+        var committed = false
+        AutoCloseable {
+            if (!committed) prepared.adapter.closeAndRevoke(prepared.capabilityToken, capabilityRegistry)
+        }.use {
+            if (pending.phase == WorkspaceRootTransitionPhase.PREPARED) {
+                directories.markRootTransitionActivated(pending.id)
+            }
+            directories.commitRootTransition(pending.id)
+            committed = true
+        }
+    }
 
     suspend fun prepare(
         location: StorageLocation,
@@ -106,6 +144,8 @@ internal class WorkspaceCandidatePreparer(
         val candidate = openWorkspaceAdapter(selection, mediaRoots)
         return try {
             candidate.requireReady()
+            val yearly = candidate.usesYearlyFolders()
+            if (yearly) capabilityRegistry.setYearlyLayout(selection.capabilityToken, yearly = true)
             val projectionRevision =
                 if (!allowRetainedProjection && !candidate.sessionProjectionVerified) {
                     candidate.startRebuild(64u).highWaterRevision
@@ -116,15 +156,21 @@ internal class WorkspaceCandidatePreparer(
                 }
             candidate.resnapshot()
             candidate.requireReady()
+            val manualAttachments = com.lomo.domain.model.WorkspaceAttachmentDirectories(
+                images = mediaRoots["images"]?.let(::StorageLocation),
+                recordings = mediaRoots["voice"]?.let(::StorageLocation),
+            )
             ManagedWorkspaceCandidate(
                 adapter = candidate,
-                selection = selection.workspace,
+                selection = selection,
                 projectionRevision = projectionRevision,
                 projectionVerified = !allowRetainedProjection || candidate.sessionProjectionVerified,
-                configuredAttachments = com.lomo.domain.model.WorkspaceAttachmentDirectories(
-                    images = mediaRoots["images"]?.let(::StorageLocation),
-                    recordings = mediaRoots["voice"]?.let(::StorageLocation),
-                ),
+                configuredAttachments = if (yearly) {
+                    com.lomo.domain.model.WorkspaceAttachmentDirectories(location, location, yearly = true)
+                } else {
+                    manualAttachments
+                },
+                manualAttachments = manualAttachments,
             )
         } catch (error: Exception) {
             releaseCandidate(candidate, selection.capabilityToken, error, capabilityRegistry)
@@ -146,71 +192,94 @@ internal class WorkspaceCandidatePreparer(
     ): com.lomo.nativebridge.StoreRebuildResult {
         val selection = selectionFor(location)
         val repairAdapter = openWorkspaceAdapter(selection, mediaRoots)
-        var result: com.lomo.nativebridge.StoreRebuildResult? = null
-        var failure: Throwable? = null
-        try {
-            result = repairAdapter.startRebuild(batchSize)
-        } catch (cancelled: CancellationException) {
-            failure = cancelled
-            throw cancelled
-        } catch (thrown: Exception) {
-            failure = thrown
-        } finally {
-            val closeFailure = repairAdapter.closeResult()
-            // Capability revoke is never skipped by a failing adapter close.
-            selection.capabilityToken?.let(capabilityRegistry::revoke)
-            closeFailure?.let { failure?.addSuppressed(it) }
-            if (failure == null) {
-                failure = closeFailure
+        return AutoCloseable { repairAdapter.closeAndRevoke(selection.capabilityToken, capabilityRegistry) }.use {
+            if (repairAdapter.usesYearlyFolders()) {
+                capabilityRegistry.setYearlyLayout(selection.capabilityToken, yearly = true)
             }
-        }
-        return if (failure == null) {
-            checkNotNull(result)
-        } else {
-            throw failure
+            repairAdapter.startRebuild(batchSize)
         }
     }
 
-    private fun selectionFor(location: StorageLocation): PreparedSelection {
+    private fun selectionFor(location: StorageLocation): NativeWorkspaceSelection {
         val raw = location.raw.trim()
-        return if (isContentUri(raw)) {
-            val grant = capabilityRegistry.register(treeUri = raw)
-            PreparedSelection(
-                workspace = NativeWorkspaceSelection.Saf(grant),
-                capabilityToken = grant.capabilityToken,
-            )
+        return if (isContentStorageUri(raw)) {
+            NativeWorkspaceSelection.Saf(capabilityRegistry.register(treeUri = raw))
         } else {
-            val grant = capabilityRegistry.registerDirect(rootPath = File(raw))
-            PreparedSelection(
-                workspace = NativeWorkspaceSelection.Direct(grant),
-                capabilityToken = grant.capabilityToken,
-            )
+            NativeWorkspaceSelection.Direct(capabilityRegistry.registerDirect(rootPath = File(raw)))
         }
     }
 
     private suspend fun openWorkspaceAdapter(
-        selection: PreparedSelection,
+        selection: NativeWorkspaceSelection,
         mediaRoots: Map<String, String>,
     ): RustEngineAdapter {
-        val stageRoot = File(filesDir, com.lomo.data.engine.media.HOST_MEDIA_STAGE_ROOT_NAME)
+        val stageRoot = File(context.filesDir, com.lomo.data.engine.media.HOST_MEDIA_STAGE_ROOT_NAME)
         return try {
-            capabilityRegistry.bindMediaRoots(checkNotNull(selection.capabilityToken), mediaRoots)
-            openAdapter(
-                NativeEngineOpenRequest
-                    .forAppFilesDir(filesDir)
-                    .copy(
-                        workspace = selection.workspace,
-                        mediaStageRoot = stageRoot,
-                        dateFormat = sessionDateFormat.token(),
-                    ),
+            val token = selection.capabilityToken
+            capabilityRegistry.bindMediaRoots(token, mediaRoots)
+            val request = NativeEngineOpenRequest.forAppFilesDir(context.filesDir).copy(
+                workspace = selection,
+                mediaStageRoot = stageRoot,
+                dateFormat = context.sessionDateFormat(),
             )
+            // Native open replays pending transactions before the committed layout can be queried.
+            capabilityRegistry.withYearlyDestinations(token) { context.openAdapter(request) }
         } catch (failure: Exception) {
-            selection.capabilityToken?.let(capabilityRegistry::revoke)
+            capabilityRegistry.revoke(selection.capabilityToken)
             throw failure
         }
     }
-
-    private fun RustEngineAdapter.closeResult(): Throwable? = runCatching { close() }.exceptionOrNull()
-
-    private data class PreparedSelection(val workspace: NativeWorkspaceSelection, val capabilityToken: String?)
 }
+
+internal suspend fun <T> retryColdStartSaf(
+    isSaf: Boolean,
+    retryDelay: suspend (Long) -> Unit,
+    canRetry: () -> Boolean,
+    operation: suspend () -> T,
+): T {
+    var attempt = 0
+    while (true) {
+        try {
+            return operation()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            val recovery = recoveryFromThrowable(failure)
+            val transient =
+                recovery.retryDisposition == EngineRetryDisposition.TRANSIENT ||
+                    recovery.code in TRANSIENT_SAF_COLD_START_CODES
+            if (!isSaf || attempt >= COLD_START_SAF_RETRY_DELAYS_MS.size || !transient || !canRetry()) {
+                throw failure
+            }
+            retryDelay(COLD_START_SAF_RETRY_DELAYS_MS[attempt])
+            attempt += 1
+        }
+    }
+}
+
+private val COLD_START_SAF_RETRY_DELAYS_MS = longArrayOf(150L, 350L)
+private val TRANSIENT_SAF_COLD_START_CODES = setOf(
+    "metadata_enumeration_loading",
+    "metadata_enumeration_incomplete",
+    "platform_provider_disconnected",
+    "platform_io_error",
+    "workspace_probe_incomplete",
+)
+
+internal suspend fun DirectorySettingsRepository.mediaRootsFor(change: MediaDirectoryChange?): Map<String, String> =
+    buildMap {
+        currentLocation(StorageArea.IMAGE)?.let { put("images", it.raw) }
+        currentLocation(StorageArea.VOICE)?.let { put("voice", it.raw) }
+        if (change != null) {
+            val namespace = when (change.area) {
+                StorageArea.IMAGE -> "images"
+
+                StorageArea.VOICE -> "voice"
+
+                StorageArea.ROOT, StorageArea.SYNC_INBOX ->
+                    error("Invalid media transition area")
+            }
+            val candidate = change.candidate
+            if (candidate == null) remove(namespace) else put(namespace, candidate.raw)
+        }
+    }

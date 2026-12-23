@@ -13,12 +13,8 @@ class FakeMediaRepository : MediaRepository {
     private val imageLocations = MutableStateFlow<Map<MediaEntryId, MediaImageDescriptor>>(emptyMap())
     private val voiceTargets = mutableMapOf<MediaEntryId, StorageLocation>()
 
-    val importedSources = mutableListOf<StorageLocation>()
-    val removedImageIds = mutableListOf<MediaEntryId>()
     val removedVoiceCaptureIds = mutableListOf<MediaEntryId>()
 
-    var nextImportResult: StorageLocation = StorageLocation("/images/imported.jpg")
-    var importFailure: Exception? = null
     var refreshImageLocationsCallCount = 0
         private set
 
@@ -36,15 +32,7 @@ class FakeMediaRepository : MediaRepository {
     override suspend fun importImage(
         source: StorageLocation,
         draftId: com.lomo.domain.model.DraftId,
-    ): StorageLocation {
-        importFailure?.let { throw it }
-        importedSources += source
-        return nextImportResult
-    }
-
-    override suspend fun removeImage(entryId: MediaEntryId, draftId: com.lomo.domain.model.DraftId) {
-        removedImageIds += entryId
-    }
+    ): StorageLocation = error("unexpected image import")
 
     override fun observeImageLocations(): Flow<ImageLocationSnapshot> =
         imageLocations.map { ImageLocationSnapshot.Ready(it) }

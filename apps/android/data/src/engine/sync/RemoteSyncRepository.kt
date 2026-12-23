@@ -1,12 +1,16 @@
 package com.lomo.data.engine.sync
 
-/**
- * Stage-5 production remote sync repository (post P5-13).
- *
- * Coarse APIs only: conflict list/resolve + secret lease lifecycle + composed owner cycle.
- * Not a DAO; not provider-specific planner. Production DI binds BoltFFI conversion adapters.
- */
-interface RemoteSyncRepository {
+import com.lomo.domain.model.RemoteSyncConflictPage
+import com.lomo.domain.model.RemoteSyncConflictResolution
+import com.lomo.domain.model.RemoteSyncConflictResolveResult
+
+/** The durable cycle record is the sole authority for status. */
+fun interface SyncStatusReader {
+    fun cycleStatus(workspaceRoot: String): RemoteSyncCycleStatus
+}
+
+/** The Sync Center can inspect and resolve conflicts or request cancellation. */
+interface SyncControl : SyncStatusReader {
     fun listConflicts(workspaceRoot: String, cursor: Int, limit: Int): RemoteSyncConflictPage
 
     fun resolveConflicts(
@@ -15,6 +19,13 @@ interface RemoteSyncRepository {
         resolutions: List<RemoteSyncConflictResolution>,
     ): RemoteSyncConflictResolveResult
 
+    fun readArtifact(workspaceRoot: String, artifactRef: String): ByteArray
+
+    fun requestCancel(workspaceRoot: String): RemoteSyncCycleStatus
+}
+
+/** Native session operations. The Android host never plans remote changes. */
+interface RemoteSyncRepository : SyncControl {
     fun issueSecretLease(secretBytes: ByteArray, ttlMillis: Long): RemoteSyncSecretLease
 
     /**
@@ -47,22 +58,6 @@ interface RemoteSyncRepository {
     fun resetControlTree(workspaceRoot: String)
 
     /**
-     * Reads the durable cycle record — the sole authority for sync status.
-     *
-     * Conversion-only: maps `sync_cycle_status`. Read-only; `hasRecord=false`/`phase=idle`
-     * when the workspace never ran a cycle.
-     */
-    fun cycleStatus(workspaceRoot: String): RemoteSyncCycleStatus
-
-    /**
-     * Persists a cancellation request bound to the running cycle's identity fence.
-     *
-     * Conversion-only: maps `sync_request_cancel`. Rejects (boundary failure) when no
-     * matching cycle is running; returns the post-write authoritative record on success.
-     */
-    fun requestCancel(workspaceRoot: String): RemoteSyncCycleStatus
-
-    /**
      * Probes the configured backend with the same adapter construction a real cycle uses.
      *
      * Conversion-only: maps `sync_probe_backend`. Real capabilities + listing round-trip —
@@ -74,7 +69,7 @@ interface RemoteSyncRepository {
 /**
  * Non-secret backend config + optional lease for one production cycle.
  *
- * [backendKind]: `hermetic_fake` | `webdav` | `s3` | `git`. Per-kind fields are explicit:
+ * [backendKind]: `webdav` | `s3` | `git`. Per-kind fields are explicit:
  * WebDAV uses [endpointUrl] + [identity] (username); S3 uses [endpointUrl] + [identity]
  * (access key id) + `s3*`; Git uses [endpointUrl] (remote URL; userinfo/SSH rejected in Rust) +
  * [identity] (HTTPS username, default `git` when token present) + `git*`. Fields outside the

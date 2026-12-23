@@ -14,11 +14,16 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.paging.LoadState
 import androidx.paging.compose.LazyPagingItems
 import androidx.paging.compose.collectAsLazyPagingItems
+import com.lomo.app.feature.common.EditableMemoCollection
 import com.lomo.app.feature.image.ImageViewerRequest
 import com.lomo.app.feature.main.MemoUiModel
 import com.lomo.app.feature.memo.MemoEditorSessionState
+import com.lomo.app.feature.memo.MemoMenuContextAction
 import com.lomo.app.feature.memo.existingMemoEditorSurface
+import com.lomo.app.feature.memo.memoMenuPreferences
+import com.lomo.app.feature.memo.rememberFullMemoEditorOpener
 import com.lomo.app.feature.memo.rememberMemoEditorController
+import com.lomo.app.feature.memo.rememberMemoMenuCommandHandler
 import com.lomo.app.util.injectedKoinViewModel
 
 /**
@@ -36,7 +41,9 @@ fun SearchScreen(
     viewModel: SearchViewModel = injectedKoinViewModel(),
 ) {
     val pagedItems = viewModel.pagedUiMemos.collectAsLazyPagingItems()
-    val uiState = collectSearchScreenUiSnapshot(viewModel.snapshotBindings, pagedItems)
+    val collection = viewModel.collection
+    val state by viewModel.uiState.collectAsStateWithLifecycle()
+    val uiState = collectSearchScreenUiSnapshot(state, collection, pagedItems)
     val inputState = rememberTextFieldState(initialText = uiState.query)
     val inputScroll = rememberScrollState()
     LaunchedEffect(uiState.query) {
@@ -58,20 +65,17 @@ fun SearchScreen(
     SearchBarSnackbarEffect(
         errorMessage = uiState.errorMessage,
         snackbarHostState = snackbarHostState,
-        onClearError = viewModel::clearError,
+        onClearError = collection.actions::clearError,
     )
 
     val mainViewModel: com.lomo.app.feature.main.MainViewModel = com.lomo.app.util.activityKoinViewModel()
     val memoMenuCommandHandler =
-        rememberSearchMemoMenuCommandHandler(
-            uiState = uiState,
-            editorController = editorController,
-            onReportError = viewModel::reportError,
-            onDeleteMemo = viewModel::deleteMemo,
-            lanShareEnabled = lanShareEnabled,
-            onNavigateToShare = onNavigateToShare,
-            onRequestFocusMemo = onRequestFocusMemo,
-            onNavigateToMain = onNavigateToMain,
+        rememberMemoMenuCommandHandler(
+            presentationState = uiState.menuPreferences,
+            onEditMemo = rememberFullMemoEditorOpener(editorController, collection::reportError),
+            onDeleteMemo = collection::deleteMemo,
+            onLanShare = onNavigateToShare.takeIf { lanShareEnabled },
+            contextAction = MemoMenuContextAction.Jump(onRequestFocusMemo, onNavigateToMain),
             onVersionHistory = { selection -> mainViewModel.loadVersionHistory(selection.memo) },
         )
     val editorSurface =
@@ -79,15 +83,15 @@ fun SearchScreen(
             session =
             MemoEditorSessionState(
                 imageDirectory = uiState.imageDirectory,
-                ownerDraftId = viewModel.ownerDraftId,
+                ownerDraftId = collection.ownerDraftId,
                 rootPath = uiState.rootDirectory,
                 imageMap = uiState.imageMap,
             ),
             toolbarToolOrder = uiState.inputToolbarToolOrder,
-            onUpdateMemo = viewModel::submitMemoUpdate,
-            submissionState = viewModel.editorSubmissionState,
-            onSaveImages = viewModel::saveImages,
-            onToolbarOrderChanged = viewModel.updateInputToolbarToolOrder,
+            onUpdateMemo = collection::submitMemoUpdate,
+            submissionState = collection.editorSubmissionState,
+            onSaveImages = collection::saveImages,
+            onToolbarOrderChanged = collection.updateInputToolbarToolOrder,
         )
 
     SearchBars(
@@ -108,30 +112,24 @@ fun SearchScreen(
 
 @Composable
 private fun collectSearchScreenUiSnapshot(
-    snapshotBindings: SearchUiSnapshotBindings,
+    state: SearchScreenState,
+    collection: EditableMemoCollection,
     pagedItems: LazyPagingItems<MemoUiModel>,
 ): SearchScreenUiSnapshot {
-    val query by snapshotBindings.query.searchQuery.collectAsStateWithLifecycle()
-    val searchMode by snapshotBindings.query.searchMode.collectAsStateWithLifecycle()
-    val searchFilter by snapshotBindings.query.searchFilter.collectAsStateWithLifecycle()
-    val appPreferences by snapshotBindings.media.appPreferences.collectAsStateWithLifecycle()
-    val rootDirectory by snapshotBindings.media.rootDirectory.collectAsStateWithLifecycle()
-    val imageDirectory by snapshotBindings.media.imageDirectory.collectAsStateWithLifecycle()
-    val imageMap by snapshotBindings.media.imageMap.collectAsStateWithLifecycle()
-    val errorMessage by snapshotBindings.media.errorMessage.collectAsStateWithLifecycle()
-    val isSearching by snapshotBindings.query.isSearching.collectAsStateWithLifecycle()
+    val appPreferences by collection.appPreferences.collectAsStateWithLifecycle()
+    val rootDirectory by collection.rootDirectory.collectAsStateWithLifecycle()
+    val imageDirectory by collection.imageDirectory.collectAsStateWithLifecycle()
+    val imageMap by collection.imageMap.collectAsStateWithLifecycle()
+    val errorMessage by collection.actions.errorMessage.collectAsStateWithLifecycle()
 
-    val showLoading = isSearching || pagedItems.loadState.refresh is LoadState.Loading
+    val showLoading = state.isSearching || pagedItems.loadState.refresh is LoadState.Loading
 
     return SearchScreenUiSnapshot(
-        query = query,
-        searchMode = searchMode,
+        query = state.query,
+        searchMode = state.searchMode,
         showLoading = showLoading,
-        searchFilter = searchFilter,
-        shareCardShowTime = appPreferences.shareCardShowTime,
-        shareCardShowSignature = appPreferences.shareCardShowBrand,
-        shareCardSignatureText = appPreferences.shareCardSignatureText,
-        customFontPath = appPreferences.customFontPath,
+        searchFilter = state.filter,
+        menuPreferences = appPreferences.memoMenuPreferences(),
         doubleTapEditEnabled = appPreferences.doubleTapEditEnabled,
         freeTextCopyEnabled = appPreferences.freeTextCopyEnabled,
         inputToolbarToolOrder = appPreferences.inputToolbarToolOrder,

@@ -11,8 +11,8 @@ import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.edit
 import com.lomo.data.testing.DataFunSpec
-import com.lomo.data.util.PreferenceKeys
 import com.lomo.domain.model.AppLockPreference
+import com.lomo.domain.model.PreferenceDefaults
 import com.lomo.domain.model.SyncBackendType
 import io.kotest.matchers.nulls.shouldBeNull
 import io.kotest.matchers.nulls.shouldNotBeNull
@@ -26,46 +26,6 @@ import kotlinx.coroutines.test.runTest
 import java.io.File
 import java.nio.file.Files
 
-/*
- * Behavior Contract:
- * - Unit under test: lomoPreferencesCorruptionHandler + PreferencesCorruptionRegistry across
- *   process generations (a second DataStore/registry pair on the same file models a restart).
- * - Owning layer: data/local datastore
- * - Priority tier: P0
- * - Capability: the corruption quarantine leaves a durable witness so that after a restart an
- *   absent APP_LOCK_ENABLED still reads Unreadable and an absent SYNC_BACKEND_TYPE still reads
- *   UNKNOWN, and the corruption notice is republished; a healthy file and an acknowledged
- *   notice never produce false corruption facts.
- *
- * Scenarios:
- * - Given a preferences file that corrupted under a previous process, when the store reopens
- *   under a fresh registry, then absent security keys read as destroyed, not defaults.
- * - Given the same restart, when the corruption notice is reloaded, then the quarantine
- *   evidence name and diagnostic survive from the original event.
- * - Given an acknowledged notice, when the store reopens, then the notice stays consumed while
- *   the witness still governs absent keys.
- * - Given a healthy preferences file, when the store opens, then no witness or notice is
- *   reported.
- *
- * Observable outcomes: AppLockPreference/SyncBackendType values, registry.corruptionNotice
- * contents, and durable acknowledgement state.
- *
- * TDD proof:
- * - RED: reopen-time assertions fail while the witness is a process-local StateFlow
- *   (unwitnessed absence reads Disabled/"none" and no notice can resurface).
- * Excludes: UI rendering of the notice, inter-process file locking.
- *
- * Test Change Justification:
- * Reason category: Mechanical formatting and import alignment for PreferencesCorruptionWitnessContract.
- * Old behavior/assertion being replaced: None; existing scenario bodies and expected results are retained.
- * Why old assertion is no longer correct: Existing assertions remain correct. Layout, imports, and equivalent
- * fixture declaration syntax do not change their behavior.
- * Coverage preserved by: The existing scenarios, including given a corrupted store when reopened under a
- * fresh process then absent lock key still reads Unreadable; given a corrupted store when reopened under a
- * fresh process then absent backend still reads UNKNOWN.
- * Why this is not fitting the test to the implementation: No expected result is relaxed or replaced; the
- * original behavior locks remain executable.
- */
 class PreferencesCorruptionWitnessContractTest : DataFunSpec() {
     init {
         test(
@@ -182,7 +142,7 @@ class PreferencesCorruptionWitnessContractTest : DataFunSpec() {
                     .readAppLockPreference() shouldBe AppLockPreference.Disabled
                 GitSyncBehaviorStoreImpl(store)
                     .syncBackendType
-                    .first() shouldBe PreferenceKeys.Defaults.SYNC_BACKEND_TYPE
+                    .first() shouldBe PreferenceDefaults.SYNC_BACKEND_TYPE
                 registry.corruptionNotice.value.shouldBeNull()
             }
         }

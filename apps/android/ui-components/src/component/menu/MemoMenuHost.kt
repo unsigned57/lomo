@@ -22,21 +22,7 @@ data class MemoMenuState(
     val content: String = "",
     val memoId: MemoMenuItemId? = null,
     val imageUrls: List<String> = emptyList(),
-) {
-    companion object {
-        fun withId(
-            memoId: MemoMenuItemId,
-            wordCount: Int = 0,
-            createdTime: String = "",
-            content: String = "",
-        ): MemoMenuState = MemoMenuState(
-            wordCount = wordCount,
-            createdTime = createdTime,
-            content = content,
-            memoId = memoId,
-        )
-    }
-}
+)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable

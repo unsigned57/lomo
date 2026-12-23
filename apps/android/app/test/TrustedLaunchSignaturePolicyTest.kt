@@ -1,34 +1,3 @@
-/*
- * Behavior Contract:
- * - Unit under test: TrustedLaunchSignaturePolicy
- * - Owning layer: app
- * - Priority tier: P1
- * - Capability: sign persistent sensitive launcher commands so static/public Intents cannot start
- *   microphone actions without app-owned trust material.
- *
- * Scenarios:
- * - Given a signed external command payload, when the same command identity and expiry are verified,
- *   then the signature is accepted.
- * - Given the action, source, command ID, expiry, nonce, or signature changes, when verified, then
- *   trust is rejected.
- *
- * Observable outcomes: Boolean signature verification result.
- *
- * TDD proof:
- * - RED before implementation because signatures cover only action/purpose rather than the full
- *   external command payload.
- *
- * Excludes: Android ShortcutManager publishing, SharedPreferences storage, Activity routing, and HMAC provider internals.
- *
- * Test Change Justification:
- * Reason category: Domain contract change
- * Old behavior/assertion being replaced: TrustedLaunchSignaturePolicy(secretProvider = { String })
- * Why old assertion is no longer correct: the install trust root is a non-exportable HMAC key;
- * callers supply hmacSha256(ByteArray) and never receive the secret string.
- * Coverage preserved by: the same sign/verify payload matrix against ASCII-byte HMAC material.
- * Why this is not fitting the test to the implementation: verification still asserts the
- * observable accept/reject results of the signed command identity.
- */
 package com.lomo.app
 
 import com.lomo.app.testing.AppFunSpec

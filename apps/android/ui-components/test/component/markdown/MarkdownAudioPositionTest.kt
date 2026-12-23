@@ -9,16 +9,6 @@ import com.lomo.ui.testing.UiComponentsFunSpec
 import io.kotest.matchers.shouldBe
 import io.kotest.matchers.types.shouldBeInstanceOf
 
-/*
- * Behavior Contract:
- * Capability: recordings retain their insertion position; owner: ui-components; priority: P1.
- * Scenarios:
- * - Given text, audio, and text separated by soft breaks, when planned, then three blocks retain source order.
- * - Given audio inside emphasis, when planned, then surrounding text remains on each side.
- * Observable outcomes: ordered rendered text and media destinations.
- * TDD proof: RED/GREEN: ./kotlin test --include-module=ui-components --include-classes='com.lomo.ui.component.markdown.MarkdownAudioPositionTest'.
- * Excludes: audio playback, Markdown parsing, and Compose pixels.
- */
 class MarkdownAudioPositionTest : UiComponentsFunSpec() {
     init {
         for (nested in listOf(false, true)) {

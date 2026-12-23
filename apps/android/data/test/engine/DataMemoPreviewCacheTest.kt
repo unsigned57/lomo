@@ -17,6 +17,7 @@ import io.kotest.core.spec.style.FunSpec
 import io.kotest.matchers.collections.shouldHaveSize
 import io.kotest.matchers.shouldBe
 import io.kotest.matchers.types.shouldBeInstanceOf
+import io.mockk.mockk
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
@@ -24,7 +25,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
 
-private class FakePreviewSessionBridge : SessionNativeBridge {
+private class FakePreviewSessionBridge : SessionNativeBridge by mockk<SessionNativeBridge>() {
     val calls = mutableListOf<List<SessionMemoPreviewRequest>>()
     var handler: (List<SessionMemoPreviewRequest>, UInt) -> List<SessionMemoPreviewOutcome> =
         { requests, schemaVersion ->

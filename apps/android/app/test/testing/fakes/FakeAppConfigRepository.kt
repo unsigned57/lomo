@@ -20,7 +20,9 @@ import com.lomo.domain.repository.AppPreferencesSnapshotRepository
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.update
 
 /**
  * Hand-written fake for [AppConfigRepository] used by app/test ViewModel and coordinator
@@ -34,16 +36,14 @@ import kotlinx.coroutines.flow.combine
 open class FakeAppConfigRepository :
     AppConfigRepository,
     AppPreferencesSnapshotRepository {
-    private val quickBallConfig = MutableStateFlow(QuickBallConfig.defaults())
-
-    override fun getQuickBallConfig(): Flow<QuickBallConfig> = quickBallConfig.asStateFlow()
+    private val preferences = MutableStateFlow(AppPreferenceSnapshot.defaults())
 
     override suspend fun setQuickBallAction(gesture: QuickBallGesture, action: QuickBallAction) {
-        quickBallConfig.value = quickBallConfig.value.withAction(gesture, action)
+        preferences.update { it.copy(quickBallConfig = it.quickBallConfig.withAction(gesture, action)) }
     }
 
     override suspend fun resetQuickBallConfig() {
-        quickBallConfig.value = QuickBallConfig.defaults()
+        preferences.update { it.copy(quickBallConfig = QuickBallConfig.defaults()) }
     }
 
     private val locations: Map<StorageArea, MutableStateFlow<StorageLocation?>> =
@@ -53,40 +53,16 @@ open class FakeAppConfigRepository :
     private var pendingRootTransition: WorkspaceRootTransition? = null
     private var transitionSequence = 0
 
-    private val themeMode = MutableStateFlow(ThemeMode.SYSTEM)
-    private val calendarHeatmapThresholds = MutableStateFlow(CalendarHeatmapThresholds.default())
-    private val colorSource = MutableStateFlow<ColorSource>(ColorSource.default())
-    private val contrastLevel = MutableStateFlow(ContrastLevel.default())
     private val colorHistory = MutableStateFlow<List<Int>>(emptyList())
-    private val fontPreference = MutableStateFlow<FontPreference>(FontPreference.default())
     private val storageFilenameFormat = MutableStateFlow(PreferenceDefaults.STORAGE_FILENAME_FORMAT)
     private val storageTimestampFormat = MutableStateFlow(PreferenceDefaults.STORAGE_TIMESTAMP_FORMAT)
 
-    private val hapticEnabled = MutableStateFlow(PreferenceDefaults.HAPTIC_FEEDBACK_ENABLED)
-    private val showInputHints = MutableStateFlow(PreferenceDefaults.SHOW_INPUT_HINTS)
-    private val doubleTapEdit = MutableStateFlow(PreferenceDefaults.DOUBLE_TAP_EDIT_ENABLED)
-    private val freeTextCopy = MutableStateFlow(PreferenceDefaults.FREE_TEXT_COPY_ENABLED)
-
-    private val quickSaveOnBack = MutableStateFlow(PreferenceDefaults.QUICK_SAVE_ON_BACK_ENABLED)
-    private val scrollbarEnabled = MutableStateFlow(PreferenceDefaults.SCROLLBAR_ENABLED)
-    private val autoOpenInputOnForeground = MutableStateFlow(PreferenceDefaults.AUTO_OPEN_INPUT_ON_FOREGROUND)
-
-    private val inputToolbarToolOrder = MutableStateFlow<List<String>>(emptyList())
     private val sidebarTagOrder = MutableStateFlow<List<String>>(emptyList())
 
     private val appLockEnabled = MutableStateFlow(PreferenceDefaults.APP_LOCK_ENABLED)
     private val checkUpdatesOnStartup = MutableStateFlow(PreferenceDefaults.CHECK_UPDATES_ON_STARTUP)
 
-    private val shareCardShowTime = MutableStateFlow(PreferenceDefaults.SHARE_CARD_SHOW_TIME)
-    private val shareCardShowBrand = MutableStateFlow(PreferenceDefaults.SHARE_CARD_SHOW_BRAND)
-    private val shareCardSignatureText = MutableStateFlow(PreferenceDefaults.SHARE_CARD_SIGNATURE_TEXT)
-
     private val syncInboxEnabled = MutableStateFlow(PreferenceDefaults.SYNC_INBOX_ENABLED)
-
-    private val fontSizeScale = MutableStateFlow(1f)
-    private val lineHeightScale = MutableStateFlow(1f)
-    private val letterSpacingScale = MutableStateFlow(1f)
-    private val paragraphSpacingScale = MutableStateFlow(1f)
 
     fun setLocation(area: StorageArea, location: StorageLocation?) {
         locations.getValue(area).value = location
@@ -142,127 +118,10 @@ open class FakeAppConfigRepository :
     }
 
     fun setThemeModeNow(mode: ThemeMode) {
-        themeMode.value = mode
+        preferences.update { it.copy(themeMode = mode) }
     }
 
-    override fun observeAppPreferenceSnapshot(): Flow<AppPreferenceSnapshot> = combine(
-        observeDisplaySnapshot(),
-        observeEditorSnapshot(),
-        observeShareSnapshot(),
-        observeTypographySnapshot(),
-        quickBallConfig,
-    ) { display, editor, share, typography, quickBallConfig ->
-        AppPreferenceSnapshot(
-            themeMode = display.themeMode,
-            calendarHeatmapThresholds = display.calendarHeatmapThresholds,
-            colorSource = display.colorSource,
-            contrastLevel = display.contrastLevel,
-            fontPreference = display.fontPreference,
-            hapticFeedbackEnabled = editor.hapticFeedbackEnabled,
-            showInputHints = editor.showInputHints,
-            doubleTapEditEnabled = editor.doubleTapEditEnabled,
-            freeTextCopyEnabled = editor.freeTextCopyEnabled,
-            autoOpenInputOnForeground = editor.autoOpenInputOnForeground,
-            inputToolbarToolOrder = editor.inputToolbarToolOrder,
-            quickSaveOnBackEnabled = editor.quickSaveOnBackEnabled,
-            scrollbarEnabled = editor.scrollbarEnabled,
-            quickBallConfig = quickBallConfig,
-            shareCardShowTime = share.shareCardShowTime,
-            shareCardShowBrand = share.shareCardShowBrand,
-            shareCardSignatureText = share.shareCardSignatureText,
-            typographyFontSizeScale = typography.fontSizeScale,
-            typographyLineHeightScale = typography.lineHeightScale,
-            typographyLetterSpacingScale = typography.letterSpacingScale,
-            typographyParagraphSpacingScale = typography.paragraphSpacingScale,
-        )
-    }
-
-    private fun observeDisplaySnapshot(): Flow<FakeDisplaySnapshot> = combine(
-        themeMode,
-        observeDisplayPersonalizationSnapshot(),
-    ) { themeMode, personalization ->
-        FakeDisplaySnapshot(
-            themeMode = themeMode,
-            calendarHeatmapThresholds = personalization.calendarHeatmapThresholds,
-            colorSource = personalization.colorSource,
-            contrastLevel = personalization.contrastLevel,
-            fontPreference = personalization.fontPreference,
-        )
-    }
-
-    private fun observeDisplayPersonalizationSnapshot(): Flow<FakeDisplayPersonalizationSnapshot> = combine(
-        colorSource,
-        contrastLevel,
-        calendarHeatmapThresholds,
-        fontPreference,
-    ) { colorSource, contrastLevel, calendarHeatmapThresholds, fontPreference ->
-        FakeDisplayPersonalizationSnapshot(
-            colorSource = colorSource,
-            contrastLevel = contrastLevel,
-            calendarHeatmapThresholds = calendarHeatmapThresholds,
-            fontPreference = fontPreference,
-        )
-    }
-
-    private fun observeEditorSnapshot(): Flow<FakeEditorSnapshot> = combine(
-        observeEditorToggleSnapshot(),
-        inputToolbarToolOrder,
-        observeEditorBehaviorSnapshot(),
-    ) { toggles, inputToolbarToolOrder, behavior ->
-        FakeEditorSnapshot(
-            hapticFeedbackEnabled = toggles.hapticFeedbackEnabled,
-            showInputHints = toggles.showInputHints,
-            doubleTapEditEnabled = toggles.doubleTapEditEnabled,
-            freeTextCopyEnabled = toggles.freeTextCopyEnabled,
-            inputToolbarToolOrder = inputToolbarToolOrder,
-            quickSaveOnBackEnabled = behavior.quickSaveOnBackEnabled,
-            scrollbarEnabled = behavior.scrollbarEnabled,
-            autoOpenInputOnForeground = behavior.autoOpenInputOnForeground,
-        )
-    }
-
-    private fun observeEditorToggleSnapshot(): Flow<FakeEditorToggleSnapshot> = combine(
-        hapticEnabled,
-        showInputHints,
-        doubleTapEdit,
-        freeTextCopy,
-    ) { hapticEnabled, showInputHints, doubleTapEdit, freeTextCopy ->
-        FakeEditorToggleSnapshot(
-            hapticFeedbackEnabled = hapticEnabled,
-            showInputHints = showInputHints,
-            doubleTapEditEnabled = doubleTapEdit,
-            freeTextCopyEnabled = freeTextCopy,
-        )
-    }
-
-    private fun observeEditorBehaviorSnapshot(): Flow<FakeEditorBehaviorSnapshot> = combine(
-        quickSaveOnBack,
-        scrollbarEnabled,
-        autoOpenInputOnForeground,
-    ) { quickSaveOnBack, scrollbarEnabled, autoOpenInputOnForeground ->
-        FakeEditorBehaviorSnapshot(
-            quickSaveOnBackEnabled = quickSaveOnBack,
-            scrollbarEnabled = scrollbarEnabled,
-            autoOpenInputOnForeground = autoOpenInputOnForeground,
-        )
-    }
-
-    private fun observeShareSnapshot(): Flow<FakeShareSnapshot> = combine(
-        shareCardShowTime,
-        shareCardShowBrand,
-        shareCardSignatureText,
-    ) { shareCardShowTime, shareCardShowBrand, shareCardSignatureText ->
-        FakeShareSnapshot(shareCardShowTime, shareCardShowBrand, shareCardSignatureText)
-    }
-
-    private fun observeTypographySnapshot(): Flow<FakeTypographySnapshot> = combine(
-        fontSizeScale,
-        lineHeightScale,
-        letterSpacingScale,
-        paragraphSpacingScale,
-    ) { fontSizeScale, lineHeightScale, letterSpacingScale, paragraphSpacingScale ->
-        FakeTypographySnapshot(fontSizeScale, lineHeightScale, letterSpacingScale, paragraphSpacingScale)
-    }
+    override fun observeAppPreferenceSnapshot(): Flow<AppPreferenceSnapshot> = preferences.asStateFlow()
 
     private val deferredLocations:
         Map<StorageArea, MutableStateFlow<kotlinx.coroutines.CompletableDeferred<StorageLocation?>?>> =
@@ -289,53 +148,48 @@ open class FakeAppConfigRepository :
 
     override fun observeDisplayName(area: StorageArea): Flow<String?> = displayNames.getValue(area).asStateFlow()
 
-    override fun getThemeMode(): Flow<ThemeMode> = themeMode.asStateFlow()
+    override fun getThemeMode(): Flow<ThemeMode> = preferences.map { it.themeMode }.distinctUntilChanged()
 
     override suspend fun setThemeMode(mode: ThemeMode) {
-        themeMode.value = mode
+        preferences.update { it.copy(themeMode = mode) }
     }
 
     override fun getCalendarHeatmapThresholds(): Flow<CalendarHeatmapThresholds> =
-        calendarHeatmapThresholds.asStateFlow()
+        preferences.map { it.calendarHeatmapThresholds }.distinctUntilChanged()
 
     override suspend fun setCalendarHeatmapThresholds(thresholds: CalendarHeatmapThresholds) {
-        calendarHeatmapThresholds.value = thresholds
+        preferences.update { it.copy(calendarHeatmapThresholds = thresholds) }
     }
 
-    override fun getColorSource(): Flow<ColorSource> = colorSource.asStateFlow()
-
     override suspend fun setColorSource(source: ColorSource) {
-        colorSource.value = source
+        preferences.update { it.copy(colorSource = source) }
         if (source is ColorSource.CustomSeed) {
             addColorToHistory(source.argb)
         }
     }
 
-    private val pureBlackDark = kotlinx.coroutines.flow.MutableStateFlow(false)
-    override fun isPureBlackDarkEnabled(): Flow<Boolean> = pureBlackDark.asStateFlow()
     override suspend fun setPureBlackDarkEnabled(enabled: Boolean) {
-        pureBlackDark.value = enabled
+        preferences.update { it.copy(pureBlackDark = enabled) }
     }
 
-    override fun getContrastLevel(): Flow<ContrastLevel> = contrastLevel.asStateFlow()
-
     override suspend fun setContrastLevel(level: ContrastLevel) {
-        contrastLevel.value = level
+        preferences.update { it.copy(contrastLevel = level) }
     }
 
     override fun getColorHistory(): Flow<List<Int>> = colorHistory.asStateFlow()
 
-    override suspend fun addColorToHistory(argb: Int) {
+    private fun addColorToHistory(argb: Int) {
         val current = colorHistory.value.toMutableList()
         current.remove(argb)
         current.add(0, argb)
         colorHistory.value = current.take(8)
     }
 
-    override fun getFontPreference(): Flow<FontPreference> = fontPreference.asStateFlow()
+    override fun getFontPreference(): Flow<FontPreference> =
+        preferences.map { it.fontPreference }.distinctUntilChanged()
 
     override suspend fun setFontPreference(preference: FontPreference) {
-        fontPreference.value = preference
+        preferences.update { it.copy(fontPreference = preference) }
     }
 
     override fun getStorageFilenameFormat(): Flow<String> = storageFilenameFormat.asStateFlow()
@@ -350,52 +204,36 @@ open class FakeAppConfigRepository :
         storageTimestampFormat.value = format
     }
 
-    override fun isHapticFeedbackEnabled(): Flow<Boolean> = hapticEnabled.asStateFlow()
-
     override suspend fun setHapticFeedbackEnabled(enabled: Boolean) {
-        hapticEnabled.value = enabled
+        preferences.update { it.copy(hapticFeedbackEnabled = enabled) }
     }
-
-    override fun isShowInputHintsEnabled(): Flow<Boolean> = showInputHints.asStateFlow()
 
     override suspend fun setShowInputHintsEnabled(enabled: Boolean) {
-        showInputHints.value = enabled
+        preferences.update { it.copy(showInputHints = enabled) }
     }
-
-    override fun isDoubleTapEditEnabled(): Flow<Boolean> = doubleTapEdit.asStateFlow()
 
     override suspend fun setDoubleTapEditEnabled(enabled: Boolean) {
-        doubleTapEdit.value = enabled
+        preferences.update { it.copy(doubleTapEditEnabled = enabled) }
     }
-
-    override fun isFreeTextCopyEnabled(): Flow<Boolean> = freeTextCopy.asStateFlow()
 
     override suspend fun setFreeTextCopyEnabled(enabled: Boolean) {
-        freeTextCopy.value = enabled
+        preferences.update { it.copy(freeTextCopyEnabled = enabled) }
     }
-
-    override fun isQuickSaveOnBackEnabled(): Flow<Boolean> = quickSaveOnBack.asStateFlow()
 
     override suspend fun setQuickSaveOnBackEnabled(enabled: Boolean) {
-        quickSaveOnBack.value = enabled
+        preferences.update { it.copy(quickSaveOnBackEnabled = enabled) }
     }
-
-    override fun isScrollbarEnabled(): Flow<Boolean> = scrollbarEnabled.asStateFlow()
 
     override suspend fun setScrollbarEnabled(enabled: Boolean) {
-        scrollbarEnabled.value = enabled
+        preferences.update { it.copy(scrollbarEnabled = enabled) }
     }
-
-    override fun isAutoOpenInputOnForegroundEnabled(): Flow<Boolean> = autoOpenInputOnForeground.asStateFlow()
 
     override suspend fun setAutoOpenInputOnForegroundEnabled(enabled: Boolean) {
-        autoOpenInputOnForeground.value = enabled
+        preferences.update { it.copy(autoOpenInputOnForeground = enabled) }
     }
 
-    override fun getInputToolbarToolOrder(): Flow<List<String>> = inputToolbarToolOrder.asStateFlow()
-
     override suspend fun updateInputToolbarToolOrder(toolOrder: List<String>) {
-        inputToolbarToolOrder.value = toolOrder
+        preferences.update { it.copy(inputToolbarToolOrder = toolOrder) }
     }
 
     override fun getSidebarTagOrder(): Flow<List<String>> = sidebarTagOrder.asStateFlow()
@@ -420,22 +258,16 @@ open class FakeAppConfigRepository :
         checkUpdatesOnStartup.value = enabled
     }
 
-    override fun isShareCardShowTimeEnabled(): Flow<Boolean> = shareCardShowTime.asStateFlow()
-
     override suspend fun setShareCardShowTime(enabled: Boolean) {
-        shareCardShowTime.value = enabled
+        preferences.update { it.copy(shareCardShowTime = enabled) }
     }
-
-    override fun isShareCardShowBrandEnabled(): Flow<Boolean> = shareCardShowBrand.asStateFlow()
 
     override suspend fun setShareCardShowBrand(enabled: Boolean) {
-        shareCardShowBrand.value = enabled
+        preferences.update { it.copy(shareCardShowBrand = enabled) }
     }
 
-    override fun getShareCardSignatureText(): Flow<String> = shareCardSignatureText.asStateFlow()
-
     override suspend fun setShareCardSignatureText(text: String) {
-        shareCardSignatureText.value = text
+        preferences.update { it.copy(shareCardSignatureText = text) }
     }
 
     override fun isSyncInboxEnabled(): Flow<Boolean> = syncInboxEnabled.asStateFlow()
@@ -444,79 +276,19 @@ open class FakeAppConfigRepository :
         syncInboxEnabled.value = enabled
     }
 
-    override fun getFontSizeScale(): Flow<Float> = fontSizeScale.asStateFlow()
-
     override suspend fun setFontSizeScale(scale: Float) {
-        fontSizeScale.value = scale
+        preferences.update { it.copy(typographyFontSizeScale = scale) }
     }
-
-    override fun getLineHeightScale(): Flow<Float> = lineHeightScale.asStateFlow()
 
     override suspend fun setLineHeightScale(scale: Float) {
-        lineHeightScale.value = scale
+        preferences.update { it.copy(typographyLineHeightScale = scale) }
     }
-
-    override fun getLetterSpacingScale(): Flow<Float> = letterSpacingScale.asStateFlow()
 
     override suspend fun setLetterSpacingScale(scale: Float) {
-        letterSpacingScale.value = scale
+        preferences.update { it.copy(typographyLetterSpacingScale = scale) }
     }
-
-    override fun getParagraphSpacingScale(): Flow<Float> = paragraphSpacingScale.asStateFlow()
 
     override suspend fun setParagraphSpacingScale(scale: Float) {
-        paragraphSpacingScale.value = scale
+        preferences.update { it.copy(typographyParagraphSpacingScale = scale) }
     }
 }
-
-private data class FakeDisplaySnapshot(
-    val themeMode: ThemeMode,
-    val calendarHeatmapThresholds: CalendarHeatmapThresholds,
-    val colorSource: ColorSource,
-    val contrastLevel: ContrastLevel,
-    val fontPreference: FontPreference,
-)
-
-private data class FakeDisplayPersonalizationSnapshot(
-    val colorSource: ColorSource,
-    val contrastLevel: ContrastLevel,
-    val calendarHeatmapThresholds: CalendarHeatmapThresholds,
-    val fontPreference: FontPreference,
-)
-
-private data class FakeEditorToggleSnapshot(
-    val hapticFeedbackEnabled: Boolean,
-    val showInputHints: Boolean,
-    val doubleTapEditEnabled: Boolean,
-    val freeTextCopyEnabled: Boolean,
-)
-
-private data class FakeEditorBehaviorSnapshot(
-    val quickSaveOnBackEnabled: Boolean,
-    val scrollbarEnabled: Boolean,
-    val autoOpenInputOnForeground: Boolean,
-)
-
-private data class FakeEditorSnapshot(
-    val hapticFeedbackEnabled: Boolean,
-    val showInputHints: Boolean,
-    val doubleTapEditEnabled: Boolean,
-    val freeTextCopyEnabled: Boolean,
-    val inputToolbarToolOrder: List<String>,
-    val quickSaveOnBackEnabled: Boolean,
-    val scrollbarEnabled: Boolean,
-    val autoOpenInputOnForeground: Boolean,
-)
-
-private data class FakeShareSnapshot(
-    val shareCardShowTime: Boolean,
-    val shareCardShowBrand: Boolean,
-    val shareCardSignatureText: String,
-)
-
-private data class FakeTypographySnapshot(
-    val fontSizeScale: Float,
-    val lineHeightScale: Float,
-    val letterSpacingScale: Float,
-    val paragraphSpacingScale: Float,
-)

@@ -9,38 +9,6 @@ import kotlinx.coroutines.test.runTest
 import java.time.LocalDate
 import java.time.ZoneId
 
-/*
- * Behavior Contract:
- * - Unit under test: main-screen list focus request resolver.
- * - Owning layer: app
- * - Priority tier: P1
- * - Capability: Jump from Daily Review or Gallery places a memo by list rank. Missing identity is
- *   a terminal Missing outcome; an offscreen rank is WaitingForPage until paging exposes the row.
- *
- * Scenarios:
- * - Given the target is in the loaded snapshot, when resolved, then the request is Immediate.
- * - Given paging placeholders precede the snapshot, when resolved, then the index is absolute.
- * - Given the target is absent from the snapshot, when resolved, then the request is NotFound.
- * - Given an offscreen identity with a store rank, when fallback runs, then placement is requested
- *   and the attempt is WaitingForPage.
- * - Given an identity the store cannot rank, when fallback runs, then the attempt is Missing.
- *
- * Observable outcomes: focus request type, placement indexes, and attempt kind.
- *
- * TDD proof: Fails if offscreen success is collapsed into a boolean false that looks like Missing.
- *
- * Excludes: Compose rendering, NavHost back-stack transitions, and LazyListState scroll physics.
- *
- * Test Change Justification:
- * - Reason category: systemic behavior replacement.
- * - Old behavior/assertion being replaced: offscreen focus returned Boolean false after a successful
- *   scrollToItem, indistinguishable from a missing memo.
- * - Why old assertion is no longer correct: Missing must surface to the user; WaitingForPage must
- *   retry until the identity is in the loaded window.
- * - Coverage preserved by: visible Immediate placement and absent-from-snapshot NotFound remain.
- * - Why this is not fitting the test to the implementation: asserts the public attempt kind the
- *   event host consumes.
- */
 class MainScreenFocusRequestResolverTest : AppFunSpec() {
     init {
         test("returns immediate focus request when target memo is visible") {

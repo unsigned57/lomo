@@ -10,10 +10,12 @@ import org.jetbrains.kotlin.psi.KtExpression
 import org.jetbrains.kotlin.psi.KtFile
 import org.jetbrains.kotlin.psi.KtIsExpression
 import org.jetbrains.kotlin.psi.KtLambdaExpression
+import org.jetbrains.kotlin.psi.KtNameReferenceExpression
 import org.jetbrains.kotlin.psi.KtNamedFunction
 import org.jetbrains.kotlin.psi.KtParenthesizedExpression
 import org.jetbrains.kotlin.psi.KtProperty
 import org.jetbrains.kotlin.psi.KtStringTemplateExpression
+import org.jetbrains.kotlin.psi.KtTreeVisitorVoid
 import org.jetbrains.kotlin.psi.psiUtil.collectDescendantsOfType
 
 internal class NoRelaxedMockkRule(config: Config) :
@@ -115,43 +117,12 @@ internal class NoInteractionOnlyTestRule(config: Config) :
         val callee = expression.calleeExpression?.text ?: return
         if (callee != "test" && callee != "it") return
 
-        val bodyText = expression.testScenarioBodyText() ?: return
-        if (!VERIFY_REGEX.containsMatchIn(bodyText)) return
-        if (ASSERTION_TOKENS.any { token -> token in bodyText }) return
+        if (expression.scenarioOutcome() != ScenarioOutcome.InteractionOnly) return
 
         reportElement(
             expression,
             "Interaction-only test detected. Add an observable assertion, or replace the collaborator with a Fake* exposing recorded state.",
         )
-    }
-
-    private companion object {
-        val VERIFY_REGEX = Regex("""\b(?:coVerify|verify)(?:Order|Sequence|All)?\b""")
-        val ASSERTION_TOKENS =
-            listOf(
-                " shouldBe ",
-                " shouldNotBe ",
-                "shouldBeTrue",
-                "shouldBeFalse",
-                "shouldThrow",
-                "shouldNotThrow",
-                "shouldHaveSize",
-                "shouldContain",
-                "shouldBeEmpty",
-                "shouldNotBeEmpty",
-                "shouldBeNull",
-                "shouldNotBeNull",
-                "shouldBeInstanceOf",
-                "shouldBeTypeOf",
-                "assertSoftly",
-                "awaitItem() should",
-                "expectNoEvents",
-                "expectMostRecentItem",
-                "awaitComplete",
-                "awaitError",
-                "checkAll",
-                "forAll",
-            )
     }
 }
 
@@ -167,25 +138,12 @@ internal class NoAssertionlessTestRule(config: Config) :
         val callee = expression.calleeExpression?.text ?: return
         if (callee != "test" && callee != "it") return
 
-        val bodyText = expression.testScenarioBodyText() ?: return
-
-        // Delegate tests that contain mock verifications to NoInteractionOnlyTestRule
-        if (VERIFY_REGEX.containsMatchIn(bodyText)) return
-
-        if (!ASSERTION_REGEX.containsMatchIn(bodyText)) {
+        if (expression.scenarioOutcome() == ScenarioOutcome.Missing) {
             reportElement(
                 expression,
                 "Assertionless test detected. A test must assert observable state or behavior (e.g. shouldBe, shouldBeTrue, awaitItem).",
             )
         }
-    }
-
-    private companion object {
-        val VERIFY_REGEX = Regex("""\b(?:coVerify|verify)(?:Order|Sequence|All)?\b""")
-        val ASSERTION_REGEX = Regex(
-            """\b(?:should\w*|assert\w*|expect\w*|await\w*|fail|checkNotNull)\b""",
-            RegexOption.IGNORE_CASE,
-        )
     }
 }
 
@@ -215,33 +173,66 @@ internal class NoFlowFirstForStateSequenceRule(config: Config) :
     }
 }
 
-/**
- * Kotest migration kept scenario bodies in same-file helpers invoked as `test("name") { `name`() }`.
- * Assertion and verify tokens live in that helper; scan it when the lambda is a single call.
- */
-private fun KtCallExpression.testScenarioBodyText(): String? {
-    val lambda =
-        lambdaArguments.firstOrNull()?.getLambdaExpression()
-            ?: (valueArguments.lastOrNull()?.getArgumentExpression() as? KtLambdaExpression)
-            ?: return null
-    val statements = lambda.bodyExpression?.statements.orEmpty()
-    if (statements.size == 1) {
-        val call = statements.single() as? KtCallExpression
-        val calleeName = call?.calleeExpression?.text?.trim('`')
-        if (!calleeName.isNullOrBlank()) {
-            val owner =
-                generateSequence(parent) { it.parent }
-                    .filterIsInstance<KtClassOrObject>()
-                    .firstOrNull()
-            val helpers =
-                buildList {
-                    owner?.declarations?.filterIsInstance<KtNamedFunction>()?.let(::addAll)
-                    containingKtFile.declarations.filterIsInstance<KtNamedFunction>().let(::addAll)
-                }
-            helpers.firstOrNull { function -> function.name == calleeName }?.text?.let { return it }
-        }
+private enum class ScenarioOutcome { Missing, InteractionOnly, Asserted }
+
+/** Only executed calls and infix operations count. A matcher inside verify still describes an interaction. */
+private class ScenarioAssertions(file: KtFile) : KtTreeVisitorVoid() {
+    var outcome = ScenarioOutcome.Missing
+        private set
+
+    private val aliases = file.importDirectives.mapNotNull { directive ->
+        val alias = directive.aliasName ?: return@mapNotNull null
+        directive.importedFqName?.let { alias to it.shortName().asString() }
+    }.toMap()
+
+    override fun visitCallExpression(expression: KtCallExpression) {
+        val callee = expression.calleeExpression as? KtNameReferenceExpression
+        val name = callee?.getReferencedName()
+        if (name != null && inspect(aliases[name] ?: name)) return
+        super.visitCallExpression(expression)
     }
-    return lambda.text
+
+    override fun visitBinaryExpression(expression: KtBinaryExpression) {
+        val name = expression.operationReference.text
+        if (!inspect(aliases[name] ?: name)) super.visitBinaryExpression(expression)
+    }
+
+    private fun inspect(name: String): Boolean {
+        if (outcome == ScenarioOutcome.Asserted) return true
+        outcome = when {
+            verification.matches(name) -> ScenarioOutcome.InteractionOnly
+            assertion.matches(name) -> ScenarioOutcome.Asserted
+            else -> return false
+        }
+        return true
+    }
+
+    private companion object {
+        val verification = Regex("""(?:coVerify|verify)(?:Order|Sequence|All)?""")
+        val assertion = Regex(
+            """(?:should|assert|expect)(?:[A-Z_]\w*)?|await(?:Item|Complete|Error)|fail|checkNotNull""",
+        )
+    }
+}
+
+private fun KtCallExpression.scenarioOutcome(): ScenarioOutcome? {
+    val lambda = lambdaArguments.firstOrNull()?.getLambdaExpression()
+        ?: (valueArguments.lastOrNull()?.getArgumentExpression() as? KtLambdaExpression)
+        ?: return null
+    val assertions = ScenarioAssertions(containingKtFile)
+    lambda.accept(assertions)
+    if (assertions.outcome == ScenarioOutcome.Asserted) return assertions.outcome
+
+    // A single same-file scenario helper may own the assertions. Also retain its caller's evidence.
+    val call = lambda.bodyExpression?.statements?.singleOrNull() as? KtCallExpression
+    if (call != null) {
+        val owner = generateSequence(parent) { it.parent }.filterIsInstance<KtClassOrObject>().firstOrNull()
+        val helper = (owner?.declarations.orEmpty() + containingKtFile.declarations)
+            .filterIsInstance<KtNamedFunction>()
+            .firstOrNull { it.name == call.calleeExpression?.text?.trim('`') }
+        helper?.bodyExpression?.accept(assertions)
+    }
+    return assertions.outcome
 }
 
 internal class NoSourceStringBehaviorTestRule(config: Config) :

@@ -2,10 +2,15 @@ package com.lomo.ui.component.input
 
 import androidx.compose.animation.core.MutableTransitionState
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.isImeVisible
+import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -87,7 +92,28 @@ data class InputSheetCallbacks(
     val onAutoSaveCommitted: () -> Unit = {},
 )
 
+/** Search and the memo share one focused field node. Only its editable buffer changes. */
+sealed interface InputSheetPicker {
+    val onDismiss: () -> Unit
+    val content: @Composable () -> Unit
+
+    class Suggestions(override val onDismiss: () -> Unit, override val content: @Composable () -> Unit) :
+        InputSheetPicker
+
+    class Search(
+        val query: TextFieldState,
+        val hint: String,
+        val benchmarkTag: String,
+        val leading: @Composable () -> Unit,
+        val trailing: @Composable () -> Unit,
+        override val onDismiss: () -> Unit,
+        override val content: @Composable () -> Unit,
+    ) : InputSheetPicker
+}
+
 data class InputSheetSlots(
+    val topAttachment: (@Composable () -> Unit)? = null,
+    val picker: InputSheetPicker? = null,
     val voiceRecordingPanel: @Composable (VoiceRecordingPanelState, VoiceRecordingPanelCallbacks) -> Unit =
         { state, callbacks ->
             VoiceRecordingPanel(state = state, callbacks = callbacks)
@@ -157,6 +183,7 @@ fun InputSheet(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun InputSheetSessionContent(
     state: InputSheetState,
@@ -202,17 +229,21 @@ private fun InputSheetSessionContent(
             submitWithLock = submitWithLock,
         )
 
+    val picker = slots.picker
+    val imeVisible = WindowInsets.isImeVisible
     val backProgress = com.lomo.ui.component.navigation.rememberPredictiveBackProgress(
         enabled = !sessionState.isDismissing && !sessionState.showDiscardDialog,
     ) {
-        if (surface.isExpanded) {
-            callbacks.onExpandedChange(false)
-        } else {
-            requestDismiss()
+        when {
+            picker != null && imeVisible -> keyboardController?.hide()
+            picker != null -> picker.onDismiss()
+            surface.isExpanded -> callbacks.onExpandedChange(false)
+            else -> requestDismiss()
         }
     }
     CompositionLocalProvider(LocalInputSheetBackProgress provides backProgress) {
         InputSheetLifecycle(
+            picker = picker,
             state =
             InputSheetLifecycleState(
                 sessionState = sessionState,
@@ -224,7 +255,6 @@ private fun InputSheetSessionContent(
                 focusRequestToken = surface.focusRequestToken,
                 keyboardController = keyboardController,
             ),
-
         )
 
         val handleTextChange =
@@ -251,7 +281,7 @@ private fun InputSheetSessionContent(
                 focusParkingRequester = focusParkingRequester,
                 haptic = haptic,
                 dismissSheet = dismissSheet,
-                requestDismiss = requestDismiss,
+                requestDismiss = picker?.onDismiss ?: requestDismiss,
                 handleTextChange = handleTextChange,
                 submitWithLock = submitWithLock,
                 benchmarkTags = benchmarkTags,
@@ -425,23 +455,27 @@ private fun createDismissSheetAction(
 }
 
 @Composable
-private fun InputSheetLifecycle(state: InputSheetLifecycleState) {
+private fun InputSheetLifecycle(state: InputSheetLifecycleState, picker: InputSheetPicker?) {
     InputSheetVisibilityEffects(
         focusRequestToken = state.focusRequestToken,
         onSheetVisibleChange = { state.sessionState.isSheetVisible = it },
     )
-    InputSheetFocusRequestEffects(
-        state =
-        InputSheetFocusRequestState(
-            sessionState = state.sessionState,
-            editorAcceptsFocus = state.editorAcceptsFocus,
-            isRecording = state.sheetState.surface.recordingState.isRecording,
-            focusRequester = state.focusRequester,
-            focusParkingRequester = state.focusParkingRequester,
-            focusRequestToken = state.focusRequestToken,
-            keyboardController = state.keyboardController,
-        ),
-    )
+    // A change of editing target reuses the input connection and requests the IME once.
+    // Dismissing only the keyboard leaves this key and the search session untouched.
+    key(picker?.let { it::class }) {
+        InputSheetFocusRequestEffects(
+            state =
+            InputSheetFocusRequestState(
+                sessionState = state.sessionState,
+                editorAcceptsFocus = state.editorAcceptsFocus,
+                isRecording = state.sheetState.surface.recordingState.isRecording,
+                focusRequester = state.focusRequester,
+                focusParkingRequester = state.focusParkingRequester,
+                focusRequestToken = state.focusRequestToken,
+                keyboardController = state.keyboardController,
+            ),
+        )
+    }
     InputSheetSubmissionResetEffect(
         inputText = state.inputText,
         isSubmitting = state.sessionState.isSubmitting,

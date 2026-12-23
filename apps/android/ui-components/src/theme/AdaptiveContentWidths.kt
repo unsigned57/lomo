@@ -16,9 +16,6 @@ import androidx.compose.ui.unit.dp
 object AdaptiveContentWidths {
     /** Memo cards and prose: roughly 75 Latin or 40 CJK characters per line at body size. */
     val Reading: Dp = 720.dp
-
-    /** Settings rows, forms and dashboards that read as one column of controls. */
-    val Panel: Dp = 840.dp
 }
 
 /**

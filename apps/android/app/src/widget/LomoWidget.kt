@@ -39,6 +39,7 @@ import androidx.glance.text.TextStyle
 import com.lomo.app.R
 import com.lomo.app.WidgetDestination
 import com.lomo.app.util.MarkdownCleanupFormatter
+import com.lomo.app.widget.QuickNotesContent.Notice
 import com.lomo.domain.model.Memo
 import kotlin.math.roundToInt
 
@@ -256,63 +257,40 @@ private fun QuickNotesFeedBody(
     isPreview: Boolean = false,
 ) {
     Box(modifier = modifier) {
-        when (snapshot.availability) {
-            WidgetSnapshotAvailability.UNAVAILABLE ->
-                WidgetNoticeCard(
-                    context = context,
-                    iconRes = R.drawable.ic_note_add,
-                    message = context.getString(R.string.widget_snapshot_unavailable),
-                )
-
-            WidgetSnapshotAvailability.REDACTED ->
-                WidgetNoticeCard(
-                    context = context,
-                    iconRes = R.drawable.ic_widget_lock,
-                    message =
-                    if (snapshot.items.isNotEmpty()) {
-                        context.getString(R.string.widget_redacted_preview)
-                    } else {
-                        context.getString(R.string.widget_redacted_summary)
+        when (val content = snapshot.quickNotes) {
+            is Notice -> WidgetNoticeCard(
+                context = context,
+                iconRes = when (content) {
+                    Notice.Locked, Notice.HiddenPreview -> R.drawable.ic_widget_lock
+                    Notice.Unavailable, Notice.EmptyNotebook -> R.drawable.ic_note_add
+                },
+                message = context.getString(
+                    when (content) {
+                        Notice.Unavailable -> R.string.widget_snapshot_unavailable
+                        Notice.Locked -> R.string.widget_redacted_summary
+                        Notice.HiddenPreview -> R.string.widget_redacted_preview
+                        Notice.EmptyNotebook -> R.string.widget_no_memos
                     },
-                )
+                ),
+                onClick = widgetLaunchAction(context, content.target),
+            )
 
-            WidgetSnapshotAvailability.READY -> {
-                if (snapshot.items.isEmpty()) {
-                    WidgetNoticeCard(
-                        context = context,
-                        iconRes = R.drawable.ic_note_add,
-                        message = context.getString(R.string.widget_no_memos),
-                        onClick = widgetLaunchAction(context, WidgetLaunchTarget.CreateMemo),
-                    )
-                } else if (isPreview) {
-                    Column(modifier = GlanceModifier.fillMaxSize()) {
-                        snapshot.items.forEachIndexed { index, item ->
-                            QuickNotesMemoCard(
-                                context = context,
-                                item = item,
-                                nowMillis = nowMillis,
-                            )
-                            if (index < snapshot.items.lastIndex) {
-                                Spacer(GlanceModifier.height(6.dp))
-                            }
-                        }
+            is QuickNotesContent.Notes -> if (isPreview) {
+                Column(modifier = GlanceModifier.fillMaxSize()) {
+                    content.items.forEachIndexed { index, item ->
+                        QuickNotesMemoCard(context, item, nowMillis)
+                        if (index < content.items.lastIndex) Spacer(GlanceModifier.height(6.dp))
                     }
-                } else {
-                    LazyColumn(modifier = GlanceModifier.fillMaxSize()) {
-                        itemsIndexed(
-                            items = snapshot.items,
-                            itemId = { _, item -> stableWidgetListItemId(item.id) },
-                        ) { index, item ->
-                            Column(modifier = GlanceModifier.fillMaxWidth()) {
-                                QuickNotesMemoCard(
-                                    context = context,
-                                    item = item,
-                                    nowMillis = nowMillis,
-                                )
-                                if (index < snapshot.items.lastIndex) {
-                                    Spacer(GlanceModifier.height(6.dp))
-                                }
-                            }
+                }
+            } else {
+                LazyColumn(modifier = GlanceModifier.fillMaxSize()) {
+                    itemsIndexed(
+                        items = content.items,
+                        itemId = { _, item -> stableWidgetListItemId(item.id) },
+                    ) { index, item ->
+                        Column(modifier = GlanceModifier.fillMaxWidth()) {
+                            QuickNotesMemoCard(context, item, nowMillis)
+                            if (index < content.items.lastIndex) Spacer(GlanceModifier.height(6.dp))
                         }
                     }
                 }

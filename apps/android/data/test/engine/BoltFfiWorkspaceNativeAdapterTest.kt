@@ -1,45 +1,3 @@
-/*
- * Behavior Contract:
- * - Unit under test: BoltFfiWorkspaceNativeAdapter typed RenderDocument and scan boundary conversion.
- * - Owning layer: data (sole generated-binding adapter); Markdown semantics remain lomo-workspace.
- * - Priority tier: P0.
- * - Capability: reconstruct the nested domain Render IR from generated flat nodes without parsing Markdown.
- *
- * Scenarios:
- * - Given a valid v1 paragraph/tag hierarchy, when converted, then typed hierarchy/text/source byte
- *   span are preserved.
- * - Given link/image/task/table transport nodes, when converted, then their nested domain variants
- *   preserve destinations, action spans, header cells, and row grouping.
- * - Given an unknown schema or mismatched node count, when converted, then the boundary fails closed.
- * - Given an out-of-source span, excessive depth, or half-present action span, when converted, then
- *   the boundary fails closed instead of truncating or inventing a default.
- * - Given a scan summary with a typed exchange content reference, when converted, then the complete
- *   exact memo content is resolved and no preview/source fallback exists.
- * - Given typed reminder facts and identity in a scan summary, when converted, then every field is
- *   preserved for the session-owned query/rewrite boundary.
- * - Given Rust-parsed affected memo facts in a document command result, when converted, then the
- *   projection identity, source fingerprint, tags, attachments, and semantic flags are preserved.
- * - Given a trash command result and trash scan page, when converted, then the durable timestamp,
- *   recoverable body reference, and Rust-parsed memo facts cross without Kotlin reconstruction.
- *
- * Observable outcomes:
- * - Domain MarkdownRenderBlock/Inline fields, complete scan content, and structured boundary errors.
- *
- * TDD proof:
- * - RED before the fix: generated RenderDocument exposes typed nodes, while the adapter still expects
- *   blocksJson and has no validated typed-node snapshot surface.
- * - RED on 2026-08-09: generated trash DTOs had no data-owned snapshot mapping.
- *
- * Excludes:
- * - Markdown recognition, Compose layout, generated binding internals, engine lifecycle.
- *
- * Test Change Justification:
- * - Reason category: workspace FFI adapter trash and history scanning mapping.
- * - Old behavior/assertion being replaced: document command without trash facts mapping.
- * - Why old assertion is no longer correct: added trash scan and command DTO adapters across BoltFFI boundary.
- * - Coverage preserved by: render node conversion and trash scan/command mappings remain fully verified.
- * - Why this is not fitting the test to the implementation: verifies cross-language DTO data loss prevention.
- */
 package com.lomo.data.engine
 
 import com.lomo.domain.model.markdown.MarkdownRenderBlock
@@ -48,13 +6,10 @@ import com.lomo.domain.model.markdown.MarkdownSourceSpan
 import com.lomo.nativebridge.RenderDocument
 import com.lomo.nativebridge.RenderNode
 import com.lomo.nativebridge.RenderNodeKind
-import com.lomo.nativebridge.WorkspaceDocumentCommandResult
-import com.lomo.nativebridge.WorkspaceDocumentMemoFacts
 import io.kotest.assertions.throwables.shouldThrow
 import io.kotest.core.spec.style.FunSpec
 import io.kotest.matchers.shouldBe
 import io.kotest.matchers.types.shouldBeInstanceOf
-import java.security.MessageDigest
 
 class BoltFfiWorkspaceNativeAdapterTest :
     FunSpec({
@@ -206,49 +161,7 @@ class BoltFfiWorkspaceNativeAdapterTest :
                 ).toDomainDocument(sourceContent = "text")
             }.code shouldBe "render_action_span_incomplete"
         }
-
-        test("given affected memo facts when command result converts then projection facts are preserved") {
-            val result =
-                WorkspaceDocumentCommandResult(
-                    path = "2026_08_09.md",
-                    resultFingerprint = "a".repeat(64),
-                    bytesWritten = 42uL,
-                    affectedMemo =
-                    WorkspaceDocumentMemoFacts(
-                        path = "2026_08_09.md",
-                        identity = "2026_08_09_20:44:00_0",
-                        timePart = "20:44:00",
-                        fingerprint = "a".repeat(64),
-                        tags = listOf("rust"),
-                        attachments = listOf("images/probe.png"),
-                        reminders = emptyList(),
-                        hasTodo = true,
-                        hasUrl = true,
-                        content = null,
-                    ),
-                )
-
-            val snapshot = result.toSnapshot()
-
-            snapshot.affectedMemo shouldBe
-                WorkspaceDocumentMemoFactsSnapshot(
-                    path = "2026_08_09.md",
-                    identity = "2026_08_09_20:44:00_0",
-                    timePart = "20:44:00",
-                    fingerprint = "a".repeat(64),
-                    tags = listOf("rust"),
-                    attachments = listOf("images/probe.png"),
-                    reminders = emptyList(),
-                    hasTodo = true,
-                    hasUrl = true,
-                )
-        }
     })
-
-private fun testSha256Hex(bytes: ByteArray): String = MessageDigest
-    .getInstance("SHA-256")
-    .digest(bytes)
-    .joinToString(separator = "") { byte -> "%02x".format(byte) }
 
 private fun renderDocument(
     schemaVersion: UInt = 1u,

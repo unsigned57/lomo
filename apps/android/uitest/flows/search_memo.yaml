@@ -1,31 +1,55 @@
-# Behavior Contract: Given main, when search opens, then its input is focused before typing.
-# Typing must reach the query without a second tap; keyboard visibility is also captured via dumpsys.
-# Creates a memo with a distinctive probe string, then proves the search
-# surface filters down to it.
 appId: com.lomo.app
 ---
-- launchApp
 - runFlow: setup_workspace.yaml
-- tapOn:
-    id: "benchmark_main_create_fab"
-- assertVisible:
-    id: "benchmark_input_editor"
+- evalScript: ${output.run = String(Date.now())}
+- runFlow: common/new_memo.yaml
 - tapOn:
     id: "benchmark_input_editor"
-- inputText: "uitest-search-probe-xyzzy"
+- inputText: "Red notebook cobalt${output.run}"
 - hideKeyboard
 - tapOn:
     id: "benchmark_input_submit"
-- assertVisible: "uitest-search-probe-xyzzy"
+- assertVisible: "Red notebook cobalt${output.run}"
+- runFlow: common/new_memo.yaml
+- tapOn:
+    id: "benchmark_input_editor"
+- inputText: "Blue notebook amber${output.run}"
+- hideKeyboard
+- tapOn:
+    id: "benchmark_input_submit"
+- assertVisible: "Blue notebook amber${output.run}"
 - tapOn:
     id: "benchmark_main_search_button"
-- assertVisible:
-    id: "benchmark_search_input"
 - assertVisible:
     focused: true
     childOf:
       id: "benchmark_search_input"
-- inputText: "xyzzy"
-- assertVisible: "xyzzy"
-- assertVisible: "uitest-search-probe-xyzzy"
+- inputText: " cobalt${output.run} "
+- assertVisible: "Red notebook cobalt${output.run}"
+- assertNotVisible: "Blue notebook amber${output.run}"
 - takeScreenshot: search-result
+- tapOn:
+    id: "benchmark_search_clear"
+- assertVisible: "Type to search"
+- assertNotVisible: "Red notebook cobalt${output.run}"
+- tapOn:
+    id: "benchmark_search_input"
+- inputText: "missing${output.run}"
+- assertVisible: "No results found"
+- assertNotVisible: "Red notebook cobalt${output.run}"
+- assertNotVisible: "Blue notebook amber${output.run}"
+- tapOn:
+    id: "benchmark_search_clear"
+- tapOn:
+    id: "benchmark_search_input"
+- inputText: "cobalt${output.run}"
+- assertVisible: "Red notebook cobalt${output.run}"
+- hideKeyboard
+- tapOn:
+    id: "benchmark_memo_menu_.*"
+- tapOn: "Jump"
+- assertVisible:
+    id: "benchmark_main_root"
+- assertNotVisible:
+    id: "benchmark_search_input"
+- assertVisible: "Red notebook cobalt${output.run}"

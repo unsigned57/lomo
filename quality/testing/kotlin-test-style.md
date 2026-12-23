@@ -32,6 +32,11 @@ on plain `FunSpec`, construct collaborators inside each test or reset in `before
 
 ## Collaborators and asynchronous behavior
 
+Drive screen actions through the same inputs used by the UI and collect the output a user sees.
+For paged results, present rows through the public Paging API. Control time and delayed repository
+responses at the boundary. Keep real use cases in the path. A UI journey should also exercise the
+actual query, persistence and display together.
+
 - **Fakes for stateful collaborators**: use real values, small fixtures, or module `testing/fakes/`
   implementations for `*Dao`, `*Repository`, `*DataSource`, stores, and flows (`MockedStatefulCollaborator`
   rejects `mockk` on `Dao`/`Repository`/`DataSource`). Give new fakes only the behavior needed.

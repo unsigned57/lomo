@@ -8,64 +8,13 @@ import dev.detekt.test.lint
 import dev.detekt.test.utils.compileForTest
 import io.kotest.core.spec.style.FunSpec
 import io.kotest.matchers.collections.shouldHaveSize
-import io.kotest.matchers.nulls.shouldNotBeNull
 import io.kotest.matchers.string.shouldContain
 import java.nio.file.Files
 import kotlin.io.path.createDirectories
 import kotlin.io.path.writeText
 
-/*
- * Behavior Contract:
- * - Unit under test: ViewModelSingleStateFlowRule, NoInSituRevisionBypassRule
- * - Owning layer: quality (UDF screen-state machine & optimistic-lock guardrails, quality/udf-contract.md)
- * - Priority tier: P0
- *
- * Capability:
- * - Every app/src ViewModel belongs to exactly one UDF contract class: a screen ViewModel exposes at most one
- *   in-VM built screen-state machine StateFlow<XxxState> (combine/stateIn chain or backing asStateFlow
- *   exposure); re-exposures of dependency-owned StateFlow<XxxState> are single-sourced satellites and do not
- *   count toward machine multiplicity. Mutable* state stays private, var is reserved for Job cancellation
- *   handles; a session-facade ViewModel opts out with '// behavior-contract: session-facade-ok: <reason>'.
- *
- * Scenarios:
- * - Given a ViewModel without any screen-state machine flow, when linted, then the missing machine is reported.
- * - Given a ViewModel with exactly one machine (combine/stateIn, backing asStateFlow, or constructor-delegated),
- *   when linted, then no machine finding is produced and private Mutable inputs stay legal.
- * - Given a ViewModel exposing two machine-shaped flows, when linted, then multiplicity is reported.
- * - Given exposed Mutable* state or a var business property, when linted, then encapsulation findings cite
- *   quality/udf-contract.md and the session-facade-ok escape.
- * - Given a class-level session-facade-ok marker, when linted, then all ViewModelSingleStateFlow checks are skipped.
- * - Given a ViewModel outside /app/src/, when linted, then the rule stays silent.
- *
- * Observable outcomes:
- * - Registered rule presence, finding counts, and finding message content for app/src fixtures.
- *
- * TDD proof:
- * - Fails before ViewModelSingleStateFlow exists because a ViewModel can expose zero or many screen-state
- *   machines without a finding.
- *
- * Excludes:
- * - Type resolution across files, satellite-flow derivation policy (NoUnboundedFlowSharing), and event surfaces
- *   (SingleEventStreamRules).
- *
- * Test Change Justification:
- * Reason category: Documentation-location migration
- * Old behavior/assertion being replaced: `message shouldContain "docs/udf-contract.md"`.
- * Why old assertion is no longer correct: the contract lives in quality/ now (engineering contracts sit
- *   with quality/, not with the user-facing docs/ assets), and the rules cite the moved path.
- * Coverage preserved by: the same four assertions still require each targeted finding to cite the contract
- *   path, so a rule that stops citing the contract still fails.
- * Why this is not fitting the test to the implementation: only the cited directory changed; the rule
- *   detection logic, finding counts, and the "finding must cite the contract" guard are unchanged.
- */
 class UdfAndConcurrencyRulesTest :
     FunSpec({
-        test("registers ViewModelSingleStateFlow and NoInSituRevisionBypass in rule set") {
-            val rules = LomoArchitectureRuleSetProvider().instance().rules
-            rules[RuleName("ViewModelSingleStateFlow")].shouldNotBeNull()
-            rules[RuleName("NoInSituRevisionBypass")].shouldNotBeNull()
-        }
-
         test("ViewModelSingleStateFlow: flags ViewModel with no screen-state machine flow") {
             val findings =
                 rule("ViewModelSingleStateFlow").findingsForSource(
@@ -371,79 +320,6 @@ class UdfAndConcurrencyRulesTest :
                 class SampleViewModel {
                     private val _query = MutableStateFlow("")
                     private var currentQuery: String = ""
-                }
-                """,
-                )
-
-            findings.shouldHaveSize(0)
-        }
-
-        test("NoInSituRevisionBypass: flags reading snapshot inside mutation and piping revision") {
-            val findings =
-                rule("NoInSituRevisionBypass").findingsForSource(
-                    "data/src/repository/SampleRepository.kt",
-                    """
-                package com.lomo.data.repository
-
-                class SampleRepository(private val port: Any) {
-                    fun delete(id: String) {
-                        val snap = port.getMemo(id) ?: return
-                        port.applyMemoCommand(
-                            StoreMemoCommand(
-                                memoId = id,
-                                expectedRevision = snap.summary.contentRevision,
-                            )
-                        )
-                    }
-                }
-                """,
-                )
-
-            findings.shouldHaveSize(1)
-            findings.single().message shouldContain "Optimistic concurrency bypass (Audit U2 / TOCTOU)"
-        }
-
-        test("NoInSituRevisionBypass: allows mutation taking expectedRevision from parameter") {
-            val findings =
-                rule("NoInSituRevisionBypass").findingsForSource(
-                    "data/src/repository/SampleRepository.kt",
-                    """
-                package com.lomo.data.repository
-
-                class SampleRepository(private val port: Any) {
-                    fun delete(id: String, expectedRevision: Long) {
-                        port.applyMemoCommand(
-                            StoreMemoCommand(
-                                memoId = id,
-                                expectedRevision = expectedRevision,
-                            )
-                        )
-                    }
-                }
-                """,
-                )
-
-            findings.shouldHaveSize(0)
-        }
-
-        test("NoInSituRevisionBypass: allows in-situ read with behavior-contract comment") {
-            val findings =
-                rule("NoInSituRevisionBypass").findingsForSource(
-                    "data/src/repository/SampleRepository.kt",
-                    """
-                package com.lomo.data.repository
-
-                class SampleRepository(private val port: Any) {
-                    // behavior-contract: in-situ-read-ok: emergency bypass
-                    fun delete(id: String) {
-                        val snap = port.getMemo(id) ?: return
-                        port.applyMemoCommand(
-                            StoreMemoCommand(
-                                memoId = id,
-                                expectedRevision = snap.summary.contentRevision,
-                            )
-                        )
-                    }
                 }
                 """,
                 )

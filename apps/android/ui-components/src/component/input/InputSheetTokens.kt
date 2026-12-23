@@ -63,9 +63,6 @@ internal object InputSheetTokens {
     val RecordingStopButtonSize = 72.dp
     val RecordingStopIconSize = 36.dp
 
-    const val ToolbarDragScaleFactor = 1.05f
-    const val ToolbarDragAlpha = 0.92f
-
     val ToolbarIslandShape = AppShapes.Full
     val ToolbarIslandContentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp)
     val SecondaryTrayPillShape = AppShapes.Large
@@ -80,6 +77,10 @@ internal object InputSheetTokens {
 
     fun disabledToolIconColor(colorScheme: ColorScheme): Color =
         colorScheme.onSurfaceVariant.copy(alpha = DisabledToolIconAlpha)
+
+    private const val LinkAddressAlpha = 0.82f
+
+    fun linkAddressColor(scheme: ColorScheme): Color = scheme.onSurfaceVariant.copy(alpha = LinkAddressAlpha)
 
     private const val PlaceholderAlpha = 0.5f
 

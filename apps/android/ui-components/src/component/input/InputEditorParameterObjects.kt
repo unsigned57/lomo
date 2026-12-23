@@ -29,12 +29,14 @@ internal data class InputEditorPanelCallbacks(
 
 internal data class InputEditorTextFieldState(
     val showsPlaceholder: Boolean,
+    val search: InputSheetPicker.Search?,
     val inputValue: TextFieldValue,
     val hintText: String,
     val focusRequester: FocusRequester,
     val textStyle: TextStyle,
     val placeholderTextStyle: TextStyle,
     val benchmarkEditorTag: String?,
+    val links: ImmutableList<InputEditorLink>,
     val hiddenTextRanges: ImmutableList<androidx.compose.ui.text.TextRange>,
     val inputState: androidx.compose.foundation.text.input.TextFieldState,
     val inputTransformation: androidx.compose.foundation.text.input.InputTransformation?,

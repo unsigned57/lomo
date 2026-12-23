@@ -5,12 +5,11 @@ import com.lomo.domain.model.ColorSource
 import com.lomo.domain.model.ContrastLevel
 import com.lomo.domain.model.FontPreference
 import com.lomo.domain.model.QuickBallAction
-import com.lomo.domain.model.QuickBallConfig
 import com.lomo.domain.model.QuickBallGesture
 import com.lomo.domain.model.ThemeMode
 import kotlinx.coroutines.flow.Flow
 
-interface DateTimePreferencesRepository {
+interface DisplayPreferencesRepository : TypographyPreferencesRepository {
     fun getThemeMode(): Flow<ThemeMode>
 
     suspend fun setThemeMode(mode: ThemeMode)
@@ -18,6 +17,18 @@ interface DateTimePreferencesRepository {
     fun getCalendarHeatmapThresholds(): Flow<CalendarHeatmapThresholds>
 
     suspend fun setCalendarHeatmapThresholds(thresholds: CalendarHeatmapThresholds)
+
+    suspend fun setColorSource(source: ColorSource)
+
+    suspend fun setPureBlackDarkEnabled(enabled: Boolean)
+
+    suspend fun setContrastLevel(level: ContrastLevel)
+
+    fun getColorHistory(): Flow<List<Int>>
+
+    fun getFontPreference(): Flow<FontPreference>
+
+    suspend fun setFontPreference(preference: FontPreference)
 }
 
 interface StoragePreferencesRepository {
@@ -31,45 +42,23 @@ interface StoragePreferencesRepository {
 }
 
 interface InteractionPreferencesRepository {
-    fun isHapticFeedbackEnabled(): Flow<Boolean>
-
     suspend fun setHapticFeedbackEnabled(enabled: Boolean)
-
-    fun isShowInputHintsEnabled(): Flow<Boolean>
 
     suspend fun setShowInputHintsEnabled(enabled: Boolean)
 
-    fun isDoubleTapEditEnabled(): Flow<Boolean>
-
     suspend fun setDoubleTapEditEnabled(enabled: Boolean)
 
-    fun isFreeTextCopyEnabled(): Flow<Boolean>
-
     suspend fun setFreeTextCopyEnabled(enabled: Boolean)
-}
-
-interface InteractionBehaviorPreferencesRepository {
-    fun getQuickBallConfig(): Flow<QuickBallConfig>
 
     suspend fun setQuickBallAction(gesture: QuickBallGesture, action: QuickBallAction)
 
     suspend fun resetQuickBallConfig()
 
-    fun isQuickSaveOnBackEnabled(): Flow<Boolean>
-
     suspend fun setQuickSaveOnBackEnabled(enabled: Boolean)
-
-    fun isScrollbarEnabled(): Flow<Boolean>
 
     suspend fun setScrollbarEnabled(enabled: Boolean)
 
-    fun isAutoOpenInputOnForegroundEnabled(): Flow<Boolean>
-
     suspend fun setAutoOpenInputOnForegroundEnabled(enabled: Boolean)
-}
-
-interface InputToolbarPreferencesRepository {
-    fun getInputToolbarToolOrder(): Flow<List<String>>
 
     suspend fun updateInputToolbarToolOrder(toolOrder: List<String>)
 }
@@ -91,15 +80,9 @@ interface SecurityPreferencesRepository {
 }
 
 interface ShareCardPreferencesRepository {
-    fun isShareCardShowTimeEnabled(): Flow<Boolean>
-
     suspend fun setShareCardShowTime(enabled: Boolean)
 
-    fun isShareCardShowBrandEnabled(): Flow<Boolean>
-
     suspend fun setShareCardShowBrand(enabled: Boolean)
-
-    fun getShareCardSignatureText(): Flow<String>
 
     suspend fun setShareCardSignatureText(text: String)
 }
@@ -125,57 +108,11 @@ interface MemoSnapshotPreferencesRepository {
 }
 
 interface TypographyPreferencesRepository {
-    fun getFontSizeScale(): Flow<Float>
-
     suspend fun setFontSizeScale(scale: Float)
-
-    fun getLineHeightScale(): Flow<Float>
 
     suspend fun setLineHeightScale(scale: Float)
 
-    fun getLetterSpacingScale(): Flow<Float>
-
     suspend fun setLetterSpacingScale(scale: Float)
-
-    fun getParagraphSpacingScale(): Flow<Float>
 
     suspend fun setParagraphSpacingScale(scale: Float)
 }
-
-interface ColorSchemePreferencesRepository {
-    fun getColorSource(): Flow<ColorSource>
-
-    suspend fun setColorSource(source: ColorSource)
-
-    fun isPureBlackDarkEnabled(): Flow<Boolean>
-
-    suspend fun setPureBlackDarkEnabled(enabled: Boolean)
-
-    fun getContrastLevel(): Flow<ContrastLevel>
-
-    suspend fun setContrastLevel(level: ContrastLevel)
-
-    fun getColorHistory(): Flow<List<Int>>
-
-    suspend fun addColorToHistory(argb: Int)
-}
-
-interface FontPreferencesRepository {
-    fun getFontPreference(): Flow<FontPreference>
-
-    suspend fun setFontPreference(preference: FontPreference)
-}
-
-interface PreferencesRepository :
-    DateTimePreferencesRepository,
-    StoragePreferencesRepository,
-    InteractionPreferencesRepository,
-    InteractionBehaviorPreferencesRepository,
-    InputToolbarPreferencesRepository,
-    SidebarTagOrderPreferencesRepository,
-    SecurityPreferencesRepository,
-    ShareCardPreferencesRepository,
-    SyncInboxPreferencesRepository,
-    TypographyPreferencesRepository,
-    ColorSchemePreferencesRepository,
-    FontPreferencesRepository

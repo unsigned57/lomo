@@ -266,29 +266,38 @@ impl SyncStateStore {
         Ok(has_rows != 0)
     }
 
-    /// Loads all baseline records sorted by canonical `path`.
-    ///
+    /// Visits rows in path order, optionally within a single canonical directory.
     /// # Errors
-    /// Returns [`LomoError`] on SQLite query failure or negative stored integer corruption.
-    pub fn load_baseline(&self) -> Result<Vec<SyncBaselineRecord>, LomoError> {
-        self.load_baseline_with_query(
+    /// Rejects invalid prefixes or sizes and stops immediately on database or visitor errors.
+    pub fn visit_baseline(
+        &self,
+        prefix: Option<&str>,
+        mut visit: impl FnMut(SyncBaselineRecord) -> Result<(), LomoError>,
+    ) -> Result<(), LomoError> {
+        self.visit_inventory(
             "SELECT path, partition_key, content_digest, size_bytes, mtime_ms,
-                    remote_etag, updated_at_ms, raw_entry_json FROM sync_baseline ORDER BY path",
-            [],
-        )
-    }
-
-    /// Loads baseline records only inside one canonical directory prefix.
-    ///
-    /// # Errors
-    /// Reports an invalid prefix, SQLite failures or corrupt rows.
-    pub fn load_baseline_under(&self, prefix: &str) -> Result<Vec<SyncBaselineRecord>, LomoError> {
-        let upper = directory_upper_bound(prefix)?;
-        self.load_baseline_with_query(
-            "SELECT path, partition_key, content_digest, size_bytes, mtime_ms,
-                    remote_etag, updated_at_ms, raw_entry_json FROM sync_baseline
-             WHERE path >= ?1 AND path < ?2 ORDER BY path",
-            params![prefix, upper],
+                    remote_etag, updated_at_ms, raw_entry_json FROM sync_baseline",
+            prefix,
+            |row| {
+                let path: String = row.get(0).map_err(|error| from_sqlite(&error))?;
+                let size: i64 = row.get(3).map_err(|error| from_sqlite(&error))?;
+                let size_bytes = u64::try_from(size).map_err(|_error| {
+                    corruption(
+                        "invalid_baseline_size",
+                        &format!("negative baseline size_bytes for {path}"),
+                    )
+                })?;
+                visit(SyncBaselineRecord {
+                    path,
+                    partition_key: row.get(1).map_err(|error| from_sqlite(&error))?,
+                    content_digest: row.get(2).map_err(|error| from_sqlite(&error))?,
+                    size_bytes,
+                    mtime_ms: row.get(4).map_err(|error| from_sqlite(&error))?,
+                    remote_etag: row.get(5).map_err(|error| from_sqlite(&error))?,
+                    updated_at_ms: row.get(6).map_err(|error| from_sqlite(&error))?,
+                    raw_entry_json: row.get(7).map_err(|error| from_sqlite(&error))?,
+                })
+            },
         )
     }
 
@@ -324,60 +333,32 @@ impl SyncStateStore {
         Ok(())
     }
 
-    fn load_baseline_with_query(
+    fn visit_inventory(
         &self,
-        sql: &str,
-        params: impl rusqlite::Params,
-    ) -> Result<Vec<SyncBaselineRecord>, LomoError> {
+        select: &'static str,
+        prefix: Option<&str>,
+        mut visit: impl FnMut(&rusqlite::Row<'_>) -> Result<(), LomoError>,
+    ) -> Result<(), LomoError> {
+        let (sql, bounds) = match prefix {
+            Some(prefix) => (
+                format!("{select} WHERE path >= ?1 AND path < ?2 ORDER BY path"),
+                Some([prefix.to_owned(), directory_upper_bound(prefix)?]),
+            ),
+            None => (format!("{select} ORDER BY path"), None),
+        };
         let mut stmt = self
             .connection
-            .prepare(sql)
+            .prepare(&sql)
             .map_err(|error| from_sqlite(&error))?;
-        let rows = stmt
-            .query_map(params, |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, i64>(3)?,
-                    row.get::<_, i64>(4)?,
-                    row.get::<_, Option<String>>(5)?,
-                    row.get::<_, i64>(6)?,
-                    row.get::<_, String>(7)?,
-                ))
-            })
-            .map_err(|error| from_sqlite(&error))?;
-
-        let mut records = Vec::new();
-        for row in rows {
-            let (
-                path,
-                partition_key,
-                content_digest,
-                size_bytes_i64,
-                mtime_ms,
-                remote_etag,
-                updated_at_ms,
-                raw_entry_json,
-            ) = row.map_err(|error| from_sqlite(&error))?;
-            let size_bytes = u64::try_from(size_bytes_i64).map_err(|_error| {
-                corruption(
-                    "invalid_baseline_size",
-                    &format!("negative baseline size_bytes for {path}"),
-                )
-            })?;
-            records.push(SyncBaselineRecord {
-                path,
-                partition_key,
-                content_digest,
-                size_bytes,
-                mtime_ms,
-                remote_etag,
-                updated_at_ms,
-                raw_entry_json,
-            });
+        let mut rows = match bounds {
+            Some(bounds) => stmt.query(bounds),
+            None => stmt.query([]),
         }
-        Ok(records)
+        .map_err(|error| from_sqlite(&error))?;
+        while let Some(row) = rows.next().map_err(|error| from_sqlite(&error))? {
+            visit(row)?;
+        }
+        Ok(())
     }
 
     /// Returns the total SQLite row changes made on this connection since open.
@@ -487,62 +468,26 @@ impl SyncStateStore {
         tx.commit().map_err(|error| from_sqlite(&error))
     }
 
-    /// Loads all tombstone records sorted by canonical `path`.
-    ///
+    /// Visits tombstones in path order, optionally within one canonical directory.
     /// # Errors
-    /// Returns [`LomoError`] on SQLite query failure.
-    pub fn load_tombstones(&self) -> Result<Vec<SyncTombstoneRecord>, LomoError> {
-        self.load_tombstones_with_query(
-            "SELECT path, deleted_at_ms, last_digest, raw_entry_json FROM sync_tombstone ORDER BY path",
-            [],
-        )
-    }
-
-    /// Loads tombstone records only inside one canonical directory prefix.
-    ///
-    /// # Errors
-    /// Reports an invalid prefix or SQLite read failure.
-    pub fn load_tombstones_under(
+    /// Rejects invalid prefixes and propagates SQLite or visitor failures.
+    pub fn visit_tombstones(
         &self,
-        prefix: &str,
-    ) -> Result<Vec<SyncTombstoneRecord>, LomoError> {
-        let upper = directory_upper_bound(prefix)?;
-        self.load_tombstones_with_query(
-            "SELECT path, deleted_at_ms, last_digest, raw_entry_json FROM sync_tombstone
-             WHERE path >= ?1 AND path < ?2 ORDER BY path",
-            params![prefix, upper],
-        )
-    }
-
-    fn load_tombstones_with_query(
-        &self,
-        sql: &str,
-        params: impl rusqlite::Params,
-    ) -> Result<Vec<SyncTombstoneRecord>, LomoError> {
-        let mut stmt = self
-            .connection
-            .prepare(sql)
-            .map_err(|error| from_sqlite(&error))?;
-        let rows = stmt
-            .query_map(params, |row| {
-                Ok(SyncTombstoneRecord {
-                    path: row.get(0)?,
-                    deleted_at_ms: row.get(1)?,
-                    last_digest: row.get(2)?,
-                    raw_entry_json: row.get(3)?,
+        prefix: Option<&str>,
+        mut visit: impl FnMut(SyncTombstoneRecord) -> Result<(), LomoError>,
+    ) -> Result<(), LomoError> {
+        self.visit_inventory(
+            "SELECT path, deleted_at_ms, last_digest, raw_entry_json FROM sync_tombstone",
+            prefix,
+            |row| {
+                visit(SyncTombstoneRecord {
+                    path: row.get(0).map_err(|error| from_sqlite(&error))?,
+                    deleted_at_ms: row.get(1).map_err(|error| from_sqlite(&error))?,
+                    last_digest: row.get(2).map_err(|error| from_sqlite(&error))?,
+                    raw_entry_json: row.get(3).map_err(|error| from_sqlite(&error))?,
                 })
-            })
-            .map_err(|error| from_sqlite(&error))?;
-        rows.collect::<Result<Vec<_>, _>>()
-            .map_err(|error| from_sqlite(&error))
-    }
-
-    /// Atomically replaces the entire `sync_tombstone` table.
-    ///
-    /// # Errors
-    /// Returns [`LomoError`] on validation or SQLite write failure.
-    pub fn replace_tombstones(&mut self, records: &[SyncTombstoneRecord]) -> Result<(), LomoError> {
-        self.replace_tombstones_inner(None, records)
+            },
+        )
     }
 
     /// Atomically writes `meta_key`/`meta_value` and replaces `sync_tombstone` in one transaction.
@@ -556,7 +501,20 @@ impl SyncStateStore {
         records: &[SyncTombstoneRecord],
     ) -> Result<(), LomoError> {
         validate_non_empty_token(meta_key, "invalid_sync_meta_key")?;
-        self.replace_tombstones_inner(Some((meta_key, meta_value)), records)
+        for record in records {
+            validate_non_empty_token(&record.path, "invalid_tombstone_path")?;
+        }
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| from_sqlite(&error))?;
+        upsert_meta_in_tx(&tx, meta_key, meta_value)?;
+        tx.execute("DELETE FROM sync_tombstone", [])
+            .map_err(|error| from_sqlite(&error))?;
+        if !records.is_empty() {
+            upsert_tombstones_in_tx(&tx, records)?;
+        }
+        tx.commit().map_err(|error| from_sqlite(&error))
     }
 
     /// Atomically upserts tombstone rows with `meta_key`/`meta_value` without rewriting untouched
@@ -579,29 +537,6 @@ impl SyncStateStore {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|error| from_sqlite(&error))?;
         upsert_meta_in_tx(&tx, meta_key, meta_value)?;
-        if !records.is_empty() {
-            upsert_tombstones_in_tx(&tx, records)?;
-        }
-        tx.commit().map_err(|error| from_sqlite(&error))
-    }
-
-    fn replace_tombstones_inner(
-        &mut self,
-        meta_entry: Option<(&str, &str)>,
-        records: &[SyncTombstoneRecord],
-    ) -> Result<(), LomoError> {
-        for record in records {
-            validate_non_empty_token(&record.path, "invalid_tombstone_path")?;
-        }
-        let tx = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|error| from_sqlite(&error))?;
-        if let Some((key, value)) = meta_entry {
-            upsert_meta_in_tx(&tx, key, value)?;
-        }
-        tx.execute("DELETE FROM sync_tombstone", [])
-            .map_err(|error| from_sqlite(&error))?;
         if !records.is_empty() {
             upsert_tombstones_in_tx(&tx, records)?;
         }

@@ -4,23 +4,28 @@ import com.lomo.domain.model.DiscoveredDevice
 import com.lomo.domain.model.GitMediaConflictChoice
 import com.lomo.domain.model.GitMediaConflictPage
 import com.lomo.domain.model.GitMediaSyncProvider
-import com.lomo.domain.model.SealedBackup
 import com.lomo.domain.repository.GitMediaSyncConfiguration
 import com.lomo.domain.repository.WorkspaceLayoutRepository
 import com.lomo.domain.repository.WorkspaceMirrorService
-import com.lomo.domain.repository.WorkspaceVolumeArchiveRepository
+import com.lomo.domain.repository.WorkspaceMutationLease
 
-class WorkspaceArchiveUseCase(private val archives: WorkspaceVolumeArchiveRepository) {
-    suspend fun backup(treeUri: String, sealed: SealedBackup?, compressText: Boolean) =
-        archives.backupToFolder(treeUri, sealed, compressText)
-
-    suspend fun restore(treeUri: String) = archives.restoreFromFolder(treeUri)
-}
-
-class WorkspaceLayoutUseCase(private val layout: WorkspaceLayoutRepository) {
+class WorkspaceLayoutUseCase(
+    private val layout: WorkspaceLayoutRepository,
+    private val lease: WorkspaceMutationLease,
+) {
     suspend fun inspect() = layout.inspect()
 
-    suspend fun migrate() = layout.migrate()
+    suspend fun chooseInitial(generation: Long, sharded: Boolean) = lease.withWrite { authority ->
+        check(authority.generation == generation) { "Workspace changed before layout selection" }
+        layout.chooseInitial(sharded)
+    }
+
+    suspend fun migrate(generation: Long) = lease.withWrite { authority ->
+        check(authority.generation == generation) { "Workspace changed before migration" }
+        layout.migrate()
+    }
+
+    suspend fun migrationProgress() = layout.migrationProgress()
 }
 
 class GitMediaSyncUseCase(private val configuration: GitMediaSyncConfiguration) {

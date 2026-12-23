@@ -1,27 +1,3 @@
-//! Test Change Justification:
-//! Reason category: mechanical migration.
-//! Old behavior/assertion being replaced: SHA2 digest formatting via `LowerHex`.
-//! Why old assertion is no longer correct: SHA2 0.11 returns byte arrays without `LowerHex`.
-//! Coverage preserved by: identical input bytes, expected strings, golden vectors and failures.
-//! Why this is not fitting the test to the implementation: only digest-to-text API spelling
-//! changes; the existing shared encoder retains the same fixed-width lowercase bytes.
-//!
-//! Behavior Contract:
-//! Capability: LAN device tests require two explicit, independent endpoints; owner xtask; P1.
-//! Scenarios:
-//! - Given the LAN selector without a peer, when dispatched, then it fails before device work.
-//! - Given a peer on an ordinary single-device flow, when dispatched, then it rejects the mismatch.
-//! - Given aliases, malformed/duplicate codes or self/duplicate discovery rows, then evidence is rejected.
-//! - Given received Markdown and linked attachments, when verified, then exactly one durable marker
-//!   and original attachment hashes are required; rejection requires zero imported markers.
-//! - Given missing, duplicated, corrupt or unreferenced content, when verified, then it fails.
-//!
-//! Observable outcomes: nonzero CLI exit and the precise rejected precondition.
-//! TDD proof: RED `cargo test -p lomo-xtask --test android_lan_uitest_contract --locked`;
-//! the old runner treats `lan_share` as a missing YAML and rejects --peer as unknown.
-//!
-//! Excludes: real multicast, UI consent and transfer; those require the two-device diagnostic.
-
 #[cfg(test)]
 mod tests {
     use std::{fs, process::Command};
@@ -87,6 +63,29 @@ mod tests {
             ensure!(lan_pairing_code(&hierarchy(anchor, &values)).is_err());
         }
         ensure!(lan_pairing_code(&hierarchy("unrelated-six-digit-number", &["123456"])).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn discovery_reads_names_in_cards_and_excludes_the_device_name_editor() -> Result<()> {
+        let row = |name: &str| {
+            json!({
+                "attributes": {"resource-id": "benchmark_lan_peer_name"},
+                "children": [{"children": [
+                    {"attributes": {"text": name}},
+                    {"attributes": {"text": "192.168.1.2:443"}}
+                ]}]
+            })
+        };
+        let editor = json!({"attributes": {"resource-id": "benchmark_lan_device_name_input", "text": "local"}});
+        let tree = json!({"children": [editor, row("remote")]});
+        lan_verify_discovery(&tree, "local", "remote")?;
+        for extra in ["remote", "local"] {
+            let invalid = json!({"children": [row("remote"), row(extra)]});
+            ensure!(lan_verify_discovery(&invalid, "local", "remote").is_err());
+        }
+        let unrelated = json!({"children": [row("different"), {"attributes": {"text": "remote"}}]});
+        ensure!(lan_verify_discovery(&unrelated, "local", "remote").is_err());
         Ok(())
     }
 

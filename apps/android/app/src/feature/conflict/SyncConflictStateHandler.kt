@@ -17,29 +17,15 @@ internal fun SyncConflictStateHost(
     controller: SyncConflictDialogController,
 ) {
     providers.forEach { provider ->
-        SyncConflictStateHandler(
-            syncState = syncStates[provider] ?: UnifiedSyncState.Idle,
-            provider = provider,
-            onShowConflictDialog = controller.onShowConflictDialog,
-            onShowReviewDialog = controller.onShowReviewDialog,
-        )
-    }
-}
-
-@Composable
-internal fun SyncConflictStateHandler(
-    syncState: UnifiedSyncState,
-    provider: SyncBackendType,
-    onShowConflictDialog: (SyncConflictSet) -> Unit,
-    onShowReviewDialog: (SyncReviewSession) -> Unit,
-) {
-    LaunchedEffect(syncState, provider) {
-        consumeProviderSyncConflictState(
-            syncState = syncState,
-            provider = provider,
-            onShowConflictDialog = onShowConflictDialog,
-            onShowReviewDialog = onShowReviewDialog,
-        )
+        val state = syncStates[provider] ?: UnifiedSyncState.Idle
+        LaunchedEffect(state, provider) {
+            consumeSyncConflictState(
+                syncState = state,
+                provider = provider,
+                onShowConflictDialog = controller.onShowConflictDialog,
+                onShowReviewDialog = controller.onShowReviewDialog,
+            )
+        }
     }
 }
 
@@ -61,22 +47,6 @@ internal fun RemoteSyncConflictPollHost(
 }
 
 internal fun consumeSyncConflictState(
-    syncState: UnifiedSyncState,
-    providers: Set<SyncBackendType>,
-    onShowConflictDialog: (SyncConflictSet) -> Unit,
-    onShowReviewDialog: (SyncReviewSession) -> Unit,
-) {
-    providers.forEach { provider ->
-        consumeProviderSyncConflictState(
-            syncState = syncState,
-            provider = provider,
-            onShowConflictDialog = onShowConflictDialog,
-            onShowReviewDialog = onShowReviewDialog,
-        )
-    }
-}
-
-private fun consumeProviderSyncConflictState(
     syncState: UnifiedSyncState,
     provider: SyncBackendType,
     onShowConflictDialog: (SyncConflictSet) -> Unit,

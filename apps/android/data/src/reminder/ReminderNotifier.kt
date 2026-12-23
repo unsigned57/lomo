@@ -57,13 +57,7 @@ class ReminderNotifier(private val context: Context, private val resources: Data
         notificationManager.createNotificationChannel(channel)
     }
 
-    fun showFor(
-        memoId: String,
-        marker: ReminderMarker,
-        occurrenceId: String,
-        memoTitle: String,
-        mainActivityIntent: Intent,
-    ): ReminderDelivery {
+    fun showFor(memoId: String, marker: ReminderMarker, occurrenceId: String, memoTitle: String): ReminderDelivery {
         ensureChannel()
         if (!notificationManager.areNotificationsEnabled()) {
             return ReminderDelivery.NotDelivered(ReminderDelivery.NotDelivered.Cause.NotificationsDisabled)
@@ -80,7 +74,7 @@ class ReminderNotifier(private val context: Context, private val resources: Data
         val tag = ReminderRequestCodePolicy.occurrenceTag(occurrenceId)
 
         val openIntent =
-            mainActivityIntent.apply {
+            (context.packageManager.getLaunchIntentForPackage(context.packageName) ?: Intent()).apply {
                 flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
                 action = ReminderIntents.ACTION_OPEN
                 putExtra(ReminderIntents.EXTRA_MEMO_ID, memoId)

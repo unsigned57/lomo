@@ -4,7 +4,6 @@ import com.lomo.domain.model.CredentialField
 import com.lomo.domain.model.CredentialReadAuthorization
 import com.lomo.domain.model.CredentialSecretReadResult
 import com.lomo.domain.model.StoredCredentialStatus
-import com.lomo.domain.model.provider
 import com.lomo.domain.repository.CredentialRepository
 import com.lomo.domain.repository.SecuritySessionPolicy
 import kotlinx.coroutines.runBlocking

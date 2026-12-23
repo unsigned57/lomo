@@ -5,11 +5,15 @@ import android.content.Intent
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
@@ -21,6 +25,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
@@ -35,45 +40,38 @@ import com.lomo.domain.model.EngineFailureCategory
 import com.lomo.domain.model.EngineRetryDisposition
 import com.lomo.domain.model.MAX_ARCHIVE_YEAR
 import com.lomo.domain.model.SealedBackup
+import com.lomo.domain.model.StorageArea
+import com.lomo.domain.model.StorageAreaUpdate
+import com.lomo.domain.model.StorageLocation
+import com.lomo.domain.model.SyncBackendType
 import com.lomo.domain.model.WorkspaceFailureStage
 import com.lomo.domain.model.contentTreeUrisMatch
-import com.lomo.domain.usecase.WorkspaceArchiveUseCase
 import com.lomo.ui.component.common.LomoTextButton
+import com.lomo.ui.theme.AppShapes
+import com.lomo.ui.theme.AppSpacing
+import com.lomo.ui.util.LocalAppHapticFeedback
 import kotlinx.coroutines.launch
 import org.koin.compose.koinInject
 
 @Composable
 internal fun rememberStoragePickerActions(
-    storageFeature: SettingsStorageFeatureViewModel,
-    s3Feature: SettingsS3FeatureViewModel,
+    storageFeature: SettingsStorageActions,
+    s3Feature: S3SettingsActions,
     snackbarHostState: SnackbarHostState,
-): StoragePickerActions = StoragePickerActions(
-    openRoot =
-    rememberTreePickerAction(
-        onUriSelected = storageFeature::updateRootUri,
+): StoragePickerActions {
+    @Composable
+    fun picker(area: StorageArea) = rememberTreePickerAction(
+        onUriSelected = { storageFeature.updateDirectory(StorageAreaUpdate(area, StorageLocation(it))) },
         snackbarHostState = snackbarHostState,
-    ),
-    openImage =
-    rememberTreePickerAction(
-        onUriSelected = storageFeature::updateImageUri,
-        snackbarHostState = snackbarHostState,
-    ),
-    openVoice =
-    rememberTreePickerAction(
-        onUriSelected = storageFeature::updateVoiceUri,
-        snackbarHostState = snackbarHostState,
-    ),
-    openSyncInbox =
-    rememberTreePickerAction(
-        onUriSelected = storageFeature::updateSyncInboxUri,
-        snackbarHostState = snackbarHostState,
-    ),
-    openS3LocalSyncDirectory =
-    rememberTreePickerAction(
-        onUriSelected = s3Feature.updateLocalSyncDirectory,
-        snackbarHostState = snackbarHostState,
-    ),
-)
+    )
+    return StoragePickerActions(
+        openRoot = picker(StorageArea.ROOT),
+        openImage = picker(StorageArea.IMAGE),
+        openVoice = picker(StorageArea.VOICE),
+        openSyncInbox = picker(StorageArea.SYNC_INBOX),
+        openS3LocalSyncDirectory = rememberTreePickerAction(s3Feature.updateLocalSyncDirectory, snackbarHostState),
+    )
+}
 
 @Composable
 private fun rememberTreePickerAction(
@@ -104,7 +102,7 @@ private fun rememberTreePickerAction(
 
 @Composable
 internal fun rememberMigrationPickerActions(
-    migrationFeature: SettingsMigrationFeatureViewModel,
+    migrationFeature: SettingsMigrationActions,
     snackbarHostState: SnackbarHostState,
     unknownErrorMessage: String,
 ): MigrationPickerActions {
@@ -112,7 +110,6 @@ internal fun rememberMigrationPickerActions(
     val scope = rememberCoroutineScope()
     val exportSettingsPassword = remember { mutableStateOf("") }
     val importSettingsPassword = remember { mutableStateOf("") }
-    val archives = koinInject<WorkspaceArchiveUseCase>()
     val pendingRestore = rememberSaveable { mutableStateOf<String?>(null) }
     val restoreFolderLauncher =
         rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
@@ -126,7 +123,7 @@ internal fun rememberMigrationPickerActions(
             confirmButton = {
                 LomoTextButton(onClick = {
                     pendingRestore.value = null
-                    migrationFeature.restoreWorkspaceFolder(archives, treeUri)
+                    migrationFeature.restoreWorkspaceFolder(treeUri)
                 }) { Text(stringResource(R.string.settings_migration_restore_title)) }
             },
             dismissButton = {
@@ -160,8 +157,8 @@ internal fun rememberMigrationPickerActions(
             )
         }
     return MigrationPickerActions(
-        exportNotesArchive = rememberFullArchivePicker(archives, migrationFeature),
-        exportIncrementalArchive = rememberIncrementalArchivePicker(archives, migrationFeature),
+        exportNotesArchive = rememberFullArchivePicker(migrationFeature),
+        exportIncrementalArchive = rememberIncrementalArchivePicker(migrationFeature),
         importNotesArchive = { restoreFolderLauncher.launch(null) },
         importLegacyNotesArchive = {
             runCatching {
@@ -202,20 +199,26 @@ internal fun rememberMigrationPickerActions(
 }
 
 @Composable
-private fun rememberFullArchivePicker(
-    archives: WorkspaceArchiveUseCase,
-    migration: SettingsMigrationFeatureViewModel,
-): () -> Unit {
+private fun rememberFullArchivePicker(migration: SettingsMigrationActions): () -> Unit {
     val choosingOptions = rememberSaveable { mutableStateOf(false) }
     val compressText = rememberSaveable { mutableStateOf(false) }
     val output = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
-        if (uri != null) migration.backupWorkspaceFolder(archives, uri.toString(), compressText.value)
+        if (uri != null) migration.backupWorkspaceFolder(uri.toString(), compressText.value)
     }
     if (choosingOptions.value) {
         AlertDialog(
             onDismissRequest = { choosingOptions.value = false },
             title = { Text(stringResource(R.string.settings_migration_export_notes)) },
-            text = { ArchiveTextCompressionOption(compressText.value) { compressText.value = it } },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(AppSpacing.MediumSmall)) {
+                    Text(
+                        text = stringResource(R.string.settings_migration_export_notes_subtitle),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    ArchiveTextCompressionOption(compressText.value) { compressText.value = it }
+                }
+            },
             confirmButton = {
                 LomoTextButton(
                     onClick = {
@@ -235,10 +238,7 @@ private fun rememberFullArchivePicker(
 }
 
 @Composable
-private fun rememberIncrementalArchivePicker(
-    archives: WorkspaceArchiveUseCase,
-    migration: SettingsMigrationFeatureViewModel,
-): () -> Unit {
+private fun rememberIncrementalArchivePicker(migration: SettingsMigrationActions): () -> Unit {
     val previous = rememberSaveable { mutableStateOf<String?>(null) }
     val yearsText = rememberSaveable { mutableStateOf("") }
     val editingYears = rememberSaveable { mutableStateOf(false) }
@@ -248,7 +248,7 @@ private fun rememberIncrementalArchivePicker(
         val years = parseSealedYears(yearsText.value)
         previous.value = null
         if (uri != null && source != null && years != null) {
-            migration.backupWorkspaceFolder(archives, uri.toString(), compressText.value, SealedBackup(source, years))
+            migration.backupWorkspaceFolder(uri.toString(), compressText.value, SealedBackup(source, years))
         }
     }
     val prior = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
@@ -257,16 +257,30 @@ private fun rememberIncrementalArchivePicker(
     }
     if (editingYears.value) {
         val enabled = parseSealedYears(yearsText.value) != null
+        val showError = yearsText.value.isNotBlank() && !enabled
         AlertDialog(
             onDismissRequest = { editingYears.value = false },
             title = { Text(stringResource(R.string.settings_migration_incremental_title)) },
             text = {
-                Column {
+                Column(verticalArrangement = Arrangement.spacedBy(AppSpacing.MediumSmall)) {
                     OutlinedTextField(
                         value = yearsText.value,
                         onValueChange = { yearsText.value = it },
+                        modifier = Modifier.fillMaxWidth(),
+                        singleLine = true,
+                        isError = showError,
                         label = { Text(stringResource(R.string.settings_migration_incremental_years)) },
-                        supportingText = { Text(stringResource(R.string.settings_migration_incremental_years_help)) },
+                        supportingText = {
+                            Text(
+                                stringResource(
+                                    if (showError) {
+                                        R.string.settings_migration_incremental_years_error
+                                    } else {
+                                        R.string.settings_migration_incremental_years_help
+                                    },
+                                ),
+                            )
+                        },
                     )
                     ArchiveTextCompressionOption(compressText.value) { compressText.value = it }
                 }
@@ -292,12 +306,29 @@ private fun rememberIncrementalArchivePicker(
 
 @Composable
 private fun ArchiveTextCompressionOption(checked: Boolean, onCheckedChange: (Boolean) -> Unit) {
+    val haptic = LocalAppHapticFeedback.current
     Row(
-        modifier = Modifier.toggleable(value = checked, role = Role.Checkbox, onValueChange = onCheckedChange),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(AppShapes.Small)
+            .toggleable(
+                value = checked,
+                role = Role.Checkbox,
+                onValueChange = { next ->
+                    haptic.light()
+                    onCheckedChange(next)
+                },
+            )
+            .padding(vertical = AppSpacing.Small, horizontal = AppSpacing.ExtraSmall),
         verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(AppSpacing.MediumSmall),
     ) {
         Checkbox(checked = checked, onCheckedChange = null)
-        Text(stringResource(R.string.settings_migration_archive_compress_text))
+        Text(
+            text = stringResource(R.string.settings_migration_archive_compress_text),
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurface,
+        )
     }
 }
 
@@ -353,7 +384,7 @@ internal fun HandleSettingsOperationError(
     val localizedMessage =
         when (val error = operationError) {
             is SettingsOperationError.GitSync ->
-                SettingsErrorPresenter.gitSyncErrorMessage(error.code, error.detail)
+                SettingsErrorPresenter.syncErrorMessage(SyncBackendType.GIT, error.code.name, error.detail)
 
             is SettingsOperationError.Message -> {
                 val code = error.workspaceFailureCode
@@ -369,7 +400,7 @@ internal fun HandleSettingsOperationError(
             }
 
             is SettingsOperationError.WebDavSync ->
-                SettingsErrorPresenter.webDavSyncErrorMessage(error.code, error.detail)
+                SettingsErrorPresenter.syncErrorMessage(SyncBackendType.WEBDAV, error.code.name, error.detail)
 
             null -> null
         }

@@ -131,12 +131,13 @@ enum class RemoteSyncBackendLabel {
 }
 
 /**
- * Config summary shown in Sync Center and Settings entry.
+ * Backend settings and the progress and conflict count of one durable cycle.
  *
  * Backend/schedule reflect persisted config; attention/lastVerified project the durable
  * Rust cycle record (`cycle_state.rec`) — never fabricated.
  */
-data class RemoteSyncConfigSummary(
+data class RemoteSyncOverview(
+    val session: RemoteSyncSessionProgress,
     val backend: RemoteSyncBackendLabel,
     val attentionCount: Int,
     val lastVerifiedAtEpochMillis: Long?,

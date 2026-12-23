@@ -7,7 +7,7 @@
 use crate::effects::{BodyReply, Effect, PagePlacement, RuntimeMessage};
 use crate::model::{
     AppModel, BadgeClass, BodyState, CardPosition, Composer, FeedState, InputMode, LoadStatus,
-    MemoAnchor, MemoCard, Notice, ParkedReply, PendingKind, Req, SaveState, Severity, TextAnchor,
+    MemoAnchor, MemoCard, MemoHistory, Notice, PendingKind, Req, SaveState, Severity, TextAnchor,
     View,
 };
 
@@ -105,6 +105,7 @@ fn dispatch_message(model: &mut AppModel, message: RuntimeMessage) -> Option<Eff
         | RuntimeMessage::DraftStored { .. }
         | RuntimeMessage::Saved { .. }
         | RuntimeMessage::Tags { .. }
+        | RuntimeMessage::VideoReady { .. }
         | RuntimeMessage::Message { .. }
         | RuntimeMessage::History { .. }
         | RuntimeMessage::Date { .. }
@@ -453,9 +454,9 @@ fn land_state(
             model.set_tags(tags);
             None
         }
-        (PendingKind::History { id: expected }, RuntimeMessage::History { id, revisions, .. }) => {
-            if *expected == id {
-                land_history(model, id, revisions);
+        (PendingKind::History { version }, RuntimeMessage::History { id, revisions, .. }) => {
+            if version.id == id {
+                land_history(model, version.clone(), revisions);
             }
             None
         }
@@ -661,15 +662,13 @@ fn land_commit(
 /// focus is parked, not dropped — `drain_parked` delivers it on `Browse` (A-14).
 fn land_history(
     model: &mut AppModel,
-    id: lomo_workspace::MemoId,
+    version: crate::model::MemoVersion,
     revisions: Vec<crate::model::RevisionRow>,
 ) {
+    model.parked.push_back(MemoHistory { version, revisions });
     if model.input == InputMode::Browse {
-        open_history(model, id, revisions);
+        model.drain_parked();
     } else {
-        model
-            .parked
-            .push_back(ParkedReply::History { id, revisions });
         model.set_status(crate::i18n::UiStrings::detect().text(
             "Version history ready — it opens when the dialog closes",
             "版本历史已就绪——关闭当前对话框后打开",
@@ -1019,7 +1018,7 @@ fn hydrate_all(model: &mut AppModel, replies: &[BodyReply]) {
             crate::model::PickerKind::Palette { .. }
             | crate::model::PickerKind::Tags(_)
             | crate::model::PickerKind::Dates
-            | crate::model::PickerKind::History { .. } => {}
+            | crate::model::PickerKind::History(_) => {}
         }
     }
     for view in &mut model.history {
@@ -1096,23 +1095,6 @@ fn land_body(memo: &mut MemoCard, reply: &BodyReply) {
         }
         Err(error) => memo.body = BodyState::Failed(error.clone()),
     }
-}
-
-fn open_history(
-    model: &mut AppModel,
-    id: lomo_workspace::MemoId,
-    revisions: Vec<crate::model::RevisionRow>,
-) {
-    let mut picker = crate::model::Picker {
-        kind: crate::model::PickerKind::History { id, revisions },
-        text: crate::input::TextBuffer::default(),
-        selected: 0,
-        identity: None,
-    };
-    // Stamp the selection identity — Enter and the highlight then name the
-    // same revision row (I2).
-    picker.rebind(&crate::menu::entries(model, &picker));
-    model.input = InputMode::Picker(picker);
 }
 
 /// A date reply lands only where its intent pointed: a dialog reply needs the

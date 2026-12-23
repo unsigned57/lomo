@@ -353,3 +353,9 @@ private fun MarkdownRenderInline.nodeCount(): Int = 1 +
         is MarkdownRenderInline.HtmlInline,
         -> 0
     }
+
+/** Retain the original Markdown spelling for remapping on receipt, and the owner's media class. */
+fun MarkdownRenderDocument.localAttachments(): List<MarkdownAttachment> = attachments.filter { (path) ->
+    path.isNotBlank() && !path.startsWith("http://", ignoreCase = true) &&
+        !path.startsWith("https://", ignoreCase = true)
+}.distinctBy(MarkdownAttachment::destination)

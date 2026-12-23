@@ -4,11 +4,8 @@ import com.lomo.domain.model.EngineReadiness
 import com.lomo.domain.model.StorageLocation
 import com.lomo.domain.model.WorkspaceMount
 import com.lomo.domain.repository.EngineReadinessRepository
-import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.flow.map
 
 /**
  * Read-only workspace session facts for presentation hosts.
@@ -35,9 +32,4 @@ class ObserveWorkspaceSessionUseCase(engineReadinessRepository: EngineReadinessR
      */
     suspend fun awaitSettledReadiness(): EngineReadiness =
         readiness.first { state -> state !is EngineReadiness.Opening }
-
-    /** Root path of the installed workspace, distinct across location changes. */
-    fun observeActiveRootPath(): Flow<String?> = activeWorkspaceLocation
-        .map { location -> location?.raw }
-        .distinctUntilChanged()
 }

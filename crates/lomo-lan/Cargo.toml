@@ -5,59 +5,6 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish = false
-autotests = false
-
-[[test]]
-name = "batch_contract"
-path = "tests/batch_contract.rs"
-
-[[test]]
-name = "commit_contract"
-path = "tests/commit_contract.rs"
-
-[[test]]
-name = "frame_codec_contract"
-path = "tests/frame_codec_contract.rs"
-
-[[test]]
-name = "identity_pairing_contract"
-path = "tests/identity_pairing_contract.rs"
-
-[[test]]
-name = "journal_contract"
-path = "tests/journal_contract.rs"
-
-[[test]]
-name = "runtime_contract"
-path = "tests/runtime_contract.rs"
-
-[[test]]
-name = "pairing_runtime_contract"
-path = "tests/pairing_runtime_contract.rs"
-
-[[test]]
-name = "session_runtime_contract"
-path = "tests/session_runtime_contract.rs"
-
-[[test]]
-name = "session_crypto_contract"
-path = "tests/session_crypto_contract.rs"
-
-[[test]]
-name = "transport_contract"
-path = "tests/transport_contract.rs"
-
-[[test]]
-name = "lan_channel_contract"
-path = "tests/lan_channel_contract.rs"
-
-[[test]]
-name = "lan_session_contract"
-path = "tests/lan_session_contract.rs"
-
-[[test]]
-name = "lan_session_edge_contract"
-path = "tests/lan_session_edge_contract.rs"
 
 [dependencies]
 lomo-core = { path = "../lomo-core" }
@@ -71,7 +18,6 @@ serde.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
-sha2.workspace = true
 tempfile.workspace = true
 
 [lints]

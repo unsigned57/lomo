@@ -1,22 +1,5 @@
 package com.lomo.data.diagnostics
 
-/*
- * Behavior Contract:
- * - Unit under test: RingBufferEngineDiagnosticsRecorder
- * - Owning layer: data
- * - Priority tier: P1
- * - Capability: keep an in-memory newest-first ring of diagnostic events whose error partition
- *   cannot be evicted by routine Committed traffic, stamp timestamps via injected clock, and reset
- *   cleanly on clear().
- *
- * Scenarios:
- * - Given an unstamped event, when record() runs, then the recorder stamps recordedAtMillis from its clock.
- * - Given earlier Rejected and Stalled events followed by a burst of Committed events, when recorded,
- *   then all error events stay retained instead of being evicted by routine info traffic.
- * - Given more error events than errorCapacity, when recorded, then only the newest errorCapacity errors remain.
- * - Given populated partitions, when clear() runs, then events becomes empty.
- */
-
 import com.lomo.data.testing.DataFunSpec
 import com.lomo.domain.model.EngineCommandFailure
 import com.lomo.domain.model.EngineDiagnosticEvent

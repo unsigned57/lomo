@@ -2,6 +2,7 @@ package com.lomo.app.feature.settings
 
 import androidx.compose.ui.res.stringResource
 import com.lomo.app.R
+import com.lomo.domain.model.CredentialField
 import com.lomo.domain.model.WebDavProvider
 import com.lomo.ui.component.settings.PreferenceItem
 import com.lomo.ui.component.settings.SettingsGroupScope
@@ -78,7 +79,7 @@ private fun SettingsGroupScope.webDavAccountPreferences(
             title = stringResource(R.string.settings_webdav_password),
             subtitle =
             credentialStatusSubtitle(
-                status = providerSettings.credentialStatus(RemoteProviderCredentialField.WebDavPassword),
+                status = providerSettings.credentials.statusFor(CredentialField.WEBDAV_PASSWORD),
                 configuredResId = R.string.settings_webdav_password_configured,
                 missingResId = R.string.settings_webdav_password_not_set,
             ),

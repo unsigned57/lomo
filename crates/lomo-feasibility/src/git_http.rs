@@ -311,7 +311,7 @@ fn step(name: &'static str) -> impl Fn(GitProbeError) -> GitProbeError {
 fn seed_bare_via_local(bare: &Path, seed: &Path) -> Result<(), GitProbeError> {
     fs::create_dir_all(seed).map_err(io_err)?;
     let mut options = RepositoryInitOptions::new();
-    options.initial_head("main");
+    options.initial_head("main").map_err(git_err)?;
     let repository = Repository::init_opts(seed, &options).map_err(git_err)?;
     let signature = Signature::now("lomo-feasibility", "probe@lomo.local").map_err(git_err)?;
     write_commit(
@@ -657,7 +657,7 @@ fn init_bare_http_repo(root: &Path, repo_name: &str) -> Result<(), GitProbeError
     let bare = root.join(repo_name);
     let mut bare_opts = RepositoryInitOptions::new();
     bare_opts.bare(true);
-    bare_opts.initial_head("main");
+    bare_opts.initial_head("main").map_err(git_err)?;
     Repository::init_opts(&bare, &bare_opts).map_err(git_err)?;
     // Allow push/fetch over HTTP for the fixture only.
     for (key, value) in [("http.receivepack", "true"), ("http.uploadpack", "true")] {

@@ -1,30 +1,5 @@
 package com.lomo.domain.usecase
 
-/*
- * Behavior Contract:
- * - Unit under test: ObserveDirectWorkspaceRootUseCase
- * - Owning layer: domain
- * - Priority tier: P1
- * - Capability: project mounted writable Direct workspace root path for remote-sync observers.
- *
- * Scenarios:
- * - Given Opening, AwaitingWorkspaceSelection, ReadOnlyRecovery, Retained, Revalidating, or SAF
- *   content roots, when observe() collects, then null is emitted.
- * - Given Ready with Verified freshness and a Direct path, when observe() collects, then the
- *   canonical File.absolutePath is emitted.
- * - Given lifecycle transitions Opening -> Ready(Verified Direct) -> ReadOnlyRecovery -> Ready,
- *   when observe() collects, then transitions emit distinct root/null values without duplicates.
- *
- * Observable outcomes: distinct Flow<String?> emissions from FakeEngineReadinessRepository.mount.
- * TDD proof:
- * - Target: ./kotlin test --include-module=domain
- *   --include-classes='com.lomo.domain.usecase.ObserveDirectWorkspaceRootUseCaseTest'
- * - RED: observing raw DirectorySettingsRepository emitted a non-null Direct path before mount readiness.
- * - GREEN: emissions gate strictly on mount.admitsProjectionWrites and non-content locations.
- *
- * Excludes: DataStore persistence and Rust sync engine calls.
- */
-
 import com.lomo.domain.model.EngineFailureCategory
 import com.lomo.domain.model.EngineReadiness
 import com.lomo.domain.model.EngineRetryDisposition

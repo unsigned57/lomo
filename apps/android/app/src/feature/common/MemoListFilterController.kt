@@ -74,10 +74,6 @@ class MemoListFilterController {
         )
     }
 
-    val clearDateRange: () -> Unit = {
-        _filter.value = _filter.value.copy(startDate = null, endDate = null)
-    }
-
     val clear: () -> Unit = {
         _filter.value = MemoListFilter()
     }

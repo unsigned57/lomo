@@ -1,17 +1,17 @@
 //! Reqwest/Rustls path-style S3 transport (redirect `Policy::none`; `SigV4` signed).
 
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::remote_object::{Download, header_str, stage_download};
 use reqwest::blocking::{Client, Response};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use reqwest::redirect::Policy;
 use reqwest::{Method, StatusCode, Url};
-use sha2::{Digest, Sha256};
 
-use crate::error::{network, resource_limit, storage, validation};
-use crate::limits::{MAX_S3_LIST_BODY_BYTES, MAX_S3_OBJECT_BYTES};
+use crate::error::{network, resource_limit, validation};
+use crate::limits::MAX_S3_LIST_BODY_BYTES;
 use crate::s3::endpoint::{S3Credentials, S3Endpoint};
 use crate::s3::list_xml::{ListObjectsPage, parse_list_objects_v2};
 use crate::s3::sigv4::{self, EMPTY_PAYLOAD_SHA256};
@@ -135,64 +135,18 @@ impl S3Transport {
         Ok(header_str(response.headers(), "etag").map(str::to_owned))
     }
 
-    /// GET object bytes into a temp file; returns path + optional `ETag` + sha256 hex of body.
+    /// GET object bytes into a temp file; returns path + optional `ETag` + the streamed digest.
     ///
     /// # Errors
     ///
     /// Network / HTTP / resource-limit errors.
-    pub fn get_to_temp(&self, key: &str) -> Result<(PathBuf, Option<String>, String), LomoError> {
+    pub fn get_to_temp(&self, key: &str) -> Result<Download, LomoError> {
         let url = self.endpoint.object_url(key)?;
-        let mut response = self.signed_request(Method::GET, &url, Vec::new(), None, false)?;
+        let response = self.signed_request(Method::GET, &url, Vec::new(), None, false)?;
         if !response.status().is_success() {
             return Err(map_status_response("GET", &response));
         }
-        let etag = header_str(response.headers(), "etag").map(str::to_owned);
-        if let Some(length) = response.content_length()
-            && length > MAX_S3_OBJECT_BYTES as u64
-        {
-            return Err(resource_limit(
-                "s3_object_too_large",
-                "s3 object exceeds the 32 MiB host streaming ceiling",
-            ));
-        }
-        let temp_path = self.temp_path("get");
-        // `create_new` (O_EXCL) makes the unique-name contract OS-enforced: an existing
-        // file fails loudly instead of silently truncating an in-flight sibling download.
-        let mut file = std::fs::File::create_new(&temp_path).map_err(|error| {
-            storage(
-                "s3_temp_create_failed",
-                &format!("failed to create s3 temp file: {error}"),
-            )
-        })?;
-        let mut hasher = Sha256::new();
-        let mut limited = LimitedWriter {
-            inner: &mut file,
-            hasher: &mut hasher,
-            written: 0,
-            limit: MAX_S3_OBJECT_BYTES,
-        };
-        response.copy_to(&mut limited).map_err(|error| {
-            let _removed: Result<(), std::io::Error> = std::fs::remove_file(&temp_path);
-            if limited.written > limited.limit {
-                return resource_limit(
-                    "s3_object_too_large",
-                    "s3 object exceeds the 32 MiB host streaming ceiling",
-                );
-            }
-            network(
-                "s3_get_read_failed",
-                &format!("s3 GET body read failed: {error}"),
-                RetryDisposition::Transient,
-            )
-        })?;
-        file.sync_all().map_err(|error| {
-            storage(
-                "s3_temp_sync_failed",
-                &format!("failed to fsync s3 temp file: {error}"),
-            )
-        })?;
-        let digest = lomo_core::hex_encode(&hasher.finalize());
-        Ok((temp_path, etag, digest))
+        stage_download(response, &self.temp_dir, "s3")
     }
 
     /// Conditional PUT; returns new `ETag` when present.
@@ -427,10 +381,6 @@ impl S3Transport {
             .as_secs();
         amz_date_for_unix_secs(secs)
     }
-
-    fn temp_path(&self, prefix: &str) -> PathBuf {
-        crate::temp_path::staging_path(&self.temp_dir, "s3", prefix)
-    }
 }
 
 /// Formats the signing instant as a UTC `YYYYMMDDTHHMMSSZ` token via jiff's checked
@@ -452,30 +402,6 @@ fn amz_date_for_unix_secs(unix_secs: u64) -> Result<String, LomoError> {
     Ok(timestamp.strftime("%Y%m%dT%H%M%SZ").to_string())
 }
 
-struct LimitedWriter<'a, W: Write> {
-    inner: &'a mut W,
-    hasher: &'a mut Sha256,
-    written: usize,
-    limit: usize,
-}
-
-impl<W: Write> Write for LimitedWriter<'_, W> {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        if self.written.saturating_add(buf.len()) > self.limit {
-            self.written = self.limit.saturating_add(1);
-            return Err(std::io::Error::other("s3 object exceeds streaming ceiling"));
-        }
-        self.inner.write_all(buf)?;
-        self.hasher.update(buf);
-        self.written = self.written.saturating_add(buf.len());
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        self.inner.flush()
-    }
-}
-
 fn insert_header(map: &mut HeaderMap, name: &str, value: &str) -> Result<(), LomoError> {
     let key = HeaderName::from_bytes(name.as_bytes()).map_err(|_error| {
         validation(
@@ -491,26 +417,6 @@ fn insert_header(map: &mut HeaderMap, name: &str, value: &str) -> Result<(), Lom
     })?;
     map.insert(key, val);
     Ok(())
-}
-
-fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
-    let Ok(key) = HeaderName::from_bytes(name.as_bytes()) else {
-        return None;
-    };
-    let value = headers.get(key)?;
-    optional_header_str(value)
-}
-
-#[expect(
-    clippy::manual_ok_err,
-    clippy::option_if_let_else,
-    reason = "Result::ok is workspace-disallowed; invalid header UTF-8 is treated as missing"
-)]
-fn optional_header_str(value: &HeaderValue) -> Option<&str> {
-    match value.to_str() {
-        Ok(text) => Some(text),
-        Err(_) => None,
-    }
 }
 
 fn read_body_limited(response: Response, limit: usize, label: &str) -> Result<Vec<u8>, LomoError> {

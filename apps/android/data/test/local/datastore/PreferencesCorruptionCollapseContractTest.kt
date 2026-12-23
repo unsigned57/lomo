@@ -19,39 +19,6 @@ import kotlinx.coroutines.test.runTest
 import java.io.File
 import java.nio.file.Files
 
-/*
- * Behavior Contract:
- * - Unit under test: corruption-quarantining preference handler plus backend-selection readers.
- * - Owning layer: data.
- * - Priority tier: P0.
- * - Capability: a corrupted preferences file surfaces as an unknown/unavailable state and a
- *   quarantine witness; a recorded backend selection must never silently collapse to NONE.
- *
- * Scenarios:
- * - Given a store file that recorded a git backend before corruption, when it is reopened through
- *   the quarantining handler, then the backend selection reads UNKNOWN, never NONE/false.
- * - Given a corrupted store file, when the handler runs, then evidence is quarantined under a
- *   `.corrupt-` sibling and the registry publishes the notice.
- *
- * Observable outcomes: stored backend selection value, quarantined sibling files, registry notice.
- *
- * TDD proof:
- * - The collapse scenario fails RED when corruption rebuilds on empty preferences without a
- *   witness: a destroyed "git" selection reads as NONE and the scheduler cancels work.
- *
- * Excludes:
- * - Notification presentation of the notice and scheduler policy reactions (app layer).
- *
- * Test Change Justification:
- * Reason category: Mechanical formatting and import alignment for PreferencesCorruptionCollapseContract.
- * Old behavior/assertion being replaced: None; existing scenario bodies and expected results are retained.
- * Why old assertion is no longer correct: Existing assertions remain correct. Layout, imports, and equivalent
- * fixture declaration syntax do not change their behavior.
- * Coverage preserved by: The existing scenarios, including corrupted preferences collapse the recorded
- * backend selection to NONE; corrupted preferences still quarantine evidence and publish the notice.
- * Why this is not fitting the test to the implementation: No expected result is relaxed or replaced; the
- * original behavior locks remain executable.
- */
 class PreferencesCorruptionCollapseContractTest : DataFunSpec() {
     init {
         test("corrupted preferences collapse the recorded backend selection to NONE") {

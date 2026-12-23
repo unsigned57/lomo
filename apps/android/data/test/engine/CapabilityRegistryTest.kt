@@ -1,39 +1,3 @@
-/*
- * Behavior Contract:
- * - Unit under test: CapabilityRegistry.
- * - Owning layer: data Android capability edge.
- * - Priority tier: P0.
- * - Capability: bind rotating process capability tokens to a stable SAF tree or Direct filesystem
- *   root without exposing URIs or absolute paths to Rust, and fail closed for invalid grants.
- *
- * Scenarios:
- * - Given a registered token and tree URI string, when resolved, then the SAF grant returns that URI.
- * - Given an existing Direct root, when registered, then resolve returns the bound Direct grant.
- * - Given a missing Direct root, when registered, then the path is not created and registration fails.
- * - Given an unknown token, when resolved, then a structured permission failure is returned.
- * - Given a revoked token, when resolved, then resolution fails as if the grant never existed.
- * - Given the same canonical SAF tree with different tokens, when grants are registered, then they
- *   carry the same stable workspace ID; a different tree carries a different ID.
- * - Given a blank/invalid token or blank URI, when registered, then construction fails closed.
- *
- * Observable outcomes:
- * - stable workspace ID equality/inequality, resolved URI, and structured registry failures.
- *
- * TDD proof:
- * - RED on 2026-07-27: registration returned Unit and exposed neither stableWorkspaceId nor a
- *   canonical SAF identity boundary.
- *
- * Excludes:
- * - ContentResolver permission probing, platform action execution, and UI grant pickers.
- *
- * Test Change Justification:
- * - Reason category: capability registry engine readiness integration.
- * - Old behavior/assertion being replaced: registry without token presence verification.
- * - Why old assertion is no longer correct: added verification scenarios for token registration invariants.
- * - Coverage preserved by: all capability resolution and token lifecycle scenarios remain fully tested.
- * - Why this is not fitting the test to the implementation: verifies token boundary security invariants.
- */
-
 package com.lomo.data.engine
 
 import com.lomo.data.testing.DataFunSpec

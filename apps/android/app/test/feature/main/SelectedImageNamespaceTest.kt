@@ -1,70 +1,84 @@
 package com.lomo.app.feature.main
 
-import android.net.Uri
 import com.lomo.app.provider.MediaLocations
 import com.lomo.app.testing.AppFunSpec
 import io.kotest.matchers.shouldBe
-import io.mockk.every
-import io.mockk.mockk
 import java.io.File
 import kotlin.io.path.createTempDirectory
 
-/*
- * Behavior Contract:
- * Capability: images/ follows dedicated storage while other qualified paths keep workspace identity; owner: app; P1.
- * Scenarios:
- * - Given media/ or another qualified workspace path and a selection, when rendered, then the workspace file answers.
- * - Given a selected SAF child, when mapped, then its opaque provider URI answers; a missing mapping stays unresolved.
- * - Given images/ paths, when switching dedicated roots or missing a file, then only the selected root answers.
- * Observable outcomes: exact locations, missing destinations and directory-switch results.
- * TDD proof: target/lomo/reports/manual/directory-layout/app-red.log detects legacy path rebasing and shared-prefix loss;
- * GREEN: target/lomo/reports/manual/directory-layout/app-green.log.
- * Test Change Justification:
- * Reason category: directory identity and provider evidence correction.
- * Old behavior/assertion being replaced: all qualified paths were rebased into selected storage and missing SAF files received guessed document IDs.
- * Why old assertion is no longer correct: native routing mounts only images/; provider IDs are opaque and an absent file cannot have a witnessed URI.
- * Coverage preserved by: dedicated images/ hit/miss across switches, qualified workspace identity, selected SAF child hit and explicit missing case.
- * Why this is not fitting the test to the implementation: expected paths agree with native mounts and provider-issued document identities.
- * Excludes: real provider permissions and remote destinations.
- */
 class SelectedImageNamespaceTest : AppFunSpec() {
     init {
-        test(
-            "given selected image storage when other qualified attachments render then workspace identity is retained",
-        ) {
-            val workspace = createTempDirectory("lomo-qualified-workspace").toFile()
-            val selected = createTempDirectory("lomo-qualified-selected").toFile()
+        test("given opaque SAF documents when rendered then only observed provider locations are used") {
+            val old = "content://provider/document/opaque-old"
+            val fresh = "content://provider/document/opaque-new"
+            MemoUiImageContentResolver().resolveProjectedImageUrls(
+                listOf("media/old.png", "images/new.png", "images/missing.png"),
+                "content://provider/tree/notes",
+                "content://provider/tree/pictures",
+                MediaLocations(mapOf("media/old.png" to old, "images/new.png" to fresh)),
+            ) shouldBe listOf(old, fresh, "images/missing.png")
+        }
+
+        test("a dedicated image directory owns qualified paths even when the same files exist in notes") {
+            val workspace = createTempDirectory("lomo-notes-").toFile()
+            val selected = createTempDirectory("lomo-images-").toFile()
             try {
-                for (path in listOf("media/photo.png", "nested/photo.png")) {
-                    File(workspace, path).apply {
-                        requireNotNull(parentFile).mkdirs()
-                        writeText("old")
+                val paths = listOf("media/photo.png", "image/older.png", "nested/photo.png")
+                for (path in paths) {
+                    for (root in listOf(workspace, selected)) {
+                        root.resolve(path).apply {
+                            requireNotNull(parentFile).mkdirs()
+                            writeText(root.name)
+                        }
                     }
-                    MemoUiImageContentResolver().resolveProjectedImageUrls(
-                        listOf(path),
-                        workspace.path,
-                        selected.path,
-                        MediaLocations(),
-                    ).single() shouldBe File(workspace, path).path
                 }
+                MemoUiImageContentResolver().resolveProjectedImageUrls(
+                    paths,
+                    workspace.path,
+                    selected.path,
+                    MediaLocations(),
+                ) shouldBe paths.map { selected.resolve(it).path }
             } finally {
                 workspace.deleteRecursively()
                 selected.deleteRecursively()
             }
         }
+
+        test("a shared root needs the observed image location and never guesses from a filename") {
+            val workspace = createTempDirectory("lomo-shared-").toFile()
+            try {
+                val image = workspace.resolve("images/a.png").apply {
+                    requireNotNull(parentFile).mkdirs()
+                    writeText("image")
+                }
+                workspace.resolve("a.png").writeText("wrong file")
+                val observed = image.toURI().toString()
+                val resolver = MemoUiImageContentResolver()
+                fun resolve(locations: MediaLocations) = resolver.resolveProjectedImageUrls(
+                    listOf("images/a.png"),
+                    workspace.path,
+                    workspace.path,
+                    locations,
+                ).single()
+                resolve(MediaLocations()) shouldBe "images/a.png"
+                resolve(MediaLocations(mapOf("images/a.png" to observed))) shouldBe image.toURI().toString()
+            } finally {
+                workspace.deleteRecursively()
+            }
+        }
+
         test(
             "given a selected SAF child when rendered then observed provider IDs answer and missing paths stay unresolved",
         ) {
             val base = "content://provider/tree/parent/document/parent%2Fimages"
-            val selected = mockk<Uri>()
-            every { selected.toString() } returns "content://provider/document/opaque-selected-photo"
+            val selected = "content://provider/document/opaque-selected-photo"
             val resolver = MemoUiImageContentResolver()
             resolver.resolveProjectedImageUrls(
                 listOf("images/photo.png"),
                 null,
                 base,
                 MediaLocations(mapOf("images/photo.png" to selected)),
-            ).single() shouldBe selected.toString()
+            ).single() shouldBe selected
             resolver.resolveProjectedImageUrls(
                 listOf("images/missing.png"),
                 null,

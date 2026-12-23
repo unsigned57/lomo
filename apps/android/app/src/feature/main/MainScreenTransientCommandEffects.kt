@@ -20,32 +20,6 @@ import com.lomo.app.feature.memo.MemoEditorController
 import com.lomo.app.feature.memo.MemoEditorHostBindings
 import kotlinx.collections.immutable.ImmutableList
 import kotlinx.collections.immutable.toImmutableList
-import kotlinx.coroutines.flow.StateFlow
-
-@Composable
-internal fun MainScreenForegroundAutoInputEffect(
-    foregroundEntryId: Long,
-    enabled: Boolean,
-    uiState: MainViewModel.MainScreenState,
-    explicitEntryPending: Boolean,
-    editorController: MemoEditorController,
-    isRecording: Boolean,
-    hasPendingNewMemoCreation: Boolean,
-    draftText: StateFlow<String>,
-) {
-    MainForegroundAutoInputEffect(
-        foregroundEntryId = foregroundEntryId,
-        enabled = enabled,
-        uiState = uiState,
-        explicitEntryPending = explicitEntryPending,
-        editorVisible = editorController.isVisible,
-        isRecording = isRecording,
-        hasPendingNewMemoCreation = hasPendingNewMemoCreation,
-        draftText = draftText,
-        onOpenDraftEditor = editorController::openForCreate,
-        onRefocusEditor = editorController::ensureVisible,
-    )
-}
 
 @Composable
 internal fun MainScreenForegroundEffects(
@@ -69,7 +43,7 @@ internal fun MainScreenForegroundEffects(
     val isRecording by recordingBindings.flows.isRecording.collectAsStateWithLifecycle()
     val recordingCaptureId by recordingBindings.flows.recordingCaptureId.collectAsStateWithLifecycle()
 
-    MainScreenForegroundAutoInputEffect(
+    MainForegroundAutoInputEffect(
         foregroundEntryId = foregroundEntryId,
         enabled = autoOpenInputOnForeground,
         uiState = uiState,
@@ -78,10 +52,11 @@ internal fun MainScreenForegroundEffects(
             pendingSharedImageEvents.isNotEmpty() ||
             appActionEvents.isNotEmpty() ||
             externalAppCommands.any { command -> !command.status.isTerminal },
-        editorController = editorController,
+        editorVisible = editorController.isVisible,
         isRecording = isRecording,
         hasPendingNewMemoCreation = pendingNewMemoCreationEvent != null,
-        draftText = editorBindings.flows.draftText,
+        onOpenDraftEditor = { editorController.openForCreate(editorBindings.state.value.draftText) },
+        onRefocusEditor = editorController::ensureVisible,
     )
 
     MainScreenExternalAppCommandEffects(
@@ -97,7 +72,6 @@ internal fun MainScreenForegroundEffects(
         canOpenCreateMemo = canOpenCreateMemo,
         isRecording = isRecording,
         recordingCaptureId = recordingCaptureId,
-        draftText = editorBindings.flows.draftText,
         onRequireVoiceDirectory = onRequireVoiceDirectory,
         editorController = editorController,
     )
@@ -112,7 +86,6 @@ internal fun MainScreenExternalAppCommandEffects(
     canOpenCreateMemo: Boolean,
     isRecording: Boolean,
     recordingCaptureId: String?,
-    draftText: StateFlow<String>,
     onRequireVoiceDirectory: () -> Unit,
     editorController: MemoEditorController,
 ) {
@@ -129,7 +102,7 @@ internal fun MainScreenExternalAppCommandEffects(
                 if (isGranted) {
                     target.recordingActions.onStartRecording(
                         latestEditorController.value.editingSession?.draftId
-                            ?: target.editorBindings.flows.getOwnerDraftId(),
+                            ?: target.editorBindings.state.value.draftId,
                     )
                     target.commandActions.onCompleteExternalAppCommand(
                         command.id,
@@ -160,7 +133,6 @@ internal fun MainScreenExternalAppCommandEffects(
             isRecording = isRecording,
             recordingCaptureId = recordingCaptureId,
         ),
-        draftText = draftText,
         onRequireVoiceDirectory = onRequireVoiceDirectory,
         editorController = latestEditorController.value,
         onRequestRecordAudioPermission = { command ->

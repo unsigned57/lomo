@@ -7,7 +7,6 @@ import com.lomo.domain.model.StorageLocation
 import com.lomo.domain.repository.MediaRepository
 import com.lomo.domain.repository.RecordingSession
 import com.lomo.domain.repository.VoiceRecordingRepository
-import com.lomo.domain.usecase.DefaultDispatcherProvider
 import com.lomo.domain.usecase.DispatcherProvider
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -31,7 +30,7 @@ constructor(
     private val voiceRecordingRepository: VoiceRecordingRepository,
     private val mediaRepository: MediaRepository,
     private val serviceController: RecordingServiceController,
-    dispatcherProvider: DispatcherProvider = DefaultDispatcherProvider(),
+    dispatcherProvider: DispatcherProvider = DispatcherProvider.Default,
 ) : RecordingSession {
     private val _state = MutableStateFlow<RecordingSessionState>(RecordingSessionState.Idle)
     override val state: StateFlow<RecordingSessionState> = _state.asStateFlow()

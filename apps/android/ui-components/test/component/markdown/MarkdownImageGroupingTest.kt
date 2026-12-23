@@ -9,28 +9,6 @@ import com.lomo.ui.testing.UiComponentsFunSpec
 import io.kotest.matchers.shouldBe
 import io.kotest.matchers.types.shouldBeInstanceOf
 
-/*
- * Behavior Contract:
- * - Unit under test: buildMarkdownIrPresentationPlan.
- * - Owning layer: ui-components; layout grouping of Rust-owned Render IR.
- * - Priority tier: P1.
- * - Capability: consecutive pictures form one swipeable group despite layout whitespace.
- * Scenarios:
- * - Given image paragraphs containing soft breaks, hard breaks or whitespace, when projected,
- *   then image order is preserved in one gallery.
- * - Given text or audio between pictures, when projected, then that content remains separate.
- * - Observable outcomes: presentation item kinds and ordered image destinations.
- * - TDD proof: RED sees a Block instead of Gallery for newline-separated imported pictures.
- * - Excludes: Markdown parsing, image decoding and gesture delivery.
- * Test Change Justification:
- * Reason category: requested recording placement fix.
- * Old behavior/assertion being replaced: a mixed paragraph was required to have one display block.
- * Why old assertion is no longer correct: audio divides a paragraph into ordered display blocks.
- * Coverage preserved by: the same exact three ordered picture/player group assertions.
- * Why this is not fitting the test to the implementation: source media order is still the oracle.
- * TDD proof: audio-red.log fails both recording-order cases; audio-green.log exposes the obsolete single-block assumption.
-
- */
 class MarkdownImageGroupingTest : UiComponentsFunSpec() {
     init {
         test(
@@ -59,6 +37,16 @@ class MarkdownImageGroupingTest : UiComponentsFunSpec() {
 
             plan.items.size shouldBe 4
             plan.items.forEach { it.shouldBeInstanceOf<MarkdownIrPresentationItem.Block>() }
+        }
+
+        test("a video between photos stays in source order outside the image pager") {
+            val items = plan(
+                paragraph(image("a.png"), image("clip.mp4", MediaClass.VIDEO), image("b.png")),
+            ).items
+            items.map { item ->
+                item.shouldBeInstanceOf<MarkdownIrPresentationItem.Block>().display
+                    .shouldBeInstanceOf<MarkdownIrBlockDisplay.Paragraph>().mediaGroups.single().single().destination
+            } shouldBe listOf("a.png", "clip.mp4", "b.png")
         }
 
         test("given a caption with multiple pictures when projected then the paragraph media retains one image group") {

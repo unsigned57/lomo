@@ -8,40 +8,6 @@ import io.kotest.matchers.collections.shouldHaveSize
 import io.kotest.matchers.nulls.shouldBeNull
 import io.kotest.matchers.shouldBe
 
-/*
- * Behavior Contract:
- * - Unit under test: parseLatestReleaseResponse
- * - Owning layer: data
- * - Priority tier: P0
- * - Capability: GitHub latest-release parsing emits typed APK asset candidates with verification status instead of treating the first APK asset as installable.
- *
- * Scenarios:
- * - Given a GitHub release asset named by the current release policy, when the release is parsed, then the APK becomes a verified candidate without fabricated GitHub JSON fields.
- * - Given a GitHub release asset named by the version-code release policy, when the release is parsed, then package, versionName, and versionCode metadata are derived from the file name.
- * - Given multiple APK assets and only a later one has matching package/version metadata, when the release is parsed, then the verified candidate is preserved with release metadata.
- * - Given an APK asset without a download URL, when the release is parsed, then it is represented as unsupported for missing download URL.
- * - Given an APK asset without package/version metadata, when the release is parsed, then it is represented as an unsupported candidate and no installable APK URL is exposed.
- * - Given an APK asset with wrong package metadata, when the release is parsed, then it is represented as unsupported for wrong package.
- * - Given an APK asset with matching package metadata but a version that does not match the release, when the release is parsed, then it is represented as unsupported for version mismatch.
- * - Given a release with no APK assets, when the release is parsed, then no candidates or installable APK fields are returned.
- *
- * Observable outcomes:
- * - Parsed release tag, release URL/body, APK candidate list, verification status, unsupported reason, download URL, file name, and size.
- *
- * TDD proof:
- * - RED was observed in the Batch 2C worker before the model/repository implementation was completed: the target data test could not compile because AppUpdateAssetVerification, AppUpdateAssetUnsupportedReason, and LatestAppRelease.assetCandidates did not exist.
- * - The old parser contract selected the first .apk asset directly, so wrong-package and missing-metadata scenarios could not expose typed unsupported reasons.
- *
- * Excludes:
- * - HTTP transport behavior, APK manifest extraction, checksum/signature validation, PackageInstaller integration, and UI state.
- *
- * Test Change Justification:
- * Reason category: Contract hardening for update safety.
- * Old behavior/assertion being replaced: The parser exposed the first .apk asset as apkDownloadUrl/apkFileName/apkSizeBytes.
- * Why old assertion is no longer correct: first-APK selection can route unverified or wrong-package assets toward installation.
- * Coverage preserved by: release metadata and verified APK metadata are still asserted when a candidate carries matching package/version metadata.
- * Why this is not fitting the test to the implementation: the new assertions encode the audit requirement that data emits typed candidates and domain filters installability.
- */
 class AppUpdateReleaseParsingTest : DataFunSpec() {
     init {
         test(

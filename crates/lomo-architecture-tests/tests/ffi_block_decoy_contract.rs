@@ -1,92 +1,3 @@
-// Dependency upgrade — Test Change Justification:
-// Reason category: mechanical migration.
-// Old behavior/assertion being replaced: old dependency API spelling and boolean empty checks.
-// Why old assertion is no longer correct: updated APIs and Rust 1.99 diagnostics require explicit
-// byte encoding, image geometry types and equality assertions that print failing collections.
-// Coverage preserved by: the same scenarios, input bytes, expected values, ordering and failures.
-// Why this is not fitting the test to the implementation: observable behavior and golden vectors
-// are unchanged; only equivalent API/assertion syntax and fixture construction are migrated.
-//
-// adversarial re-audit (round 8) of the P7-F2 four-layer gate fixes landed by
-// 20-修复-门禁四层纵深 (F1–F7 + B1/B2). Same verbatim `#[path]` harness as
-// reaudit5/6/7: the shipped gate code under test is `tests/policy/ffi.rs`;
-// `workspace_exports` and `install_app_data_koin_runtime_edge` run against
-// tempdir fixtures end to end. A RED result documents a live bypass or a
-// coverage hole that survived the P7-F2 repair round.
-//
-// Probed invariants (cross-surfaces not covered by `ffi_module_path`):
-//  - F2 residual: rustc gives a `mod` inside a *block* (`fn`/const bodies)
-//    a different base directory than an item-level `mod` — inside a block the
-//    chain roots at the *file's directory*, never at `name/`. Verified with
-//    rustc 1.98: `fn f() { mod m { #[path="…"] mod i; } }` inside `src/evil.rs`
-//    compiles `src/m/…`, not `src/evil/m/…`. The scanner roots the inline
-//    stack at `mod_dir` (`src/evil/m/…`) — the same decoy-substitution channel
-//    as F2 survives through the block surface.
-//  - F3 residual: `parsed`'s dual-dir claim rejects `mod a;` +
-//    `#[path="a.rs"] mod b;` — rustc-legal aliasing (verified: compiles clean)
-//    — a fail-closed false positive on a real module shape.
-//  - F1 cross-face: the `}` boundary sentinel must keep real `name(` shapes
-//    minting while `$name}` can never reach the `(` — both directions.
-#![cfg(test)]
-
-#[derive(Debug)]
-struct Violation {
-    #[expect(dead_code, reason = "fields mirror the real policy Violation payload")]
-    rule: &'static str,
-    #[expect(dead_code, reason = "fields mirror the real policy Violation payload")]
-    subject: String,
-    #[expect(dead_code, reason = "fields mirror the real policy Violation payload")]
-    detail: String,
-}
-
-impl Violation {
-    fn new(rule: &'static str, subject: &str, detail: String) -> Self {
-        Self {
-            rule,
-            subject: subject.to_owned(),
-            detail,
-        }
-    }
-}
-
-/// `policy::inventory.rs` names `super::KOTLIN_MODULES`; the reaudit harness never calls
-/// `owned_kotlin_module`, so the list content is inert — it only needs to resolve.
-#[expect(
-    dead_code,
-    reason = "referenced by the verbatim-included inventory module"
-)]
-const KOTLIN_MODULES: &[&str] = &["apps/android/app"];
-
-#[expect(
-    dead_code,
-    reason = "the included inventory ships the full surface; probes call a subset"
-)]
-#[path = "policy/inventory.rs"]
-mod inventory;
-
-/// The real git-backed source inventory — kept identical to `ffi_nested_marker`/`ffi_hidden_marker`/`ffi_module_path`.
-fn source_files(root: &Path, prefix: &str) -> Result<Vec<PathBuf>, String> {
-    inventory::source_files(root, prefix)
-}
-
-use std::path::{Path, PathBuf};
-
-fn write(root: &Path, relative: &str, content: &str) -> PathBuf {
-    let path = root.join(relative);
-    let directory = path
-        .parent()
-        .unwrap_or_else(|| panic!("fixture has no parent: {}", path.display()));
-    std::fs::create_dir_all(directory).unwrap_or_else(|error| {
-        panic!("create fixture directory {}: {error}", directory.display())
-    });
-    std::fs::write(&path, content)
-        .unwrap_or_else(|error| panic!("write fixture {}: {error}", path.display()));
-    path
-}
-
-#[path = "policy/ffi.rs"]
-mod ffi;
-
 #[cfg(test)]
 #[expect(
     clippy::expect_used,
@@ -100,37 +11,11 @@ mod nested_cases;
     reason = "adversarial fixtures fail closed with explicit diagnostics"
 )]
 mod tests {
-    use super::ffi::{
-        Export, ResolvedGraph, contract_violations, exports, install_app_data_koin_runtime_edge,
-        load_graph, workspace_exports,
+    use crate::ffi_contracts::{dead_export_surface, ffi_fixture, write, write_facts};
+    use crate::policy::ffi::{
+        ResolvedGraph, contract_violations, install_app_data_koin_runtime_edge, load_graph,
+        workspace_exports,
     };
-    use super::write;
-    use sha2::{Digest as _, Sha256};
-    use std::collections::BTreeSet;
-    use std::fs;
-    use std::path::{Path, PathBuf};
-    use std::process::Command;
-    use tempfile::TempDir;
-
-    fn surface(source: &str) -> BTreeSet<Export> {
-        exports(source).expect("fixture parses")
-    }
-
-    fn dead_export_surface() -> (BTreeSet<Export>, BTreeSet<String>) {
-        (
-            surface("#[export] pub fn dead_export() {}"),
-            BTreeSet::from(["com.lomo.nativebridge.deadExport".to_owned()]),
-        )
-    }
-
-    fn git_init(root: &Path) {
-        let output = Command::new("git")
-            .args(["init", "-q"])
-            .current_dir(root)
-            .output()
-            .expect("git init");
-        assert!(output.status.success(), "git init must succeed");
-    }
 
     // ------------------------------------------------------------------
     // F2 residual: inside a *block*, rustc roots inline-module directories
@@ -528,107 +413,6 @@ mod tests {
     // registered by the platform — neither may mint.
     // ------------------------------------------------------------------
 
-    /// Builds a minimal schema-3 fact tree over `root` — identical shape to
-    /// the `ffi_nested_marker`/`ffi_hidden_marker`/`ffi_module_path` harness.
-    fn write_facts(root: &Path, facts_root: &Path, zombie_rooted: bool) {
-        let sha = |path: &Path| -> String {
-            lomo_core::hex_encode(&Sha256::digest(fs::read(path).expect("fixture read")))
-        };
-        let app_dir = facts_root.join("app");
-        fs::create_dir_all(&app_dir).expect("facts dir");
-
-        let app_kt = root.join("apps/android/app/src/LomoApplication.kt");
-        let zombie_kt = root.join("apps/android/app/src/Zombie.kt");
-        let bridge_kt = root.join("apps/android/native-bindings/src/LomoNativeBridge.kt");
-
-        let app_facts = format!(
-            "{{\"schema_version\":3,\"path\":\"{}\",\"source_digest\":\"{}\",\
-             \"declarations\":[\"com.lomo.app.LomoApplication\",\"com.lomo.app.LomoApplication.onCreate\"],\
-             \"classes\":[\"com.lomo.app.LomoApplication\"],\
-             \"roots\":[\"com.lomo.app.LomoApplication\"],\
-             \"edges\":[[\"com.lomo.app.LomoApplication\",\"com.lomo.app.LomoApplication.onCreate\"]],\
-             \"references\":[]}}",
-            app_kt.display(),
-            sha(&app_kt)
-        );
-        fs::write(app_dir.join("a.json"), app_facts).expect("facts");
-
-        let zombie_facts = format!(
-            "{{\"schema_version\":3,\"path\":\"{}\",\"source_digest\":\"{}\",\
-             \"declarations\":[\"com.lomo.app.ZombieActivity\",\"com.lomo.app.ZombieActivity.leak\"],\
-             \"classes\":[\"com.lomo.app.ZombieActivity\"],\
-             \"roots\":[{}],\
-             \"edges\":[[\"com.lomo.app.ZombieActivity\",\"com.lomo.app.ZombieActivity.leak\"],\
-             [\"com.lomo.app.ZombieActivity.leak\",\"com.lomo.nativebridge.deadExport\"]],\
-             \"references\":[]}}",
-            zombie_kt.display(),
-            sha(&zombie_kt),
-            if zombie_rooted {
-                "\"com.lomo.app.ZombieActivity\""
-            } else {
-                ""
-            }
-        );
-        fs::write(app_dir.join("z.json"), zombie_facts).expect("facts");
-
-        let generated = format!(
-            "{{\"schema_version\":3,\"path\":\"{}\",\"source_digest\":\"{}\",\
-             \"declarations\":[\"com.lomo.nativebridge.deadExport\"]}}",
-            bridge_kt.display(),
-            sha(&bridge_kt)
-        );
-        fs::write(app_dir.join("generated.json"), generated).expect("facts");
-
-        for module in ["app", "data", "domain", "ui-components"] {
-            let directory = facts_root.join(module);
-            fs::create_dir_all(&directory).expect("module facts dir");
-            fs::write(
-                facts_root.join(format!("index-{module}.json")),
-                format!(
-                    "{{\"schema_version\":1,\"directory\":\"{}\"}}",
-                    directory.display()
-                ),
-            )
-            .expect("index");
-        }
-    }
-
-    /// Shared fixture body — identical to `ffi_nested_marker`/`ffi_hidden_marker`/`ffi_module_path`.
-    fn ffi_fixture(manifest_inner: &str) -> (TempDir, PathBuf) {
-        let dir = tempfile::tempdir().expect("fixture");
-        let root = dir.path();
-        write(
-            root,
-            "apps/android/app/module.yaml",
-            "product: android/app\nsettings:\n  android:\n    namespace: com.lomo.app\n",
-        );
-        write(
-            root,
-            "apps/android/app/src/AndroidManifest.xml",
-            manifest_inner,
-        );
-        write(
-            root,
-            "apps/android/app/src/LomoApplication.kt",
-            "package com.lomo.app\nclass LomoApplication {\n  fun onCreate() {\n    \
-             Class.forName(\"com.lomo.data.di.DataModulesKt\").getMethod(\"getDataModules\")\n  }\n}\n",
-        );
-        write(
-            root,
-            "apps/android/app/src/Zombie.kt",
-            "package com.lomo.app\nclass ZombieActivity { fun leak() = Unit }\n",
-        );
-        write(
-            root,
-            "apps/android/native-bindings/src/LomoNativeBridge.kt",
-            "package com.lomo.nativebridge\nfun deadExport() = Unit\n",
-        );
-        git_init(root);
-        let facts_root = root.join("facts");
-        fs::create_dir_all(&facts_root).expect("facts root");
-        (dir, facts_root)
-    }
-
     /// `<application android:name="..."/>` self-closing registers the
     /// application class but leaves no open element — a following
     /// `<activity>` sibling sits under `<manifest>`, never under a live
@@ -649,7 +433,7 @@ mod tests {
              </application>\n</manifest>\n",
         ] {
             let (dir, facts_root) = ffi_fixture(manifest);
-            write_facts(dir.path(), &facts_root, true);
+            write_facts(dir.path(), &facts_root);
             let (generated, graph) = load_graph(dir.path(), &facts_root).expect("graph loads");
             let (exports, _) = dead_export_surface();
             if contract_violations(&exports, &generated, &graph).is_empty() {

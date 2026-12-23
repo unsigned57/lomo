@@ -3,8 +3,10 @@ package com.lomo.domain.usecase
 import com.lomo.domain.repository.AppRuntimeInfoRepository
 
 class GetCurrentAppBuildVersionUseCase(private val appRuntimeInfoRepository: AppRuntimeInfoRepository) {
+    suspend fun versionName(): String = appRuntimeInfoRepository.getCurrentVersionName()
+
     suspend operator fun invoke(): String {
-        val versionName = appRuntimeInfoRepository.getCurrentVersionName()
+        val versionName = versionName()
         require(versionName.isNotBlank()) {
             "Android app versionName must be available during startup maintenance."
         }

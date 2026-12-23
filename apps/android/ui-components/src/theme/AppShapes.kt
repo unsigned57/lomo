@@ -42,24 +42,6 @@ object AppShapes {
     /** Full circular / pill shape */
     val Full = RoundedCornerShape(FULL_SHAPE_PERCENT)
 
-    /** 8.dp top corners only; bottom-sheet first list item */
-    val SmallTop =
-        RoundedCornerShape(
-            topStart = 8.dp,
-            topEnd = 8.dp,
-            bottomEnd = 0.dp,
-            bottomStart = 0.dp,
-        )
-
-    /** 16.dp top corners only; bottom-sheet header / expandable card header */
-    val MediumTop =
-        RoundedCornerShape(
-            topStart = 16.dp,
-            topEnd = 16.dp,
-            bottomEnd = 0.dp,
-            bottomStart = 0.dp,
-        )
-
     /** 28.dp on the end edge; modal drawer sheet edge */
     val LargeEnd =
         RoundedCornerShape(

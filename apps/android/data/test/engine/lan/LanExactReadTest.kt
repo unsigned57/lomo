@@ -1,25 +1,5 @@
 package com.lomo.data.engine.lan
 
-/*
- * Behavior Contract:
- * - Unit under test: InputStream.readExactly.
- * - Owning layer: data LAN attachment sender.
- * - Priority tier: P0.
- * - Capability: read one planned attachment chunk with APIs present on minSdk devices
- *   (`InputStream.readNBytes` is API 33 and crashed LAN sends on Android 12).
- *
- * Scenarios:
- * - Given a source that returns short reads, when a chunk is read, then the chunk is filled
- *   exactly and the remaining bytes stay in the stream for the next chunk.
- * - Given a source shorter than the planned size, when a chunk is read, then the transfer fails
- *   instead of sending a truncated chunk.
- *
- * Observable outcomes: chunk bytes, remaining stream bytes and the explicit failure message.
- * TDD proof: device RED was NoSuchMethodError for readNBytes on API 31 surfaced by Android Lint
- * NewApi once lint analyzed data sources; this test guards the replacement's semantics.
- * Excludes: LAN protocol framing, encryption and acknowledgement windows.
- */
-
 import com.lomo.data.testing.DataFunSpec
 import io.kotest.assertions.throwables.shouldThrow
 import io.kotest.matchers.shouldBe

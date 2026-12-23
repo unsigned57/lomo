@@ -224,13 +224,6 @@ internal fun entryWorkspaceStateFor(
 }
 
 /**
- * Deep-link / share command dispatch is writable-surface work. Only Ready may apply pending entry
- * commands; Recovery/Opening keep commands queued so entry does not mutate under a frozen engine.
- */
-internal fun shouldDispatchPendingLaunchCommands(workspace: EntryWorkspaceState): Boolean =
-    workspace == EntryWorkspaceState.Ready
-
-/**
  * Dispatches one queued launch command against the current session/workspace facts.
  * Returns true only when the command was handed to its consumer — the caller acknowledges
  * exactly that command immediately, so an interrupted dispatch pass can never re-apply a

@@ -11,26 +11,6 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 
-/*
- * Behavior Contract:
- * Capability: a committed row opens its gap before fading in; owner: ui-components; P1.
- * Scenarios:
- * - Given an entering row, when height is still growing, then alpha remains zero; fading starts only after full height.
- * - Given an exiting row, when fading finishes, then height collapses afterwards.
- * Observable outcomes: real Animatable alpha/height samples and animation completion.
- * TDD proof: RED/GREEN: target/lomo/reports/manual/creation-start-latency/sequence-{red,green}.log.
- * Production scope: apps/android/ui-components/src/component/common/LomoListItemPhaseMotion.kt
- * Production scope: apps/android/ui-components/src/component/common/TwoPhaseAnimationPlanner.kt
- * Test Change Justification:
- * Reason category: explicit user correction restoring the established animation.
- * Old behavior/assertion being replaced: alpha increases while height is expanding.
- * Why old assertion is no longer correct: the user requires height expansion followed by fade;
- * the reported defect is the wait before that sequence starts, not the sequence itself.
- * Coverage preserved by: real frame samples verify both sequential enter and sequential exit.
- * Why this is not fitting the test to the implementation: it restores the user's explicit
- * choreography and fails against the mistakenly introduced concurrent implementation.
- * Excludes: storage writes, lazy layout, and physical-device performance.
- */
 @OptIn(ExperimentalCoroutinesApi::class)
 class ListItemAppearanceTimingTest :
     FunSpec({

@@ -1,7 +1,7 @@
 //! Schema constants and DDL for the rebuildable `SQLite` projection.
 
 /// Durable `SQLite` schema version (`PRAGMA user_version` and owner identity).
-pub const STORE_SCHEMA_VERSION: u32 = 32;
+pub const STORE_SCHEMA_VERSION: u32 = 35;
 
 pub const EXTERNAL_CONTENT_SCHEMA_VERSION: u32 = 20;
 
@@ -56,8 +56,6 @@ pub mod tables {
     pub const FILE_LISTING: &str = "file_listing";
     pub const HISTORY_ATTACHMENT_REF: &str = "history_attachment_ref";
     pub const PURGED_MEMO: &str = "purged_memo";
-    pub const SEARCH_CHANGELOG: &str = "search_changelog";
-    pub const SAF_DOC_CACHE: &str = "saf_doc_cache";
 }
 
 /// Full live schema DDL for an empty projection.
@@ -243,6 +241,7 @@ INSERT INTO {store_meta}(key, value) VALUES
         + crate::media_index::MEDIA_INDEX_DDL
         + crate::listing_watermark::DIR_WATERMARK_DDL
         + crate::sync_file_cache::SYNC_FILE_DIGEST_DDL
+        + crate::memo_reference::DDL
 }
 
 pub fn projection_indexes_and_triggers_ddl() -> String {

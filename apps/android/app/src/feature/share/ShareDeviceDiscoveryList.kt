@@ -117,7 +117,7 @@ private fun ShareTransferState.allowsDeviceSelection(): Boolean = this is ShareT
     this is ShareTransferState.Error
 
 @Composable
-private fun DeviceCardAvatar() {
+internal fun DeviceCardAvatar() {
     Box {
         Surface(
             modifier = Modifier.size(DEVICE_CARD_AVATAR_SIZE),

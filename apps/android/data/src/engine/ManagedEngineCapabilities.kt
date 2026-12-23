@@ -14,31 +14,24 @@ import com.lomo.data.engine.lan.LanSendItemPlan
 import com.lomo.data.engine.lan.LanServicePhase
 import com.lomo.data.engine.lan.LanServiceState
 import com.lomo.data.engine.lan.LanSessionChallenge
-import com.lomo.data.engine.lan.LanSessionState
 import com.lomo.data.engine.lan.LanTransferShape
-import com.lomo.data.engine.store.toStoreLong
-import com.lomo.data.reminder.REMINDER_DUE_AT_FORMATTER
-import com.lomo.data.reminder.toDomainRecurrence
-import com.lomo.domain.model.EngineCommandFailureException
-import com.lomo.domain.model.EngineFailureCategory
-import com.lomo.domain.model.EngineRetryDisposition
-import com.lomo.domain.model.ReminderMarker
-import com.lomo.domain.model.ReminderReference
 import com.lomo.domain.model.markdown.MarkdownRenderDocument
-import com.lomo.domain.model.markdown.MarkdownSourceSpan
-import com.lomo.domain.repository.MarkdownReminderRepository
 import com.lomo.domain.repository.MarkdownWorkspaceRepository
+import com.lomo.domain.repository.MemoReferenceLink
+import com.lomo.domain.repository.MemoReferencePage
+import com.lomo.domain.repository.MemoReferenceRepository
+import com.lomo.domain.repository.MemoReferenceRequest
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.withContext
-import java.time.LocalDateTime
 
 /** Routes capability calls through the lifecycle owner's read leases. */
 internal abstract class ManagedEngineCapabilities :
     WorkspaceNativeAdapter,
     WorkspaceLibraryBridge,
+    WorkspaceLayoutBridge,
     WorkspaceMediaSyncBridge,
     MarkdownWorkspaceRepository,
-    MarkdownReminderRepository {
+    MemoReferenceRepository {
     protected abstract val engineDispatcher: CoroutineDispatcher
 
     protected abstract fun <T> withActiveWorkspaceAdapter(block: (RustEngineAdapter) -> T): T
@@ -65,62 +58,6 @@ internal abstract class ManagedEngineCapabilities :
 
     override fun renderMarkdown(content: String) =
         renderMarkdown(content = content, schemaVersion = MarkdownRenderDocument.SCHEMA_VERSION)
-
-    override suspend fun loadMemoPreviews(
-        requests: List<com.lomo.domain.model.MemoPreviewRenderRequest>,
-    ): Map<String, MarkdownRenderDocument> = fetchUncachedMemoPreviews(
-        session = this,
-        ioDispatcher = engineDispatcher,
-        requests = requests,
-    )
-
-    override fun remindersForMemo(memoIdentity: String): List<ReminderMarker> = withProjectionAdapter { adapter ->
-        adapter
-            .requireMemoSnapshot(memoIdentity)
-            .summary
-            .reminders
-            .map(com.lomo.nativebridge.WorkspaceReminderReference::toSnapshot)
-            .map(WorkspaceReminderReferenceSnapshot::toDomainMarker)
-    }
-
-    override suspend fun planReminderRewrite(
-        memoId: String,
-        reminderId: String,
-        expectedToken: String,
-        replacement: String,
-    ): com.lomo.domain.model.ReminderRewritePlan = withActiveWorkspaceAdapter { adapter ->
-        val plan = adapter.sessionPlanReminderRewrite(
-            com.lomo.nativebridge.SessionReminderRewriteRequest(memoId, reminderId, expectedToken, replacement),
-        )
-        com.lomo.domain.model.ReminderRewritePlan(
-            memoId = plan.memoId,
-            expectedRevision = plan.expectedRevision.toStoreLong("reminder rewrite revision"),
-            expectedFingerprint = plan.expectedFingerprint,
-            content = plan.content,
-        )
-    }
-
-    // The owner commits source and projection together before this read returns the body.
-    override suspend fun toggleTask(
-        operationId: com.lomo.domain.model.MemoOperationId,
-        memoIdentity: String,
-        actionSpan: MarkdownSourceSpan,
-    ): String = withContext(engineDispatcher) {
-        withActiveWorkspaceAdapter { adapter ->
-            val relativeStart = actionSpan.startByte
-            val relativeEnd = actionSpan.endByte
-            if (relativeStart >= relativeEnd) {
-                throw engineCommandFailure(
-                    category = EngineFailureCategory.VALIDATION,
-                    code = "task_action_span_out_of_bounds",
-                    retryDisposition = EngineRetryDisposition.NEVER,
-                    diagnostic = "Task action span is outside the rendered memo body",
-                )
-            }
-            adapter.sessionToggleTaskMarker(operationId.value, memoIdentity, relativeStart, relativeEnd)
-            adapter.requireMemoSnapshot(memoIdentity).body
-        }
-    }
 
     override fun updateLanNetworkSnapshot(snapshot: LanNetworkFacts) =
         withActiveEngineAdapter { adapter -> adapter.updateLanNetworkSnapshot(snapshot) }
@@ -156,9 +93,6 @@ internal abstract class ManagedEngineCapabilities :
     override fun beginLanPairing(peerDeviceId: String, nowMs: Long, ttlMs: Long): LanPairingChallenge =
         withActiveEngineAdapter { adapter -> adapter.beginLanPairing(peerDeviceId, nowMs, ttlMs) }
 
-    override fun lanPairingChallenge(pairingId: String): LanPairingChallenge =
-        withActiveEngineAdapter { adapter -> adapter.lanPairingChallenge(pairingId) }
-
     override fun confirmLanPairing(pairingId: String, signature: ByteArray, nowMs: Long) =
         withActiveEngineAdapter { adapter -> adapter.confirmLanPairing(pairingId, signature, nowMs) }
 
@@ -170,9 +104,6 @@ internal abstract class ManagedEngineCapabilities :
 
     override fun confirmLanSession(sessionId: String, signature: ByteArray, nowMs: Long) =
         withActiveEngineAdapter { adapter -> adapter.confirmLanSession(sessionId, signature, nowMs) }
-
-    override fun lanSessionState(sessionId: String): LanSessionState =
-        withActiveEngineAdapter { adapter -> adapter.lanSessionState(sessionId) }
 
     override fun prepareLanBatch(sessionId: String, batchId: String, items: List<LanSendItemPlan>) =
         withActiveEngineAdapter { adapter -> adapter.prepareLanBatch(sessionId, batchId, items) }
@@ -217,21 +148,6 @@ internal abstract class ManagedEngineCapabilities :
     override fun renderMarkdown(content: String, schemaVersion: UInt) =
         withActiveEngineAdapter { adapter -> adapter.renderMarkdown(content, schemaVersion) }
 
-    override fun driveJob(jobId: String): NativeJobStep =
-        withActiveWorkspaceAdapter { adapter -> adapter.driveJob(jobId) }
-
-    override fun startWorkspaceDocumentCommand(
-        path: String,
-        expectedState: WorkspaceNativeExpectedState,
-        command: WorkspaceNativeCommandSpec,
-        deadlineMillis: ULong,
-    ): String = withActiveWorkspaceAdapter { adapter ->
-        adapter.startWorkspaceDocumentCommand(path, expectedState, command, deadlineMillis)
-    }
-
-    override fun readWorkspaceDocumentCommandResult(jobId: String): WorkspaceNativeCommandResultSnapshot =
-        withActiveWorkspaceAdapter { adapter -> adapter.readWorkspaceDocumentCommandResult(jobId) }
-
     override fun queryMemos(
         query: com.lomo.nativebridge.StoreMemoQuery,
         cursor: com.lomo.nativebridge.StorePageCursor?,
@@ -260,15 +176,6 @@ internal abstract class ManagedEngineCapabilities :
     override fun sidebarProjection(): com.lomo.nativebridge.StoreSidebarProjection =
         withProjectionAdapter { adapter -> adapter.sidebarProjection() }
 
-    override fun openWorkspaceSession(
-        host: com.lomo.nativebridge.PlatformBatchHost,
-        timeZone: String,
-        dateFormat: String,
-        mediaStageRoot: String,
-    ): com.lomo.nativebridge.SessionOpenResult = withActiveEngineAdapter { adapter ->
-        adapter.openWorkspaceSession(host, timeZone, dateFormat, mediaStageRoot)
-    }
-
     override fun sessionCreateMemo(
         request: com.lomo.nativebridge.SessionCreateMemoRequest,
         observer: com.lomo.nativebridge.MemoCreateObserver,
@@ -281,7 +188,7 @@ internal abstract class ManagedEngineCapabilities :
         withActiveWorkspaceAdapter { adapter -> adapter.sessionUpdateMemo(request) }
 
     override fun sessionDeleteMemo(
-        request: com.lomo.nativebridge.SessionDeleteMemoRequest,
+        request: com.lomo.nativebridge.SessionMemoRequest,
     ): com.lomo.nativebridge.StoreMemoCommit =
         withActiveWorkspaceAdapter { adapter -> adapter.sessionDeleteMemo(request) }
 
@@ -302,6 +209,27 @@ internal abstract class ManagedEngineCapabilities :
 
     override fun sessionListTasks(): List<com.lomo.nativebridge.SessionTaskItem> =
         withProjectionAdapter { adapter -> adapter.sessionListTasks() }
+
+    override suspend fun formatReference(request: MemoReferenceRequest): String = withContext(engineDispatcher) {
+        withEngineFailureConversion {
+            val dto = com.lomo.nativebridge.SessionReferenceRequest(
+                request.targetId,
+                request.editorId,
+                request.quote,
+                request.selection,
+            )
+            withProjectionAdapter { it.sessionFormatMemoReference(dto) }
+        }
+    }
+
+    override suspend fun references(memoId: String, link: MemoReferenceLink?, offset: Int): MemoReferencePage =
+        withContext(engineDispatcher) {
+            require(offset >= 0)
+            val page = withEngineFailureConversion {
+                withProjectionAdapter { it.sessionMemoReferences(memoId, link?.target, offset.toUInt()) }
+            }
+            MemoReferencePage(page.ids, Math.toIntExact(page.total.toLong()))
+        }
 
     override fun sessionListTasksLimited(limit: UInt): List<com.lomo.nativebridge.SessionTaskItem> =
         withProjectionAdapter { adapter -> adapter.sessionListTasksLimited(limit) }
@@ -324,7 +252,7 @@ internal abstract class ManagedEngineCapabilities :
         withProjectionAdapter { adapter -> adapter.sessionListHistory(memoId, cursor, limit) }
 
     override fun sessionRestoreMemo(
-        request: com.lomo.nativebridge.SessionRestoreRequest,
+        request: com.lomo.nativebridge.SessionMemoRequest,
     ): com.lomo.nativebridge.StoreMemoCommit =
         withActiveWorkspaceAdapter { adapter -> adapter.sessionRestoreMemo(request) }
 
@@ -334,14 +262,9 @@ internal abstract class ManagedEngineCapabilities :
         withActiveWorkspaceAdapter { adapter -> adapter.sessionRestoreRevision(request) }
 
     override fun sessionPermanentlyDeleteMemo(
-        request: com.lomo.nativebridge.SessionRestoreRequest,
+        request: com.lomo.nativebridge.SessionMemoRequest,
     ): com.lomo.nativebridge.StoreMemoCommit =
         withActiveWorkspaceAdapter { adapter -> adapter.sessionPermanentlyDeleteMemo(request) }
-
-    override fun sessionPermanentlyDeleteMany(
-        request: com.lomo.nativebridge.StoreMemoBatchDelete,
-    ): com.lomo.nativebridge.StoreMemoBatchCommit =
-        withActiveWorkspaceAdapter { adapter -> adapter.sessionPermanentlyDeleteMany(request) }
 
     override fun sessionEmptyTrash(
         operationId: String,
@@ -349,10 +272,9 @@ internal abstract class ManagedEngineCapabilities :
     ): com.lomo.nativebridge.SessionEmptyTrashResult =
         withActiveWorkspaceAdapter { adapter -> adapter.sessionEmptyTrash(operationId, cancellation) }
 
-    override fun sessionPlanReminderRewrite(
-        request: com.lomo.nativebridge.SessionReminderRewriteRequest,
-    ): com.lomo.nativebridge.SessionReminderRewritePlan =
-        withActiveWorkspaceAdapter { adapter -> adapter.sessionPlanReminderRewrite(request) }
+    override fun sessionMutateReminder(
+        request: com.lomo.nativebridge.SessionReminderAction,
+    ): com.lomo.nativebridge.StoreMemoCommit? = withActiveWorkspaceAdapter { it.sessionMutateReminder(request) }
 
     override fun sessionReminderPlan(nowUtcMs: Long?): com.lomo.nativebridge.StoreReminderPlan =
         withProjectionAdapter { adapter -> adapter.sessionReminderPlan(nowUtcMs) }
@@ -415,12 +337,6 @@ internal abstract class ManagedEngineCapabilities :
             applyRemote,
         )
     }
-
-    override fun commitWorkspaceDocumentFacts(
-        command: com.lomo.nativebridge.StoreMemoCommand,
-        projection: com.lomo.nativebridge.StoreSafMemoProjection,
-    ): com.lomo.nativebridge.StoreMemoCommit =
-        withActiveWorkspaceAdapter { adapter -> adapter.commitWorkspaceDocumentFacts(command, projection) }
 
     override fun startRebuild(batchSize: UInt): com.lomo.nativebridge.StoreRebuildResult = rebuildActiveStore(batchSize)
 
@@ -527,77 +443,4 @@ internal abstract class ManagedEngineCapabilities :
             stagingRoot,
         )
     }
-}
-
-internal fun WorkspaceNativeAdapter.driveToCompletion(jobId: String) {
-    val failure = when (val terminal = driveJob(jobId)) {
-        NativeJobStep.Completed -> null
-
-        is NativeJobStep.Failed -> terminal.failure.toWorkspaceCommandException()
-
-        is NativeJobStep.BlockedByConflict -> terminal.failure.toWorkspaceCommandException()
-
-        else -> engineCommandFailure(
-            category = EngineFailureCategory.INTERNAL,
-            code = "workspace_job_not_terminal",
-            retryDisposition = EngineRetryDisposition.AFTER_USER_ACTION,
-            diagnostic = "Workspace job did not reach a terminal state",
-            jobId = jobId,
-        )
-    }
-    failure?.let { throw it }
-}
-
-private fun EngineFailureSnapshot.toWorkspaceCommandException(): EngineCommandFailureException =
-    EngineCommandFailureException(toEngineCommandFailure())
-
-private fun WorkspaceNativeAdapter.requireMemoSnapshot(identity: String): com.lomo.nativebridge.StoreMemoSnapshot {
-    require(identity.isNotBlank()) { "Memo identity must be non-blank" }
-    return getMemo(identity)
-        ?: throw engineCommandFailure(
-            category = EngineFailureCategory.VALIDATION,
-            code = "memo_identity_not_found",
-            retryDisposition = EngineRetryDisposition.NEVER,
-            diagnostic = "Memo identity was not found in the active store projection",
-        )
-}
-
-private fun WorkspaceReminderReferenceSnapshot.toDomainMarker(): ReminderMarker = ReminderMarker(
-    dueAtLocal = dueAtLocal,
-    dueAt =
-    try {
-        LocalDateTime.parse(dueAtLocal, REMINDER_DUE_AT_FORMATTER)
-    } catch (error: java.time.format.DateTimeParseException) {
-        throw WorkspaceRenderBoundaryException(
-            code = "invalid_reminder_due_at",
-            message = "Rust reminder due-at fact is invalid: ${error.message}",
-            cause = error,
-        )
-    },
-    repeatCount = repeatCount.toIntExact("repeat_count"),
-    firedCount = firedCount.toIntExact("fired_count"),
-    done = done,
-    intervalMinutes = intervalMinutes.toIntExact("interval_minutes"),
-    recurrence = recurrence.toDomainRecurrence(),
-    reference =
-    ReminderReference(
-        opaqueId = opaqueId,
-        revision = revision,
-        memoIdentity = memoIdentity,
-        sourceSpan = MarkdownSourceSpan(startByte = sourceStart, endByte = sourceEnd),
-        tokenFingerprint = tokenFingerprint,
-        fingerprintOrdinal = fingerprintOrdinal,
-        embeddedId = embeddedId,
-    ),
-    token = token,
-)
-
-private fun UInt.toIntExact(field: String): Int {
-    if (this > Int.MAX_VALUE.toUInt()) {
-        throw WorkspaceRenderBoundaryException(
-            code = "invalid_reminder_$field",
-            message = "Rust reminder $field exceeds Kotlin Int",
-        )
-    }
-    return toInt()
 }

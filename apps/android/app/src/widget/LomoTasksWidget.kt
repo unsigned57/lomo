@@ -1,8 +1,6 @@
 package com.lomo.app.widget
 
-import android.appwidget.AppWidgetProvider
 import android.content.Context
-import android.content.Intent
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.dp
@@ -81,15 +79,6 @@ class LomoTasksWidget : GlanceAppWidget() {
                 )
             }
         }
-    }
-}
-
-class LomoTasksWidgetReceiver : AppWidgetProvider() {
-    private val dispatcher =
-        LomoProjectionWidgetDispatcher(LomoTasksWidgetReceiver::class.java, LomoTasksWidget())
-
-    override fun onReceive(context: Context, intent: Intent) {
-        dispatcher.onReceive(this, context, intent) { super.onReceive(context, intent) }
     }
 }
 
@@ -184,7 +173,9 @@ private fun TasksWidgetBody(
                             LazyColumn(modifier = GlanceModifier.fillMaxSize()) {
                                 itemsIndexed(
                                     items = snapshot.tasks,
-                                    itemId = { _, task -> stableWidgetListItemId("${task.memoId}:${task.lineIndex}") },
+                                    itemId = { _, task ->
+                                        stableWidgetListItemId("${task.key.memoId}:${task.key.lineIndex}")
+                                    },
                                 ) { index, task ->
                                     Column(modifier = GlanceModifier.fillMaxWidth()) {
                                         TaskWidgetRow(context = context, task = task)
@@ -216,8 +207,10 @@ private fun TaskWidgetRow(context: Context, task: WidgetGlanceTaskItem) {
                 .clickable(
                     actionRunCallback<ToggleWidgetTaskAction>(
                         actionParametersOf(
-                            WIDGET_TASK_MEMO_ID_KEY to task.memoId,
-                            WIDGET_TASK_LINE_INDEX_KEY to task.lineIndex,
+                            WIDGET_TASK_MEMO_ID_KEY to task.key.memoId,
+                            WIDGET_TASK_LINE_INDEX_KEY to task.key.lineIndex,
+                            WIDGET_TASK_REVISION_KEY to task.key.revision,
+                            WIDGET_TASK_FINGERPRINT_KEY to task.key.fingerprint,
                             WIDGET_TASK_TARGET_DONE_KEY to !task.done,
                         ),
                     ),
@@ -243,7 +236,7 @@ private fun TaskWidgetRow(context: Context, task: WidgetGlanceTaskItem) {
             modifier =
             GlanceModifier
                 .defaultWeight()
-                .clickable(widgetLaunchAction(context, WidgetLaunchTarget.OpenMemo(task.memoId))),
+                .clickable(widgetLaunchAction(context, WidgetLaunchTarget.OpenMemo(task.key.memoId))),
             maxLines = 1,
             style =
             TextStyle(

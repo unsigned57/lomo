@@ -4,7 +4,6 @@ import android.content.Context
 import android.content.pm.PackageInfo
 import androidx.core.content.pm.PackageInfoCompat
 import com.lomo.domain.repository.AppRuntimeInfoRepository
-import com.lomo.domain.usecase.DefaultDispatcherProvider
 import com.lomo.domain.usecase.DispatcherProvider
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.withContext
@@ -12,7 +11,7 @@ import timber.log.Timber
 
 class AppRuntimeInfoRepositoryImpl(
     private val context: Context,
-    private val dispatcherProvider: DispatcherProvider = DefaultDispatcherProvider(),
+    private val dispatcherProvider: DispatcherProvider = DispatcherProvider.Default,
 ) : AppRuntimeInfoRepository {
     override suspend fun getCurrentVersionName(): String = withContext(dispatcherProvider.default) {
         try {

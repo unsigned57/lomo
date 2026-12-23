@@ -1,47 +1,3 @@
-/*
- * Behavior Contract:
- * - Unit under test: ShareImageRepositoryImpl
- * - Owning layer: data
- * - Priority tier: P0
- * - Capability: persist rendered share images by streaming writer output into cache files.
- *
- * Scenarios:
- * - Given a share image writer, when the repository stores an image, then the writer is invoked
- *   once with the cache file output stream and the bytes it emits are persisted.
- * - Given a caller-selected prefix, when the image is stored, then the returned cache file uses
- *   that prefix.
- * - Given stale cache entries exist, when a new image is stored, then existing cleanup policy still
- *   runs around the write path.
- * - Given a writer fails after emitting partial bytes, when persistence aborts, then no partial
- *   cache image remains.
- * - Given the persistence contract is streaming, when repository tests compile, then no repository
- *   ByteArray input is required for the primary write path.
- *
- * Observable outcomes:
- * - Writer call count, returned path prefix, bytes read back from the persisted cache file, and
- *   absence of failed partial cache files.
- *
- * TDD proof:
- * - Fails before the fix because ShareImageRepositoryImpl still implements the old ByteArray
- *   contract instead of accepting a writer.
- * - RED: writer-failure cleanup fails before the follow-up because partial final files remain in
- *   the shared image cache directory.
- *
- * Excludes:
- * - Android FileProvider URI creation, bitmap compression, and DI binding.
- *
- * Test Change Justification:
- * Reason category: Mechanical formatting and import alignment for ShareImageRepositoryImpl.
- * Old behavior/assertion being replaced: None; existing scenario bodies and expected results are retained.
- * Why old assertion is no longer correct: Existing assertions remain correct. Layout, imports, and equivalent
- * fixture declaration syntax do not change their behavior.
- * Coverage preserved by: The existing scenarios, including given share image writer when stored then writer
- * bytes are persisted in cache file; given writer fails after partial output when storing image then partial
- * cache file is removed.
- * Why this is not fitting the test to the implementation: No expected result is relaxed or replaced; the
- * original behavior locks remain executable.
- */
-
 package com.lomo.data.repository
 
 import android.content.Context
@@ -54,6 +10,7 @@ import io.kotest.matchers.string.shouldContain
 import io.mockk.every
 import io.mockk.mockk
 import kotlinx.coroutines.test.runTest
+import java.io.File
 import java.io.IOException
 
 class ShareImageRepositoryImplTest : DataFunSpec() {
@@ -89,6 +46,20 @@ class ShareImageRepositoryImplTest : DataFunSpec() {
                 filePath shouldContain "stream_share_"
                 java.io.File(filePath).readBytes().toList() shouldContainExactly expectedBytes.toList()
             }
+        }
+
+        test("cleaning a full cache leaves an in-progress share writable and keeps only forty finished files") {
+            val pending = repository.storeShareImage("stats_share") { output ->
+                output.write(42)
+                repeat(40) { index ->
+                    repository.storeShareImage("memo_$index") { it.write(index) }
+                }
+                output.write(7)
+            }
+            File(pending).readBytes().toList() shouldBe listOf<Byte>(42, 7)
+            val cached = checkNotNull(File(pending).parentFile?.listFiles())
+            cached.size shouldBe 40
+            cached.all { it.extension == "png" } shouldBe true
         }
 
         test("given writer fails after partial output when storing image then partial cache file is removed") {

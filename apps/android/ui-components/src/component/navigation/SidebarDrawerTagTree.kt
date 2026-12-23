@@ -2,8 +2,6 @@ package com.lomo.ui.component.navigation
 
 import androidx.compose.runtime.snapshots.SnapshotStateList
 
-internal object SidebarDrawerTagTree
-
 internal data class TagNode(
     val name: String,
     val fullPath: String,

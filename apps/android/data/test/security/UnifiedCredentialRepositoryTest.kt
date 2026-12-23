@@ -1,84 +1,74 @@
 package com.lomo.data.security
 
-import com.lomo.data.git.GitCredentialStore
-import com.lomo.data.s3.S3CredentialStore
 import com.lomo.data.testing.DataFunSpec
-import com.lomo.data.webdav.WebDavCredentialStore
+import com.lomo.data.testing.fakes.MemorySecureStringStore
+import com.lomo.data.testing.fakes.memoryCredentials
 import com.lomo.domain.model.CredentialField
-import com.lomo.domain.model.CredentialFieldState
 import com.lomo.domain.model.CredentialProvider
 import com.lomo.domain.model.CredentialReadAuthorization
 import com.lomo.domain.model.CredentialReadDenialReason
 import com.lomo.domain.model.CredentialSecretReadResult
 import com.lomo.domain.model.StoredCredentialStatus
-import io.kotest.matchers.collections.shouldContainExactly
+import io.kotest.assertions.throwables.shouldThrow
 import io.kotest.matchers.shouldBe
+import kotlinx.coroutines.flow.take
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withTimeout
 
-/*
- * Behavior Contract:
- * - Unit under test: DefaultCredentialRepository.
- * - Owning layer: data/security.
- * - Priority tier: P0.
- * - Capability: expose Git, WebDAV, and S3 credential state while enforcing read authorization.
- *
- * Scenarios:
- * - Given an unreadable S3 secret, when provider state is queried, then unreadable remains visible.
- * - Given a denied security session, when a Git secret is read, then no secret bytes are returned.
- *
- * Observable outcomes:
- * - Typed credential field states and CredentialSecretReadResult values.
- *
- * TDD proof:
- * - RED during P6-10 when the removed LAN pairing credential still made the repository graph and
- *   test fixture depend on a deleted provider.
- *
- * Excludes:
- * - Android Keystore cryptography, migration archives, and settings UI.
- *
- * Test Change Justification:
- * - Reason category: Stage-6 atomic LAN credential cutover.
- * - Old behavior/assertion being replaced: LAN pairing secret was exposed as a repository provider.
- * - Why old assertion is no longer correct: device trust is Rust-owned and uses a non-exportable
- *   Keystore signing key, so no LAN shared secret exists in CredentialRepository.
- * - Coverage preserved by: provider-state aggregation and authorization denial remain asserted on
- *   the credential providers that still belong to this repository.
- * - Why this is not fitting the test to the implementation: the test protects the public
- *   credential boundary and the explicit removal of shared-secret LAN trust.
- */
 class UnifiedCredentialRepositoryTest : DataFunSpec() {
     init {
         test("given unreadable provider secret when state is requested then unreadable remains visible") {
-            val repository =
-                repository(
-                    s3Store =
-                    UnifiedCredentialFakeStore(
-                        mapOf(
-                            "s3_access_key_id" to SecureStringReadResult.Present("access"),
-                            "s3_secret_access_key" to
-                                SecureStringReadResult.Unreadable(IllegalStateException("locked")),
-                        ),
-                    ),
-                )
-
-            repository.credentialState(CredentialProvider.S3).fields.shouldContainExactly(
-                CredentialFieldState(CredentialField.S3_ACCESS_KEY_ID, StoredCredentialStatus.Present),
-                CredentialFieldState(CredentialField.S3_SECRET_ACCESS_KEY, StoredCredentialStatus.Unreadable),
-                CredentialFieldState(CredentialField.S3_SESSION_TOKEN, StoredCredentialStatus.Missing),
-                CredentialFieldState(CredentialField.S3_ENCRYPTION_PASSWORD, StoredCredentialStatus.Missing),
-                CredentialFieldState(CredentialField.S3_ENCRYPTION_PASSWORD2, StoredCredentialStatus.Missing),
-            )
+            val store = object : SecureStringStore by MemorySecureStringStore() {
+                override fun readString(key: String): SecureStringReadResult =
+                    SecureStringReadResult.Unreadable(IllegalStateException("locked"))
+            }
+            val repository = memoryCredentials(s3Store = store)
+            repository.credentialState(CredentialProvider.S3).healthStatus shouldBe StoredCredentialStatus.Unreadable
+            repository.readSecret(
+                CredentialField.S3_SECRET_ACCESS_KEY,
+                CredentialReadAuthorization.Authorized,
+            ) shouldBe CredentialSecretReadResult.Unreadable
         }
 
-        test("given denied security session when secret is read then no secret bytes are returned") {
-            val repository =
-                repository(
-                    gitStore =
-                    UnifiedCredentialFakeStore(
-                        mapOf("git_token" to SecureStringReadResult.Present("secret")),
-                    ),
-                )
+        test("a failed batch exposes the saved prefix to readers and active observers") {
+            runTest {
+                val retained = MemorySecureStringStore()
+                val interrupted = object : SecureStringStore by retained {
+                    override fun putString(key: String, value: String?) {
+                        if (value == "rejected") error("secure storage write denied")
+                        retained.putString(key, value)
+                    }
+                }
+                val credentials = memoryCredentials(s3Store = interrupted)
+                val statuses = mutableListOf<StoredCredentialStatus>()
+                val saved = CredentialField.S3_ACCESS_KEY_ID
+                val rejected = CredentialField.S3_SECRET_ACCESS_KEY
+                val later = CredentialField.S3_SESSION_TOKEN
+                val observer = backgroundScope.launch {
+                    credentials.observeCredentialState(CredentialProvider.S3).collect {
+                        statuses += it.statusFor(saved)
+                    }
+                }
+                testScheduler.runCurrent()
+                statuses.last() shouldBe StoredCredentialStatus.Missing
+                shouldThrow<IllegalStateException> {
+                    credentials.writeSecrets(linkedMapOf(saved to "access", rejected to "rejected", later to "token"))
+                }
+                testScheduler.runCurrent()
+                val reopened = memoryCredentials(s3Store = retained)
+                val allowed = CredentialReadAuthorization.Authorized
+                reopened.readSecret(saved, allowed) shouldBe CredentialSecretReadResult.Present("access")
+                reopened.readSecret(rejected, allowed) shouldBe CredentialSecretReadResult.Missing
+                reopened.readSecret(later, allowed) shouldBe CredentialSecretReadResult.Missing
+                statuses.last() shouldBe StoredCredentialStatus.Present
+                observer.cancel()
+            }
+        }
 
+        test("a locked session cannot read a configured credential") {
+            val repository = memoryCredentials()
+            repository.writeSecret(CredentialField.GIT_TOKEN, "secret")
             repository.readSecret(
                 field = CredentialField.GIT_TOKEN,
                 authorization =
@@ -88,42 +78,41 @@ class UnifiedCredentialRepositoryTest : DataFunSpec() {
             ) shouldBe CredentialSecretReadResult.Unauthorized(CredentialReadDenialReason.SecuritySessionLocked)
         }
 
-        test("given password with surrounding spaces when written then stored bytes keep the spaces") {
-            val webDavStore = RecordingSecureStringStore()
-            val repository = repository(webDavStore = webDavStore)
-
+        test("a credential saved while the first status is displayed reaches that observer") {
             runTest {
-                repository.writeSecret(CredentialField.WEBDAV_PASSWORD, "  hunter2  ")
+                val credentials = memoryCredentials(gitStore = MemorySecureStringStore())
+                val statuses = mutableListOf<StoredCredentialStatus>()
+                withTimeout(1_000) {
+                    credentials.observeCredentialState(CredentialProvider.GIT).take(2).collect { state ->
+                        statuses += state.statusFor(CredentialField.GIT_TOKEN)
+                        if (statuses.size == 1) credentials.writeSecret(CredentialField.GIT_TOKEN, "new")
+                    }
+                }
+                statuses shouldBe listOf(StoredCredentialStatus.Missing, StoredCredentialStatus.Present)
             }
-
-            webDavStore.written["webdav_password"] shouldBe "  hunter2  "
         }
-    }
 
-    private fun repository(
-        gitStore: SecureStringStore = UnifiedCredentialFakeStore(emptyMap()),
-        webDavStore: SecureStringStore = UnifiedCredentialFakeStore(emptyMap()),
-        s3Store: SecureStringStore = UnifiedCredentialFakeStore(emptyMap()),
-    ): DefaultCredentialRepository = DefaultCredentialRepository(
-        gitCredentialStore = GitCredentialStore(gitStore),
-        webDavCredentialStore = WebDavCredentialStore(webDavStore),
-        s3CredentialStore = S3CredentialStore(s3Store),
-    )
-}
-
-private class UnifiedCredentialFakeStore(private val reads: Map<String, SecureStringReadResult>) : SecureStringStore {
-    override fun readString(key: String): SecureStringReadResult = reads[key] ?: SecureStringReadResult.Missing
-
-    override fun putString(key: String, value: String?) = Unit
-}
-
-private class RecordingSecureStringStore : SecureStringStore {
-    val written: MutableMap<String, String?> = mutableMapOf()
-
-    override fun readString(key: String): SecureStringReadResult =
-        written[key]?.let(SecureStringReadResult::Present) ?: SecureStringReadResult.Missing
-
-    override fun putString(key: String, value: String?) {
-        written[key] = value
+        test("all configured fields keep exact bytes, reopen, and clear independently") {
+            runTest {
+                val git = MemorySecureStringStore()
+                val dav = MemorySecureStringStore()
+                val s3 = MemorySecureStringStore()
+                val original = memoryCredentials(git, dav, s3)
+                val values = CredentialField.entries.associateWith { field ->
+                    if (field == CredentialField.WEBDAV_PASSWORD) "  pass phrase  " else "value-" + field.name
+                }
+                original.writeSecrets(values)
+                val restored = memoryCredentials(git, dav, s3)
+                for ((field, value) in values) {
+                    restored.credentialState(field.provider).statusFor(field) shouldBe StoredCredentialStatus.Present
+                    restored.readSecret(field, CredentialReadAuthorization.Authorized) shouldBe
+                        CredentialSecretReadResult.Present(value)
+                    restored.writeSecret(field, null)
+                    restored.credentialState(field.provider).statusFor(field) shouldBe StoredCredentialStatus.Missing
+                    restored.readSecret(field, CredentialReadAuthorization.Authorized) shouldBe
+                        CredentialSecretReadResult.Missing
+                }
+            }
+        }
     }
 }

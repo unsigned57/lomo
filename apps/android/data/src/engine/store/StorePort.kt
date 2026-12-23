@@ -1,11 +1,9 @@
 package com.lomo.data.engine.store
 
-/**
- * Production store surface (P3-10) over BoltFFI `query_memos` / `get_memo` /
- * `apply_memo_command` / reminder / rebuild APIs.
- *
- * Sole local-data authority after Room cutover. Kotlin never opens SQLite.
- */
+import com.lomo.data.engine.media.MediaPromotePlan
+import com.lomo.domain.model.EditBaseline
+import com.lomo.nativebridge.ReminderTokenMutationKind
+
 data class StoreMemoFilters(
     val tag: String? = null,
     val tagSubtree: Boolean = false,
@@ -76,6 +74,7 @@ data class StoreMemoSummary(
     val isPending: Boolean = false,
     /** Full-document character count from the store projection (UTF-16 code units). */
     val charCount: Long = 0,
+    val backlinkCount: Int = 0,
     val timePart: String = "",
 )
 
@@ -136,99 +135,34 @@ data class StoreSidebarProjection(
     val tagCounts: List<StoreSidebarTagCount>,
 )
 
-data class StoreMemoCommit(
-    val operationId: String,
-    val memoId: String,
+data class StoreCommit(
     val coreRevision: Long,
     val eventSequence: Long,
-    val contentRevision: Long,
-    val fileFingerprint: String,
     val scopes: List<StoreInvalidationScope>,
     val idempotentReplay: Boolean,
-)
-
-/** A projection publication a memo command emits before it returns. */
-sealed interface StoreMemoCommandPublication {
-    val commit: StoreMemoCommit
-
-    /** The create was admitted: its pending row is queryable at [commit]'s clock. */
-    data class Accepted(override val commit: StoreMemoCommit) : StoreMemoCommandPublication
-
-    /** The admitted create failed: its pending row was removed at [commit]'s clock. */
-    data class Withdrawn(override val commit: StoreMemoCommit) : StoreMemoCommandPublication
-}
-
-/** CAS facts captured from one trash projection row for an atomic permanent-delete batch. */
-data class StoreMemoDeleteTarget(
-    val memoId: String,
-    val sourcePath: String,
-    val expectedRevision: Long,
-    val expectedFingerprint: String,
 )
 
 data class StoreMemoDeletedMemo(val memoId: String, val reminderIds: List<String>)
 
-/** One logical batch publication; all target rows share this revision/event pair. */
-data class StoreMemoBatchCommit(
-    val operationId: String,
-    val deleted: List<StoreMemoDeletedMemo>,
-    val coreRevision: Long,
-    val eventSequence: Long,
-    val scopes: List<StoreInvalidationScope>,
-    val idempotentReplay: Boolean,
-)
-
-/** Outcome of one bounded Rust `empty_trash` pass across one or more durable child batches. */
+/** Only committed removals are eligible for reminder cancellation, even on partial failure. */
 data class StoreEmptyTrashResult(
-    val removed: Long,
-    val batches: List<StoreMemoBatchCommit>,
-    val idempotentReplay: Boolean,
+    val deleted: List<StoreMemoDeletedMemo>,
     val cancelled: Boolean,
     val failure: com.lomo.domain.model.EngineCommandFailure? = null,
 )
 
-enum class StoreMemoCommandKind {
-    Create,
-    Update,
-    Delete,
-    PermanentDelete,
-    Restore,
-    Pin,
-    Unpin,
-    HistoryRestore,
-}
-
-data class StoreMemoCommand(
+data class StoreMemoCreate(
     val operationId: String,
-    val kind: StoreMemoCommandKind,
-    val memoId: String,
-    val expectedRevision: Long,
-    val expectedFingerprint: String? = null,
-    val content: String? = null,
-    val tags: List<String> = emptyList(),
-    val pin: Boolean? = null,
-    /** Committed promote plans only; empty means no media promote in this operation. */
-    val pendingPromotes: List<com.lomo.data.engine.media.MediaPromotePlan> = emptyList(),
-    /** Explicit chronology is accepted only for create/backfill; Rust owns mutation commit clocks. */
-    val chronologyEpochMs: Long? = null,
-    /** History sequence used by [StoreMemoCommandKind.HistoryRestore] onto session restore. */
-    val historyRevision: Long? = null,
-    /** Live storage filename date format token for session create. */
-    val dateFormat: String? = null,
-    /** Live storage timestamp format token for session create. */
-    val timestampFormat: String? = null,
-)
-
-data class StoreRebuildResult(
-    val memosIndexed: Long,
-    val fileCount: Long,
-    val attachmentCount: Long,
-    val workspaceDigest: String,
-    val storeDigest: String,
-    val corruptLomoIsolated: Long,
-    val highWaterRevision: Long,
-    val rewritten: Boolean,
-)
+    val content: String,
+    val pendingPromotes: List<MediaPromotePlan>,
+    val chronologyEpochMs: Long?,
+    val dateFormat: String,
+    val timestampFormat: String,
+) {
+    init {
+        require(operationId.isNotBlank()) { "A create requires the caller's operation id" }
+    }
+}
 
 data class StorePlannedAlarm(
     /** Durable occurrence identity (`generation␟reminder␟triggerMs`) issued by the Rust plan. */
@@ -278,29 +212,45 @@ interface StoreReadPort {
     fun queryReminderPlan(nowUtcMs: Long): StoreReminderPlan
 }
 
-/** Durable mutation capabilities owned by the single Rust store writer. */
-interface StoreWritePort {
-    /**
-     * Applies one memo command.
-     *
-     * [onPublication] receives projection publications the engine emits while the command is still
-     * executing: a create's acceptance — its pending row, published before durable platform I/O —
-     * and, when the durable commit then fails, its withdrawal. [PublishingStorePort] observes those
-     * stamps; command callers must not publish them onto the invalidation bus. The command's own
-     * commit is still the returned value.
-     */
-    fun applyMemoCommand(
-        command: StoreMemoCommand,
-        onPublication: (StoreMemoCommandPublication) -> Unit,
-    ): StoreMemoCommit
+/** A screen may have closed during admission even though the memo committed. */
+data class StoreCreatedMemo(val id: String, val notification: Result<Unit> = Result.success(Unit))
 
-    /** Permanently deletes a bounded trash batch and publishes one projection revision. */
-    fun permanentDeleteMany(operationId: String, targets: List<StoreMemoDeleteTarget>): StoreMemoBatchCommit
+interface StoreMemoCreator {
+    /** Returns the durable identity. Acceptance may precede I/O and can be withdrawn. */
+    fun createMemo(request: StoreMemoCreate, onAccepted: (String) -> Unit = {}): StoreCreatedMemo
+}
+
+/** Every edit carries the source version the caller saw. Pinning is an id-only intent. */
+interface StoreWritePort : StoreMemoCreator {
+    fun updateMemo(
+        operationId: String,
+        version: EditBaseline,
+        content: String,
+        pendingPromotes: List<MediaPromotePlan> = emptyList(),
+    )
+
+    fun deleteMemo(operationId: String, version: EditBaseline)
+
+    fun setPinned(operationId: String, memoId: String, pinned: Boolean)
+
+    fun restoreRevision(operationId: String, version: EditBaseline, recordId: String)
+
+    fun restoreMemo(operationId: String, version: EditBaseline)
+
+    fun deletePermanently(operationId: String, version: EditBaseline)
 
     /** Enumerates and permanently deletes the trash lane in bounded Rust batches. */
     fun emptyTrash(operationId: String, isCancelled: () -> Boolean = { false }): StoreEmptyTrashResult
 
-    fun startRebuild(batchSize: Int): StoreRebuildResult
+    fun startRebuild(batchSize: Int)
+
+    /** False when the alarm no longer addresses a pending reminder. */
+    fun mutateReminder(
+        operationId: String,
+        memoId: String,
+        reminderId: String,
+        mutation: ReminderTokenMutationKind,
+    ): Boolean
 
     /**
      * Writes one durable app-private snooze binding scoped to the workspace generation. The caller

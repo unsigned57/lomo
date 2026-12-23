@@ -14,42 +14,6 @@ import java.nio.file.Files
 import kotlin.io.path.createDirectories
 import kotlin.io.path.writeText
 
-/*
- * Behavior Contract:
- * - Unit under test: NoSwallowedCancellationInSuspendRule, NoUnboundedFlowSharingRule, NoUnmanagedCoroutineScopeRule
- * - Owning layer: quality (coroutine and reactive flow safety)
- * - Priority tier: P0
- *
- * Capability:
- * - NoSwallowedCancellationInSuspendRule: prevents generic catch clauses and runCatching from swallowing CancellationException in suspend functions.
- * - NoUnboundedFlowSharingRule: prevents SharingStarted.Lazily and Eagerly in UI layer (/app/src/).
- * - NoUnmanagedCoroutineScopeRule: prevents creating unmanaged CoroutineScope instances or using GlobalScope.
- *
- * Scenarios:
- * - Given a suspend catch that swallows CancellationException, when linted, then a finding is reported.
- * - Given SharingStarted.Lazily or Eagerly in app/src, when linted, then unbounded sharing is reported.
- * - Given GlobalScope or an unmanaged CoroutineScope, when linted, then a finding is reported.
- *
- * Observable outcomes:
- * - Registered rule presence and finding counts for compiled fixtures.
- *
- * TDD proof:
- * - Fails before the rules exist because cancellation, Lazily/Eagerly, and GlobalScope compile without findings.
- *
- * Excludes:
- * - Runtime coroutine scheduling and Android lifecycle owners.
- *
- * Test Change Justification:
- * Reason category: Mechanical formatting and import alignment for CoroutineSafetyRules.
- * Old behavior/assertion being replaced: None; existing scenario bodies and expected results are retained.
- * Why old assertion is no longer correct: Existing assertions remain correct. Layout, imports, and equivalent
- * fixture declaration syntax do not change their behavior.
- * Coverage preserved by: The existing scenarios, including registers NoSwallowedCancellationInSuspend,
- * NoUnboundedFlowSharing, and NoUnmanagedCoroutineScope in rule set; NoSwallowedCancellationInSuspend: flags
- * catch(e: Exception) in suspend function without rethrow.
- * Why this is not fitting the test to the implementation: No expected result is relaxed or replaced; the
- * original behavior locks remain executable.
- */
 class CoroutineSafetyRulesTest :
     FunSpec({
         test(

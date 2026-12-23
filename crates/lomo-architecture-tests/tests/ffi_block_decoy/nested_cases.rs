@@ -1,5 +1,5 @@
-use super::ffi::{ResolvedGraph, install_app_data_koin_runtime_edge, workspace_exports};
-use super::write;
+use crate::ffi_contracts::write;
+use crate::policy::ffi::{ResolvedGraph, install_app_data_koin_runtime_edge, workspace_exports};
 
 // ------------------------------------------------------------------
 // block × inline-mod nesting: once a block-level inline mod pushed its

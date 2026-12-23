@@ -6,34 +6,6 @@ import io.kotest.assertions.assertSoftly
 import io.kotest.matchers.collections.shouldContainExactly
 import io.kotest.matchers.shouldBe
 
-/*
- * Behavior Contract:
- * - Unit under test: calendar heatmap threshold settings editor policy.
- * - Owning layer: app/settings
- * - Priority tier: P1
- * - Capability: model settings-dialog threshold input, validation, and range presentation through
- *   one app-layer policy before Compose renders controls.
- *
- * Scenarios:
- * - Given persisted thresholds, when editor inputs are created, then all three editable boundaries
- *   are shown as numeric text.
- * - Given valid boundary input, when editor state is resolved, then Save is enabled with the typed
- *   CalendarHeatmapThresholds value.
- * - Given non-numeric, out-of-range, or non-increasing input, when editor state is resolved, then
- *   Save is disabled with an explicit validation reason.
- * - Given default thresholds, when range rows are presented, then the UI has the complete empty,
- *   light, medium, darker, and darkest ranges.
- *
- * Observable outcomes:
- * - Editor input text, parsed thresholds, validation error, can-save flag, and range-row model.
- *
- * TDD proof:
- * - RED: this focused test does not compile until the settings editor policy exists.
- *
- * Excludes:
- * - Compose dialog rendering, string-resource localization, repository writes, and heatmap canvas
- *   drawing.
- */
 class CalendarHeatmapThresholdsEditorTest : AppFunSpec() {
     init {
         test("given persisted thresholds when editor input is created then boundary text is populated") {

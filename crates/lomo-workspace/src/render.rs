@@ -11,7 +11,9 @@ use jiff::ToSpan;
 use lomo_core::LomoError;
 mod links;
 
-use pulldown_cmark::{Alignment, CodeBlockKind, CowStr, Event, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{
+    Alignment, CodeBlockKind, CowStr, Event, LinkType, Options, Parser, Tag, TagEnd,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::limits::{ResourceBudget, validation};
@@ -110,6 +112,15 @@ pub struct SemanticFact {
 }
 
 impl SemanticFact {
+    #[must_use]
+    pub fn memo_reference(&self) -> Option<crate::MemoReference> {
+        if self.kind == SemanticFactKind::WikiReference {
+            crate::MemoReference::parse(&self.value)
+        } else {
+            None
+        }
+    }
+
     #[must_use]
     pub const fn kind(&self) -> SemanticFactKind {
         self.kind
@@ -343,12 +354,13 @@ fn render_with_budget(
     builder.finish()
 }
 
-/// Shared pulldown offset-event iterator configuration (tables, task lists, strikethrough).
+/// Standard Markdown and Wiki links share the same offsets, escaping and code boundaries.
 fn offset_events(text: &str) -> impl Iterator<Item = (Event<'_>, Range<usize>)> {
     let mut options = Options::empty();
     options.insert(Options::ENABLE_TABLES);
     options.insert(Options::ENABLE_TASKLISTS);
     options.insert(Options::ENABLE_STRIKETHROUGH);
+    options.insert(Options::ENABLE_WIKILINKS);
     Parser::new_ext(text, options).into_offset_iter()
 }
 
@@ -406,12 +418,14 @@ enum Frame {
         children: Vec<RenderInline>,
     },
     Link {
+        link_type: LinkType,
         source_span: ByteSpan,
         destination: String,
         title: Option<String>,
         children: Vec<RenderInline>,
     },
     Image {
+        link_type: LinkType,
         source_span: ByteSpan,
         destination: String,
         title: Option<String>,
@@ -639,9 +653,13 @@ impl RenderBuilder {
                 });
             }
             Tag::Link {
-                dest_url, title, ..
+                link_type,
+                dest_url,
+                title,
+                ..
             } => {
                 self.stack.push(Frame::Link {
+                    link_type,
                     source_span,
                     destination: dest_url.into_string(),
                     title: title_opt(title),
@@ -649,9 +667,13 @@ impl RenderBuilder {
                 });
             }
             Tag::Image {
-                dest_url, title, ..
+                link_type,
+                dest_url,
+                title,
+                ..
             } => {
                 self.stack.push(Frame::Image {
+                    link_type,
                     source_span,
                     destination: dest_url.into_string(),
                     title: title_opt(title),
@@ -678,7 +700,6 @@ impl RenderBuilder {
 
     #[expect(
         clippy::too_many_lines,
-        clippy::cognitive_complexity,
         reason = "pulldown TagEnd dispatch is intentionally one match over the event enum"
     )]
     fn end_tag(&mut self, tag_end: TagEnd, end_span: ByteSpan) -> Result<(), LomoError> {
@@ -915,6 +936,7 @@ impl RenderBuilder {
             }
             TagEnd::Link => {
                 let Some(Frame::Link {
+                    link_type,
                     source_span,
                     destination,
                     title,
@@ -924,15 +946,25 @@ impl RenderBuilder {
                     return Ok(());
                 };
                 self.count_node()?;
-                self.push_inline(RenderInline::Link {
-                    source_span: merge_spans(source_span, end_span, self.source_len)?,
-                    destination,
-                    title,
-                    children,
-                })
+                let source_span = merge_spans(source_span, end_span, self.source_len)?;
+                if matches!(link_type, LinkType::WikiLink { .. }) {
+                    self.push_inline(RenderInline::WikiReference {
+                        source_span,
+                        target: destination.trim().to_owned(),
+                        children,
+                    })
+                } else {
+                    self.push_inline(RenderInline::Link {
+                        source_span,
+                        destination,
+                        title,
+                        children,
+                    })
+                }
             }
             TagEnd::Image => {
                 let Some(Frame::Image {
+                    link_type,
                     source_span,
                     destination,
                     title,
@@ -942,10 +974,19 @@ impl RenderBuilder {
                     return Ok(());
                 };
                 self.count_node()?;
-                let alt = alt_parts.join("");
+                let (destination, alt) = if let LinkType::WikiLink { has_pothole } = link_type {
+                    let label = if has_pothole {
+                        alt_parts.join("").trim().to_owned()
+                    } else {
+                        String::new()
+                    };
+                    (destination.trim(), label)
+                } else {
+                    (destination.as_str(), alt_parts.join(""))
+                };
                 self.push_inline(RenderInline::Image {
                     source_span: merge_spans(source_span, end_span, self.source_len)?,
-                    destination: crate::attachments::ImageDest::classify(&destination),
+                    destination: crate::attachments::ImageDest::classify(destination),
                     title,
                     alt,
                 })
@@ -1253,8 +1294,7 @@ fn classify_extensions(
     let flattened = flatten_text_nodes(inlines);
     let merged = merge_adjacent_text(flattened, source_len)?;
     let with_links = links::classify_bare_links(merged, source_len, text_spans)?;
-    let with_wiki = classify_wiki(with_links, source_len)?;
-    let with_highlight = classify_highlight(with_wiki, source_len)?;
+    let with_highlight = classify_highlight(with_links, source_len)?;
     let with_tags = classify_tags(with_highlight, source_len)?;
     classify_reminders(with_tags, source_len)
 }
@@ -1563,216 +1603,6 @@ fn flatten_text_nodes(inlines: Vec<RenderInline>) -> Vec<RenderInline> {
             | RenderInline::HtmlInline { .. } => inline,
         })
         .collect()
-}
-
-fn classify_wiki(
-    inlines: Vec<RenderInline>,
-    source_len: usize,
-) -> Result<Vec<RenderInline>, LomoError> {
-    // Handle wiki images `![[target|alt]]` before plain wiki `[[target]]` so the bang is not left
-    // as text while the brackets become a reference.
-    map_text_segments(
-        inlines,
-        |text, source_span| classify_wiki_text(text, source_span, source_len),
-        true,
-    )
-}
-
-#[expect(
-    clippy::too_many_lines,
-    reason = "wiki image and plain wiki openers share one sequential scanner"
-)]
-fn classify_wiki_text(
-    text: &str,
-    source_span: ByteSpan,
-    source_len: usize,
-) -> Result<Vec<RenderInline>, LomoError> {
-    let (mut out, mut rest, mut base) = (Vec::new(), text, 0usize);
-    while !rest.is_empty() {
-        let image_at = rest.find("![[");
-        let wiki_at = rest.find("[[");
-        let Some(choose_image) = choose_wiki_marker(image_at, wiki_at) else {
-            push_wiki_tail(text, rest, base, source_span, source_len, &mut out)?;
-            break;
-        };
-        if choose_image {
-            let Some(open) = image_at else {
-                return Err(wiki_classifier_state_error());
-            };
-            push_wiki_prefix(rest, base, open, source_span, source_len, &mut out)?;
-            let after = rest
-                .get(open + 3..)
-                .ok_or_else(wiki_classifier_state_error)?;
-            if let Some(close) = after.find("]]") {
-                let inner = after.get(..close).ok_or_else(wiki_classifier_state_error)?;
-                let target = inner.split('|').next().unwrap_or(inner).trim();
-                let alt = inner
-                    .split_once('|')
-                    .map_or("", |(_, alt)| alt.trim())
-                    .to_owned();
-                if target.is_empty() {
-                    let consumed = open + 3 + close + 2;
-                    out.push(RenderInline::Text {
-                        source_span: subspan(
-                            source_span,
-                            base + open,
-                            base + consumed,
-                            source_len,
-                        )?,
-                        text: rest
-                            .get(open..consumed)
-                            .ok_or_else(wiki_classifier_state_error)?
-                            .to_owned(),
-                    });
-                } else {
-                    out.push(RenderInline::Image {
-                        source_span: subspan(
-                            source_span,
-                            base + open,
-                            base + open + 3 + close + 2,
-                            source_len,
-                        )?,
-                        destination: crate::attachments::ImageDest::classify(target),
-                        title: None,
-                        alt,
-                    });
-                }
-                base += open + 3 + close + 2;
-                rest = after
-                    .get(close + 2..)
-                    .ok_or_else(wiki_classifier_state_error)?;
-            } else {
-                push_wiki_unclosed(text, rest, base, open, source_span, source_len, &mut out)?;
-                break;
-            }
-        } else {
-            let Some(open) = wiki_at else {
-                return Err(wiki_classifier_state_error());
-            };
-            push_wiki_prefix(rest, base, open, source_span, source_len, &mut out)?;
-            let after = rest
-                .get(open + 2..)
-                .ok_or_else(wiki_classifier_state_error)?;
-            if let Some(close) = after.find("]]") {
-                let inner = after.get(..close).ok_or_else(wiki_classifier_state_error)?;
-                let (target, alias) = match inner.split_once('|') {
-                    Some((target, alias)) => (
-                        target.trim(),
-                        Some(alias.trim()).filter(|label| !label.is_empty()),
-                    ),
-                    None => (inner.trim(), None),
-                };
-                if target.is_empty() {
-                    let consumed = open + 2 + close + 2;
-                    out.push(RenderInline::Text {
-                        source_span: subspan(
-                            source_span,
-                            base + open,
-                            base + consumed,
-                            source_len,
-                        )?,
-                        text: rest
-                            .get(open..consumed)
-                            .ok_or_else(wiki_classifier_state_error)?
-                            .to_owned(),
-                    });
-                } else {
-                    let fact_span = subspan(
-                        source_span,
-                        base + open,
-                        base + open + 2 + close + 2,
-                        source_len,
-                    )?;
-                    out.push(RenderInline::WikiReference {
-                        source_span: fact_span,
-                        target: target.to_owned(),
-                        children: vec![RenderInline::Text {
-                            source_span: fact_span,
-                            text: alias.unwrap_or(target).to_owned(),
-                        }],
-                    });
-                }
-                base += open + 2 + close + 2;
-                rest = after
-                    .get(close + 2..)
-                    .ok_or_else(wiki_classifier_state_error)?;
-            } else {
-                push_wiki_unclosed(text, rest, base, open, source_span, source_len, &mut out)?;
-                break;
-            }
-        }
-    }
-    Ok(out)
-}
-
-const fn choose_wiki_marker(image_at: Option<usize>, wiki_at: Option<usize>) -> Option<bool> {
-    match (image_at, wiki_at) {
-        (Some(image), Some(wiki)) => Some(image <= wiki),
-        (Some(_), None) => Some(true),
-        (None, Some(_)) => Some(false),
-        (None, None) => None,
-    }
-}
-
-fn wiki_classifier_state_error() -> LomoError {
-    validation(
-        "wiki_classifier_state_invalid",
-        "wiki classifier selected a missing source marker",
-    )
-}
-
-fn push_wiki_prefix(
-    rest: &str,
-    base: usize,
-    open: usize,
-    source_span: ByteSpan,
-    source_len: usize,
-    out: &mut Vec<RenderInline>,
-) -> Result<(), LomoError> {
-    if open > 0 {
-        out.push(RenderInline::Text {
-            source_span: subspan(source_span, base, base + open, source_len)?,
-            text: rest
-                .get(..open)
-                .ok_or_else(wiki_classifier_state_error)?
-                .to_owned(),
-        });
-    }
-    Ok(())
-}
-
-fn push_wiki_tail(
-    text: &str,
-    rest: &str,
-    base: usize,
-    source_span: ByteSpan,
-    source_len: usize,
-    out: &mut Vec<RenderInline>,
-) -> Result<(), LomoError> {
-    out.push(RenderInline::Text {
-        source_span: subspan(source_span, base, text.len(), source_len)?,
-        text: rest.to_owned(),
-    });
-    Ok(())
-}
-
-fn push_wiki_unclosed(
-    text: &str,
-    rest: &str,
-    base: usize,
-    open: usize,
-    source_span: ByteSpan,
-    source_len: usize,
-    out: &mut Vec<RenderInline>,
-) -> Result<(), LomoError> {
-    out.push(RenderInline::Text {
-        source_span: subspan(source_span, base + open, text.len(), source_len)?,
-        text: rest
-            .get(open..)
-            .ok_or_else(wiki_classifier_state_error)?
-            .to_owned(),
-    });
-    Ok(())
 }
 
 fn split_highlight_markers(
@@ -2314,90 +2144,62 @@ pub fn build_reminder_token(
 }
 
 /// Owner mutation kinds that produce a Rust-canonical replacement token.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 pub enum ReminderTokenMutation {
     MarkDone,
     RecordFired,
 }
 
-/// Plans a Rust-canonical replacement token for one owner-owned reminder mutation.
+impl ReminderTokenFacts {
+    /// The next logical state. Looking ahead for an alarm never mints a durable identity.
+    ///
+    /// # Errors
+    /// Returns validation if a recurring date would exceed the supported calendar.
+    pub fn advance(mut self, mutation: ReminderTokenMutation) -> Result<Self, LomoError> {
+        if self.done {
+            return Ok(self);
+        }
+        if mutation == ReminderTokenMutation::RecordFired {
+            self.fired_count = self.fired_count.saturating_add(1).min(self.repeat_count);
+            if self.fired_count < self.repeat_count {
+                return Ok(self);
+            }
+        }
+        if self.recurrence.advance_days().is_some() {
+            self.due_at_local = advance_due_at_local(&self.due_at_local, self.recurrence)?;
+            self.fired_count = 0;
+        } else {
+            self.done = true;
+        }
+        Ok(self)
+    }
+}
+
+/// Plans a canonical replacement, migrating legacy tokens only on an actual write.
 ///
 /// # Errors
-///
-/// Returns validation when the current token is invalid or the mutation is not applicable.
+/// Returns validation when the current token or next occurrence is invalid.
 pub fn plan_reminder_token_mutation(
     current_token: &str,
     mutation: ReminderTokenMutation,
 ) -> Result<String, LomoError> {
-    let facts = reminder_token_facts(current_token)?;
-    match mutation {
-        ReminderTokenMutation::MarkDone => {
-            if facts.done {
-                return Ok(current_token.to_owned());
-            }
-            // Controlled format migration: legacy tokens gain an embedded durable id here, under
-            // the caller's CAS-checked token write; migrated tokens keep theirs.
-            let embedded_id = facts
-                .embedded_id
-                .clone()
-                .map_or_else(crate::identity::mint_reminder_embedded_id, Ok)?;
-            let embedded = Some(embedded_id.as_str());
-            if facts.recurrence.advance_days().is_some() {
-                let next_due = advance_due_at_local(&facts.due_at_local, facts.recurrence)?;
-                return build_reminder_token(
-                    &next_due,
-                    facts.repeat_count,
-                    0,
-                    false,
-                    facts.interval_minutes,
-                    facts.recurrence,
-                    embedded,
-                );
-            }
-            build_reminder_token(
-                &facts.due_at_local,
-                facts.repeat_count,
-                facts.fired_count,
-                true,
-                facts.interval_minutes,
-                facts.recurrence,
-                embedded,
-            )
-        }
-        ReminderTokenMutation::RecordFired => {
-            if facts.done {
-                return Ok(current_token.to_owned());
-            }
-            let embedded_id = facts
-                .embedded_id
-                .clone()
-                .map_or_else(crate::identity::mint_reminder_embedded_id, Ok)?;
-            let embedded = Some(embedded_id.as_str());
-            let new_fired = facts.fired_count.saturating_add(1).min(facts.repeat_count);
-            let exhausted = new_fired >= facts.repeat_count;
-            if exhausted && facts.recurrence.advance_days().is_some() {
-                let next_due = advance_due_at_local(&facts.due_at_local, facts.recurrence)?;
-                return build_reminder_token(
-                    &next_due,
-                    facts.repeat_count,
-                    0,
-                    false,
-                    facts.interval_minutes,
-                    facts.recurrence,
-                    embedded,
-                );
-            }
-            build_reminder_token(
-                &facts.due_at_local,
-                facts.repeat_count,
-                new_fired,
-                exhausted,
-                facts.interval_minutes,
-                facts.recurrence,
-                embedded,
-            )
-        }
+    let current = reminder_token_facts(current_token)?;
+    if current.done {
+        return Ok(current_token.to_owned());
     }
+    let next = current.advance(mutation)?;
+    let embedded = next
+        .embedded_id
+        .map_or_else(crate::identity::mint_reminder_embedded_id, Ok)?;
+    build_reminder_token(
+        &next.due_at_local,
+        next.repeat_count,
+        next.fired_count,
+        next.done,
+        next.interval_minutes,
+        next.recurrence,
+        Some(&embedded),
+    )
 }
 
 fn is_ymd_hm(text: &str) -> bool {
@@ -2676,9 +2478,7 @@ fn map_text_segments(
                 source_span,
                 children: map_text_segments(children, map_text, visit_link_labels)?,
             }),
-            link @ (RenderInline::Link { .. } | RenderInline::WikiReference { .. })
-                if !visit_link_labels =>
-            {
+            link @ RenderInline::Link { .. } if !visit_link_labels => {
                 out.push(link);
             }
             RenderInline::Link {
@@ -2692,18 +2492,9 @@ fn map_text_segments(
                 title,
                 children: map_text_segments(children, map_text, visit_link_labels)?,
             }),
-            RenderInline::WikiReference {
-                source_span,
-                target,
-                children,
-            } => {
-                out.push(RenderInline::WikiReference {
-                    source_span,
-                    target,
-                    children: map_text_segments(children, map_text, visit_link_labels)?,
-                });
-            }
-            RenderInline::Code { .. }
+            // A display alias is a label, never a second tag, reminder or bare link.
+            RenderInline::WikiReference { .. }
+            | RenderInline::Code { .. }
             | RenderInline::Image { .. }
             | RenderInline::Tag { .. }
             | RenderInline::Reminder { .. }
@@ -2796,7 +2587,7 @@ fn collect_from_inlines(
     facts: &mut Vec<SemanticFact>,
 ) {
     for inline in inlines {
-        match inline {
+        let children = match inline {
             RenderInline::Tag { source_span, name } => {
                 facts.push(SemanticFact {
                     kind: SemanticFactKind::Tag,
@@ -2806,6 +2597,7 @@ fn collect_from_inlines(
                 if seen_tags.insert(name.clone()) {
                     tags.push(name.clone());
                 }
+                continue;
             }
             RenderInline::Image {
                 source_span,
@@ -2819,6 +2611,7 @@ fn collect_from_inlines(
                     seen_attachments,
                     facts,
                 );
+                continue;
             }
             RenderInline::Link {
                 source_span,
@@ -2840,20 +2633,16 @@ fn collect_from_inlines(
                         facts,
                     );
                 }
-                collect_from_inlines(
-                    children,
-                    tags,
-                    seen_tags,
-                    attachments,
-                    seen_attachments,
-                    facts,
-                );
+                children
             }
-            RenderInline::Reminder { source_span, token } => facts.push(SemanticFact {
-                kind: SemanticFactKind::Reminder,
-                value: token.clone(),
-                source_span: *source_span,
-            }),
+            RenderInline::Reminder { source_span, token } => {
+                facts.push(SemanticFact {
+                    kind: SemanticFactKind::Reminder,
+                    value: token.clone(),
+                    source_span: *source_span,
+                });
+                continue;
+            }
             RenderInline::WikiReference {
                 source_span,
                 target,
@@ -2864,35 +2653,27 @@ fn collect_from_inlines(
                     value: target.clone(),
                     source_span: *source_span,
                 });
-                collect_from_inlines(
-                    children,
-                    tags,
-                    seen_tags,
-                    attachments,
-                    seen_attachments,
-                    facts,
-                );
+                children
             }
             RenderInline::Strong { children, .. }
             | RenderInline::Emphasis { children, .. }
             | RenderInline::Strikethrough { children, .. }
             | RenderInline::Underline { children, .. }
-            | RenderInline::Highlight { children, .. } => {
-                collect_from_inlines(
-                    children,
-                    tags,
-                    seen_tags,
-                    attachments,
-                    seen_attachments,
-                    facts,
-                );
-            }
+            | RenderInline::Highlight { children, .. } => children,
             RenderInline::Text { .. }
             | RenderInline::Code { .. }
             | RenderInline::SoftBreak { .. }
             | RenderInline::HardBreak { .. }
-            | RenderInline::HtmlInline { .. } => {}
-        }
+            | RenderInline::HtmlInline { .. } => continue,
+        };
+        collect_from_inlines(
+            children,
+            tags,
+            seen_tags,
+            attachments,
+            seen_attachments,
+            facts,
+        );
     }
 }
 

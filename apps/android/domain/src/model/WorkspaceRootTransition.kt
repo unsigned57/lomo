@@ -28,7 +28,7 @@ data class WorkspaceRootTransition(
 data class MediaDirectoryChange(
     val area: StorageArea,
     val previous: StorageLocation?,
-    /** A missing override follows the mounted notes tree. */
+    /** A null candidate clears the selection for this media type. */
     val candidate: StorageLocation?,
 ) {
     init {

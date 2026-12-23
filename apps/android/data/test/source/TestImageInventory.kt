@@ -1,9 +1,14 @@
 package com.lomo.data.source
 
-internal suspend fun MediaStorageBackend.listImageFiles(): List<Pair<String, String>> = buildList {
-    visitImageFiles { path, location -> add(path to location) }
-}
+import com.lomo.data.engine.PlatformDocumentsGateway
+import com.lomo.data.testing.fakes.FakeAttachmentNameClassifier
+import com.lomo.domain.usecase.DispatcherProvider
+import io.mockk.mockk
 
-internal suspend fun MediaStorageDataSource.listImageFiles(
-    selection: MediaStorageSelection,
-): List<Pair<String, String>> = buildList { visitImageFiles(selection) { path, location -> add(path to location) } }
+internal suspend fun MediaStorageSelection.images(
+    classifier: AttachmentNameClassifier = FakeAttachmentNameClassifier(),
+    documents: PlatformDocumentsGateway = mockk(),
+): List<Pair<String, String>> = buildList {
+    FileMediaStorageDataSource(documents, DispatcherProvider.Default, classifier)
+        .visitImageFiles(this@images) { path, location -> add(path to location) }
+}

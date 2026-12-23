@@ -1,11 +1,8 @@
 # Given reminder capabilities are granted, insert a reminder as a cancellable editor capsule.
 appId: com.lomo.app
 ---
-- launchApp
 - runFlow: setup_workspace.yaml
-- runFlow: close_editor.yaml
-- tapOn:
-    id: "benchmark_main_create_fab"
+- runFlow: common/new_memo.yaml
 - tapOn:
     id: "benchmark_input_editor"
 - inputText: "reminder capsule probe"
@@ -29,7 +26,6 @@ appId: com.lomo.app
 - waitForAnimationToEnd
 - takeScreenshot: reminder-capsule
 - inputText: " continued"
-- hideKeyboard
 - assertVisible:
     id: "benchmark_input_reminder_badge"
 - tapOn:

@@ -1,5 +1,8 @@
 package com.lomo.app.testing.fakes
 
+import com.lomo.domain.model.UnifiedSyncOperation
+import com.lomo.domain.model.UnifiedSyncResult
+import com.lomo.domain.model.UnifiedSyncState
 import com.lomo.domain.repository.WebDavSyncRepository
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -34,30 +37,15 @@ class FakeWebDavSyncRepository : WebDavSyncRepository {
     override suspend fun setEndpointUrl(url: String) {}
     override fun getUsername(): Flow<String?> = MutableStateFlow(null)
     override suspend fun setUsername(username: String) {}
-    override suspend fun setPassword(password: String) {}
-    override suspend fun isPasswordConfigured(): Boolean = false
     override fun getAutoSyncEnabled(): Flow<Boolean> = MutableStateFlow(false)
     override suspend fun setAutoSyncEnabled(enabled: Boolean) {}
     override fun getAutoSyncInterval(): Flow<String> = MutableStateFlow("15m")
     override suspend fun setAutoSyncInterval(interval: String) {}
     override fun observeLastSyncTimeMillis(): Flow<Long?> = MutableStateFlow(null)
 
-    override suspend fun sync(): com.lomo.domain.model.WebDavSyncResult =
-        com.lomo.domain.model.WebDavSyncResult.Success(
-            "",
-        )
-    override suspend fun getStatus(): com.lomo.domain.model.WebDavSyncStatus = com.lomo.domain.model.WebDavSyncStatus(
-        0,
-        0,
-        0,
-        null,
-    )
-    override suspend fun testConnection(): com.lomo.domain.model.WebDavSyncResult =
-        com.lomo.domain.model.WebDavSyncResult.Success(
-            "",
-        )
+    override suspend fun sync(operation: UnifiedSyncOperation) = UnifiedSyncResult.Success(backendType, "")
 
-    override fun syncState(): Flow<com.lomo.domain.model.WebDavSyncState> = MutableStateFlow(
-        com.lomo.domain.model.WebDavSyncState.Idle,
-    )
+    override suspend fun testConnection() = UnifiedSyncResult.Success(backendType, "")
+
+    override fun syncState(): Flow<UnifiedSyncState> = MutableStateFlow(UnifiedSyncState.Idle)
 }

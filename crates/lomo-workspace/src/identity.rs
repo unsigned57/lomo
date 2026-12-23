@@ -148,7 +148,7 @@ impl RemoteIdentityDigest {
 pub fn load_or_mint_workspace_generation(
     workspace_root: &Path,
 ) -> Result<WorkspaceGenerationId, lomo_core::LomoError> {
-    let path = WorkspaceLayout::for_workspace(workspace_root).generation_record;
+    let path = WorkspaceLayout::for_workspace(workspace_root)?.generation_record;
     if path.exists() {
         return load_workspace_generation(workspace_root);
     }
@@ -166,7 +166,7 @@ pub fn load_or_mint_workspace_generation(
 pub fn load_workspace_generation(
     workspace_root: &Path,
 ) -> Result<WorkspaceGenerationId, lomo_core::LomoError> {
-    let path = WorkspaceLayout::for_workspace(workspace_root).generation_record;
+    let path = WorkspaceLayout::for_workspace(workspace_root)?.generation_record;
     if !path.exists() {
         return Err(validation(
             "workspace_generation_missing",
@@ -204,7 +204,7 @@ pub fn persist_workspace_generation(
     workspace_root: &Path,
     id: &WorkspaceGenerationId,
 ) -> Result<(), lomo_core::LomoError> {
-    let paths = WorkspaceLayout::for_workspace(workspace_root);
+    let paths = WorkspaceLayout::for_workspace(workspace_root)?;
     paths.ensure_layout()?;
     let path = paths.generation_record;
     let body = GenerationBody {

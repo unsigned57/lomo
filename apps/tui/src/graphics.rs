@@ -20,7 +20,6 @@ use std::{
 use crate::{
     effects::Effect,
     error::TuiError,
-    media::{MediaKind, media_kind_for_path},
     model::{AppModel, BodyState, MemoVersion, PendingKind, View},
     ops::TuiRuntime,
 };
@@ -235,6 +234,7 @@ impl Eq for ImageRequest {}
 pub struct TerminalImage {
     /// The stateful protocol behind a mutex: `Arc<TerminalImage>` lives in
     /// model state while the draw path needs `&mut` for `StatefulImage`.
+    pub(crate) video_label: Option<String>,
     protocol: Mutex<StatefulProtocol>,
     /// The cell rect the image occupies inside its request box — resolved at
     /// prepare time so the reader can reserve rows before the first render.
@@ -321,12 +321,14 @@ pub struct ReaderImage {
     pub state: ImageState,
 }
 
+const RASTER_LIMIT: u32 = 64 * 1024 * 1024;
+
 /// Aggregate byte ceiling for resident ready images.
 ///
 /// Ready images are evicted oldest-first when the working set reaches the
 /// ceiling; a single image larger than the ceiling is a visible failure,
 /// never silently kept.
-pub const READY_IMAGE_BUDGET_BYTES: usize = 64 * 1024 * 1024;
+pub const READY_IMAGE_BUDGET_BYTES: usize = RASTER_LIMIT as usize;
 
 /// # Errors
 /// Capability-bound reads, decoder limits and invalid image formats remain visible per attachment.
@@ -357,6 +359,12 @@ pub fn load_image(
     if token.is_cancelled() {
         return Err(TuiError::config("image decode cancelled"));
     }
+    let file = runtime.open_workspace_file(&path)?;
+    if lomo_workspace::attachment_media_class(request.path.as_str())
+        == lomo_workspace::MediaClass::Video
+    {
+        return crate::video::poster(runtime, request, token, file);
+    }
     let pixels = request.picker.font_size();
     let width = u32::from(request.columns) * u32::from(pixels.width);
     let height = u32::from(request.rows) * u32::from(pixels.height);
@@ -365,7 +373,6 @@ pub fn load_image(
     } else {
         lomo_application::ImagePreviewTier::Preview
     };
-    let file = runtime.open_workspace_file(&path)?;
     let preview = runtime
         .session
         .image_preview_from_file(path.as_str(), file, tier)?;
@@ -401,7 +408,7 @@ pub fn prepare_image(
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(16_384);
     limits.max_image_height = Some(16_384);
-    limits.max_alloc = Some(64 * 1024 * 1024);
+    limits.max_alloc = Some(u64::from(RASTER_LIMIT));
     reader.limits(limits);
     let decoded = reader
         .decode()
@@ -413,11 +420,20 @@ pub fn prepare_image(
     // the protocol's image source keeps this fitted raster, so the ready
     // budget measures exactly what stays alive.
     let font_size = picker.font_size();
-    let fitted = decoded.resize(
-        u32::from(columns).saturating_mul(u32::from(font_size.width)),
-        u32::from(rows).saturating_mul(u32::from(font_size.height)),
-        FilterType::Triangle,
-    );
+    let width = u32::from(columns) * u32::from(font_size.width);
+    let height = u32::from(rows) * u32::from(font_size.height);
+    // A tiny input can expand past the entire cache on a high-DPI terminal.
+    // The aspect-fitted raster can be much smaller than the viewport.
+    let scale = (f64::from(width) / f64::from(decoded.width()))
+        .min(f64::from(height) / f64::from(decoded.height()));
+    let fit = |side: u32| (f64::from(side) * scale).round().max(1.0);
+    let pixels = fit(decoded.width()) * fit(decoded.height());
+    if pixels * f64::from(decoded.color().bytes_per_pixel()) > f64::from(RASTER_LIMIT) {
+        return Err(TuiError::ImageTooLarge {
+            limit: READY_IMAGE_BUDGET_BYTES,
+        });
+    }
+    let fitted = decoded.resize(width, height, FilterType::Triangle);
     let resident = fitted.as_bytes().len();
     let fingerprint = {
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -436,6 +452,7 @@ pub fn prepare_image(
         return Err(TuiError::io(format!("image encode: {error}")));
     }
     Ok(TerminalImage {
+        video_label: None,
         protocol: Mutex::new(protocol),
         area,
         bytes: resident,
@@ -446,7 +463,7 @@ pub fn prepare_image(
 /// Revoke the pending intent behind every in-flight decode — the registry
 /// trips each token so a queued `LoadImage` never executes for an image that
 /// left the request set (I3).
-fn retire_images(model: &mut AppModel) {
+pub(crate) fn retire_images(model: &mut AppModel) {
     for image in &model.images {
         if let ImageState::Loading(req) = image.state {
             drop(model.pending.cancel(req));
@@ -480,7 +497,12 @@ pub fn hydrate_images(model: &mut AppModel) -> Option<Effect> {
     let requests: Vec<_> = memo
         .attachments
         .iter()
-        .filter(|path| media_kind_for_path(path.as_str()) == MediaKind::Image)
+        .filter(|path| {
+            // Extensionless embeds can still contain real image bytes. The image owner
+            // sniffs those, while videos use the separate poster path in load_image.
+            lomo_workspace::attachment_media_class(path.as_str())
+                != lomo_workspace::MediaClass::Audio
+        })
         .map(|path| ImageRequest {
             version: memo.version(),
             path: path.clone(),
@@ -544,48 +566,45 @@ pub fn apply_image(
     request: &ImageRequest,
     result: Result<Arc<TerminalImage>, String>,
 ) {
-    if let Some(image) = model
+    let Some(entry) = model
         .images
         .iter_mut()
         .find(|image| &image.request == request)
-    {
-        image.state = match result {
-            Ok(image) if image.bytes() > READY_IMAGE_BUDGET_BYTES => ImageState::Failed(format!(
-                "image payload exceeds the {READY_IMAGE_BUDGET_BYTES} byte budget"
-            )),
-            Ok(image) => ImageState::Ready(image),
-            Err(error) => ImageState::Failed(error),
-        };
+    else {
+        return;
+    };
+    match result {
+        Ok(image) => {
+            entry.state = ImageState::Ready(image);
+            enforce_ready_budget(model, request);
+        }
+        Err(error) => entry.state = ImageState::Failed(error),
     }
-    enforce_ready_budget(model, request);
 }
 
-/// Evicts the oldest resident images until the aggregate ready raster fits
-/// the budget. The image that just arrived is never evicted by its own
-/// admission. Eviction removes the request from the load queue: a demoted
-/// image stays `Evicted` while its request identity is unchanged, so a cache
-/// that cannot hold every image settles instead of decoding in a loop.
+/// Retire earlier images until the current request fits. Retired images stay
+/// out of the decode queue until their identity or display geometry changes.
 fn enforce_ready_budget(model: &mut AppModel, admitted: &ImageRequest) {
-    loop {
-        let total: usize = model
-            .images
-            .iter()
-            .map(|image| match &image.state {
-                ImageState::Ready(image) => image.bytes(),
-                ImageState::Pending
-                | ImageState::Loading(_)
-                | ImageState::Failed(_)
-                | ImageState::Evicted => 0,
-            })
-            .sum();
+    let mut total: usize = model
+        .images
+        .iter()
+        .filter_map(|entry| {
+            if let ImageState::Ready(image) = &entry.state {
+                Some(image.bytes())
+            } else {
+                None
+            }
+        })
+        .sum();
+    for entry in &mut model.images {
         if total < READY_IMAGE_BUDGET_BYTES {
-            return;
+            break;
         }
-        let Some(oldest) = model.images.iter_mut().find(|image| {
-            image.request != *admitted && matches!(image.state, ImageState::Ready(_))
-        }) else {
-            return;
-        };
-        oldest.state = ImageState::Evicted;
+        if entry.request != *admitted
+            && let ImageState::Ready(image) = &entry.state
+        {
+            total -= image.bytes();
+            entry.state = ImageState::Evicted;
+        }
     }
 }

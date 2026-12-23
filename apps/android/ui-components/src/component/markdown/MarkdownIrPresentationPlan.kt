@@ -69,7 +69,7 @@ private fun buildPresentationItems(blocks: List<MarkdownRenderBlock>): List<Mark
         pendingImages.clear()
     }
 
-    blocks.flatMap(::splitAudioParagraph).forEach { block ->
+    blocks.flatMap(::splitPlaybackParagraph).forEach { block ->
         val images = block.imageOnlyParagraphImages()
         if (images == null) {
             flushImages()
@@ -109,16 +109,18 @@ private fun MarkdownRenderBlock.imageOnlyParagraphImages(): List<MarkdownRenderI
     }
     val images = paragraph.inlines.filterIsInstance<MarkdownRenderInline.Image>()
     if (images.isEmpty()) return null
-    // Audio embeds stay out of the image pager and render per block through the media lane;
+    // Player embeds stay out of the image pager and render per block through the media lane;
     // every other destination joins the gallery and fails closed inside image loading.
-    if (images.any { image -> image.mediaClass == MediaClass.AUDIO }) return null
+    if (images.any { image -> image.mediaClass in playbackClasses }) return null
     return images
 }
 
-/** Audio is a block in source order, including when its source is a single Markdown paragraph. */
-internal fun splitAudioParagraph(block: MarkdownRenderBlock): List<MarkdownRenderBlock> {
+internal val playbackClasses = setOf(MediaClass.AUDIO, MediaClass.VIDEO)
+
+/** Keep each player at its position in the paragraph. */
+internal fun splitPlaybackParagraph(block: MarkdownRenderBlock): List<MarkdownRenderBlock> {
     if (block !is MarkdownRenderBlock.Paragraph) return listOf(block)
-    return splitMarkdownInlineMedia(block.inlines, setOf(MediaClass.AUDIO)).map { run ->
+    return splitMarkdownInlineMedia(block.inlines, playbackClasses).map { run ->
         when (run) {
             is MarkdownInlineMediaRun.Text -> block.copy(inlines = run.inlines)
             is MarkdownInlineMediaRun.Media -> block.copy(inlines = listOf(run.image))

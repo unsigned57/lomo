@@ -10,45 +10,6 @@ import io.kotest.matchers.shouldBe
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.runTest
 
-/*
- * Behavior Contract:
- * - Unit under test: observeAppPreferences state aggregation.
- * - Owning layer: app
- * - Priority tier: P1
- * - Capability: combines all individual preference streams into a single clean app-preferences snapshot.
- *
- * Scenarios:
- * - Given all preference streams configured, when observeAppPreferences is observed, then emit a
- *   single consolidated snapshot matching all configurations, including foreground auto-input.
- *
- * Observable outcomes:
- * - Consolidated AppPreferencesState fields aggregate all values from the backing repository.
- *
- * TDD proof:
- * - RED: before auto-open input was part of AppPreferenceSnapshot/AppPreferencesState, the new
- *   aggregation assertion could not compile.
- *
- * Excludes:
- * - Compose rendering and repository implementation details.
- * Test Change Justification:
- * - Reason category: production API signature changed.
- * - Old behavior/assertion being replaced: observeAppPreferences took only the font store.
- * - Why old assertion is no longer correct: the unified CustomFontHost is now the loading surface, so the provider consumes it.
- * - Coverage preserved by: the same preference observation assertions through the new parameter.
- * - Why this is not fitting the test to the implementation: it reflects the unified font-loading contract.
- *
- * Production scope: apps/android/app/src/feature/preferences/AppPreferencesState.kt
- *
- * Test Change Justification:
- * - Reason category: product feature removal (usage-based memo menu auto-reorder).
- * - Old behavior/assertion being replaced: the aggregated state exposed the auto-reorder flag, the main
- *   memo action order and per-scope orders.
- * - Why old assertion is no longer correct: the feature and its preferences were deleted; the memo menu
- *   now has a fixed layout, so AppPreferencesState no longer carries these fields.
- * - Coverage preserved by: every other aggregated preference is still configured and asserted.
- * - Why this is not fitting the test to the implementation: only assertions for deleted product state
- *   were removed; no remaining field lost coverage.
- */
 class AppPreferencesStateTest : AppFunSpec() {
     private val appConfigRepository = FakeAppConfigRepository()
 
@@ -75,7 +36,6 @@ class AppPreferencesStateTest : AppFunSpec() {
                 appConfigRepository.updateInputToolbarToolOrder(listOf("backfill", "camera"))
 
                 val state = appConfigRepository.observeAppPreferences(
-                    FakeCustomFontStore(),
                     com.lomo.app.testing.fakes.testCustomFontHost(FakeCustomFontStore()),
                 ).first()
 

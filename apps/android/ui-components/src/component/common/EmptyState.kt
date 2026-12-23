@@ -19,7 +19,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.style.TextAlign
 import com.lomo.ui.icon.LomoIcon
-import com.lomo.ui.icon.LomoIconSpec
+import com.lomo.ui.icon.LomoIcons
 
 /**
  * M3 Expressive empty state: the icon sits in a tonal MaterialShapes container, the title uses
@@ -29,7 +29,7 @@ import com.lomo.ui.icon.LomoIconSpec
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 fun EmptyState(
-    icon: LomoIconSpec,
+    icon: LomoIcons,
     title: String,
     description: String,
     modifier: Modifier = Modifier,

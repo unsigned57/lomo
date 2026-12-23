@@ -40,8 +40,75 @@ pub fn detekt_config_violations(module: &str, source: &str) -> Result<Vec<Violat
         .get(&Yaml::String("lomo-architecture".to_owned()))
         .and_then(Yaml::as_hash)
         .ok_or("lomo-architecture ruleset missing")?;
+    let registered = registered_rules()?;
     let mut violations = Vec::new();
-    if architecture
+    validate_activation(module, "lomo-architecture", architecture, &mut violations);
+    for name in REQUIRED_RULES {
+        if !registered.contains(name) {
+            violations.push(Violation::new(
+                "detekt-rule-activation",
+                module,
+                format!("{name} must remain registered"),
+            ));
+        }
+    }
+    for key in architecture.keys() {
+        let name = key.as_str().ok_or("expected a rule name")?;
+        if name != "active" && !registered.contains(name) {
+            violations.push(Violation::new(
+                "detekt-rule-activation",
+                module,
+                format!("unknown rule or ruleset option {name}"),
+            ));
+        }
+    }
+    for name in registered {
+        let rule = architecture.get(&Yaml::String(name.to_owned()));
+        // These two visitors only operate on /app/src/ (UdfContractRules.kt).
+        if module != "app"
+            && matches!(name, "PagingDataCachedIn" | "NoWriteOnlyStateFlow")
+            && rule.is_none()
+        {
+            continue;
+        }
+        if let Some(options) = rule.and_then(Yaml::as_hash) {
+            validate_activation(module, name, options, &mut violations);
+        } else {
+            violations.push(Violation::new(
+                "detekt-rule-activation",
+                module,
+                format!("missing rule configuration for {name}"),
+            ));
+        }
+    }
+    Ok(violations)
+}
+
+fn registered_rules() -> Result<std::collections::BTreeSet<&'static str>, String> {
+    let provider = include_str!(
+        "../../../../apps/android/quality/detekt-rules/src/LomoArchitectureRuleSetProvider.kt"
+    );
+    let mut names = std::collections::BTreeSet::new();
+    for entry in provider.split("RuleName(").skip(1) {
+        let (name, _) = entry
+            .trim_start()
+            .strip_prefix('"')
+            .and_then(|literal| literal.split_once('"'))
+            .ok_or("expected a literal Detekt rule name")?;
+        if !names.insert(name) {
+            return Err(format!("duplicate rule registration: {name}"));
+        }
+    }
+    Ok(names)
+}
+
+fn validate_activation(
+    module: &str,
+    name: &str,
+    options: &yaml_rust2::yaml::Hash,
+    violations: &mut Vec<Violation>,
+) {
+    if options
         .get(&Yaml::String("active".to_owned()))
         .and_then(Yaml::as_bool)
         != Some(true)
@@ -49,63 +116,26 @@ pub fn detekt_config_violations(module: &str, source: &str) -> Result<Vec<Violat
         violations.push(Violation::new(
             "detekt-rule-activation",
             module,
-            "lomo-architecture must be explicitly active",
+            format!("{name} must remain active"),
         ));
     }
-    for name in REQUIRED_RULES {
-        let rule = architecture
-            .get(&Yaml::String((*name).to_owned()))
-            .and_then(Yaml::as_hash);
-        let active = rule
-            .and_then(|value| value.get(&Yaml::String("active".to_owned())))
-            .and_then(Yaml::as_bool);
-        if active != Some(true) {
-            violations.push(Violation::new(
-                "detekt-rule-activation",
-                module,
-                format!("{name} must remain active"),
-            ));
-        }
-        if let Some(rule) = rule {
-            if let Some(severity) = rule.get(&Yaml::String("severity".to_owned()))
-                && severity.as_str() != Some("error")
-                && severity.as_str() != Some("Error")
-            {
-                violations.push(Violation::new(
-                    "detekt-rule-severity",
-                    module,
-                    format!("{name} must fail the gate"),
-                ));
-            }
-            if let Some(excludes) = rule.get(&Yaml::String("excludes".to_owned())) {
-                validate_excludes(module, name, excludes, &mut violations)?;
-            }
-        }
+    if let Some(severity) = options.get(&Yaml::String("severity".to_owned()))
+        && !matches!(severity.as_str(), Some("error" | "Error"))
+    {
+        violations.push(Violation::new(
+            "detekt-rule-severity",
+            module,
+            format!("{name} must fail the gate"),
+        ));
     }
-    if architecture.contains_key(&Yaml::String("excludes".to_owned())) {
+    if ["includes", "excludes"]
+        .iter()
+        .any(|key| options.contains_key(&Yaml::String((*key).to_owned())))
+    {
         violations.push(Violation::new(
             "detekt-rule-exclusion",
             module,
-            "the owning ruleset cannot exclude source paths",
+            format!("{name} cannot filter source paths"),
         ));
     }
-    Ok(violations)
-}
-
-fn validate_excludes(
-    module: &str,
-    rule: &str,
-    value: &Yaml,
-    violations: &mut Vec<Violation>,
-) -> Result<(), String> {
-    let entries = value.as_vec().ok_or("rule excludes must be a list")?;
-    for entry in entries {
-        let path = entry.as_str().ok_or("rule exclusion must be a string")?;
-        violations.push(Violation::new(
-            "detekt-rule-exclusion",
-            module,
-            format!("{rule} cannot exclude {path}"),
-        ));
-    }
-    Ok(())
 }

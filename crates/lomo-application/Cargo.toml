@@ -5,7 +5,6 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish = false
-autotests = false
 
 [dependencies]
 lomo-archive = { path = "../lomo-archive" }
@@ -31,115 +30,7 @@ fs4.workspace = true
 [dev-dependencies]
 lomo-platform-fs = { path = "../lomo-platform-fs" }
 rusqlite.workspace = true
+zip.workspace = true
 
 [lints]
 workspace = true
-
-[[test]]
-name = "calendar_contract"
-path = "tests/calendar_contract.rs"
-
-[[test]]
-name = "session_transaction_contract"
-path = "tests/session_transaction_contract.rs"
-
-[[test]]
-name = "document_plan_contract"
-path = "tests/document_plan_contract.rs"
-
-[[test]]
-name = "session_command_validation_contract"
-path = "tests/session_command_validation_contract.rs"
-
-
-[[test]]
-name = "session_recovery_audit_contract"
-path = "tests/session_recovery_audit_contract.rs"
-
-[[test]]
-name = "statistics_contract"
-path = "tests/statistics_contract.rs"
-
-[[test]]
-name = "search_task_query_contract"
-path = "tests/search_task_query_contract.rs"
-
-[[test]]
-name = "stats_review_contract"
-path = "tests/stats_review_contract.rs"
-
-[[test]]
-name = "history_trash_media_contract"
-path = "tests/history_trash_media_contract.rs"
-
-[[test]]
-name = "reminder_plan_contract"
-path = "tests/reminder_plan_contract.rs"
-
-[[test]]
-name = "workspace_interchange_contract"
-path = "tests/workspace_interchange_contract.rs"
-
-[[test]]
-name = "media_artifact_contract"
-path = "tests/media_artifact_contract.rs"
-
-[[test]]
-name = "media_sweep_contract"
-path = "tests/media_sweep_contract.rs"
-
-[[test]]
-name = "attachment_refs_contract"
-path = "tests/attachment_refs_contract.rs"
-
-[[test]]
-name = "trash_rebuild_contract"
-path = "tests/trash_rebuild_contract.rs"
-
-[[test]]
-name = "rebuild_incremental_contract"
-path = "tests/rebuild_incremental_contract.rs"
-
-[[test]]
-name = "reconcile_parity_contract"
-path = "tests/reconcile_parity_contract.rs"
-
-[[test]]
-name = "reconcile_trash_lane_contract"
-path = "tests/reconcile_trash_lane_contract.rs"
-
-[[test]]
-name = "cross_seam_contract"
-path = "tests/cross_seam_contract.rs"
-
-[[test]]
-name = "reconcile_pin_authority_contract"
-path = "tests/reconcile_pin_authority_contract.rs"
-
-[[test]]
-name = "reconcile_identity_binding_contract"
-path = "tests/reconcile_identity_binding_contract.rs"
-
-[[test]]
-name = "attachment_lookup_contract"
-path = "tests/attachment_lookup_contract.rs"
-
-[[test]]
-name = "operation_witness_contract"
-path = "tests/operation_witness_contract.rs"
-
-[[test]]
-name = "import_io_contract"
-path = "tests/import_io_contract.rs"
-
-[[test]]
-name = "rapid_delete_contract"
-path = "tests/rapid_delete_contract.rs"
-
-[[test]]
-name = "external_document_deletion_contract"
-path = "tests/external_document_deletion_contract.rs"
-
-[[test]]
-name = "edit_batch_contract"
-path = "tests/edit_batch_contract.rs"

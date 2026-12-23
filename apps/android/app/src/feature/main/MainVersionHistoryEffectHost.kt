@@ -77,18 +77,12 @@ internal fun VersionHistoryOverlay(
         }
 
         is MainVersionHistoryState.Loaded -> {
-            var pendingRestoreRevisionId by remember(state.memo.id) { mutableStateOf<String?>(null) }
             var versionUiModels by
                 remember {
                     mutableStateOf<ImmutableList<com.lomo.app.feature.memo.MemoVersionHistoryUiModel>>(
                         persistentListOf(),
                     )
                 }
-            LaunchedEffect(state.isRestoring, state.restoringRevisionId, state.memo.id) {
-                if (!state.isRestoring && state.restoringRevisionId == null) {
-                    pendingRestoreRevisionId = null
-                }
-            }
             LaunchedEffect(state.versions, rootPath, imagePath, imageMap) {
                 val revisions = state.versions
                 versionUiModels =
@@ -101,22 +95,15 @@ internal fun VersionHistoryOverlay(
                         ).toImmutableList()
                     }
             }
-            val restoringRevisionId = pendingRestoreRevisionId ?: state.restoringRevisionId
-            val isRestoreInProgress = state.isRestoring || restoringRevisionId != null
             com.lomo.app.feature.memo.MemoVersionHistorySheet(
                 versions = versionUiModels,
                 isLoading = versionUiModels.isEmpty() && state.versions.isNotEmpty(),
                 canLoadMore = state.hasMore,
                 isLoadingMore = state.isLoadingMore,
-                isRestoreInProgress = isRestoreInProgress,
-                restoringRevisionId = restoringRevisionId,
+                isRestoreInProgress = state.isRestoring,
+                restoringRevisionId = state.restoringRevisionId,
                 onLoadMore = onLoadMore,
-                onRestore = { version ->
-                    if (restoringRevisionId == null && !state.isRestoring) {
-                        pendingRestoreRevisionId = version.revisionId
-                        onRestore(state.memo, version)
-                    }
-                },
+                onRestore = { version -> onRestore(state.memo, version) },
                 onDismiss = onDismiss,
             )
         }

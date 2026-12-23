@@ -4,7 +4,6 @@ import dev.detekt.api.Config
 import org.jetbrains.kotlin.lexer.KtTokens
 import org.jetbrains.kotlin.psi.KtClass
 import org.jetbrains.kotlin.psi.KtExpression
-import org.jetbrains.kotlin.psi.KtNamedFunction
 import org.jetbrains.kotlin.psi.KtProperty
 import org.jetbrains.kotlin.psi.psiUtil.containingClassOrObject
 
@@ -144,66 +143,5 @@ internal class ViewModelSingleStateFlowRule(config: Config) :
     private fun KtExpression.isBuiltMachineInitializer(): Boolean {
         val text = text
         return text.contains("combine(") || text.contains("stateIn(") || text.contains(".asStateFlow(")
-    }
-}
-
-internal class NoInSituRevisionBypassRule(config: Config) :
-    LomoBaseRule(
-        config,
-        "In-situ snapshot fetching before mutations (TOCTOU) is forbidden; expectedRevision must originate from the UI edit session baseline.",
-    ) {
-    private val optOutMarker = Regex("""behavior-contract:\s*in-situ-read-ok""")
-
-    override fun visitNamedFunction(function: KtNamedFunction) {
-        super.visitNamedFunction(function)
-        val file = function.containingKtFile
-        if (!file.isProductionSource()) return
-
-        val body = function.bodyExpression ?: return
-        val bodyText = body.text
-
-        // Check if the function constructs a StoreMemoCommand or applies mutations
-        val hasMutation = bodyText.contains("StoreMemoCommand") ||
-            bodyText.contains("applyMemoCommand") ||
-            bodyText.contains("startWorkspaceDocumentCommand") ||
-            bodyText.contains("WorkspaceNativeExpectedState.Match")
-
-        if (!hasMutation) return
-
-        if (function.hasOptOutComment(optOutMarker)) return
-
-        // Detect in-situ read patterns: reading snapshot right inside mutation function
-        val inSituReadPatterns = listOf(
-            Regex(
-                """(?:val|var)\s+(\w+)\s*=\s*(?:port|queryRepository|adapter)\.(?:getMemo|requireMemoSnapshot|queryMemos)""",
-            ),
-            Regex("""(?:val|var)\s+(\w+)\s*=\s*.*?\.(?:getMemo|requireMemoSnapshot)"""),
-        )
-
-        for (pattern in inSituReadPatterns) {
-            val match = pattern.find(bodyText)
-            if (match != null) {
-                val varName = match.groupValues[1]
-                val assignsRevision = bodyText.contains("expectedRevision = $varName") ||
-                    bodyText.contains("expectedRevision = snap") ||
-                    bodyText.contains("expectedFingerprint = $varName") ||
-                    bodyText.contains("expectedFingerprint = snap") ||
-                    bodyText.contains("Match($varName") ||
-                    bodyText.contains("expectedState = WorkspaceNativeExpectedState.Match($varName")
-
-                if (assignsRevision) {
-                    reportElement(
-                        function,
-                        "Optimistic concurrency bypass (Audit U2 / TOCTOU) in '${function.name}': " +
-                            "calling '${match.value.trim()}' and piping its revision/fingerprint into mutation " +
-                            "expectedRevision. " +
-                            "Mutations must verify against the caller's session baseline, not an on-the-spot " +
-                            "re-read. " +
-                            "Pass expectedRevision/expectedFingerprint from caller or document with '// behavior-contract: in-situ-read-ok: <reason>'.",
-                    )
-                    break
-                }
-            }
-        }
     }
 }

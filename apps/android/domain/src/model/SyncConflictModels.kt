@@ -81,24 +81,6 @@ data class SyncReviewSession(
 
 data class SyncReviewResolution(val perItemChoices: Map<String, SyncReviewResolutionChoice>)
 
-fun SyncConflictSet.toInitialImportReview(): SyncReviewSession = SyncReviewSession(
-    source = source,
-    items =
-    files.map { file ->
-        SyncReviewItem(
-            relativePath = file.relativePath,
-            localContent = file.localContent,
-            incomingContent = file.remoteContent,
-            isBinary = file.isBinary,
-            localLastModified = file.localLastModified,
-            incomingLastModified = file.remoteLastModified,
-            suggestion = file.suggestion,
-        )
-    },
-    timestamp = timestamp,
-    kind = SyncReviewSessionKind.INITIAL_IMPORT_PREVIEW,
-)
-
 fun SyncBackendType.supportsDeferredConflictResolution(): Boolean =
     this == SyncBackendType.S3 || this == SyncBackendType.WEBDAV
 

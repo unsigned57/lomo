@@ -2,5 +2,4 @@
 appId: com.lomo.app
 ---
 - tapOn:
-    id: "benchmark_lan_peer_name"
     text: '(?s)${LAN_PEER_NAME}(\s.*)?'

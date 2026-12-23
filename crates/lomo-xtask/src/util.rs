@@ -125,6 +125,7 @@ pub fn kotlin(workspace: &Workspace) -> Result<Command> {
     let mut command = Command::new(wrapper);
     command
         .current_dir(&workspace.root)
+        .env("LOMO_XTASK", std::env::current_exe()?)
         .env("HOME", &workspace.kotlin_home)
         .env("XDG_CACHE_HOME", &workspace.kotlin_cache)
         .env("XDG_DATA_HOME", &workspace.kotlin_data)

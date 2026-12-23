@@ -22,14 +22,12 @@ import com.lomo.data.engine.lan.LanSessionChallenge
 import com.lomo.data.engine.lan.LanSessionPhase
 import com.lomo.data.engine.lan.LanSessionState
 import com.lomo.data.engine.lan.LanTransferShape
-import com.lomo.data.engine.lan.LanWorkspaceMirrorNativeBridge
 import com.lomo.domain.model.WorkspaceMirrorStatus
 import com.lomo.nativebridge.LanWorkspaceMirrorStateDto
 import com.lomo.nativebridge.LomoEngine
 import com.lomo.nativebridge.PlatformBatchResult
 import com.lomo.nativebridge.RenderRequest
 import com.lomo.nativebridge.ShutdownOutcome
-import com.lomo.nativebridge.WorkspaceDocumentCommand
 import java.util.concurrent.atomic.AtomicReference
 
 /**
@@ -41,9 +39,7 @@ import java.util.concurrent.atomic.AtomicReference
  * not forwarded into Kotlin.
  */
 internal class BoltFfiNativeEnginePort(engine: LomoEngine, private val onClose: () -> Unit = {}) :
-    WorkspaceNativeEnginePort,
-    LanWorkspaceMirrorNativeBridge,
-    AutoCloseable {
+    WorkspaceNativeEnginePort {
     private val lease = NativeHandleLease {
         // Rust's service stop bumps the inbox generation and wakes its condvar. Calling
         // it only after taking the exclusive handle lease would wait for the 30s poll.
@@ -123,9 +119,6 @@ internal class BoltFfiNativeEnginePort(engine: LomoEngine, private val onClose: 
             engine.beginLanPairing(peerDeviceId, nowMs, ttlMs).toSnapshot()
         }
 
-    override fun lanPairingChallenge(pairingId: String): LanPairingChallenge =
-        withReadLease { engine -> engine.lanPairingChallenge(pairingId).toSnapshot() }
-
     override fun confirmLanPairing(pairingId: String, signature: ByteArray, nowMs: Long) {
         withReadLease { engine -> engine.confirmLanPairing(pairingId, signature, nowMs) }
     }
@@ -140,9 +133,6 @@ internal class BoltFfiNativeEnginePort(engine: LomoEngine, private val onClose: 
     override fun confirmLanSession(sessionId: String, signature: ByteArray, nowMs: Long) {
         withReadLease { engine -> engine.confirmLanSession(sessionId, signature, nowMs) }
     }
-
-    override fun lanSessionState(sessionId: String): LanSessionState =
-        withReadLease { engine -> engine.lanSessionSnapshot(sessionId).toSnapshot() }
 
     override fun prepareLanBatch(sessionId: String, batchId: String, items: List<LanSendItemPlan>) {
         withReadLease { engine ->
@@ -202,28 +192,6 @@ internal class BoltFfiNativeEnginePort(engine: LomoEngine, private val onClose: 
         }.toDomainDocument(sourceContent = content)
     }
 
-    override fun startWorkspaceDocumentCommand(
-        path: String,
-        expectedState: WorkspaceNativeExpectedState,
-        command: WorkspaceNativeCommandSpec,
-        deadlineMillis: ULong,
-    ): String = withReadLease { engine ->
-        engine.startWorkspaceDocumentCommand(
-            WorkspaceDocumentCommand(
-                path = path,
-                expectedState = expectedState.toBridge(),
-                command = command.toBridge(),
-                history = command.historyWrite()?.toBridge(),
-            ),
-            deadlineMillis,
-        )
-    }
-
-    override fun readWorkspaceDocumentCommandResult(jobId: String): WorkspaceNativeCommandResultSnapshot =
-        withReadLease { engine ->
-            engine.readWorkspaceDocumentCommandResult(jobId).toSnapshot()
-        }
-
     override fun queryMemos(
         query: com.lomo.nativebridge.StoreMemoQuery,
         cursor: com.lomo.nativebridge.StorePageCursor?,
@@ -270,7 +238,7 @@ internal class BoltFfiNativeEnginePort(engine: LomoEngine, private val onClose: 
     ): com.lomo.nativebridge.StoreMemoCommit = withReadLease { engine -> engine.sessionUpdateMemo(request) }
 
     override fun sessionDeleteMemo(
-        request: com.lomo.nativebridge.SessionDeleteMemoRequest,
+        request: com.lomo.nativebridge.SessionMemoRequest,
     ): com.lomo.nativebridge.StoreMemoCommit = withReadLease { engine -> engine.sessionDeleteMemo(request) }
 
     override fun sessionPinMemo(
@@ -291,20 +259,22 @@ internal class BoltFfiNativeEnginePort(engine: LomoEngine, private val onClose: 
     override fun sessionListTasks(): List<com.lomo.nativebridge.SessionTaskItem> =
         withReadLease { engine -> engine.sessionListTasks() }
 
+    override fun sessionFormatMemoReference(request: com.lomo.nativebridge.SessionReferenceRequest): String =
+        withReadLease { engine -> engine.sessionFormatMemoReference(request) }
+
+    override fun sessionMemoReferences(
+        memoId: String,
+        link: String?,
+        offset: UInt,
+    ): com.lomo.nativebridge.SessionReferencePage =
+        withReadLease { engine -> engine.sessionMemoReferences(memoId, link, offset) }
+
     override fun sessionListTasksLimited(limit: UInt): List<com.lomo.nativebridge.SessionTaskItem> =
         withReadLease { engine -> engine.sessionListTasksLimited(limit) }
 
     override fun sessionToggleTask(
         request: com.lomo.nativebridge.SessionToggleTaskRequest,
     ): com.lomo.nativebridge.StoreMemoCommit = withReadLease { engine -> engine.sessionToggleTask(request) }
-
-    override fun sessionToggleTaskMarker(
-        operationId: String,
-        memoId: String,
-        start: ULong,
-        end: ULong,
-    ): com.lomo.nativebridge.StoreMemoCommit =
-        withReadLease { engine -> engine.sessionToggleTaskMarker(operationId, memoId, start, end) }
 
     override fun sessionStatistics(
         snapshot: com.lomo.nativebridge.SessionStatisticsSnapshot,
@@ -318,7 +288,7 @@ internal class BoltFfiNativeEnginePort(engine: LomoEngine, private val onClose: 
         withReadLease { engine -> engine.sessionListHistory(memoId, cursor, limit) }
 
     override fun sessionRestoreMemo(
-        request: com.lomo.nativebridge.SessionRestoreRequest,
+        request: com.lomo.nativebridge.SessionMemoRequest,
     ): com.lomo.nativebridge.StoreMemoCommit = withReadLease { engine -> engine.sessionRestoreMemo(request) }
 
     override fun sessionRestoreRevision(
@@ -326,13 +296,8 @@ internal class BoltFfiNativeEnginePort(engine: LomoEngine, private val onClose: 
     ): com.lomo.nativebridge.StoreMemoCommit = withReadLease { engine -> engine.sessionRestoreRevision(request) }
 
     override fun sessionPermanentlyDeleteMemo(
-        request: com.lomo.nativebridge.SessionRestoreRequest,
+        request: com.lomo.nativebridge.SessionMemoRequest,
     ): com.lomo.nativebridge.StoreMemoCommit = withReadLease { engine -> engine.sessionPermanentlyDeleteMemo(request) }
-
-    override fun sessionPermanentlyDeleteMany(
-        request: com.lomo.nativebridge.StoreMemoBatchDelete,
-    ): com.lomo.nativebridge.StoreMemoBatchCommit =
-        withReadLease { engine -> engine.sessionPermanentlyDeleteMany(request) }
 
     override fun sessionEmptyTrash(
         operationId: String,
@@ -340,10 +305,9 @@ internal class BoltFfiNativeEnginePort(engine: LomoEngine, private val onClose: 
     ): com.lomo.nativebridge.SessionEmptyTrashResult =
         withReadLease { engine -> engine.sessionEmptyTrash(operationId, cancellation) }
 
-    override fun sessionPlanReminderRewrite(
-        request: com.lomo.nativebridge.SessionReminderRewriteRequest,
-    ): com.lomo.nativebridge.SessionReminderRewritePlan =
-        withReadLease { engine -> engine.sessionPlanReminderRewrite(request) }
+    override fun sessionMutateReminder(
+        request: com.lomo.nativebridge.SessionReminderAction,
+    ): com.lomo.nativebridge.StoreMemoCommit? = withReadLease { engine -> engine.sessionMutateReminder(request) }
 
     override fun sessionReminderPlan(nowUtcMs: Long?): com.lomo.nativebridge.StoreReminderPlan =
         withReadLease { engine -> engine.sessionReminderPlan(nowUtcMs) }
@@ -365,7 +329,7 @@ internal class BoltFfiNativeEnginePort(engine: LomoEngine, private val onClose: 
     override fun syncPrivateStateRoot(workspaceRoot: String): String =
         withReadLease { engine -> engine.syncPrivateStateRoot(workspaceRoot) }
 
-    fun runMediaSync(
+    override fun runMediaSync(
         workspaceRoot: String,
         config: com.lomo.nativebridge.SyncBackendConfigDto,
         leaseId: String,
@@ -373,14 +337,14 @@ internal class BoltFfiNativeEnginePort(engine: LomoEngine, private val onClose: 
     ): com.lomo.nativebridge.SyncCyclePlanSummaryDto =
         withReadLease { engine -> engine.syncRunMediaCycle(workspaceRoot, config, leaseId, true, coldAudit) }
 
-    fun runColdSyncAudit(
+    override fun runColdSyncAudit(
         workspaceRoot: String,
         config: com.lomo.nativebridge.SyncBackendConfigDto,
         leaseId: String,
     ): com.lomo.nativebridge.SyncCyclePlanSummaryDto =
         withReadLease { engine -> engine.syncRunColdAudit(workspaceRoot, config, leaseId) }
 
-    fun mediaSyncConflicts(
+    override fun mediaSyncConflicts(
         workspaceRoot: String,
         config: com.lomo.nativebridge.SyncBackendConfigDto,
         cursor: UInt,
@@ -393,7 +357,7 @@ internal class BoltFfiNativeEnginePort(engine: LomoEngine, private val onClose: 
         )
     }
 
-    fun resolveMediaSyncConflict(
+    override fun resolveMediaSyncConflict(
         workspaceRoot: String,
         config: com.lomo.nativebridge.SyncBackendConfigDto,
         revision: ULong,
@@ -422,12 +386,6 @@ internal class BoltFfiNativeEnginePort(engine: LomoEngine, private val onClose: 
             applyRemote,
         )
     }
-
-    override fun commitWorkspaceDocumentFacts(
-        command: com.lomo.nativebridge.StoreMemoCommand,
-        projection: com.lomo.nativebridge.StoreSafMemoProjection,
-    ): com.lomo.nativebridge.StoreMemoCommit =
-        withReadLease { engine -> engine.commitWorkspaceDocumentFacts(command, projection) }
 
     override fun startRebuild(batchSize: UInt): com.lomo.nativebridge.StoreRebuildResult =
         withReadLease { engine -> engine.startRebuild(batchSize) }
@@ -500,7 +458,7 @@ internal class BoltFfiNativeEnginePort(engine: LomoEngine, private val onClose: 
     }
 
     @OptIn(ExperimentalUnsignedTypes::class)
-    fun exportArchiveFolder(
+    override fun exportArchiveFolder(
         folder: com.lomo.nativebridge.ArchiveFolderHost,
         mediaCapabilities: List<String>,
         sealedYears: List<UShort>,
@@ -509,13 +467,25 @@ internal class BoltFfiNativeEnginePort(engine: LomoEngine, private val onClose: 
         engine.sessionExportArchiveFolder(folder, mediaCapabilities, sealedYears.toUShortArray(), compressText)
     }
 
-    fun importArchiveFolder(folder: com.lomo.nativebridge.ArchiveFolderHost): com.lomo.nativebridge.StoreRebuildResult =
-        withReadLease { engine -> engine.sessionImportArchiveFolder(folder) }
+    override fun importArchiveFolder(
+        folder: com.lomo.nativebridge.ArchiveFolderHost,
+    ): com.lomo.nativebridge.StoreRebuildResult = withReadLease { engine -> engine.sessionImportArchiveFolder(folder) }
 
-    fun workspacePhysicalLayout(): com.lomo.nativebridge.WorkspacePhysicalLayoutDto =
+    override fun usesYearlyFolders(): Boolean = withReadLease { engine -> engine.sessionUsesYearlyFolders() }
+
+    override fun workspacePhysicalLayout(): com.lomo.nativebridge.WorkspacePhysicalLayoutDto =
         withReadLease { engine -> engine.sessionWorkspacePhysicalLayout() }
 
-    fun migrateWorkspaceLayout(availableBytes: ULong?): ULong =
+    override fun chooseInitialLayout(sharded: Boolean) = withReadLease { engine ->
+        engine.sessionChooseInitialLayout(
+            sharded,
+        )
+    }
+
+    override fun workspaceLayoutMigrationProgress(): com.lomo.nativebridge.WorkspaceLayoutMigrationProgressDto =
+        withReadLease { engine -> engine.sessionWorkspaceLayoutMigrationProgress() }
+
+    override fun migrateWorkspaceLayout(availableBytes: ULong?): ULong =
         withReadLease { engine -> engine.sessionMigrateWorkspaceLayout(availableBytes) }
 
     override fun sessionImportArchive(

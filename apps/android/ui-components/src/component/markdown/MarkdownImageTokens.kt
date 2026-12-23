@@ -19,7 +19,6 @@ internal object MarkdownImageTokens {
     val PlaceholderMinHeight = 60.dp
     val ErrorHeight = 60.dp
     val LoadingIndicatorSize = 24.dp
-    val PlaceholderContentPadding = AppSpacing.Medium
 
     private const val IndicatorActiveAlpha = 0.85f
     private const val IndicatorInactiveAlpha = 0.65f

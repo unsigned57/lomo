@@ -4,9 +4,10 @@ import com.lomo.data.engine.lan.LanWorkspaceMirrorNativeBridge
 import com.lomo.domain.model.StorageLocation
 import com.lomo.nativebridge.ArchiveFolderHost
 import com.lomo.nativebridge.StoreRebuildResult
+import com.lomo.nativebridge.WorkspaceLayoutMigrationProgressDto
 import com.lomo.nativebridge.WorkspacePhysicalLayoutDto
 
-/** Workspace transfer and layout commands forwarded through the active native adapter. */
+/** Workspace transfer commands forwarded through the active adapter. */
 internal interface WorkspaceLibraryBridge : LanWorkspaceMirrorNativeBridge {
     fun exportArchiveFolder(
         folder: ArchiveFolderHost,
@@ -16,10 +17,17 @@ internal interface WorkspaceLibraryBridge : LanWorkspaceMirrorNativeBridge {
     ): ULong
 
     fun importArchiveFolder(folder: ArchiveFolderHost): StoreRebuildResult
-
-    fun workspacePhysicalLayout(): WorkspacePhysicalLayoutDto
 }
 
-internal interface WorkspaceLayoutMigrationBridge {
+internal interface WorkspaceLayoutAccess {
+    fun workspacePhysicalLayout(): WorkspacePhysicalLayoutDto
+
+    fun chooseInitialLayout(sharded: Boolean)
+
+    fun workspaceLayoutMigrationProgress(): WorkspaceLayoutMigrationProgressDto?
+}
+
+/** Query free space for the root held by the migration lease. */
+internal interface WorkspaceLayoutBridge : WorkspaceLayoutAccess {
     fun migrateWorkspaceLayout(availableBytes: (StorageLocation) -> ULong?): ULong
 }

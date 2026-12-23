@@ -9,7 +9,6 @@ import androidx.compose.material3.ButtonColors
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ButtonElevation
 import androidx.compose.material3.ButtonShapes
-import androidx.compose.material3.ElevatedButton
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.FilledTonalButton
@@ -19,7 +18,6 @@ import androidx.compose.material3.IconButtonColors
 import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.IconButtonShapes
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedIconButton
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
@@ -89,28 +87,6 @@ fun LomoFilledTonalIconButton(
     modifier = modifier,
     enabled = enabled,
     colors = colors,
-    interactionSource = interactionSource,
-    content = content,
-)
-
-@OptIn(ExperimentalMaterial3ExpressiveApi::class)
-@Composable
-fun LomoOutlinedIconButton(
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier,
-    enabled: Boolean = true,
-    shapes: IconButtonShapes = IconButtonDefaults.shapes(),
-    colors: IconButtonColors = IconButtonDefaults.outlinedIconButtonColors(),
-    border: BorderStroke? = IconButtonDefaults.outlinedIconButtonBorder(enabled),
-    interactionSource: MutableInteractionSource? = null,
-    content: @Composable () -> Unit,
-) = OutlinedIconButton(
-    onClick = onClick,
-    shapes = shapes,
-    modifier = modifier,
-    enabled = enabled,
-    colors = colors,
-    border = border,
     interactionSource = interactionSource,
     content = content,
 )
@@ -207,32 +183,6 @@ fun LomoOutlinedButton(
     interactionSource: MutableInteractionSource? = null,
     content: @Composable RowScope.() -> Unit,
 ) = OutlinedButton(
-    onClick = onClick,
-    shapes = shapes,
-    modifier = modifier,
-    enabled = enabled,
-    colors = colors,
-    elevation = elevation,
-    border = border,
-    contentPadding = contentPadding,
-    interactionSource = interactionSource,
-    content = content,
-)
-
-@OptIn(ExperimentalMaterial3ExpressiveApi::class)
-@Composable
-fun LomoElevatedButton(
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier,
-    enabled: Boolean = true,
-    shapes: ButtonShapes = ButtonDefaults.shapes(),
-    colors: ButtonColors = ButtonDefaults.elevatedButtonColors(),
-    elevation: ButtonElevation? = ButtonDefaults.elevatedButtonElevation(),
-    border: BorderStroke? = null,
-    contentPadding: PaddingValues = ButtonDefaults.ContentPadding,
-    interactionSource: MutableInteractionSource? = null,
-    content: @Composable RowScope.() -> Unit,
-) = ElevatedButton(
     onClick = onClick,
     shapes = shapes,
     modifier = modifier,

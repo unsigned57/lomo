@@ -14,7 +14,6 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import com.lomo.ui.icon.LomoIcon
-import com.lomo.ui.icon.LomoIconSpec
 import com.lomo.ui.icon.LomoIcons
 import com.lomo.ui.util.LocalAppHapticFeedback
 
@@ -34,7 +33,7 @@ fun PreferenceItem(
     subtitle: String? = null,
     subtitleMinLines: Int = 1,
     subtitleMaxLines: Int = Int.MAX_VALUE,
-    icon: LomoIconSpec? = null,
+    icon: LomoIcons? = null,
     enabled: Boolean = true,
     showChevron: Boolean = true,
     onClick: (() -> Unit)? = null,

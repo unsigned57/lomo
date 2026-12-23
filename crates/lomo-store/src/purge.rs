@@ -21,9 +21,7 @@ use lomo_core::LomoError;
 use lomo_workspace::WorkspaceRelativePath;
 
 use crate::error::{storage, validation};
-use crate::lomo_format::{
-    LomoPayload, LomoRecordKind, decode_record, encode_record, read_record, write_record_atomic,
-};
+use lomo_workspace::{LomoPayload, LomoRecordKind, decode_record, encode_record};
 
 /// Durable tombstone directory for permanently deleted memo identities.
 pub const PURGE_RECORD_DIRECTORY: &str = lomo_workspace::layout::relative::PURGED_V1;
@@ -163,56 +161,6 @@ pub fn decode_purge_record(bytes: &[u8]) -> Result<PurgeRecordV1, LomoError> {
         ));
     }
     Ok(purge)
-}
-
-/// Reads and validates one tombstone at a caller-resolved path.
-///
-/// # Errors
-///
-/// Storage when the file cannot be read; validation when the record is malformed.
-pub fn read_purge_record(path: &Path) -> Result<PurgeRecordV1, LomoError> {
-    let record = read_record(path)?;
-    if record.payload.kind != LomoRecordKind::Trash {
-        return Err(validation(
-            "purge_record_kind_mismatch",
-            "purge tombstone path does not contain a Trash-kind record",
-        ));
-    }
-    let purge: PurgeRecordV1 =
-        serde_json::from_str(&record.payload.body_json).map_err(|error| {
-            validation(
-                "purge_record_payload_invalid",
-                &format!("cannot decode purge tombstone payload: {error}"),
-            )
-        })?;
-    if record.payload.record_id != purge.memo_id {
-        return Err(validation(
-            "purge_record_id_mismatch",
-            "purge tombstone envelope id does not match its payload",
-        ));
-    }
-    Ok(purge)
-}
-
-/// Atomically writes one tombstone to a caller-resolved durable path.
-///
-/// # Errors
-///
-/// Validation/storage errors.
-pub fn write_purge_record_atomic(path: &Path, record: &PurgeRecordV1) -> Result<(), LomoError> {
-    write_record_atomic(
-        path,
-        &LomoPayload {
-            kind: LomoRecordKind::Trash,
-            record_id: record.memo_id.clone(),
-            body_json: serde_json::to_string(record).map_err(|error| {
-                validation(
-                    "purge_record_encode_failed",
-                    &format!("cannot encode purge tombstone: {error}"),
-                )
-            })?,
-        },
-    )
 }
 
 /// Enumerates every durably purged memo identity in a Direct workspace root.

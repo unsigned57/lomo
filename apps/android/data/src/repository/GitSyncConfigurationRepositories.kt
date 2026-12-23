@@ -1,21 +1,13 @@
 package com.lomo.data.repository
 
 import com.lomo.data.engine.sync.RustSyncCycleStatusStore
-import com.lomo.data.engine.sync.toUnifiedSyncState
 import com.lomo.data.local.datastore.LomoDataStore
+import com.lomo.data.local.datastore.StoredSettings
 import com.lomo.data.sync.SyncIdentityResetPolicy
-import com.lomo.data.worker.GIT_AUTHOR_EMAIL_DEFAULT
-import com.lomo.data.worker.GIT_AUTHOR_NAME_DEFAULT
-import com.lomo.domain.model.CredentialField
-import com.lomo.domain.model.CredentialProvider
-import com.lomo.domain.model.StoredCredentialStatus
-import com.lomo.domain.model.SyncBackendType
-import com.lomo.domain.model.UnifiedSyncState
-import com.lomo.domain.model.isConfigured
-import com.lomo.domain.repository.CredentialRepository
+import com.lomo.data.sync.asGitAuthorEmail
+import com.lomo.data.sync.asGitAuthorName
 import com.lomo.domain.repository.GitSyncConfigurationMutationRepository
 import com.lomo.domain.repository.GitSyncConfigurationRepository
-import com.lomo.domain.repository.GitSyncStateRepository
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
@@ -55,7 +47,6 @@ class GitSyncConfigurationRepositoryImpl(
  */
 class GitSyncConfigurationMutationRepositoryImpl(
     private val dataStore: LomoDataStore,
-    private val credentialRepository: CredentialRepository,
     private val identityReset: SyncIdentityResetPolicy,
 ) : GitSyncConfigurationMutationRepository {
     override suspend fun setRemoteUrl(url: String) {
@@ -76,28 +67,14 @@ class GitSyncConfigurationMutationRepositoryImpl(
         dataStore.updateGitBranch(normalized)
     }
 
-    override suspend fun setToken(token: String) {
-        credentialRepository.writeSecret(CredentialField.GIT_TOKEN, token)
-    }
-
-    override suspend fun getTokenStatus(): StoredCredentialStatus = credentialRepository
-        .credentialState(CredentialProvider.GIT)
-        .statusFor(CredentialField.GIT_TOKEN)
-
-    override suspend fun isTokenConfigured(): Boolean = getTokenStatus().isConfigured
-
     override suspend fun setAuthorInfo(name: String, email: String) {
-        // Canonical identity carries the *effective* author: the input factory substitutes
-        // defaults for blanks, so compare effective values on both sides.
-        if (dataStore.gitAuthorName.first().trim().ifBlank { GIT_AUTHOR_NAME_DEFAULT } !=
-            name.trim().ifBlank { GIT_AUTHOR_NAME_DEFAULT } ||
-            dataStore.gitAuthorEmail.first().trim().ifBlank { GIT_AUTHOR_EMAIL_DEFAULT } !=
-            email.trim().ifBlank { GIT_AUTHOR_EMAIL_DEFAULT }
+        val stored = dataStore.readPreferences()
+        if (StoredSettings.gitAuthorName.read(stored).asGitAuthorName() != name.asGitAuthorName() ||
+            StoredSettings.gitAuthorEmail.read(stored).asGitAuthorEmail() != email.asGitAuthorEmail()
         ) {
             identityReset.resetIdentityScopedSyncState()
         }
-        dataStore.updateGitAuthorName(name.trim())
-        dataStore.updateGitAuthorEmail(email.trim())
+        dataStore.updateGitAuthor(name.trim(), email.trim())
     }
 
     override fun getAuthorName(): Flow<String> = dataStore.gitAuthorName
@@ -115,14 +92,4 @@ class GitSyncConfigurationMutationRepositoryImpl(
     override suspend fun setSyncOnRefreshEnabled(enabled: Boolean) {
         dataStore.updateGitSyncOnRefresh(enabled)
     }
-}
-
-/**
- * Durable sync state for Git — `syncState()` emits real cycle-record reads, never an
- * in-memory `Idle` seed. `null` records map to [UnifiedSyncState.Idle] (never synced / no
- * Direct workspace root).
- */
-class GitSyncStateRepositoryImpl(private val cycleStatus: RustSyncCycleStatusStore) : GitSyncStateRepository {
-    override fun syncState(): Flow<UnifiedSyncState> =
-        cycleStatus.observe().map { status -> status.toUnifiedSyncState(SyncBackendType.GIT) }
 }

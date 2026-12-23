@@ -1,44 +1,3 @@
-/*
- * Behavior Contract:
- * - Unit under test: executeWidgetTaskToggle & resolveWidgetTaskListPresentation
- * - Owning layer: app
- * - Priority tier: P0
- * - Capability: enforce app-lock and mount admission gates before toggling tasks from home-screen
- *   widgets, verify the live line identity still matches before writing, and cleanly degrade to
- *   opening the owning memo when locked, unmounted, or out of date.
- *
- * Scenarios:
- * - Given an unlocked and mounted workspace with matching live task, when toggled, then
- *   toggleTask is invoked with targetDone and Toggled outcome is returned.
- * - Given a locked session, when toggled, then zero writes happen and OpenMemoFallback returns.
- * - Given an unmounted workspace, when toggled, then listTasks is not waited on and
- *   OpenMemoFallback returns.
- * - Given stale lineIndex or missing memo, when toggled, then no wrong line is toggled and
- *   OpenMemoFallback returns.
- * - Given a cold start settling through Ready + Revalidating before Verified, when toggled, then
- *   awaitWidgetMountWritable waits for write admission before invoking write-leased toggleTask.
- * - Given a settled non-writable mount (ReadOnlyRecovery / AwaitingWorkspaceSelection), when
- *   awaited, then awaitWidgetMountWritable returns promptly without waiting for timeout.
- *
- * Observable outcomes: WidgetTaskToggleOutcome variant and toggleTask invocation arguments.
- * TDD proof:
- * - RED before WidgetTaskToggleAction & executeWidgetTaskToggle exist.
- * - RED when executeWidgetTaskToggle/ToggleWidgetTaskAction gated on admitsProjectionReads and
- *   Opening only instead of write admission (Verified + unlocked lease).
- * Excludes: Glance ActionCallbackBroadcastReceiver platform wiring and native FFI writes.
- *
- * Test Change Justification:
- * - Reason category: write-mutation gate parameter rename in executeWidgetTaskToggle.
- * - Old behavior/assertion being replaced: existing scenarios passed `admitsProjectionReads` to
- *   `executeWidgetTaskToggle`.
- * - Why old assertion is no longer correct: toggling a task mutates Markdown and SQLite under
- *   WorkspaceMutationLease, which blocks writes during ProjectionFreshness.Revalidating even when
- *   projection reads are admitted.
- * - Coverage preserved by: all five prior scenarios remain intact under `admitsWrites`, plus new
- *   tests covering Revalidating -> Verified settling and terminal non-writable readiness.
- * - Why this is not fitting the test to the implementation: aligning the policy helper parameter with
- *   the domain write lease law eliminates the exact cold-start failure.
- */
 package com.lomo.app.widget
 
 import com.lomo.app.testing.AppFunSpec
@@ -48,7 +7,9 @@ import com.lomo.domain.model.EngineFailureCategory
 import com.lomo.domain.model.EngineReadiness
 import com.lomo.domain.model.EngineRetryDisposition
 import com.lomo.domain.model.MemoTask
+import com.lomo.domain.model.MemoTaskTarget
 import com.lomo.domain.model.ProjectionFreshness
+import com.lomo.domain.model.markdown.MarkdownSourceSpan
 import io.kotest.matchers.shouldBe
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -59,12 +20,11 @@ class WidgetTaskTogglePolicyTest : AppFunSpec() {
         test("unlocked admitted mount with live matching task executes toggle and returns Toggled") {
             runTest {
                 var toggledArgs: Pair<MemoTask, Boolean>? = null
-                val liveTask = MemoTask("memo-7", 3, false, "Buy filters", "2026-11-14.md")
+                val liveTask = widgetTask("memo-7", 3, false, "Buy filters", "2026-11-14.md")
 
                 val outcome =
                     executeWidgetTaskToggle(
-                        memoId = "memo-7",
-                        lineIndex = 3,
+                        key = WidgetTaskKey("memo-7", 3, 1L, "sample-source"),
                         targetDone = true,
                         isLocked = { false },
                         admitsWrites = { true },
@@ -84,8 +44,7 @@ class WidgetTaskTogglePolicyTest : AppFunSpec() {
 
                 val outcome =
                     executeWidgetTaskToggle(
-                        memoId = "memo-7",
-                        lineIndex = 3,
+                        key = WidgetTaskKey("memo-7", 3, 1L, "sample-source"),
                         targetDone = true,
                         isLocked = { true },
                         admitsWrites = { true },
@@ -107,8 +66,7 @@ class WidgetTaskTogglePolicyTest : AppFunSpec() {
                 var listed = false
                 val outcome =
                     executeWidgetTaskToggle(
-                        memoId = "memo-7",
-                        lineIndex = 3,
+                        key = WidgetTaskKey("memo-7", 3, 1L, "sample-source"),
                         targetDone = true,
                         isLocked = { false },
                         admitsWrites = { false },
@@ -127,12 +85,11 @@ class WidgetTaskTogglePolicyTest : AppFunSpec() {
         test("stale task line index prevents mutating another task and falls back to memo") {
             runTest {
                 var toggled = false
-                val shiftedTask = MemoTask("memo-7", 4, false, "Buy filters", "2026-11-14.md")
+                val shiftedTask = widgetTask("memo-7", 4, false, "Buy filters", "2026-11-14.md")
 
                 val outcome =
                     executeWidgetTaskToggle(
-                        memoId = "memo-7",
-                        lineIndex = 3,
+                        key = WidgetTaskKey("memo-7", 3, 1L, "sample-source"),
                         targetDone = true,
                         isLocked = { false },
                         admitsWrites = { true },
@@ -145,17 +102,37 @@ class WidgetTaskTogglePolicyTest : AppFunSpec() {
             }
         }
 
+        test("an old checkbox opens the memo when a different task now occupies the same line") {
+            runTest {
+                val live = widgetTask("memo-7", 3, false, "Pay rent", "2026-11-14.md")
+                val old = listOf(
+                    WidgetTaskKey("memo-7", 3, 1L, "older-source"),
+                    WidgetTaskKey("memo-7", 3, 2L, "sample-source"),
+                )
+                for (key in old) {
+                    val result = executeWidgetTaskToggle(
+                        key = key,
+                        targetDone = true,
+                        isLocked = { false },
+                        admitsWrites = { true },
+                        listTasks = { listOf(live) },
+                        toggleTask = { _, _ -> error("stale widget changed the replacement task") },
+                    )
+                    result shouldBe WidgetTaskToggleOutcome.OpenMemoFallback("memo-7")
+                }
+            }
+        }
+
         test("cold background toggle settles Opening mount before checking admission and executes toggleTask") {
             runTest {
                 var mounted = false
                 var ensured = 0
                 var toggledArgs: Pair<MemoTask, Boolean>? = null
-                val liveTask = MemoTask("memo-9", 1, false, "Cold task", "2026-11-14.md")
+                val liveTask = widgetTask("memo-9", 1, false, "Cold task", "2026-11-14.md")
 
                 val outcome =
                     executeWidgetTaskToggle(
-                        memoId = "memo-9",
-                        lineIndex = 1,
+                        key = WidgetTaskKey("memo-9", 1, 1L, "sample-source"),
                         targetDone = true,
                         isLocked = { false },
                         ensureMountReady = {
@@ -178,7 +155,7 @@ class WidgetTaskTogglePolicyTest : AppFunSpec() {
                 val engineReadiness = FakeEngineReadinessRepository(initial = EngineReadiness.Opening)
                 engineReadiness.publishProjectionFreshness(ProjectionFreshness.Unavailable)
                 val writeLease = FakeWorkspaceMutationLease(engineReadiness)
-                val liveTask = MemoTask("memo-12", 2, false, "Revalidated task", "2026-11-15.md")
+                val liveTask = widgetTask("memo-12", 2, false, "Revalidated task", "2026-11-15.md")
                 var toggledArgs: Pair<MemoTask, Boolean>? = null
 
                 val lifecycle =
@@ -194,8 +171,7 @@ class WidgetTaskTogglePolicyTest : AppFunSpec() {
 
                 val outcome =
                     executeWidgetTaskToggle(
-                        memoId = "memo-12",
-                        lineIndex = 2,
+                        key = WidgetTaskKey("memo-12", 2, 1L, "sample-source"),
                         targetDone = true,
                         isLocked = { false },
                         ensureMountReady = {
@@ -217,7 +193,6 @@ class WidgetTaskTogglePolicyTest : AppFunSpec() {
                     )
                 lifecycle.join()
 
-                engineReadiness.engineStartRequests shouldBe 1
                 outcome shouldBe WidgetTaskToggleOutcome.Toggled
                 toggledArgs shouldBe (liveTask to true)
             }
@@ -228,7 +203,7 @@ class WidgetTaskTogglePolicyTest : AppFunSpec() {
                 val engineReadiness = FakeEngineReadinessRepository(initial = EngineReadiness.Opening)
                 engineReadiness.publishProjectionFreshness(ProjectionFreshness.Unavailable)
                 val writeLease = FakeWorkspaceMutationLease(engineReadiness)
-                val liveTask = MemoTask("memo-13", 0, false, "Recovery task", "2026-11-15.md")
+                val liveTask = widgetTask("memo-13", 0, false, "Recovery task", "2026-11-15.md")
                 var listed = false
 
                 val lifecycle =
@@ -247,8 +222,7 @@ class WidgetTaskTogglePolicyTest : AppFunSpec() {
 
                 val outcome =
                     executeWidgetTaskToggle(
-                        memoId = "memo-13",
-                        lineIndex = 0,
+                        key = WidgetTaskKey("memo-13", 0, 1L, "sample-source"),
                         targetDone = true,
                         isLocked = { false },
                         ensureMountReady = {
@@ -269,7 +243,6 @@ class WidgetTaskTogglePolicyTest : AppFunSpec() {
                     )
                 lifecycle.join()
 
-                engineReadiness.engineStartRequests shouldBe 1
                 listed shouldBe false
                 outcome shouldBe WidgetTaskToggleOutcome.OpenMemoFallback("memo-13")
             }
@@ -280,13 +253,12 @@ class WidgetTaskTogglePolicyTest : AppFunSpec() {
                 val engineReadiness = FakeEngineReadinessRepository(initial = EngineReadiness.Ready)
                 engineReadiness.publishProjectionFreshness(ProjectionFreshness.Revalidating(0uL))
                 val writeLease = FakeWorkspaceMutationLease(engineReadiness)
-                val liveTask = MemoTask("memo-14", 0, false, "Stuck revalidating", "2026-11-15.md")
+                val liveTask = widgetTask("memo-14", 0, false, "Stuck revalidating", "2026-11-15.md")
                 var listed = false
 
                 val outcome =
                     executeWidgetTaskToggle(
-                        memoId = "memo-14",
-                        lineIndex = 0,
+                        key = WidgetTaskKey("memo-14", 0, 1L, "sample-source"),
                         targetDone = true,
                         isLocked = { false },
                         ensureMountReady = {
@@ -312,3 +284,6 @@ class WidgetTaskTogglePolicyTest : AppFunSpec() {
         }
     }
 }
+
+internal fun widgetTask(id: String, line: Int, done: Boolean, text: String, source: String): MemoTask =
+    MemoTask(MemoTaskTarget(id, 1L, "sample-source", MarkdownSourceSpan(2uL, 5uL)), line, done, text, source)

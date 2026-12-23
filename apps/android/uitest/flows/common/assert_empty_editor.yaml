@@ -1,0 +1,16 @@
+# Stop before typing or dismissing a recovered draft.
+appId: com.lomo.app
+---
+- assertVisible:
+    id: "benchmark_input_editor"
+    enabled: true
+- assertVisible:
+    id: "benchmark_input_submit"
+    enabled: false
+- assertNotVisible:
+    id: "benchmark_input_editor"
+    text: "(?s).+"
+- assertNotVisible:
+    id: "benchmark_input_backfill_badge"
+- assertNotVisible:
+    id: "benchmark_input_reminder_badge"

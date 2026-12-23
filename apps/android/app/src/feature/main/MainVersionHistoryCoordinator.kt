@@ -2,10 +2,10 @@ package com.lomo.app.feature.main
 
 import com.lomo.app.feature.common.newMemoOperationId
 import com.lomo.domain.model.Memo
+import com.lomo.domain.model.MemoOperationId
 import com.lomo.domain.model.MemoRevision
 import com.lomo.domain.model.MemoRevisionCursor
-import com.lomo.domain.usecase.LoadMemoRevisionHistoryUseCase
-import com.lomo.domain.usecase.RestoreMemoRevisionUseCase
+import com.lomo.domain.repository.MemoVersionRepository
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -13,97 +13,77 @@ import kotlinx.coroutines.flow.asStateFlow
 sealed interface MainVersionHistoryState {
     data object Hidden : MainVersionHistoryState
 
-    data object Loading : MainVersionHistoryState
+    class Loading(val memoId: String) : MainVersionHistoryState
 
     data class Loaded(
         val memo: Memo,
         val versions: List<MemoRevision>,
         val nextCursor: MemoRevisionCursor?,
         val isLoadingMore: Boolean = false,
-        val isRestoring: Boolean = false,
         val restoringRevisionId: String? = null,
     ) : MainVersionHistoryState {
+        val isRestoring: Boolean get() = restoringRevisionId != null
         val hasMore: Boolean
             get() = nextCursor != null
     }
 }
 
 class MainVersionHistoryCoordinator(
-    private val loadMemoRevisionHistoryUseCase: LoadMemoRevisionHistoryUseCase,
-    private val restoreMemoRevisionUseCase: RestoreMemoRevisionUseCase,
+    private val history: MemoVersionRepository,
+    private val restoreRevision: suspend (Memo, MemoRevision, MemoOperationId) -> Unit,
 ) {
     private val _state = MutableStateFlow<MainVersionHistoryState>(MainVersionHistoryState.Hidden)
     val state: StateFlow<MainVersionHistoryState> = _state.asStateFlow()
 
-    fun historyEnabled() = loadMemoRevisionHistoryUseCase.historyEnabled()
-
     suspend fun load(memo: Memo) {
-        _state.value = MainVersionHistoryState.Loading
-        val page = loadMemoRevisionHistoryUseCase(memo)
-        _state.value =
-            MainVersionHistoryState.Loaded(
-                memo = memo,
-                versions = page.items,
-                nextCursor = page.nextCursor,
-            )
+        val loading = MainVersionHistoryState.Loading(memo.id)
+        _state.value = loading
+        try {
+            val page = history.listMemoRevisions(memo, null, PAGE_SIZE)
+            _state.compareAndSet(loading, MainVersionHistoryState.Loaded(memo, page.items, page.nextCursor))
+        } finally {
+            _state.compareAndSet(loading, MainVersionHistoryState.Hidden)
+        }
     }
 
     suspend fun loadMore() {
-        val current = _state.value as? MainVersionHistoryState.Loaded ?: return
+        val current = state.value as? MainVersionHistoryState.Loaded ?: return
         val cursor = current.nextCursor ?: return
-        if (current.isLoadingMore || current.isRestoring) {
-            return
-        }
-        _state.value = current.copy(isLoadingMore = true)
-        var completed = false
+        if (current.isLoadingMore || current.isRestoring) return
+        val loading = current.copy(isLoadingMore = true)
+        if (!_state.compareAndSet(current, loading)) return
         try {
-            val page = loadMemoRevisionHistoryUseCase(current.memo, cursor)
-            _state.value =
-                current.copy(
-                    versions = current.versions + page.items,
-                    nextCursor = page.nextCursor,
-                    isLoadingMore = false,
-                )
-            completed = true
+            val page = history.listMemoRevisions(current.memo, cursor, PAGE_SIZE)
+            val updated = current.copy(
+                versions = (current.versions + page.items).takeLast(MAX_LOADED_VERSION_HISTORY),
+                nextCursor = page.nextCursor,
+            )
+            _state.compareAndSet(loading, updated)
         } finally {
-            if (!completed) {
-                _state.value = current.copy(isLoadingMore = false)
-            }
+            _state.compareAndSet(loading, current)
         }
     }
 
     suspend fun restore(memo: Memo, version: MemoRevision) {
-        if (version.isCurrent) {
-            return
-        }
-        val current = _state.value as? MainVersionHistoryState.Loaded
-        if (current?.isRestoring == true) {
-            return
-        }
-        if (current != null) {
-            _state.value =
-                current.copy(
-                    isRestoring = true,
-                    restoringRevisionId = version.revisionId,
-                )
-        }
-        var completed = false
+        val current = state.value as? MainVersionHistoryState.Loaded ?: return
+        if (current.isRestoring || current.isLoadingMore || version.isCurrent) return
+        if (current.memo.id != memo.id || version !in current.versions) return
+        val restoring = current.copy(restoringRevisionId = version.revisionId)
+        if (!_state.compareAndSet(current, restoring)) return
         try {
-            restoreMemoRevisionUseCase(memo, version, newMemoOperationId())
-            _state.value = MainVersionHistoryState.Hidden
-            completed = true
+            restoreRevision(current.memo, version, newMemoOperationId())
+            _state.compareAndSet(restoring, MainVersionHistoryState.Hidden)
         } finally {
-            if (!completed && current != null) {
-                _state.value =
-                    current.copy(
-                        isRestoring = false,
-                        restoringRevisionId = null,
-                    )
-            }
+            _state.compareAndSet(restoring, current)
         }
     }
 
     fun hide() {
         _state.value = MainVersionHistoryState.Hidden
+    }
+
+    private companion object {
+        const val PAGE_SIZE = 20
+        const val MAX_LOADED_VERSION_HISTORY = 100
     }
 }

@@ -2,20 +2,13 @@ package com.lomo.app.feature.update
 
 import com.lomo.domain.model.AppUpdateCheckOutcome
 import com.lomo.domain.usecase.CheckAppUpdateUseCase
-import com.lomo.domain.usecase.CheckStartupAppUpdateUseCase
-import com.lomo.domain.usecase.GetLatestAppReleaseUseCase
 
-class AppUpdateChecker(
-    private val checkAppUpdateUseCase: CheckAppUpdateUseCase,
-    private val checkStartupAppUpdateUseCase: CheckStartupAppUpdateUseCase,
-    private val getLatestAppReleaseUseCase: GetLatestAppReleaseUseCase,
-) {
-    suspend fun checkForStartupUpdate(): AppUpdateCheckOutcome = checkStartupAppUpdateUseCase().normalizeForDisplay()
+class AppUpdateChecker(private val updates: CheckAppUpdateUseCase) {
+    suspend fun checkForStartupUpdate(): AppUpdateCheckOutcome = updates.onStartup().normalizeForDisplay()
 
-    suspend fun checkForManualUpdate(): AppUpdateCheckOutcome = checkAppUpdateUseCase().normalizeForDisplay()
+    suspend fun checkForManualUpdate(): AppUpdateCheckOutcome = updates().normalizeForDisplay()
 
-    suspend fun getLatestReleaseForDebugPreview(): AppUpdateCheckOutcome =
-        getLatestAppReleaseUseCase().normalizeForDisplay()
+    suspend fun getLatestReleaseForDebugPreview(): AppUpdateCheckOutcome = updates.preview().normalizeForDisplay()
 
     private fun AppUpdateCheckOutcome.normalizeForDisplay(): AppUpdateCheckOutcome = when (this) {
         is AppUpdateCheckOutcome.Available ->

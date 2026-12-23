@@ -14,41 +14,6 @@ import com.lomo.ui.theme.AppShapes
 import io.kotest.matchers.shouldBe
 import io.kotest.matchers.shouldNotBe
 
-/*
- * Behavior Contract:
- * Capability: unified modal bottom sheet canvas, tile/capsule corner hierarchy, and action sheet
- * spacing/contrast tokens; owner: ui-components design tokens; priority: P1.
- *
- * Test Change Justification:
- * - Reason category: redesign of memo action sheet from giant 32dp 3-across tiles + 56dp rows to
- *   compact v1.6.2-proportioned 4-across tiles, aligned bottom capsules, and bottom metadata card.
- * - Old behavior/assertion being replaced: ActionSheetTokens.TileShape == AppShapes.ExtraLargeIncreased,
- *   ActionSheetTokens.SectionSpacing == 20.dp, ActionSheetTokens.RowIconLabelSpacing == 20.dp.
- * - Why old assertion is no longer correct: 32dp tile corners and 20dp list row spacing belonged
- *   to the giant 3-tile + list layout and look bulbous/stretched on 4-across 68dp tiles; tiles now
- *   unify on LomoSheetTokens.TileShape (AppShapes.LargeIncreased) and Row* tokens were deleted.
- * - Coverage preserved by: still locks concentric sheet/tile/capsule hierarchy, container contrast,
- *   neutral/highlighted/destructive colors, and now locks infoCardColor + TileHeight + MaxTileCount.
- * - Why this is not fitting the test to the implementation: asserts unified token invariants prior
- *   to editing ActionSheetTokens.kt.
- *
- * Scenarios:
- * - Given any ColorScheme (including OLED pure black), when resolving LomoSheetTokens sheet and tile
- *   surfaces, then the sheet uses surfaceContainerLow (or Color.Black for OLED dark) with 0.dp tonal
- *   elevation, neutral tiles use surfaceContainerHigh, and info cards use surfaceContainer.
- * - Given tile/block button shape tokens, when reading LomoButtonDefaults.tileShapes(),
- *   LomoButtonDefaults.capsuleShapes(), and ActionSheetTokens, then sheet tiles and action-sheet
- *   tiles standardize on AppShapes.LargeIncreased -> AppShapes.Medium matching SheetShape cleanly.
- * - Given an action item in neutral, highlighted, or destructive state, when resolving
- *   ActionSheetTokens.tileColors, then distinct container/content tokens are returned.
- *
- * Observable outcomes: token dimensions, corner shapes, colorScheme surface mappings, and state differentiation.
- * TDD proof: RED while ActionSheetTokens keeps MaxTileCount = 3, ExtraLargeIncreased tiles, Row*
- * tokens, and lacks infoCardColor.
- * Production scope: apps/android/ui-components/src/component/common/LomoSheetTokens.kt
- * Production scope: apps/android/ui-components/src/component/menu/ActionSheetTokens.kt
- * Excludes: OEM system bar rendering and physical screen color calibration.
- */
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 class LomoSheetTokensContractTest : UiComponentsFunSpec() {
     init {

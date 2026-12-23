@@ -16,15 +16,18 @@ mod cursor;
 mod error;
 mod history_refs;
 mod layout_plan;
+mod legacy_operations;
 mod listing_watermark;
-mod lomo_format;
 mod media_index;
+mod memo_reference;
 mod open;
 mod publication;
 mod purge;
 mod query;
+pub use memo_reference::MemoReferencePage;
 mod reader;
 mod rebuild;
+mod reconcile;
 mod reminder;
 mod saf_doc_cache;
 mod schema;
@@ -39,12 +42,11 @@ mod transaction;
 pub use archive::{
     ARCHIVE_MANIFEST_ENTRY, ARCHIVE_MANIFEST_SCHEMA_V2, ArchiveEntryKind, ArchiveInspectResult,
     ArchiveManifestEntry, ArchiveManifestV2, MAX_COMPRESSION_RATIO, MAX_ENTRY_UNCOMPRESSED_BYTES,
-    archive_activate, archive_activate_with_rename, archive_import, archive_inspect,
+    archive_activate, archive_activate_with_rename, archive_inspect,
 };
 pub use content_facts::{
-    BODY_PREVIEW_MAX_CHARS, ContentFacts, ProjectionDigest, aggregate_memo_digest, body_preview,
-    count_characters, count_words, fingerprint_content, merge_tags, project_content_facts,
-    project_reminder_references,
+    BODY_PREVIEW_MAX_CHARS, ContentFacts, ProjectionDigest, body_preview, count_characters,
+    count_words, fingerprint_content, project_content_facts, project_reminder_references,
 };
 pub use control_db::{
     AppendHistoryInput, CONTROL_DB_FILE_NAME, CONTROL_SCHEMA_VERSION, ControlHistoryEntry,
@@ -62,15 +64,6 @@ pub use history_refs::{
 };
 pub use layout_plan::WorkspaceLayoutPlan;
 pub use listing_watermark::directory_listing_digest;
-pub use lomo_format::{
-    BatchDeleteReminderSet, BatchDeleteTarget, LOMO_CODEC_SCHEMA, LOMO_MAGIC, LomoLayoutVersion,
-    LomoPayload, LomoRecord, LomoRecordKind, MemoCommandKind, OperationIntent, OperationStatus,
-    WorkspaceLayout, decode_record, encode_record, isolate_corrupt_record, read_record,
-    write_record_atomic,
-};
-pub use lomo_workspace::{
-    canonical_attachment_keys, canonical_attachment_path, is_external_attachment_destination,
-};
 pub use open::{
     OpenIntegrityMode, OpenedStore, SQLITE_DIR_NAME, SQLITE_FILE_NAME, database_path, open_store,
     open_store_with_integrity,
@@ -78,20 +71,19 @@ pub use open::{
 pub use publication::{DocumentPublication, ProjectionClock, RebuiltPublicationEvidence};
 pub use purge::{
     PURGE_RECORD_DIRECTORY, PurgeRecordV1, decode_purge_record, encode_purge_record,
-    list_purged_memo_ids, purge_record_relative_path, read_purge_record, write_purge_record_atomic,
+    list_purged_memo_ids, purge_record_relative_path,
 };
 pub use query::{
     AttachmentBrowserPage, AttachmentBrowserRow, GalleryImageGeometry, GalleryPage, GalleryRow,
     MemoCursorWindow, MemoFilters, MemoPage, MemoPreviewSource, MemoQuery, MemoQueryBoundary,
-    MemoQueryStart, MemoReminderProjection, MemoSnapshot, MemoSort, MemoSortField,
-    MemoStatisticsRow, MemoSummary, MemoWindowSides, ProjectedAttachmentRef,
-    SIDEBAR_PROJECTION_SCHEMA, SidebarDateCount, SidebarProjection, SidebarTagCount, SortDirection,
-    StoreStats, TagSelectionMode, active_memo_ids_for_source_path, get_memo,
-    get_memo_preview_sources, get_memo_projection, get_projected_memo, get_projected_memos,
-    history_record_owner, list_projected_attachment_refs, memo_ids_for_source_path,
-    memo_source_path, memos_matching_window, pinned_memo_timestamps, purged_memo_ids, query_count,
-    query_gallery_page, query_memo_statistics_rows, query_memos, query_memos_starting_at,
-    query_memos_with_boundary, query_reminder_projections, query_sidebar_projection, query_stats,
+    MemoQueryStart, MemoSnapshot, MemoSort, MemoSortField, MemoStatisticsRow, MemoSummary,
+    MemoWindowSides, ProjectedAttachmentRef, SIDEBAR_PROJECTION_SCHEMA, SidebarDateCount,
+    SidebarProjection, SidebarTagCount, SortDirection, StoreStats, TagSelectionMode,
+    active_memo_ids_for_source_path, get_memo, get_memo_preview_sources, get_memo_projection,
+    get_projected_memo, get_projected_memos, history_record_owner, list_projected_attachment_refs,
+    memo_ids_for_source_path, memo_source_path, memos_matching_window, pinned_memo_timestamps,
+    purged_memo_ids, query_count, query_gallery_page, query_memo_statistics_rows, query_memos,
+    query_memos_starting_at, query_memos_with_boundary, query_sidebar_projection, query_stats,
     source_document_fingerprint, trashed_memo_ids,
 };
 pub use reader::StoreReader;
@@ -104,13 +96,12 @@ pub use rebuild::{
     SafProjectionCommitResult, SafProjectionMutation, SafProjectionMutationKind,
     SafProjectionRebuild, ScannedHistoryProjection, ScannedIncrementalFacts, ScannedListingRow,
     ScannedMemoHistoryReplace, ScannedMemoProjection, ScannedPinProjection, ScannedRowImage,
-    ScannedTrashProjection, WorkspaceListingDelta, ensure_writable, rebuild_scanned_projection,
-    run_rebuild, write_gate_for_checkpoint,
+    ScannedTrashProjection, WorkspaceListingDelta, ensure_writable, run_rebuild,
+    write_gate_for_checkpoint,
 };
 pub use reminder::{
-    PlannedAlarm, REMINDER_ROLLING_WINDOW, ReminderCommand, ReminderCommandResult, ReminderPlan,
-    ReminderQuery, ReminderSessionInput, SnoozeStore, apply_reminder_command, query_reminder_plan,
-    resolve_floating_local_to_utc_ms, session_base_trigger_utc_ms,
+    PlannedAlarm, REMINDER_ROLLING_WINDOW, ReminderPlan, ReminderQuery, ReminderWindow,
+    SnoozeStore, resolve_floating_local_to_utc_ms,
 };
 pub use saf_doc_cache::{
     SafDocCacheEntry, SafDocCacheStore, clear_saf_doc_cache_for_tree, delete_saf_doc_cache_entry,
@@ -131,25 +122,13 @@ pub use sync_db::{
     SyncPartitionState, SyncRemoteSeenSession, SyncScopeIngest, SyncScopeInventory, SyncScopedFact,
     SyncScopedPath, SyncStateStore, SyncTombstoneRecord,
 };
-pub use sync_local::{
-    LocalSyncCommitResult, LocalSyncMutation, LocalSyncMutationBatch, LocalSyncMutationResult,
-    PreparedSyncApply, SafProjectionBinding, SyncLocalPathFact, SyncLocalSnapshot,
-    SyncPlatformAction, SyncPlatformActionResult, apply_local_sync_batch_direct, commit_sync_apply,
-    memo_content_revision, prepare_sync_apply, snapshot_sync_view, sync_local_write_authority,
-    verify_platform_results,
-};
-pub use transaction::{
-    CrashPoint, MemoCommand, MemoCommitResult, WriteGate, apply_memo_command,
-    cleanup_expired_operations, create_received_memo, refuse_v1_writers_on_layout_v2,
-    select_pending_promotes,
-};
+pub use sync_local::{SyncLocalPathFact, SyncLocalSnapshot};
+pub use transaction::{WriteGate, select_pending_promotes};
 
 use std::sync::Arc;
 
-use crate::rebuild::{
-    begin_saf_memo_create_on_connection, commit_saf_projection_mutation_on_connection,
-    rollback_saf_memo_create_on_connection,
-};
+use crate::rebuild::publish::{Publication, publish};
+use crate::rebuild::{begin_saf_memo_create_on_connection, rollback_saf_memo_create_on_connection};
 
 use std::path::{Path, PathBuf};
 
@@ -157,24 +136,20 @@ use rusqlite::{Error as SqliteError, params};
 
 use lomo_core::{ErrorCategory, LomoError, PageSize, RelativeWorkspacePath, RetryDisposition};
 
+use lomo_workspace::{LomoLayoutVersion, WorkspaceLayout};
+
 use crate::error::from_sqlite;
+use legacy_operations::cleanup_expired_operations;
 
 /// Open local store handle for a workspace root.
 pub struct Store {
     workspace_root: PathBuf,
     opened: OpenedStore,
-    high_water_revision: u64,
-    event_sequence: u64,
+    clock: ProjectionClock,
     search: Arc<SearchCoordinator>,
     thumbnail_cache: Option<thumbnail_cache::ThumbnailCache>,
+    reconcile: reconcile::ReconcileCache,
 }
-
-/// Committed operation records are replay guards, not an unbounded event log.
-///
-/// Retain them long enough to cover normal retry/restart windows, then remove them at the next
-/// store-open boundary. Incomplete records are deliberately left untouched for recovery and
-/// diagnostics.
-pub const OPERATION_LOG_RETENTION_MS: u64 = 30 * 24 * 60 * 60 * 1_000;
 
 impl Store {
     /// Opens (or creates) the store for `workspace_root`.
@@ -186,31 +161,20 @@ impl Store {
     /// V2 while this crate still only writes v1-shaped history/state (dual-layout fence until
     /// store v2 writers cut over).
     pub fn open(workspace_root: impl AsRef<Path>) -> Result<Self, LomoError> {
-        let workspace_root = workspace_root.as_ref().to_path_buf();
-        // Dual-layout fence at the store open boundary (generation fence + layout authority).
-        let paths = WorkspaceLayout::for_workspace(&workspace_root);
-        refuse_v1_writers_on_layout_v2(&paths)?;
-        let opened = open_store(&workspace_root)?;
-        // Lifecycle wiring for the transaction journal: successful replay guards are bounded at
-        // one explicit engine-open boundary, while non-committed intents remain recoverable.
-        cleanup_expired_operations(&workspace_root, OPERATION_LOG_RETENTION_MS)?;
-        let high_water_revision = read_meta_u64(&opened.connection, "high_water_revision")?;
-        let event_sequence = read_meta_u64(&opened.connection, "event_sequence")?;
-        let search = SearchCoordinator::for_root(&workspace_root);
-        Ok(Self {
-            workspace_root,
-            opened,
-            high_water_revision,
-            event_sequence,
-            search,
-            thumbnail_cache: None,
-        })
+        if WorkspaceLayout::for_workspace(workspace_root.as_ref())?.layout == LomoLayoutVersion::V2
+        {
+            return Err(error::validation(
+                "layout_v2_requires_v2_writers",
+                "layout V2 requires a workspace session",
+            ));
+        }
+        Self::open_projection(workspace_root)
     }
 
     /// Opens an app-private query projection without creating workspace durable facts.
     ///
     /// SAF user bytes and `.lomo` authority remain behind platform actions; this handle can query
-    /// only the rebuildable `SQLite` projection published by [`rebuild_scanned_projection`].
+    /// only the rebuildable `SQLite` projection published by [`SafProjectionRebuild`].
     ///
     /// # Errors
     ///
@@ -218,23 +182,17 @@ impl Store {
     pub fn open_projection(projection_root: impl AsRef<Path>) -> Result<Self, LomoError> {
         let workspace_root = projection_root.as_ref().to_path_buf();
         let opened = open_store(&workspace_root)?;
-        // A SAF projection is still an engine-owned operation boundary.  Its durable operation
-        // directory is normally empty (provider jobs keep their replay ledger in the projection
-        // root), but when it is present it must obey exactly the same bounded committed-record
-        // policy as a Direct workspace.  Leaving this lifecycle step to `Store::open` would make
-        // replay-guard retention depend on the storage driver and let one mode grow without
-        // bound.
-        cleanup_expired_operations(&workspace_root, OPERATION_LOG_RETENTION_MS)?;
-        let high_water_revision = read_meta_u64(&opened.connection, "high_water_revision")?;
-        let event_sequence = read_meta_u64(&opened.connection, "event_sequence")?;
+        // Direct and provider-backed stores retain incomplete intents for recovery.
+        cleanup_expired_operations(&workspace_root)?;
+        let clock = read_projection_clock(&opened.connection)?;
         let search = SearchCoordinator::for_root(&workspace_root);
         Ok(Self {
             workspace_root,
             opened,
-            high_water_revision,
-            event_sequence,
+            clock,
             search,
             thumbnail_cache: None,
+            reconcile: reconcile::ReconcileCache::default(),
         })
     }
 
@@ -294,21 +252,18 @@ impl Store {
     /// Current high-water core revision counter.
     #[must_use]
     pub const fn high_water_revision(&self) -> u64 {
-        self.high_water_revision
+        self.clock.core_revision
     }
 
     /// Current event sequence counter.
     #[must_use]
     pub const fn event_sequence(&self) -> u64 {
-        self.event_sequence
+        self.clock.event_sequence
     }
 
     #[must_use]
     pub const fn projection_clock(&self) -> ProjectionClock {
-        ProjectionClock {
-            core_revision: self.high_water_revision,
-            event_sequence: self.event_sequence,
-        }
+        self.clock
     }
 
     /// Content listing digest persisted after the last successful mount reconcile.
@@ -486,8 +441,7 @@ impl Store {
     ) -> Result<RebuildResult, LomoError> {
         let clock = rebuild::apply_scanned_incremental(&self.opened.connection, facts)?;
         if let Some(clock) = clock {
-            self.high_water_revision = clock.core_revision;
-            self.event_sequence = clock.event_sequence;
+            self.clock = clock;
         }
         let mut result = self.reconciled_live_result()?;
         result.rewritten = clock.is_some();
@@ -535,14 +489,6 @@ impl Store {
         memo_source_path(&self.opened.connection, memo_id)
     }
 
-    /// Rebuild result for a live projection that already matches workspace facts.
-    ///
-    /// # Errors
-    /// Propagates SQLite read failures.
-    pub fn reconciled_live_result(&self) -> Result<RebuildResult, LomoError> {
-        rebuild::live_reconciled_result(&self.opened.connection, self.high_water_revision)
-    }
-
     /// Whether any projected memo row has an empty `time_part` and requires a workspace rescan.
     ///
     /// # Errors
@@ -561,16 +507,10 @@ impl Store {
             .connection
             .unchecked_transaction()
             .map_err(|error| from_sqlite(&error))?;
-        let current = ProjectionClock {
-            core_revision: read_meta_u64(&transaction, "high_water_revision")?,
-            event_sequence: read_meta_u64(&transaction, "event_sequence")?,
-        }
-        .max(floor);
-        write_meta_u64(&transaction, "high_water_revision", current.core_revision)?;
-        write_meta_u64(&transaction, "event_sequence", current.event_sequence)?;
+        let current = read_projection_clock(&transaction)?.max(floor);
+        write_projection_clock(&transaction, current)?;
         transaction.commit().map_err(|error| from_sqlite(&error))?;
-        self.high_water_revision = current.core_revision;
-        self.event_sequence = current.event_sequence;
+        self.clock = current;
         Ok(())
     }
 
@@ -578,57 +518,6 @@ impl Store {
     #[must_use]
     pub fn write_gate(&self) -> WriteGate {
         write_gate_for_checkpoint(&self.workspace_root)
-    }
-
-    /// Fails closed for Store Direct document commands; replays committed operation ids.
-    ///
-    /// # Errors
-    ///
-    /// See [`apply_memo_command`].
-    pub fn apply_memo_command(
-        &mut self,
-        command: &MemoCommand,
-        crash_point: Option<CrashPoint>,
-    ) -> Result<MemoCommitResult, LomoError> {
-        let gate = self.write_gate();
-        let result = apply_memo_command(
-            &self.workspace_root,
-            &self.opened.connection,
-            gate,
-            command,
-            &mut self.high_water_revision,
-            &mut self.event_sequence,
-            crash_point,
-        )?;
-        Ok(result)
-    }
-
-    /// Allocates and creates one received memo using its original timestamp and next ordinal.
-    ///
-    /// # Errors
-    ///
-    /// See [`create_received_memo`].
-    pub fn create_received_memo(
-        &mut self,
-        operation_id: lomo_core::OperationId,
-        expected_workspace_generation: &str,
-        timestamp_ms: i64,
-        content: String,
-        pending_promotes: Vec<lomo_media::PromotePlan>,
-    ) -> Result<MemoCommitResult, LomoError> {
-        let gate = self.write_gate();
-        create_received_memo(
-            &self.workspace_root,
-            &self.opened.connection,
-            gate,
-            operation_id,
-            expected_workspace_generation,
-            timestamp_ms,
-            content,
-            pending_promotes,
-            &mut self.high_water_revision,
-            &mut self.event_sequence,
-        )
     }
 
     /// Bounded memo query.
@@ -697,7 +586,7 @@ impl Store {
             boundary,
             start,
             page_size,
-            self.high_water_revision,
+            self.clock.core_revision,
         )
     }
 
@@ -755,11 +644,6 @@ impl Store {
             .compact_pending_changelog(&self.opened.connection)
     }
 
-    /// Drops any retained mmap'd Tantivy search index handles to shed working-set memory.
-    pub fn evict_search_index(&self) {
-        self.search.evict_loaded();
-    }
-
     /// Current lazy search index diagnostics without forcing initialization.
     #[must_use]
     pub fn search_index_stats(&self) -> SearchIndexStats {
@@ -780,7 +664,7 @@ impl Store {
             &self.opened.connection,
             start,
             page_size,
-            self.high_water_revision,
+            self.clock.core_revision,
         )
     }
 
@@ -905,46 +789,6 @@ impl Store {
         list_memo_history(&self.opened.connection, memo_id, cursor, limit)
     }
 
-    /// Commits a verified SAF mutation into this app-private projection only.
-    ///
-    /// User Markdown must already have been changed by the platform-action executor; this method
-    /// never receives a workspace path and cannot write user bytes.
-    ///
-    /// # Errors
-    ///
-    /// Returns validation, conflict, corruption, or storage errors from the projection commit.
-    pub fn commit_saf_projection_mutation(
-        &mut self,
-        mutation: &SafProjectionMutation,
-    ) -> Result<SafProjectionCommitResult, LomoError> {
-        let result =
-            commit_saf_projection_mutation_on_connection(&self.opened.connection, mutation)?;
-        self.high_water_revision = result.core_revision;
-        self.event_sequence = result.event_sequence;
-        Ok(result)
-    }
-
-    /// Commits facts returned by a completed Rust workspace document command.
-    ///
-    /// The document bytes have already been durably written by the workspace owner. This method
-    /// only converges the rebuildable projection and advances its publication clocks; it never
-    /// writes Markdown. It intentionally shares the same CAS/idempotency transaction as the SAF
-    /// projection path so Direct and SAF mutations cannot diverge.
-    ///
-    /// # Errors
-    ///
-    /// Returns validation, conflict, corruption, or storage errors from the projection commit.
-    pub fn commit_workspace_document_facts(
-        &mut self,
-        mutation: &SafProjectionMutation,
-    ) -> Result<SafProjectionCommitResult, LomoError> {
-        let result =
-            commit_saf_projection_mutation_on_connection(&self.opened.connection, mutation)?;
-        self.high_water_revision = result.core_revision;
-        self.event_sequence = result.event_sequence;
-        Ok(result)
-    }
-
     /// Publishes memo and exact durable history facts in one SQLite transaction.
     ///
     /// # Errors
@@ -953,13 +797,17 @@ impl Store {
         &mut self,
         publication: &DocumentPublication,
     ) -> Result<SafProjectionCommitResult, LomoError> {
-        let result = rebuild::commit_document_publication_on_connection(
-            &self.opened.connection,
-            publication,
-        )?;
-        self.high_water_revision = result.core_revision;
-        self.event_sequence = result.event_sequence;
-        Ok(result)
+        self.project_document(publication, Publication::Commit)
+    }
+
+    fn project_document(
+        &mut self,
+        publication: &DocumentPublication,
+        mode: Publication<'_>,
+    ) -> Result<SafProjectionCommitResult, LomoError> {
+        let (receipt, clock) = publish(&self.opened.connection, publication, mode)?;
+        self.clock = clock;
+        Ok(receipt)
     }
 
     /// Reports whether this projection already published a receipt for the operation.
@@ -970,7 +818,7 @@ impl Store {
     /// # Errors
     /// Returns storage errors from the SQLite projection.
     pub fn operation_was_committed(&self, operation_id: &str) -> Result<bool, LomoError> {
-        rebuild::operation_is_witnessed(&self.opened.connection, operation_id)
+        rebuild::publish::operation_is_witnessed(&self.opened.connection, operation_id)
     }
 
     /// Acknowledges a reindexed frozen result, or an earlier edit attested by its immutable
@@ -984,12 +832,7 @@ impl Store {
         clock: ProjectionClock,
         evidence: RebuiltPublicationEvidence<'_>,
     ) -> Result<SafProjectionCommitResult, LomoError> {
-        rebuild::acknowledge_rebuilt_publication(
-            &self.opened.connection,
-            publication,
-            clock,
-            evidence,
-        )
+        self.project_document(publication, Publication::Rebuilt(clock, evidence))
     }
 
     /// Publishes a pending SAF memo create projection before durable platform I/O.
@@ -1002,8 +845,10 @@ impl Store {
         begin: &SafMemoCreateBegin,
     ) -> Result<SafMemoCreateBeginResult, LomoError> {
         let result = begin_saf_memo_create_on_connection(&self.opened.connection, begin)?;
-        self.high_water_revision = result.core_revision;
-        self.event_sequence = result.event_sequence;
+        self.clock = ProjectionClock {
+            core_revision: result.core_revision,
+            event_sequence: result.event_sequence,
+        };
         Ok(result)
     }
 
@@ -1020,95 +865,12 @@ impl Store {
         let result =
             rollback_saf_memo_create_on_connection(&self.opened.connection, operation_id, memo_id)?;
         if let Some(publication) = &result {
-            self.high_water_revision = publication.core_revision;
-            self.event_sequence = publication.event_sequence;
+            self.clock = ProjectionClock {
+                core_revision: publication.core_revision,
+                event_sequence: publication.event_sequence,
+            };
         }
         Ok(result)
-    }
-
-    /// Reads one cached SAF document handle entry from `saf_doc_cache`.
-    ///
-    /// # Errors
-    ///
-    /// See [`get_saf_doc_cache`].
-    pub fn saf_doc_cache_get(
-        &self,
-        tree_uri: &str,
-        parent_doc_id: &str,
-        display_name: &str,
-    ) -> Result<Option<SafDocCacheEntry>, LomoError> {
-        get_saf_doc_cache(
-            &self.opened.connection,
-            tree_uri,
-            parent_doc_id,
-            display_name,
-        )
-    }
-
-    /// Lists cached SAF child handles under `(tree_uri, parent_doc_id)`.
-    ///
-    /// # Errors
-    ///
-    /// See [`list_saf_doc_cache_children`].
-    pub fn saf_doc_cache_list_children(
-        &self,
-        tree_uri: &str,
-        parent_doc_id: &str,
-    ) -> Result<Vec<SafDocCacheEntry>, LomoError> {
-        list_saf_doc_cache_children(&self.opened.connection, tree_uri, parent_doc_id)
-    }
-
-    /// Batch-upserts cached SAF child handles into `saf_doc_cache`.
-    ///
-    /// # Errors
-    ///
-    /// See [`upsert_saf_doc_cache_batch`].
-    pub fn saf_doc_cache_upsert_batch(
-        &mut self,
-        entries: &[SafDocCacheEntry],
-    ) -> Result<(), LomoError> {
-        upsert_saf_doc_cache_batch(&mut self.opened.connection, entries)
-    }
-
-    /// Deletes one cached SAF child handle entry.
-    ///
-    /// # Errors
-    ///
-    /// See [`delete_saf_doc_cache_entry`].
-    pub fn saf_doc_cache_delete_entry(
-        &self,
-        tree_uri: &str,
-        parent_doc_id: &str,
-        display_name: &str,
-    ) -> Result<(), LomoError> {
-        delete_saf_doc_cache_entry(
-            &self.opened.connection,
-            tree_uri,
-            parent_doc_id,
-            display_name,
-        )
-    }
-
-    /// Deletes cached SAF entries matching `document_id` or parented by `document_id`.
-    ///
-    /// # Errors
-    ///
-    /// See [`delete_saf_doc_cache_subtree`].
-    pub fn saf_doc_cache_delete_subtree(
-        &self,
-        tree_uri: &str,
-        document_id: &str,
-    ) -> Result<(), LomoError> {
-        delete_saf_doc_cache_subtree(&self.opened.connection, tree_uri, document_id)
-    }
-
-    /// Clears all cached SAF handles for `tree_uri`.
-    ///
-    /// # Errors
-    ///
-    /// See [`clear_saf_doc_cache_for_tree`].
-    pub fn saf_doc_cache_clear_tree(&self, tree_uri: &str) -> Result<(), LomoError> {
-        clear_saf_doc_cache_for_tree(&self.opened.connection, tree_uri)
     }
 
     /// Aggregate stats.
@@ -1133,95 +895,13 @@ impl Store {
     ///
     /// # Errors
     ///
-    /// See [`snapshot_sync_view`].
+    /// Fails if generation or fingerprint evidence no longer matches the indexed workspace.
     pub fn snapshot_sync_view(&self) -> Result<SyncLocalSnapshot, LomoError> {
-        snapshot_sync_view(
+        sync_local::snapshot_sync_view(
             &self.opened.connection,
             &self.workspace_root,
-            self.high_water_revision,
+            self.clock.core_revision,
         )
-    }
-
-    /// Applies a local sync mutation batch on the Direct host through prepare → verify → commit.
-    ///
-    /// Same expected-revision memo machine as user edits; media under generation fence.
-    ///
-    /// # Errors
-    ///
-    /// See [`apply_local_sync_batch_direct`].
-    pub fn apply_local_sync_batch(
-        &mut self,
-        batch: &LocalSyncMutationBatch,
-    ) -> Result<LocalSyncCommitResult, LomoError> {
-        let gate = self.write_gate();
-        apply_local_sync_batch_direct(
-            &self.workspace_root,
-            &self.opened.connection,
-            gate,
-            &mut self.high_water_revision,
-            &mut self.event_sequence,
-            batch,
-        )
-    }
-
-    /// Prepares a sync apply (platform actions + deferred commit mutations).
-    ///
-    /// # Errors
-    ///
-    /// See [`prepare_sync_apply`].
-    pub fn prepare_sync_apply(
-        &self,
-        batch: &LocalSyncMutationBatch,
-    ) -> Result<PreparedSyncApply, LomoError> {
-        prepare_sync_apply(&self.workspace_root, batch)
-    }
-
-    /// Commits after platform results are verified (SAF executor or Direct).
-    ///
-    /// # Errors
-    ///
-    /// See [`commit_sync_apply`].
-    pub fn commit_sync_apply(
-        &mut self,
-        prepared: &PreparedSyncApply,
-        platform_results: &[SyncPlatformActionResult],
-    ) -> Result<LocalSyncCommitResult, LomoError> {
-        let gate = self.write_gate();
-        commit_sync_apply(
-            &self.workspace_root,
-            &self.opened.connection,
-            gate,
-            &mut self.high_water_revision,
-            &mut self.event_sequence,
-            prepared,
-            platform_results,
-        )
-    }
-
-    /// Builds a reminder plan using app-private snooze state.
-    ///
-    /// # Errors
-    ///
-    /// See [`query_reminder_plan`].
-    pub fn query_reminder_plan(
-        &self,
-        query: &ReminderQuery,
-        snooze: &SnoozeStore,
-    ) -> Result<ReminderPlan, LomoError> {
-        query_reminder_plan(query, snooze)
-    }
-
-    /// Applies a reminder command (token plan and/or snooze mutate).
-    ///
-    /// # Errors
-    ///
-    /// See [`apply_reminder_command`].
-    pub fn apply_reminder_command(
-        &self,
-        command: &ReminderCommand,
-        snooze: &mut SnoozeStore,
-    ) -> Result<ReminderCommandResult, LomoError> {
-        apply_reminder_command(command, snooze)
     }
 
     /// Runs rebuild (process-death resumable). Drops the live connection first so the file can be
@@ -1235,7 +915,7 @@ impl Store {
         if let Ok(Some(result)) = rebuild::try_reconcile_direct(
             &self.workspace_root,
             &self.opened.connection,
-            self.high_water_revision,
+            self.clock.core_revision,
         ) {
             return Ok((self, result));
         }
@@ -1243,36 +923,20 @@ impl Store {
         drop(self);
         let result = run_rebuild(&root, batch_size)?;
         let mut store = Self::open(&root)?;
-        // Publish one full revision after successful rebuild.
-        store.high_water_revision = store
-            .high_water_revision
-            .checked_add(1)
-            .ok_or_else(|| store_validation("revision_overflow", "core revision overflow"))?;
-        store.event_sequence = store.event_sequence.checked_add(1).ok_or_else(|| {
-            store_validation("event_sequence_overflow", "event sequence overflow")
-        })?;
-        write_meta_u64(
-            &store.opened.connection,
-            "high_water_revision",
-            store.high_water_revision,
-        )?;
-        write_meta_u64(
-            &store.opened.connection,
-            "event_sequence",
-            store.event_sequence,
-        )?;
-        let high_water_revision = store.high_water_revision;
+        let transaction = store
+            .opened
+            .connection
+            .unchecked_transaction()
+            .map_err(|error| from_sqlite(&error))?;
+        let clock = rebuild::bump_counters(&transaction)?;
+        transaction.commit().map_err(|error| from_sqlite(&error))?;
+        store.clock = clock;
         Ok((
             store,
             RebuildResult {
-                memos_indexed: result.memos_indexed,
-                file_count: result.file_count,
-                attachment_count: result.attachment_count,
-                workspace_digest: result.workspace_digest,
-                store_digest: result.store_digest,
-                corrupt_lomo_isolated: result.corrupt_lomo_isolated,
-                high_water_revision,
+                high_water_revision: clock.core_revision,
                 rewritten: true,
+                ..result
             },
         ))
     }
@@ -1290,6 +954,36 @@ pub struct OpenInfo {
     pub database_path: PathBuf,
 }
 
+/// Read both counters in one snapshot, including when another handle has committed since open.
+fn read_projection_clock(connection: &rusqlite::Connection) -> Result<ProjectionClock, LomoError> {
+    let (revision, event): (String, String) = connection
+        .query_row(
+            "SELECT r.value, e.value FROM store_meta AS r, store_meta AS e \
+         WHERE r.key='high_water_revision' AND e.key='event_sequence'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .map_err(|err| from_sqlite(&err))?;
+    Ok(ProjectionClock {
+        core_revision: parse_counter(&revision)?,
+        event_sequence: parse_counter(&event)?,
+    })
+}
+
+fn write_projection_clock(
+    tx: &rusqlite::Transaction<'_>,
+    clock: ProjectionClock,
+) -> Result<(), LomoError> {
+    write_meta_u64(tx, "high_water_revision", clock.core_revision)?;
+    write_meta_u64(tx, "event_sequence", clock.event_sequence)
+}
+
+fn parse_counter(value: &str) -> Result<u64, LomoError> {
+    value
+        .parse::<u64>()
+        .map_err(|_parse| store_validation("invalid_meta_u64", "store_meta value is not u64"))
+}
+
 pub(crate) fn read_meta_u64(
     connection: &rusqlite::Connection,
     key: &str,
@@ -1301,17 +995,13 @@ pub(crate) fn read_meta_u64(
             |row| row.get(0),
         )
         .map_err(|err| from_sqlite(&err))?;
-    value
-        .parse::<u64>()
-        .map_err(|_parse| store_validation("invalid_meta_u64", "store_meta value is not u64"))
+    parse_counter(&value)
 }
 
 fn read_meta_u64_optional(connection: &rusqlite::Connection, key: &str) -> Result<u64, LomoError> {
-    read_meta_optional(connection, key)?.map_or(Ok(0), |value| {
-        value
-            .parse::<u64>()
-            .map_err(|_parse| store_validation("invalid_meta_u64", "store_meta value is not u64"))
-    })
+    read_meta_optional(connection, key)?
+        .as_deref()
+        .map_or(Ok(0), parse_counter)
 }
 
 /// `INSERT OR IGNORE` + `UPDATE` keeps the counter correct across resets: the row may be

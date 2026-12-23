@@ -45,25 +45,21 @@ pub use media_ffi::{
 };
 pub use session_ffi::{
     SessionCivilDate, SessionCivilTime, SessionCreateMemoRequest, SessionDateCount,
-    SessionDeleteMemoRequest, SessionDraftGuardDto, SessionEmptyTrashResult, SessionHourCount,
-    SessionMediaFailureDto, SessionMediaProtectionDto, SessionMediaSweepReportDto,
-    SessionMemoPreviewOutcome, SessionMemoPreviewRequest, SessionMemoView, SessionPinMemoRequest,
-    SessionReminderRewritePlan, SessionReminderRewriteRequest, SessionRestoreRequest,
+    SessionDraftGuardDto, SessionEmptyTrashResult, SessionHourCount, SessionMediaFailureDto,
+    SessionMediaProtectionDto, SessionMediaSweepReportDto, SessionMemoPreviewOutcome,
+    SessionMemoPreviewRequest, SessionMemoRequest, SessionMemoVersion, SessionPinMemoRequest,
+    SessionReferencePage, SessionReferenceRequest, SessionReminderAction,
     SessionRestoreRevisionRequest, SessionSearchHit, SessionSearchMode, SessionSearchOutcome,
     SessionSearchPage, SessionSearchRequest, SessionStatistics, SessionStatisticsSnapshot,
-    SessionTagCount, SessionTaskItem, SessionToggleTaskRequest, SessionUpdateMemoRequest,
-    SessionWeeklyHourCount, batch_from_ffi, result_to_ffi,
+    SessionTagCount, SessionTaskItem, SessionTaskTarget, SessionToggleTaskRequest,
+    SessionUpdateMemoRequest, SessionWeeklyHourCount, batch_from_ffi, result_to_ffi,
 };
 pub use store_ffi::{
     SafDocCacheEntry, StoreGalleryImageGeometry, StoreGalleryItem, StoreGalleryPage,
-    StoreInvalidationScope, StoreMemoBatchCommit, StoreMemoBatchDelete, StoreMemoCommand,
-    StoreMemoCommandKind, StoreMemoCommit, StoreMemoDeleteTarget, StoreMemoDeletedMemo,
+    StoreInvalidationScope, StoreMemoBatchCommit, StoreMemoCommit, StoreMemoDeletedMemo,
     StoreMemoFilters, StoreMemoHistoryPage, StoreMemoHistoryRevision, StoreMemoPage,
     StoreMemoQuery, StoreMemoQueryBoundary, StoreMemoSnapshot, StoreMemoSort, StoreMemoSortField,
-    StoreMemoStatisticsRow, StoreMemoSummary, StorePageCursor, StorePlannedAlarm,
-    StoreRebuildResult, StoreReminderPlan, StoreSafHistoryProjectionReference,
-    StoreSafMemoCreateBegin, StoreSafMemoCreateBeginResult, StoreSafMemoProjection,
-    StoreSafMemoProjectionReference, StoreSafMemoRollbackResult, StoreSafTrashProjectionReference,
+    StoreMemoSummary, StorePageCursor, StorePlannedAlarm, StoreRebuildResult, StoreReminderPlan,
     StoreSidebarDateCount, StoreSidebarProjection, StoreSidebarTagCount, StoreSortDirection,
 };
 pub use sync_ffi::{
@@ -73,7 +69,7 @@ pub use sync_ffi::{
     SyncCycleStatusDto, SyncRetryDispositionDto, SyncRetryHintDto, SyncSecretLeaseDto,
     looks_like_lease_id, sync_cycle_status, sync_issue_secret_lease, sync_list_conflicts,
     sync_probe_backend, sync_probe_secret_lease, sync_read_conflict_artifact, sync_request_cancel,
-    sync_reset_control_tree, sync_resolve_conflicts, sync_revoke_secret_lease, sync_run_cycle,
+    sync_reset_control_tree, sync_resolve_conflicts, sync_revoke_secret_lease,
     sync_suggest_conflict_resolution, sync_workspace_generation,
 };
 
@@ -182,22 +178,6 @@ pub struct RenderNode {
 
 #[data]
 #[derive(Clone, Debug)]
-pub struct WorkspaceScanRequest {
-    pub page_size: u32,
-    pub cursor: Option<String>,
-    pub root_path: Option<String>,
-}
-
-#[data]
-#[derive(Clone, Debug)]
-pub struct WorkspaceMemoContentReference {
-    pub exchange_token: String,
-    pub length: u64,
-    pub digest: String,
-}
-
-#[data]
-#[derive(Clone, Debug)]
 pub struct WorkspaceReminderReference {
     pub opaque_id: String,
     pub revision: String,
@@ -244,202 +224,20 @@ pub enum ReminderSnoozeInterval {
 
 #[data]
 #[derive(Clone, Debug)]
-pub struct WorkspaceMemoSummary {
-    pub path: String,
-    pub identity: String,
-    pub time_part: String,
-    pub fingerprint: String,
-    pub tags: Vec<String>,
-    pub attachments: Vec<String>,
-    pub reminders: Vec<WorkspaceReminderReference>,
-    pub has_todo: bool,
-    pub has_url: bool,
-    pub content: WorkspaceMemoContentReference,
-    pub body_start: u64,
-    pub body_end: u64,
-    pub start_line: u32,
-    pub end_line: u32,
-}
-
-#[data]
-#[derive(Clone, Debug)]
-pub struct WorkspaceScanPage {
-    pub items: Vec<WorkspaceMemoSummary>,
-    pub next_cursor: Option<String>,
-}
-
-#[data]
-#[derive(Clone, Debug)]
-pub enum WorkspaceDocumentCommandKind {
-    Create {
-        time_part: String,
-        content: String,
-    },
-    Append {
-        time_part: String,
-        content: String,
-    },
-    Replace {
-        identity: String,
-        content: String,
-    },
-    Remove {
-        identity: String,
-    },
-    ToggleTask {
-        identity: String,
-        body_start: u64,
-        body_end: u64,
-    },
-    RewriteReminder {
-        reminder: WorkspaceReminderReference,
-        replacement: String,
-    },
-}
-
-#[data]
-#[derive(Clone, Debug)]
-pub enum WorkspaceDocumentExpectedState {
-    Absent,
-    Match { fingerprint: String },
-}
-
-#[data]
-#[derive(Clone, Copy, Debug)]
-pub struct WorkspaceDocumentHistoryWrite {
-    pub revision: u64,
-    pub created_at_ms: i64,
-}
-
-#[data]
-#[derive(Clone, Debug)]
-pub struct WorkspaceDocumentCommand {
-    pub path: String,
-    pub expected_state: WorkspaceDocumentExpectedState,
-    pub command: WorkspaceDocumentCommandKind,
-    pub history: Option<WorkspaceDocumentHistoryWrite>,
-}
-
-#[data]
-#[derive(Clone, Debug)]
-pub struct WorkspaceDocumentMemoFacts {
-    pub path: String,
-    pub identity: String,
-    pub time_part: String,
-    pub fingerprint: String,
-    pub tags: Vec<String>,
-    pub attachments: Vec<String>,
-    pub reminders: Vec<WorkspaceReminderReference>,
-    pub has_todo: bool,
-    pub has_url: bool,
-    /// Post-command memo body when the facts came from a parsed document; trash-record facts
-    /// carry no body bytes and stay `None` instead of inventing empty content.
-    pub content: Option<String>,
-}
-
-#[data]
-#[derive(Clone, Debug)]
-pub struct WorkspaceDocumentCommandResult {
-    pub path: String,
-    pub result_fingerprint: String,
-    pub bytes_written: u64,
-    pub affected_memo: Option<WorkspaceDocumentMemoFacts>,
-}
-
-#[data]
-#[derive(Clone, Debug)]
-pub enum WorkspaceTrashCommandKind {
-    Trash {
-        identity: String,
-        chronology_epoch_ms: i64,
-    },
-    Restore {
-        identity: String,
-    },
-    PermanentDelete {
-        identity: String,
-    },
-}
-
-#[data]
-#[derive(Clone, Debug)]
-pub struct WorkspaceTrashCommand {
-    pub path: String,
-    pub expected_fingerprint: String,
-    pub command: WorkspaceTrashCommandKind,
-}
-
-#[data]
-#[derive(Clone, Debug)]
-pub struct WorkspaceTrashCommandResult {
-    pub path: String,
-    pub result_fingerprint: String,
-    pub affected_memo: WorkspaceDocumentMemoFacts,
-    pub trashed_at_ms: Option<i64>,
-}
-
-#[data]
-#[derive(Clone, Debug)]
-pub struct WorkspaceTrashScanRequest {
-    pub page_size: u32,
-    pub cursor: Option<String>,
-}
-
-#[data]
-#[derive(Clone, Debug)]
-pub struct WorkspaceTrashMemoSummary {
-    pub memo_id: String,
-    pub source_path: String,
-    pub time_part: String,
-    pub source_fingerprint: String,
-    pub chronology_epoch_ms: i64,
-    pub trashed_at_ms: i64,
-    pub tags: Vec<String>,
-    pub attachments: Vec<String>,
-    pub reminders: Vec<WorkspaceReminderReference>,
-    pub has_todo: bool,
-    pub has_url: bool,
-    pub content: WorkspaceMemoContentReference,
-}
-
-#[data]
-#[derive(Clone, Debug)]
-pub struct WorkspaceTrashScanPage {
-    pub items: Vec<WorkspaceTrashMemoSummary>,
-    pub next_cursor: Option<String>,
-}
-
-#[data]
-#[derive(Clone, Debug)]
-pub struct WorkspaceHistoryScanRequest {
-    pub page_size: u32,
-    pub cursor: Option<String>,
-}
-
-#[data]
-#[derive(Clone, Debug)]
-pub struct WorkspaceHistoryRevisionSummary {
-    pub memo_id: String,
-    pub revision: u64,
-    pub created_at_ms: i64,
-    pub file_fingerprint: String,
-    pub content: WorkspaceMemoContentReference,
-}
-
-#[data]
-#[derive(Clone, Debug)]
-pub struct WorkspaceHistoryScanPage {
-    pub items: Vec<WorkspaceHistoryRevisionSummary>,
-    pub next_cursor: Option<String>,
-}
-
-#[data]
-#[derive(Clone, Debug)]
 pub struct WorkspacePhysicalLayoutDto {
+    pub can_choose: bool,
     pub sharded: bool,
     pub root_journals: u64,
     pub flat_images: u64,
     pub should_migrate: bool,
+}
+
+#[data]
+#[derive(Clone, Debug)]
+pub struct WorkspaceLayoutMigrationProgressDto {
+    pub phase: u8,
+    pub completed: u64,
+    pub total: u64,
 }
 
 #[data]
@@ -1151,10 +949,12 @@ impl LomoEngine {
         // The blocking hello exchange runs off-lock; the answered accept applies under the
         // lock again so no socket wait can stall unrelated control-plane reads.
         let reply = exchange.exchange().map_err(EngineError::from)?;
-        self.lan_manager()?
+        let challenge = self
+            .lan_manager()?
             .apply_pairing_exchange(exchange, &reply)
-            .map(|challenge| lan_ffi::pairing_challenge_to_ffi(&challenge))
-            .map_err(EngineError::from)
+            .map_err(EngineError::from)?;
+        self.lan_pump.bump();
+        Ok(lan_ffi::pairing_challenge_to_ffi(&challenge))
     }
 
     /// Waits until the listener pump advances the inbox generation or `timeout_ms` elapses.
@@ -1187,31 +987,6 @@ impl LomoEngine {
             rejected_connection_count,
             last_rejection_diagnostic,
         })
-    }
-
-    /// Returns the challenge that awaits the platform Keystore signature.
-    ///
-    /// # Errors
-    ///
-    /// Validation for a malformed or non-pending pairing id.
-    #[expect(
-        clippy::needless_pass_by_value,
-        reason = "BoltFFI boundary requires owned strings for foreign callers"
-    )]
-    pub fn lan_pairing_challenge(
-        &self,
-        pairing_id: String,
-    ) -> Result<LanPairingChallengeDto, EngineError> {
-        let parsed = lan_ffi::pairing_id_from_ffi(&pairing_id).map_err(EngineError::from)?;
-        self.lan_manager()?
-            .pairing_challenge(&parsed)
-            .map(|challenge| lan_ffi::pairing_challenge_to_ffi(&challenge))
-            .ok_or_else(|| {
-                EngineError::from(lomo_lan::lan_validation(
-                    "lan_pairing_unknown",
-                    "pairing is not pending",
-                ))
-            })
     }
 
     /// Submits only the platform signature over the Rust-owned challenge transcript.
@@ -1336,31 +1111,6 @@ impl LomoEngine {
             .map_err(EngineError::from)?;
         self.lan_pump.bump();
         Ok(())
-    }
-
-    /// Returns public state for an authenticated session; pending state is not invented.
-    ///
-    /// # Errors
-    ///
-    /// Validation for a malformed or unauthenticated session id.
-    #[expect(
-        clippy::needless_pass_by_value,
-        reason = "BoltFFI boundary requires owned strings for foreign callers"
-    )]
-    pub fn lan_session_snapshot(
-        &self,
-        session_id: String,
-    ) -> Result<LanSessionSnapshotDto, EngineError> {
-        let parsed = lan_ffi::session_id_from_ffi(&session_id).map_err(EngineError::from)?;
-        self.lan_manager()?
-            .session_snapshot(&parsed)
-            .map(lan_ffi::session_snapshot_to_ffi)
-            .ok_or_else(|| {
-                EngineError::from(lomo_lan::lan_validation(
-                    "lan_session_unknown",
-                    "session is not authenticated",
-                ))
-            })
     }
 
     /// Authorizes a workspace mirror from one mutually authenticated session.
@@ -1701,30 +1451,32 @@ impl LomoEngine {
             drop(manager);
             return self.lan_already_committed_item(operation_id, committed_memo_id);
         };
-        let (content, pending_promotes) =
-            store_ffi::prepare_received_lan_create(&workspace_root, &command)?;
-        let operation_id = command.item_id().as_str().to_owned();
-        let chronology_epoch_ms = command.timestamp_ms();
         let created = session_ffi::with_session(self, |session| {
-            session.create_memo(lomo_application::CreateMemoRequest {
-                operation_id: core::OperationId::parse(&operation_id)?,
-                relative_path: None,
-                time_token: None,
-                content,
-                expected_document_fingerprint: None,
-                pinned: false,
-                pending_promotes,
-                chronology_epoch_ms: Some(chronology_epoch_ms),
-                date_format: None,
-                timestamp_format: None,
-            })
+            command
+                .approved_generation()
+                .assert_matches(workspace::load_workspace_generation(&workspace_root)?.as_str())?;
+            session.create_received_memo(
+                core::OperationId::parse(command.item_id().as_str())?,
+                command.content(),
+                command.timestamp_ms(),
+                command
+                    .attachments()
+                    .iter()
+                    .map(|file| lomo_application::ReceivedAttachment {
+                        reference: file.source_reference(),
+                        name: file.name(),
+                        path: file.payload_path(),
+                        digest: file.digest(),
+                        size: file.size_bytes(),
+                    }),
+            )
         })?;
         let memo_id = created.memo_id.as_str().to_owned();
         self.lan_manager()?
             .record_received_item_committed(&parsed_batch, command.item_id(), &memo_id)
             .map_err(EngineError::from)?;
         self.lan_pump.bump();
-        Ok(session_ffi::commit_to_ffi(&memo_id, created.commit_result))
+        Ok(session_ffi::commit_to_ffi(created.commit_result))
     }
 
     /// Durably records a commit failure for one received item so it leaves the automatic
@@ -1881,138 +1633,6 @@ impl LomoEngine {
         let source = workspace::SourceBytes::try_from_str(&content).map_err(EngineError::from)?;
         let document = workspace::render_markdown(&source).map_err(EngineError::from)?;
         render_document_to_ffi(&document)
-    }
-
-    /// Starts a workspace document command job.
-    ///
-    /// # Errors
-    ///
-    /// Returns structured engine/driver validation errors.
-    pub fn start_workspace_document_command(
-        &self,
-        command: WorkspaceDocumentCommand,
-        deadline_millis: u64,
-    ) -> Result<String, EngineError> {
-        let payload = workspace::DocumentCommandRequest {
-            path: command.path,
-            expected_state: match command.expected_state {
-                WorkspaceDocumentExpectedState::Absent => workspace::DocumentExpectedState::Absent,
-                WorkspaceDocumentExpectedState::Match { fingerprint } => {
-                    workspace::DocumentExpectedState::Match { fingerprint }
-                }
-            },
-            command: match command.command {
-                WorkspaceDocumentCommandKind::Create { time_part, content } => {
-                    workspace::DocumentCommandKind::Create { time_part, content }
-                }
-                WorkspaceDocumentCommandKind::Append { time_part, content } => {
-                    workspace::DocumentCommandKind::Append { time_part, content }
-                }
-                WorkspaceDocumentCommandKind::Replace { identity, content } => {
-                    workspace::DocumentCommandKind::Replace { identity, content }
-                }
-                WorkspaceDocumentCommandKind::Remove { identity } => {
-                    workspace::DocumentCommandKind::Remove { identity }
-                }
-                WorkspaceDocumentCommandKind::ToggleTask {
-                    identity,
-                    body_start,
-                    body_end,
-                } => workspace::DocumentCommandKind::ToggleTask {
-                    identity,
-                    body_start,
-                    body_end,
-                },
-                WorkspaceDocumentCommandKind::RewriteReminder {
-                    reminder,
-                    replacement,
-                } => workspace::DocumentCommandKind::RewriteReminder {
-                    reminder: Box::new(workspace_reminder_from_ffi(reminder)),
-                    replacement,
-                },
-            },
-            history: command
-                .history
-                .map(|history| workspace::DocumentHistoryWrite {
-                    revision: history.revision,
-                    created_at_ms: history.created_at_ms,
-                }),
-        };
-        let request_json = serde_json::to_string(&payload).map_err(|_error| {
-            EngineError::from(static_boundary_error(
-                core::ErrorCategory::Validation,
-                "invalid_document_command_request",
-                core::RetryDisposition::Never,
-                None,
-                "document command request cannot be serialized",
-            ))
-        })?;
-        let job_id = self
-            .core
-            .start_user_job(
-                workspace::DOCUMENT_COMMAND_DRIVER_KIND,
-                &request_json,
-                Duration::from_millis(deadline_millis),
-            )
-            .map_err(EngineError::from)?;
-        Ok(job_id.as_str().to_owned())
-    }
-
-    /// Reads the durable document-command result.
-    ///
-    /// # Errors
-    ///
-    /// Returns unknown-job or decode errors.
-    pub fn read_workspace_document_command_result(
-        &self,
-        job_id: String,
-    ) -> Result<WorkspaceDocumentCommandResult, EngineError> {
-        let parsed = core::JobId::parse(&job_id).map_err(EngineError::from)?;
-        drop(job_id);
-        let payload = self
-            .core
-            .take_job_result(&parsed)
-            .map_err(EngineError::from)?
-            .ok_or_else(|| {
-                EngineError::from(static_boundary_error(
-                    core::ErrorCategory::Validation,
-                    "document_command_result_unavailable",
-                    core::RetryDisposition::Transient,
-                    Some(parsed.as_str()),
-                    "document command result has not been published yet",
-                ))
-            })?;
-        let result: workspace::DocumentCommandResult =
-            serde_json::from_str(&payload).map_err(|_error| {
-                EngineError::from(static_boundary_error(
-                    core::ErrorCategory::Corruption,
-                    "document_command_result_corrupt",
-                    core::RetryDisposition::AfterUserAction,
-                    Some(parsed.as_str()),
-                    "document command result payload cannot be decoded",
-                ))
-            })?;
-        Ok(WorkspaceDocumentCommandResult {
-            path: result.path,
-            result_fingerprint: result.result_fingerprint,
-            bytes_written: result.bytes_written,
-            affected_memo: result.affected_memo.map(|memo| WorkspaceDocumentMemoFacts {
-                path: memo.path,
-                identity: memo.identity,
-                time_part: memo.time_part,
-                fingerprint: memo.fingerprint,
-                tags: memo.tags,
-                attachments: memo.attachments,
-                reminders: memo
-                    .reminders
-                    .into_iter()
-                    .map(workspace_reminder_to_ffi)
-                    .collect(),
-                has_todo: memo.has_todo,
-                has_url: memo.has_url,
-                content: memo.content,
-            }),
-        })
     }
 
     /// Explicitly shuts down the engine within a bounded deadline.
@@ -2180,21 +1800,6 @@ impl LomoEngine {
     )]
     pub fn get_memo(&self, memo_id: String) -> Result<Option<StoreMemoSnapshot>, EngineError> {
         session_ffi::session_projected_memo(self, &memo_id)
-    }
-
-    /// Commits Rust-parsed facts from a completed workspace document command into the projection.
-    /// The document write is already durable; this call never rewrites Markdown.
-    ///
-    /// # Errors
-    ///
-    /// Returns validation, conflict, corruption, or storage errors when facts do not match the
-    /// current projection.
-    pub fn commit_workspace_document_facts(
-        &self,
-        command: StoreMemoCommand,
-        projection: StoreSafMemoProjection,
-    ) -> Result<StoreMemoCommit, EngineError> {
-        session_ffi::session_commit_workspace_document_facts(self, command, projection)
     }
 
     /// Dark-build `start_rebuild` (synchronous rebuild result).
@@ -2433,6 +2038,16 @@ impl LomoEngine {
         .map(session_ffi::archive_rebuild_to_ffi)
     }
 
+    /// Chooses the attachment routing for an opening or recovering workspace.
+    ///
+    /// # Errors
+    /// Reports session, binding or discovery failures.
+    pub fn session_uses_yearly_folders(&self) -> Result<bool, EngineError> {
+        session_ffi::with_session(self, |session| {
+            Ok(session.workspace_mount_layout()? == workspace::WorkspaceLayoutMode::Sharded)
+        })
+    }
+
     /// Observes the mounted layout and reports migration eligibility.
     ///
     /// # Errors
@@ -2443,10 +2058,42 @@ impl LomoEngine {
         session_ffi::with_session(self, |session| {
             let health = session.workspace_layout_health()?;
             Ok(WorkspacePhysicalLayoutDto {
+                can_choose: health.can_choose,
                 sharded: health.mode == workspace::WorkspaceLayoutMode::Sharded,
                 root_journals: health.root_journals as u64,
                 flat_images: health.flat_images as u64,
                 should_migrate: health.should_migrate(),
+            })
+        })
+    }
+
+    /// Selects the initial layout of an unbound workspace.
+    ///
+    /// # Errors
+    /// Propagates session and layout conflicts.
+    pub fn session_choose_initial_layout(&self, sharded: bool) -> Result<(), EngineError> {
+        session_ffi::with_session(self, |session| {
+            session.choose_initial_layout(if sharded {
+                workspace::WorkspaceLayoutMode::Sharded
+            } else {
+                workspace::WorkspaceLayoutMode::FlatLegacy
+            })
+        })
+    }
+
+    /// Lock-free progress snapshot for an active workspace layout migration.
+    ///
+    /// # Errors
+    /// Workspace lifecycle failures when no session is mounted.
+    pub fn session_workspace_layout_migration_progress(
+        &self,
+    ) -> Result<WorkspaceLayoutMigrationProgressDto, EngineError> {
+        session_ffi::with_session(self, |session| {
+            let progress = session.workspace_layout_migration_progress();
+            Ok(WorkspaceLayoutMigrationProgressDto {
+                phase: progress.phase as u8,
+                completed: progress.completed,
+                total: progress.total,
             })
         })
     }
@@ -2529,28 +2176,6 @@ pub(crate) fn workspace_reminder_to_ffi(
         done: value.done,
         interval_minutes: value.interval_minutes,
         recurrence: recurrence_from_workspace(value.recurrence),
-    }
-}
-
-pub(crate) fn workspace_reminder_from_ffi(
-    value: WorkspaceReminderReference,
-) -> workspace::ReminderReference {
-    workspace::ReminderReference {
-        opaque_id: value.opaque_id,
-        revision: value.revision,
-        memo_identity: value.memo_identity,
-        source_start: value.source_start,
-        source_end: value.source_end,
-        token_fingerprint: value.token_fingerprint,
-        fingerprint_ordinal: value.fingerprint_ordinal,
-        embedded_id: value.embedded_id,
-        token: value.token,
-        due_at_local: value.due_at_local,
-        repeat_count: value.repeat_count,
-        fired_count: value.fired_count,
-        done: value.done,
-        interval_minutes: value.interval_minutes,
-        recurrence: recurrence_to_workspace(value.recurrence),
     }
 }
 
@@ -3710,6 +3335,43 @@ pub const fn reminder_default_interval_minutes() -> u32 {
     workspace::DEFAULT_REMINDER_INTERVAL_MINUTES
 }
 
+/// A staged inbox file and the name assigned by the media ledger.
+#[data]
+#[derive(Clone, Debug)]
+pub struct AttachmentRename {
+    pub original: String,
+    pub stored: String,
+}
+
+#[export]
+/// Changes attachment destinations without rewriting prose, code or external URLs.
+///
+/// # Errors
+/// Rejects invalid paths, duplicate mappings, and destinations with no verified source span.
+pub fn remap_attachment_destinations(
+    content: String,
+    renames: Vec<AttachmentRename>,
+) -> Result<String, EngineError> {
+    if renames.is_empty() {
+        return Ok(content);
+    }
+    let mut mappings = std::collections::BTreeMap::new();
+    for rename in renames {
+        core::RelativeWorkspacePath::parse(&rename.original).map_err(EngineError::from)?;
+        core::RelativeWorkspacePath::parse(&rename.stored).map_err(EngineError::from)?;
+        if mappings.insert(rename.original, rename.stored).is_some() {
+            return Err(EngineError::from(static_boundary_error(
+                core::ErrorCategory::Validation,
+                "duplicate_attachment_mapping",
+                core::RetryDisposition::Never,
+                None,
+                "a Markdown attachment must have one destination",
+            )));
+        }
+    }
+    workspace::remap_attachment_destinations(&content, &mappings).map_err(EngineError::from)
+}
+
 #[export]
 /// Classifies one attachment destination or file name through the workspace media owner.
 ///
@@ -3799,27 +3461,6 @@ pub fn classify_attachment_names(names: Vec<String>) -> Result<Vec<MediaClass>, 
         .iter()
         .map(|name| media_class_from_workspace(workspace::attachment_media_class(name)))
         .collect())
-}
-
-#[export]
-/// Plans a Rust-canonical replacement token for mark-done / record-fired mutations.
-///
-/// # Errors
-///
-/// Returns validation when the current token is invalid or the mutation is not applicable.
-#[expect(
-    clippy::needless_pass_by_value,
-    reason = "BoltFFI free-function boundary requires owned String wire types"
-)]
-pub fn plan_reminder_token_mutation(
-    current_token: String,
-    mutation: ReminderTokenMutationKind,
-) -> Result<String, EngineError> {
-    let kind = match mutation {
-        ReminderTokenMutationKind::MarkDone => workspace::ReminderTokenMutation::MarkDone,
-        ReminderTokenMutationKind::RecordFired => workspace::ReminderTokenMutation::RecordFired,
-    };
-    workspace::plan_reminder_token_mutation(&current_token, kind).map_err(EngineError::from)
 }
 
 /// Thread-safe `BoltFFI` handle to `saf_doc_cache` inside `<projection_root>/.lomo-sqlite/store.db`.

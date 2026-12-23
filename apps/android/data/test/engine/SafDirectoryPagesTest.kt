@@ -1,27 +1,3 @@
-/*
- * Behavior Contract:
- * Capability: bounded lifetime and disk-spooled large pagination for SAF directory observations;
- * owner: data; priority: P1.
- * Scenarios:
- * - Given sixteen unfinished listings, when another starts, then the oldest cursor becomes
- *   explicitly stale (cleaning up any spool dir) and the newest completes accurately.
- * - Given more than 2,048 rows (and >32 MiB of metadata), when captured via streaming begin, then
- *   rows spool to 512-row disk chunk files without resource_limit failure, resume in exact order,
- *   and remove all spool files upon completion or eviction.
- * - Given a valid snapshot but an out-of-range bound or page size, when resumed, then the
- *   boundary rejects it without consuming the valid continuation.
- * Observable outcomes: exact returned rows, classified cursor failures, and spool dir cleanup.
- * Test Change Justification:
- * - Reason category: removed arbitrary 32 MiB snapshot cap via bounded chunked disk spooling.
- * - Old behavior/assertion being replaced: single-shot capture rejected >32 MiB with
- *   directory_snapshot_too_large.
- * - Why old assertion is no longer correct: Plan §6.1 removes the hard snapshot byte cliff by
- *   spooling directories >2,048 rows to 512-row chunk files under spoolDir.
- * - Coverage preserved by: 16-snapshot LRU staleness, cursor/page-size rejection, plus new
- *   >2,048-row / >32 MiB disk-spooled resume and deterministic spool-cleanup assertions.
- * - Why this is not fitting the test to the implementation: tests the observable streaming
- *   scalability and resource-reclamation contract directly.
- */
 package com.lomo.data.engine
 
 import com.lomo.data.testing.DataFunSpec

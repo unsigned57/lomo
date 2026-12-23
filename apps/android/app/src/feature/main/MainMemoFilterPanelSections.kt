@@ -30,7 +30,6 @@ import com.lomo.ui.component.common.LomoIconButton
 import com.lomo.ui.component.common.LomoSheetTokens
 import com.lomo.ui.component.common.LomoStateContent
 import com.lomo.ui.icon.LomoIcon
-import com.lomo.ui.icon.LomoIconSpec
 import com.lomo.ui.icon.LomoIcons
 import com.lomo.ui.theme.AppSpacing
 import com.lomo.ui.theme.LocalLomoMotion
@@ -260,7 +259,7 @@ internal fun MainMemoDateFieldClearAction(onClear: () -> Unit, modifier: Modifie
     }
 }
 
-private fun sortOptionIcon(option: MemoSortOption): LomoIconSpec = when (option) {
+private fun sortOptionIcon(option: MemoSortOption): LomoIcons = when (option) {
     MemoSortOption.CREATED_TIME -> LomoIcons.EditCalendar
     MemoSortOption.UPDATED_TIME -> LomoIcons.Update
 }
@@ -302,7 +301,7 @@ internal fun MainMemoContentFlagsRow(
 
 @Composable
 private fun ContentFlagTile(
-    icon: LomoIconSpec,
+    icon: LomoIcons,
     label: String,
     value: Boolean?,
     onValueChanged: (Boolean?) -> Unit,

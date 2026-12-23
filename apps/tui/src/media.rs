@@ -6,13 +6,6 @@ use image::{ImageBuffer, ImageFormat, Rgba};
 use crate::editor::CommandRunner;
 use crate::error::TuiError;
 
-/// Image vs audio attachment for terminal display and external player routing.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum MediaKind {
-    Image,
-    Audio,
-}
-
 /// Clipboard failures report the real backend diagnostic.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ClipboardError {
@@ -66,13 +59,15 @@ pub fn audio_placeholder(path: &str) -> String {
     format!("[Audio: {path}]")
 }
 
-/// Classifies a relative attachment path as image or audio by extension.
+/// A text-only terminal must still distinguish video from a failed picture.
 #[must_use]
-pub fn media_kind_for_path(path: &str) -> MediaKind {
-    let ext = path.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
-    match ext.as_str() {
-        "mp3" | "m4a" | "ogg" | "wav" | "aac" | "flac" | "opus" => MediaKind::Audio,
-        _ => MediaKind::Image,
+pub fn attachment_placeholder(path: &str) -> String {
+    use lomo_workspace::MediaClass;
+    match lomo_workspace::attachment_media_class(path) {
+        MediaClass::Video => format!("[▶ Video: {path}]"),
+        MediaClass::Audio => audio_placeholder(path),
+        MediaClass::Image => image_placeholder(path),
+        MediaClass::File => format!("[File: {path}]"),
     }
 }
 

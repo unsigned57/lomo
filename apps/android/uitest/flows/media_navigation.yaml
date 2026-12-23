@@ -1,37 +1,17 @@
 # Real photo import, immediate rendering, grouped paging and live viewer count.
 appId: com.lomo.app
 ---
-- launchApp
 - runFlow: setup_workspace.yaml
+- runFlow: common/ensure_media.yaml
 - addMedia:
     - "../assets/image-1.png"
     - "../assets/image-2.png"
-- tapOn:
-    id: "benchmark_main_create_fab"
+- evalScript: ${output.imageRun = String(Date.now())}
+- runFlow: common/new_memo.yaml
 - tapOn:
     id: "benchmark_input_editor"
-- repeat:
-    times: 10
-    commands:
-      - eraseText: 100
-- inputText: "uitest media navigation probe #uitest_media_tag"
-- tapOn: "Add Image"
-- runFlow:
-    when:
-      visible:
-        id: "benchmark_settings_root"
-    commands:
-      - tapOn: "Image Storage"
-      - tapOn: "USE THIS FOLDER"
-      - tapOn: "Allow"
-      - tapOn:
-          id: "benchmark_settings_back_button"
-      - tapOn:
-          id: "benchmark_main_create_fab"
-      - tapOn:
-          id: "benchmark_input_editor"
-      - inputText: "uitest media navigation probe #uitest_media_tag"
-      - tapOn: "Add Image"
+- inputText: "uitest media navigation probe${output.imageRun} #uitest_media_tag"
+- tapOn: "Add photos or videos"
 - tapOn:
     text: "Photo taken on.*"
     index: 0
@@ -49,7 +29,7 @@ appId: com.lomo.app
     id: "benchmark_main_root"
 - tapOn:
     id: "benchmark_main_search_button"
-- inputText: "uitest media navigation probe"
+- inputText: "uitest media navigation probe${output.imageRun}"
 - hideKeyboard
 - assertVisible: "^image$"
 - tapOn:

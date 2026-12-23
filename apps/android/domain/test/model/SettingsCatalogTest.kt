@@ -6,44 +6,6 @@ import io.kotest.matchers.collections.shouldContainExactly
 import io.kotest.matchers.collections.shouldContainExactlyInAnyOrder
 import io.kotest.matchers.shouldBe
 
-/*
- * Behavior Contract:
- * - Unit under test: SettingsCatalog.
- * - Owning layer: domain
- * - Priority tier: P1
- * - Capability: declare the app-wide preference schema once, including defaults, sensitivity,
- *   export policy, facet ownership, and typed snapshot membership.
- *
- * Scenarios:
- * - Given the current app-preferences read model, when descriptors are queried for the app
- *   snapshot, then every snapshot field is represented by exactly one non-sensitive descriptor.
- * - Given display/editor/share/typography settings, when catalog metadata is inspected, then
- *   defaults and export policies come from the descriptor instead of UI fallback code.
- * - Given app-preference defaults, when the typed snapshot default is requested, then the snapshot
- *   is built from catalog descriptor defaults.
- *
- * Observable outcomes:
- * - Descriptor ids, defaults, sensitivity, facets, export policies, read-model memberships, and
- *   the typed default AppPreferenceSnapshot.
- *
- * TDD proof:
- * - RED: unresolved SettingsCatalog/AppPreferenceSnapshotField before the catalog/read-model
- *   foundation exists.
- *
- * Excludes:
- * - DataStore key implementation, migration archive serialization, and Compose rendering.
- *
- * Test Change Justification:
- * - Reason category: Preference schema expansion.
- * - Old behavior/assertion being replaced: catalog metadata tests did not include calendar heatmap
- *   thresholds as an app-preference descriptor or validate its storage parser failure mode.
- * - Why old assertion is no longer correct: the heatmap threshold value object is now part of the
- *   domain settings contract and must be represented by the catalog default and parser.
- * - Coverage preserved by: descriptor uniqueness, defaults, facets, export policy, and snapshot
- *   default coverage remain, with threshold default and invalid-storage rejection added.
- * - Why this is not fitting the test to the implementation: the checks assert the public catalog
- *   contract that import/export and repositories consume.
- */
 class SettingsCatalogTest :
     FunSpec({
         test("given app preference snapshot when catalog is queried then every field has one descriptor") {

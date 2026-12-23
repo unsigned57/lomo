@@ -11,26 +11,6 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 
-/*
- * Behavior Contract:
- * Capability: an accepted send revokes pending IME requests before the next frame;
- * owning layer: ui-components input lifecycle; priority: P1.
- * Scenarios:
- * - Given focus awaiting its next frame, when send withdraws the sheet, then no keyboard show occurs.
- * - Given an active editor, when focus succeeds, then the keyboard shows once and retries finish.
- * Observable outcomes: keyboard show events, request completion and submission withdrawal.
- * TDD proof: reported-bugs/focus-red.log shows a stale keyboard show after send;
- * focus-green.log verifies revocation and successful focus.
- * Excludes: Android IME rendering and animation duration.
- * Test Change Justification:
- * Reason category: additional observable-result coverage.
- * Old behavior/assertion being replaced: none; keyboard events and completion remain asserted.
- * Why old assertion is no longer correct: existing assertions remain correct but did not check
- * the successful focus request's returned Boolean.
- * Coverage preserved by: unchanged withdrawal/keyboard assertions plus the successful result check.
- * Why this is not fitting the test to the implementation: successful focus must report success
- * as well as display the keyboard; no existing failure or cancellation expectation is weakened.
- */
 @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
 class InputSheetFocusWithdrawalTest : UiComponentsFunSpec() {
     init {

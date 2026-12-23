@@ -43,7 +43,10 @@ mod transaction;
 pub mod types;
 mod workspace_io;
 mod workspace_layout;
-pub use workspace_layout::{WorkspaceLayoutDestination, WorkspaceLayoutHealth};
+pub use workspace_layout::{
+    WorkspaceLayoutDestination, WorkspaceLayoutHealth, WorkspaceLayoutMigrationPhase,
+    WorkspaceLayoutMigrationProgress,
+};
 mod write_batch;
 mod write_behind;
 pub use write_behind::WriteConvergence;
@@ -52,8 +55,8 @@ pub use config::WorkspaceSessionConfig;
 pub use draft::GuardedDraftBody;
 pub use lifecycle::{
     EmptyTrashError, EmptyTrashRequest, EmptyTrashResult, PermanentDeleteManyRequest,
-    PermanentDeleteManyResult, PermanentDeleteManyTarget, PermanentDeleteRequest,
-    RestoreMemoRequest, RestoreMemoResult, RestoreRevisionRequest,
+    PermanentDeleteManyResult, PermanentDeleteManyTarget, RestoreRevisionRequest, TrashAction,
+    TrashMemoRequest,
 };
 pub use lomo_store::{
     CachedImagePreview, GalleryPage, GalleryRow, ImagePreviewTier, MemoFilters, MemoPage,
@@ -61,6 +64,7 @@ pub use lomo_store::{
     PlannedAlarm, ReminderPlan, SearchIndexStats, TagSelectionMode,
 };
 pub use media_index::{AttachmentIndexStats, AttachmentObservation, DraftEvidenceStats};
+pub use media_plan::ReceivedAttachment;
 pub use paging::ProjectionQueryStats;
 pub use search::{SearchHit, SearchMode, SearchOutcome, SearchPage, SearchRequest};
 pub use session::{
@@ -72,9 +76,9 @@ pub use statistics::{
     StatisticsSnapshot, calculate_statistics,
 };
 pub use storage_executor::WorkspaceStorageExecutor;
-pub use tasks::{TaskItem, TaskPage, ToggleTaskRequest};
+pub use tasks::{TaskItem, TaskPage, TaskTarget};
 pub use types::{
-    CreateMemoRequest, CreateMemoResult, DeleteMemoRequest, DeleteMemoResult, PinMemoRequest,
-    PinMemoResult, PinPolicy, SessionMemoView, SessionSyncSnapshot, SyncDocumentFact,
+    CreateMemoRequest, CreateMemoResult, DeleteMemoRequest, DeleteMemoResult, MemoVersion,
+    PinMemoRequest, PinMemoResult, PinPolicy, SessionSyncSnapshot, SyncDocumentFact,
     UpdateMemoRequest, UpdateMemoResult,
 };

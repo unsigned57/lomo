@@ -1,31 +1,3 @@
-/*
- * Behavior Contract:
- * - Unit under test: RecordingViewModel
- * - Owning layer: app
- * - Priority tier: P1
- * - Capability: RecordingViewModel delegates start/stop/cancel to RecordingSessionUseCase and exposes state to the UI.
- *
- * Scenarios:
- * - Given Idle session, when startRecording, then isRecording becomes true.
- * - Given a recording publishes a duration and amplitude, when it stops, then both values reset and onResult receives markdown.
- * - Given Recording session, when cancelRecording, then isRecording becomes false.
- * - Given session start failure, when startRecording, then isRecording stays false and errorMessage is set.
- * - Given errorMessage is set, when clearError, then errorMessage becomes null.
- *
- * Observable outcomes: isRecording, errorMessage, recordingDuration, recordingAmplitude, onResult callback.
- *
- * TDD proof: Static quality fails when RecordingViewModel depends directly on RecordingSession; tests keep the same observable UI delegation contract after moving the boundary to RecordingSessionUseCase.
- *
- * Excludes: RecordingSessionImpl internals (covered by RecordingSessionImplTest), MediaRecorder platform behavior.
- *
- * Test Change Justification:
- * - Reason category: architecture boundary migration.
- * - Old behavior/assertion being replaced: ViewModel tests used the Activity-scoped RecordingCoordinator path.
- * - Why old assertion is no longer correct: recording state is now process-scoped through RecordingSessionUseCase.
- * - Coverage preserved by: start, stop, cancel, error, and clear-error observable ViewModel scenarios remain covered.
- * - Why this is not fitting the test to the implementation: assertions stay at the ViewModel state/callback boundary.
- */
-
 package com.lomo.app.feature.main
 
 import com.lomo.app.testing.AppFunSpec

@@ -1,37 +1,5 @@
 package com.lomo.detektrules
 
-/*
- * Behavior Contract:
- * - Unit under test: NoHardcodedVisibleText Detekt rule.
- * - Owning layer: quality/detekt-rules.
- * - Priority tier: P1.
- * - Capability: reject user-visible Kotlin text literals before they bypass Android string resources.
- *
- * Scenarios:
- * - Given Compose UI passes a literal to Text or contentDescription, when Detekt runs, then the
- *   literal is reported.
- * - Given Android feedback APIs receive literal user copy, when Detekt runs, then the literal is reported.
- * - Given UI copy is resolved from stringResource, getString, or R.string, when Detekt runs, then it is allowed.
- * - Given non-user labels, structural tokens, or user-content templates are present, when Detekt runs, then
- *   they are not treated as localizable copy.
- *
- * Observable outcomes:
- * - Registered rule presence, finding count, and finding message text for source fixtures.
- *
- * TDD proof:
- * - RED: this test fails before the fix because NoHardcodedVisibleText is not registered.
- *
- * Excludes:
- * - Android XML hardcoded text, full Toolchain static-analysis task wiring, runtime locale selection, and resource key parity.
-
- * Test Change Justification:
- * - Reason category: mechanical layout path update.
- * - Old behavior/assertion being replaced: fixture relativePath strings used maven-like or com/lomo-rooted source paths.
- * - Why old assertion is no longer correct: product modules omit the common package root on disk under Amper src/test roots.
- * - Coverage preserved by: same Detekt finding contracts and assertion messages.
- * - Why this is not fitting the test to the implementation: only path fixtures changed; rule behavior is unchanged.
-*/
-
 import dev.detekt.api.Config
 import dev.detekt.api.Rule
 import dev.detekt.api.RuleName

@@ -25,7 +25,7 @@ value class MemoOperationId(val value: String) {
     }
 }
 
-class EditBaseline internal constructor(val memoId: String, val contentRevision: Long, val fileFingerprint: String) {
+data class EditBaseline(val memoId: String, val contentRevision: Long, val fileFingerprint: String) {
     init {
         require(memoId.isNotBlank() && contentRevision > 0 && fileFingerprint.isNotBlank()) {
             "An edit baseline requires stable identity, revision and source fingerprint"

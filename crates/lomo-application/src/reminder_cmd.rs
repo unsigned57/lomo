@@ -1,29 +1,18 @@
 //! Reminder planning and Markdown token advancement through shared memo updates.
 
-use lomo_core::{LomoError, RelativeWorkspacePath};
-use lomo_store::{
-    REMINDER_ROLLING_WINDOW, ReminderCommand, ReminderPlan, ReminderQuery, ReminderSessionInput,
-    SnoozeStore, apply_reminder_command, query_reminder_plan,
-};
+use lomo_core::{LomoError, OperationId, RelativeWorkspacePath};
+use lomo_store::{REMINDER_ROLLING_WINDOW, ReminderPlan, ReminderQuery, SnoozeStore};
 use lomo_workspace::{
-    DocumentPatchCommand, MemoId, ReminderReference, parse_workspace_document, plan_document_patch,
+    DocumentPatchCommand, MemoId, ReminderTokenMutation, plan_reminder_token_mutation,
 };
 
 use crate::{
-    document_plan::{LoadedDocument, filename_stem},
     error::{storage, validation},
-    session::WorkspaceSession,
+    session::{MemoEdit, WorkspaceSession, update_result},
+    transaction::payload_digest,
+    types::{MemoVersion, UpdateMemoResult},
     workspace_io::epoch_millis,
 };
-
-/// Validated reminder edit, committed by the ordinary session update transaction.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ReminderRewritePlan {
-    pub memo_id: String,
-    pub expected_revision: u64,
-    pub expected_fingerprint: String,
-    pub content: String,
-}
 
 /// Snooze option vocabulary the platform may offer and apply — the complete value domain
 /// for durable snooze durations (B-05/P-25, R-08).
@@ -70,74 +59,81 @@ impl SnoozeInterval {
 }
 
 impl WorkspaceSession {
-    /// Plans a token edit without writing Markdown, identity records, history or the projection.
-    /// The caller submits the returned baseline/content through the normal memo update command.
+    /// Commits a reminder action against its current durable identity. An
+    /// alarm may outlive its note, its marker, or an already completed reminder.
     ///
     /// # Errors
-    /// Missing/stale memo or reminder facts, invalid replacement tokens, or source failures.
-    pub fn plan_reminder_rewrite(
+    /// A changed source, ambiguous identity, or failed transaction cannot be acknowledged.
+    pub fn mutate_reminder(
         &self,
+        operation_id: OperationId,
         memo_id: &MemoId,
         reminder_id: &str,
-        expected_token: &str,
-        replacement: &str,
-    ) -> Result<ReminderRewritePlan, LomoError> {
-        let current = self.current_memo(memo_id)?;
-        let path = RelativeWorkspacePath::parse(&current.summary.source_path)?;
-        let loaded = LoadedDocument::load(
-            &self.io(),
-            &self.control,
-            path.clone(),
-            crate::document_plan::DocumentRead::ActiveMemo,
-        )?;
-        if loaded.document.source().fingerprint().as_str() != current.summary.file_fingerprint {
-            return Err(crate::error::conflict(
-                "stale_snapshot",
-                "reminder source changed after projection",
+        action: ReminderTokenMutation,
+    ) -> Result<Option<UpdateMemoResult>, LomoError> {
+        if reminder_id.is_empty() {
+            return Err(validation(
+                "invalid_reminder_id",
+                "missing reminder identity",
             ));
         }
-        let memo = loaded.memo(memo_id)?;
-        let reference = memo
+        let held = self.lock_edit(memo_id, false)?;
+        let digest = payload_digest(&("reminder", &operation_id, memo_id, reminder_id, action))?;
+        if let Some(receipt) = self.replay(&held, &operation_id, &digest)? {
+            return Ok(Some(update_result(receipt)));
+        }
+        self.recover_pending(&held)?;
+        let Some(summary) = self
+            .with_reader(|store| store.get_memo_projection(memo_id.as_str()))?
+            .filter(|note| !note.is_trashed && !note.is_pending)
+        else {
+            return Ok(None);
+        };
+        let mut markers = summary
+            .reminders
+            .iter()
+            .filter(|marker| marker.opaque_id == reminder_id);
+        let Some(marker) = markers.next() else {
+            return Ok(None);
+        };
+        if markers.next().is_some() {
+            return Err(validation(
+                "ambiguous_reminder",
+                "reminder identity is not unique",
+            ));
+        }
+        let replacement = plan_reminder_token_mutation(&marker.token, action)?;
+        if replacement == marker.token {
+            return Ok(None);
+        }
+        let loaded = self
+            .load_active_document(memo_id, RelativeWorkspacePath::parse(&summary.source_path)?)?;
+        loaded.check_baseline(&summary.file_fingerprint)?;
+        let reference = loaded
+            .memo(memo_id)?
             .reminders()
             .iter()
-            .find(|item| item.opaque_id() == reminder_id)
+            .find(|item| item.opaque_id() == reminder_id && item.token() == marker.token)
             .ok_or_else(|| {
-                crate::error::conflict(
-                    "stale_snapshot",
-                    "reminder is no longer present in the memo",
-                )
+                crate::error::conflict("stale_snapshot", "reminder changed since projection")
             })?;
-        if reference.token() != expected_token {
-            return Err(crate::error::conflict(
-                "stale_snapshot",
-                "reminder token changed before rewrite planning",
-            ));
-        }
-        let edit = plan_document_patch(
-            &loaded.document,
-            &DocumentPatchCommand::RewriteReminder {
-                path: loaded.logical_path.clone(),
-                reminder: reference.clone(),
-                replacement: replacement.to_owned(),
+        let command = DocumentPatchCommand::RewriteReminder {
+            path: loaded.logical_path.clone(),
+            reminder: reference.clone(),
+            replacement,
+        };
+        self.commit_edit(
+            &held,
+            loaded,
+            MemoEdit {
+                operation_id,
+                digest,
+                version: MemoVersion::try_from(&summary)?,
+                command,
+                pending_promotes: Vec::new(),
             },
-        )?;
-        let changed = parse_workspace_document(edit.result_source(), filename_stem(&path)?)?;
-        let updated = changed
-            .memos()
-            .iter()
-            .find(|item| item.identity() == memo.identity())
-            .ok_or_else(|| {
-                validation(
-                    "reminder_target_not_found",
-                    "reminder edit changed its memo address",
-                )
-            })?;
-        Ok(ReminderRewritePlan {
-            memo_id: memo_id.as_str().to_owned(),
-            expected_revision: current.summary.content_revision,
-            expected_fingerprint: current.summary.file_fingerprint,
-            content: updated.content().to_owned(),
-        })
+        )
+        .map(Some)
     }
 
     /// Plans process-period reminder alarms from projected Markdown tokens.
@@ -150,15 +146,29 @@ impl WorkspaceSession {
             None => epoch_millis()?,
         };
         let snooze = SnoozeStore::open_app_private(&self.config.state_dir)?;
-        let sessions = reminder_sessions(self)?;
+        let revision = self.with_store(|store| Ok(store.high_water_revision()))?;
+        let cached = self
+            .query_projection
+            .lock()
+            .map_err(|error| storage("query_projection_poisoned", error.to_string()))?
+            .reminder_plan_at(revision, &snooze, now);
+        if let Some(plan) = cached {
+            return Ok(plan);
+        }
         let query = ReminderQuery {
             now_utc_ms: now,
             zone: time_zone(&self.config.time_zone)?,
-            sessions,
             rolling_window: REMINDER_ROLLING_WINDOW,
             workspace_generation: self.config.workspace_generation.as_str().to_owned(),
         };
-        query_reminder_plan(&query, &snooze)
+        let (stamp, window) = self.with_reader(|store| store.reminder_window(&query, &snooze))?;
+        let plan = window.plan.clone();
+        // The snapshot used by the reader is authoritative even if a write raced the lookup.
+        self.query_projection
+            .lock()
+            .map_err(|error| storage("query_projection_poisoned", error.to_string()))?
+            .record_reminder_window(stamp, snooze, window);
+        Ok(plan)
     }
 
     /// Writes a durable app-private snooze binding (no Markdown rewrite). The platform passes a
@@ -173,16 +183,11 @@ impl WorkspaceSession {
         interval: SnoozeInterval,
     ) -> Result<(), LomoError> {
         let snooze_until_utc_ms = epoch_millis()?.saturating_add(interval.millis());
-        let mut snooze = SnoozeStore::open_app_private(&self.config.state_dir)?;
-        apply_reminder_command(
-            &ReminderCommand::Snooze {
-                opaque_id: opaque_id.to_owned(),
-                workspace_generation: self.config.workspace_generation.as_str().to_owned(),
-                snooze_until_utc_ms,
-            },
-            &mut snooze,
-        )?;
-        Ok(())
+        SnoozeStore::open_app_private(&self.config.state_dir)?.bind_until(
+            self.config.workspace_generation.as_str(),
+            opaque_id,
+            snooze_until_utc_ms,
+        )
     }
 
     /// Explicitly recovers corrupt durable snooze state: quarantines the unreadable payload and
@@ -193,54 +198,6 @@ impl WorkspaceSession {
     pub fn recover_reminder_snooze(&self) -> Result<(), LomoError> {
         SnoozeStore::recover_app_private(&self.config.state_dir)?;
         Ok(())
-    }
-}
-
-/// Reminder sessions come from the indexed active reminder partition, keyed by its
-/// own SQLite snapshot revision. Unrelated memos are never hydrated or traversed.
-fn reminder_sessions(session: &WorkspaceSession) -> Result<Vec<ReminderSessionInput>, LomoError> {
-    let revision = session.with_store(|store| Ok(store.high_water_revision()))?;
-    let cached = session
-        .query_projection
-        .lock()
-        .map_err(|error| storage("query_projection_poisoned", error.to_string()))?
-        .reminder_sessions_at(revision);
-    if let Some(sessions) = cached {
-        return Ok(sessions.to_vec());
-    }
-
-    let (revision, projections) =
-        session.with_reader(lomo_store::StoreReader::reminder_projections)?;
-    let mut sessions = Vec::new();
-    for summary in &projections {
-        for reminder in &summary.reminders {
-            sessions.push(session_input(&summary.memo_id, reminder));
-        }
-    }
-    // Cache under the revision captured with the facts, never the earlier probe.
-    let sessions: std::sync::Arc<[ReminderSessionInput]> = std::sync::Arc::from(sessions);
-    session
-        .query_projection
-        .lock()
-        .map_err(|error| storage("query_projection_poisoned", error.to_string()))?
-        .record_reminder_sessions(revision, std::sync::Arc::clone(&sessions));
-    Ok(sessions.to_vec())
-}
-
-fn session_input(memo_id: &str, reminder: &ReminderReference) -> ReminderSessionInput {
-    ReminderSessionInput {
-        opaque_id: reminder.opaque_id.clone(),
-        // Alarm consumers query the durable projection key. The reference's memo_identity
-        // is a source locator for Markdown patches and cannot address that projection.
-        memo_identity: memo_id.to_owned(),
-        memo_revision: reminder.revision.clone(),
-        token: reminder.token.clone(),
-        due_at_local: reminder.due_at_local.clone(),
-        repeat_count: reminder.repeat_count,
-        fired_count: reminder.fired_count,
-        done: reminder.done,
-        interval_minutes: reminder.interval_minutes,
-        recurrence: reminder.recurrence,
     }
 }
 

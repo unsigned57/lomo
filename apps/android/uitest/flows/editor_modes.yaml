@@ -1,13 +1,10 @@
 # Keep draft content and submit capability across compact/fullscreen/preview transitions.
 appId: com.lomo.app
 ---
-- launchApp
 - runFlow: setup_workspace.yaml
-- tapOn:
-    id: "benchmark_main_create_fab"
+- runFlow: common/new_memo.yaml
 - tapOn:
     id: "benchmark_input_editor"
-- eraseText
 - inputText: "uitest editor mode probe"
 - repeat:
     times: 3

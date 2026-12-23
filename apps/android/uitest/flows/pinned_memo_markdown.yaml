@@ -7,10 +7,8 @@
 appId: com.lomo.app
 ---
 - evalScript: ${output.probe = "uitest pinned-prefix " + Date.now()}
-- launchApp
 - runFlow: setup_workspace.yaml
-- tapOn:
-    id: "benchmark_main_create_fab"
+- runFlow: common/new_memo.yaml
 - tapOn:
     id: "benchmark_input_editor"
 - inputText: "${output.probe}"
@@ -20,8 +18,7 @@ appId: com.lomo.app
 - assertVisible: "${output.probe}"
 - longPressOn: "${output.probe}"
 - tapOn: "Pin"
-- tapOn:
-    id: "benchmark_main_create_fab"
+- runFlow: common/new_memo.yaml
 - tapOn:
     id: "benchmark_input_editor"
 - inputText: "# Markdown probe"

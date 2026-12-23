@@ -1,46 +1,9 @@
 package com.lomo.ui.text
 
-/*
- * Behavior Contract:
- * Capability: Kotest Migration
- * Scenarios: Given standard test execution, when tests run, then assertions hold.
- * Observable outcomes: Green tests
- * TDD proof: Compilation failure on Kotest transition
- * Excludes: none
- *
- * Test Change Justification:
- * Reason category: Migration
- * Old behavior/assertion being replaced: JUnit4 assertions
- * Why old assertion is no longer correct: Transitioning to Kotest
- * Coverage preserved by: Kotest functional matching
- * Why this is not fitting the test to the implementation: Syntax translation
- */
-
 import androidx.compose.ui.geometry.Offset
 import com.lomo.ui.testing.UiComponentsFunSpec
 import io.kotest.matchers.shouldBe
 
-/*
- * Behavior Contract:
- * - Unit under test: cross-paragraph (multi-block) free-copy selection state.
- *
- * Scenarios:
- * - Happy: standard happy path for MemoMultiParagraphSelectionTest.
- * - Boundary: boundary and edge cases for MemoMultiParagraphSelectionTest.
- * - Failure: failure and error scenarios for MemoMultiParagraphSelectionTest.
- * - Must-not-happen: invariants are never violated for MemoMultiParagraphSelectionTest.
- * - Behavior focus: a single MemoMultiParagraphSelection tracks (anchorBlock, anchorOffset,
- *   focusBlock, focusOffset); selectedRangeForBlock yields the correct per-block highlight
- *   range whether the selection is single-block, forward across blocks, or backward; and
- *   selectedText concatenates the live substrings in registration order with "\n" between
- *   blocks. A scope-space hit tester picks the block whose Y band contains a drag position
- *   and falls back to the nearest block by Y distance.
- * - Observable outcomes: MemoMultiParagraphSelection.{hasSelection, selectedRangeForBlock,
- *   selectedText} and resolveMemoTextSelectionHitBlock results given synthetic blocks.
- * - TDD proof: Fails before the new selection scope exists because the symbols are not yet
- *   defined.
- * - Excludes: Compose composition lifecycle, Popup placement, clipboard plumbing.
- */
 class MemoMultiParagraphSelectionTest : UiComponentsFunSpec() {
     init {
         test("single block selection range mirrors anchor and focus offsets") {
@@ -124,13 +87,6 @@ class MemoMultiParagraphSelectionTest : UiComponentsFunSpec() {
     }
 }
 
-/*
- * Behavior Contract:
- * - Unit under test: scope-space hit tester used by the selection scope to pick which
- *   paragraph a drag position belongs to.
- * - Behavior focus: when a scope position falls inside a block's Y band, that block wins;
- *   otherwise the nearest block by vertical distance wins; an empty list yields null.
- */
 class MemoTextSelectionHitTesterTest : UiComponentsFunSpec() {
     private val blocks =
         listOf(

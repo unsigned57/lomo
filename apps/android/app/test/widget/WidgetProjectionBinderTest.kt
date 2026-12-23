@@ -4,46 +4,6 @@ package com.lomo.app.widget
 // bytes — no memo body may reach the durable file — which is a format boundary, not a
 // Kotlin source-string assertion.
 
-/*
- * Behavior Contract:
- * Test Change Justification:
- * Reason category: explicit activation input adaptation.
- * Old behavior/assertion being replaced: root-only activations implicitly read attachment candidates from a journal.
- * Why old assertion is no longer correct: activation now receives a prepared attachment change explicitly;
- * these existing root-only calls select the committed attachment configuration with a null change.
- * Coverage preserved by: every existing mount, state and failure assertion is retained without weakening.
- * Why this is not fitting the test to the implementation: stale pending candidates must not influence restoration.
- * TDD proof: Regression preservation - transaction-green-first.log and verification-green.log under
- * target/lomo/reports/manual/directory-selection/; index-validation-red.log exposes premature activation.
- * - Unit under test: WidgetProjectionBinder
- * - Owning layer: app
- * - Priority tier: P0
- * - Capability: the engine-owning process keeps the widget snapshot on the durable projection stamp.
- *   Publications write bounded snapshots behind one debounce window; mount and security-state
- *   transitions write immediately; widget redraw is requested only after the snapshot file is
- *   durable; a non-lock-off session never persists body text.
- *
- * Scenarios:
- * - Given rapid list publications, when they land inside one debounce window, then the store is
- *   written once and widgets are refreshed after the write.
- * - Given a locked or unknown security session, when a snapshot is produced, then availability is
- *   REDACTED and no memo body, task text, statistics counts, or review text reach the file.
- * - Given a ready workspace with memos, tasks, statistics and review candidates, when refreshed,
- *   then all four widget slices (recent items with tags/pins, ordered tasks, stats & heatmap, and
- *   review cards) populate the snapshot.
- * - Given a task/stats change when recent items stay identical, then the expanded render signature
- *   still triggers a widget redraw.
- * Observable outcomes: persisted snapshot slices and redaction, redraw ordering, and deduplication.
- * Excludes: launcher rendering and cross-process Android broadcast delivery.
- *
- * Test Change Justification:
- * - Reason category: product/domain contract changed.
- * - Old behavior/assertion being replaced: WidgetProjectionBinder only synced 3 recent memo items.
- * - Why old assertion is no longer correct: the binder now populates schema v3 multi-widget slices (items up to 6 with tags/pins, tasks, heatmap/streak stats, and review candidates) with full redaction when locked and signature tracking across all slices.
- * - Coverage preserved by: all existing debounce, lock-redaction, recovery, deduplication, ordering, failure-survival and cancellation cases remain untouched in intent.
- * - Why this is not fitting the test to the implementation: all 4 widget sections must remain synchronized and redacted behind the projection publication boundary.
- */
-
 import androidx.paging.PagingSource
 import androidx.paging.PagingState
 import com.lomo.app.repository.AppWidgetRepository
@@ -53,12 +13,12 @@ import com.lomo.app.testing.fakes.FakeEngineReadinessRepository
 import com.lomo.app.testing.fakes.FakeMemoQueryRepository
 import com.lomo.app.testing.fakes.FakeMemoStatisticsRepository
 import com.lomo.app.testing.fakes.FakeMemoStore
+import com.lomo.app.testing.fakes.FakeTaskRepository
 import com.lomo.domain.model.CredentialReadAuthorization
 import com.lomo.domain.model.EngineReadiness
 import com.lomo.domain.model.Memo
 import com.lomo.domain.model.MemoProjectionPublication
 import com.lomo.domain.model.MemoSidebarStatistics
-import com.lomo.domain.model.MemoTask
 import com.lomo.domain.model.SecuritySessionState
 import com.lomo.domain.model.StorageLocation
 import com.lomo.domain.repository.MemoListQueryRepository
@@ -418,9 +378,10 @@ class WidgetProjectionBinderTest : AppFunSpec() {
                     val tasksRepo =
                         FakeTaskRepository(
                             listOf(
-                                MemoTask("m-1", 1, true, "Done item", "2026-11-14.md"),
-                                MemoTask("m-1", 0, false, "Active todo", "2026-11-14.md"),
+                                widgetTask("m-1", 1, true, "Done item", "2026-11-14.md"),
+                                widgetTask("m-1", 0, false, "Active todo", "2026-11-14.md"),
                             ),
+                            readBudget = WIDGET_TASK_LIMIT,
                         )
                     val statsRepo =
                         FixedStatsRepository(
@@ -457,7 +418,6 @@ class WidgetProjectionBinderTest : AppFunSpec() {
                     snapshot.items.single().isPinned shouldBe true
                     snapshot.tasks.map { it.text to it.done } shouldBe
                         listOf("Active todo" to false, "Done item" to true)
-                    tasksRepo.lastRequestedLimit shouldBe WIDGET_TASK_LIMIT
                     snapshot.stats?.totalMemos shouldBe 12
                     snapshot.stats?.todayCount shouldBe 2
                     snapshot.stats?.thisWeekCount shouldBe 5
@@ -493,7 +453,7 @@ class WidgetProjectionBinderTest : AppFunSpec() {
                     )
                     val ticking = TickingMemoListQueryRepository().apply { recent = memoStore.currentActiveMemos() }
                     val tasksRepo = FakeTaskRepository(
-                        listOf(MemoTask("m-1", 0, false, "secret task", "2026-11-14.md")),
+                        listOf(widgetTask("m-1", 0, false, "secret task", "2026-11-14.md")),
                     )
                     val statsRepo =
                         FixedStatsRepository(
@@ -544,7 +504,7 @@ class WidgetProjectionBinderTest : AppFunSpec() {
                     val ticking = TickingMemoListQueryRepository().apply { recent = listOf(sampleMemo("a", 1_000L)) }
                     val tasksRepo =
                         FakeTaskRepository(
-                            listOf(MemoTask("a", 0, false, "First task", "2026-11-14.md")),
+                            listOf(widgetTask("a", 0, false, "First task", "2026-11-14.md")),
                         )
 
                     binder(
@@ -557,7 +517,7 @@ class WidgetProjectionBinderTest : AppFunSpec() {
                     runCurrent()
                     widgets.updated shouldBe 1
 
-                    tasksRepo.tasks = listOf(MemoTask("a", 0, true, "First task", "2026-11-14.md"))
+                    tasksRepo.tasks = listOf(widgetTask("a", 0, true, "First task", "2026-11-14.md"))
                     ticking.publications.emit(MemoProjectionPublication(coreRevision = 2L))
                     runCurrent()
 
@@ -641,8 +601,7 @@ class WidgetProjectionBinderTest : AppFunSpec() {
                         tasks =
                         listOf(
                             WidgetGlanceTaskItem(
-                                memoId = "cached-1",
-                                lineIndex = 0,
+                                key = WidgetTaskKey("cached-1", 0, 1L, "sample-source"),
                                 done = false,
                                 text = "secret task",
                                 dateKey = "2026-11-14",
@@ -735,38 +694,9 @@ class WidgetProjectionBinderTest : AppFunSpec() {
             today: LocalDate,
         ): kotlinx.coroutines.flow.Flow<com.lomo.domain.model.MemoStatistics> = MutableStateFlow(stats)
 
-        override fun getMemoCountFlow(): kotlinx.coroutines.flow.Flow<Int> = MutableStateFlow(stats.totalMemos)
-
         override fun getSidebarStatisticsFlow(): Flow<MemoSidebarStatistics> = MutableStateFlow(
             MemoSidebarStatistics(stats.totalMemos, stats.memoCountByDate, stats.tagCounts),
         )
-
-        override fun getMemoCountByDateFlow(): kotlinx.coroutines.flow.Flow<Map<String, Int>> =
-            MutableStateFlow(emptyMap())
-
-        override fun getTagCountsFlow(): kotlinx.coroutines.flow.Flow<List<com.lomo.domain.model.MemoTagCount>> =
-            MutableStateFlow(stats.tagCounts)
-
-        override fun getActiveDayCount(): kotlinx.coroutines.flow.Flow<Int> = MutableStateFlow(stats.activeDays)
-    }
-
-    private class FakeTaskRepository(var tasks: List<MemoTask> = emptyList()) : MemoTaskRepository {
-        var lastRequestedLimit: Int? = null
-
-        override suspend fun listTasks(limit: Int?): List<MemoTask> {
-            lastRequestedLimit = limit
-            return if (limit != null) tasks.take(limit) else tasks
-        }
-
-        override suspend fun toggleTask(task: MemoTask, done: Boolean) {
-            tasks = tasks.map { existing ->
-                if (existing.memoId == task.memoId && existing.lineIndex == task.lineIndex) {
-                    existing.copy(done = done)
-                } else {
-                    existing
-                }
-            }
-        }
     }
 
     private fun storeFile(dir: File): File = dir.resolve(WIDGET_GLANCE_SNAPSHOT_FILE_NAME)

@@ -15,12 +15,15 @@ use crate::{
 /// Tests whether a directory belongs to the attachment namespace.
 #[must_use]
 pub fn is_sync_media_directory(path: &str) -> bool {
-    matches!(
-        path.split('/').next(),
-        Some(IMAGES_ROOT_NAME | MEDIA_ROOT_NAME | VOICE_ROOT_NAME)
-    ) && path
-        .split('/')
-        .all(|segment| !segment.is_empty() && !segment.starts_with('.'))
+    (lomo_workspace::layout::is_layout_year(path)
+        || lomo_workspace::layout::is_year_media(path)
+        || matches!(
+            path.split('/').next(),
+            Some(IMAGES_ROOT_NAME | MEDIA_ROOT_NAME | VOICE_ROOT_NAME)
+        ))
+        && path
+            .split('/')
+            .all(|segment| !segment.is_empty() && !segment.starts_with('.'))
 }
 
 /// Tests whether a file belongs to the attachment lane.
@@ -54,7 +57,8 @@ impl RemoteSyncPort for MediaSyncPort<'_> {
     }
 
     fn includes_partition(&self, partition: &SyncPartition) -> bool {
-        is_media_month_partition(partition.prefix().trim_end_matches('/'))
+        (lomo_workspace::layout::is_layout_year(partition.prefix().trim_end_matches('/'))
+            || is_media_month_partition(partition.prefix().trim_end_matches('/')))
             && self.remote.includes_partition(partition)
     }
 

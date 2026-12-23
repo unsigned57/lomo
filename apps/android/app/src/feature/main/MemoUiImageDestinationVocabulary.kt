@@ -1,19 +1,9 @@
 package com.lomo.app.feature.main
 
-import android.net.Uri
 import com.lomo.app.provider.MediaLocations
 import com.lomo.domain.model.ImageLocationQuery
 import java.net.URLDecoder
 import java.nio.charset.StandardCharsets
-
-/**
- * Managed attachment root a bare destination may claim — Kotlin mirror of the
- * `lomo-workspace` `ATTACHMENT_LOOKUP_DIRS` vocabulary (`media` only; `images/`
- * and `voice/` are never auto-scanned without an explicit directory selection).
- * Bare basenames pool candidates at the workspace root plus `media`; qualified
- * destinations never consult the vocabulary.
- */
-internal val MANAGED_ATTACHMENT_ROOTS = listOf("media")
 
 /**
  * Canonical fold mirroring `lomo-workspace` `canonicalize_attachment_path`:
@@ -37,9 +27,22 @@ internal fun imageLocationCandidates(
     destination: String,
     locations: MediaLocations,
     dedicatedRoot: Boolean,
-): Map<String, Uri> = buildMap {
+): Map<String, String> = buildMap {
     for (query in imageLocationQueries(destination)) {
         putAll(locations.find(query.path, query.basename, dedicatedRoot))
+    }
+}
+
+/** Only claims reachable from this memo can change its image presentation. */
+internal fun imageDependencies(
+    imagePaths: Set<String>,
+    imageMap: MediaLocations,
+    rootPath: String?,
+    imagePath: String?,
+): Map<String, String> {
+    if (imagePath.isNullOrBlank() || imagePaths.isEmpty()) return emptyMap()
+    return buildMap {
+        for (path in imagePaths) putAll(imageLocationCandidates(path, imageMap, rootPath != imagePath))
     }
 }
 
@@ -52,19 +55,12 @@ internal fun imageLocationQueries(destination: String): List<ImageLocationQuery>
     }
 }
 
-internal fun imageMapLookupSignature(destination: String, imageMap: MediaLocations, dedicatedRoot: Boolean): String =
-    imageLocationCandidates(destination, imageMap, dedicatedRoot)
-        .map { (key, uri) -> "$key=$uri" }
-        .sorted()
-        .joinToString("\n")
-
 /**
  * Spelling variants of one authored destination: the raw spelling, its URL
  * decoding, and both with query/fragment stripped. Directory structure is never
  * altered here — basename/parent-stripping lanes are the resolved breach.
  */
-private fun destinationSpellingVariants(raw: String): List<String> {
-    val normalized = normalizeImageUrl(raw)
+private fun destinationSpellingVariants(normalized: String): List<String> {
     if (normalized.isBlank()) {
         return emptyList()
     }

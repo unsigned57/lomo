@@ -1,8 +1,11 @@
 package com.lomo.app.feature.settings
 
 import androidx.compose.runtime.Composable
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import com.lomo.app.R
+import com.lomo.app.benchmark.BenchmarkAnchorContract
+import com.lomo.ui.benchmark.benchmarkAnchor
 import com.lomo.ui.component.settings.PreferenceItem
 import com.lomo.ui.component.settings.SwitchPreferenceItem
 import com.lomo.ui.icon.LomoIcons
@@ -20,6 +23,7 @@ internal fun MemoDirectoryRow(subtitle: String, onClick: () -> Unit) {
 @Composable
 internal fun ImageDirectoryRow(subtitle: String, onClick: () -> Unit) {
     PreferenceItem(
+        modifier = Modifier.benchmarkAnchor(BenchmarkAnchorContract.SETTINGS_IMAGE_DIRECTORY),
         title = stringResource(R.string.settings_image_storage),
         subtitle = subtitle,
         icon = LomoIcons.PhotoLibrary,
@@ -30,6 +34,7 @@ internal fun ImageDirectoryRow(subtitle: String, onClick: () -> Unit) {
 @Composable
 internal fun VoiceDirectoryRow(subtitle: String, onClick: () -> Unit) {
     PreferenceItem(
+        modifier = Modifier.benchmarkAnchor(BenchmarkAnchorContract.SETTINGS_AUDIO_DIRECTORY),
         title = stringResource(R.string.settings_voice_storage),
         subtitle = subtitle,
         icon = LomoIcons.Audiotrack,

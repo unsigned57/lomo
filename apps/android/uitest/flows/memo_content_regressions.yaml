@@ -2,13 +2,10 @@
 # Use explicit Enter events: Maestro inputText removes embedded newlines.
 appId: com.lomo.app
 ---
-- launchApp
 - runFlow: setup_workspace.yaml
-- tapOn:
-    id: "benchmark_main_create_fab"
+- runFlow: common/new_memo.yaml
 - tapOn:
     id: "benchmark_input_editor"
-- eraseText
 - inputText: "uitest-visible-preview"
 - pressKey: Enter
 - inputText: "second visible line"

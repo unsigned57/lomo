@@ -10,14 +10,14 @@ import coil3.SingletonImageLoader
 import coil3.request.CachePolicy
 import coil3.request.crossfade
 import coil3.serviceLoaderEnabled
-import com.lomo.app.di.processStartupPlan
+import com.lomo.app.di.ProcessStartupPlan
+import com.lomo.app.di.appProcessModules
 import com.lomo.app.feature.gallery.clearThumbHashCache
 import com.lomo.app.feature.image.ImagePreviewInterceptor
 import com.lomo.app.feature.image.lomoImageDecoderCoroutineContext
 import com.lomo.app.feature.image.lomoImageDiskCache
 import com.lomo.app.feature.image.lomoImageFetcherCoroutineContext
 import com.lomo.app.feature.image.lomoImageMemoryCache
-import com.lomo.app.navigation.ShareRoutePayloadStore
 import com.lomo.app.startup.AppStartupCoordinator
 import com.lomo.app.startup.currentProcessName
 import com.lomo.app.widget.WidgetProjectionBinder
@@ -46,23 +46,19 @@ import timber.log.Timber
 import java.util.concurrent.atomic.AtomicBoolean
 import android.content.res.Configuration as AndroidConfiguration
 
-private val dataModules: List<Module> by lazy {
-    val p1 = "com.lomo"
-    val p2 = "data.di.DataModulesKt"
-    val listClass = Class.forName("$p1.$p2")
-    val listGetter = listClass.getMethod("getDataModules")
-    val listInstance = listGetter.invoke(null)
-    require(listInstance is List<*>) {
-        "DataModulesKt.getDataModules must return List<Module>."
+internal fun processStartupPlan(duty: WorkspaceProcessDuty, processName: String): ProcessStartupPlan {
+    val modules = if (duty.ownsNativeEngine) runtimeDataModules() + appProcessModules() else emptyList()
+    return ProcessStartupPlan(duty, processName, modules)
+}
+
+private fun runtimeDataModules(): List<Module> {
+    val dataPackage = "com.lomo"
+    val entry = Class.forName("$dataPackage.data.di.DataModulesKt")
+    val modules = entry.getMethod("getDataModules").invoke(null)
+    require(modules is List<*>) { "DataModulesKt.getDataModules must return List<Module>." }
+    return modules.map { module ->
+        requireNotNull(module as? Module) { "Invalid data module: ${module?.run { javaClass.name }}" }
     }
-    listInstance
-        .onEach { module ->
-            require(module is Module) {
-                val returnedClass = module?.javaClass
-                "DataModulesKt.getDataModules returned ${returnedClass?.name ?: "null"}, expected Module."
-            }
-        }
-        .filterIsInstance<Module>()
 }
 
 class LomoApplication :
@@ -140,17 +136,7 @@ class LomoApplication :
             Timber.plant(Timber.DebugTree())
         }
 
-        val startupPlan =
-            processStartupPlan(
-                duty = processDuty,
-                processName = currentProcessName(this),
-                dataModules =
-                if (processDuty.ownsNativeEngine) {
-                    dataModules
-                } else {
-                    emptyList()
-                },
-            )
+        val startupPlan = processStartupPlan(processDuty, currentProcessName(this))
         Timber.i("startup plan %s", startupPlan.describe())
 
         if (startupPlan.modules.isNotEmpty()) {
@@ -169,8 +155,6 @@ class LomoApplication :
             // a workspace session.
             return
         }
-
-        ShareRoutePayloadStore.configurePersistentCache(cacheDir.resolve(SHARE_ROUTE_PAYLOAD_CACHE_DIR))
 
         get<WidgetProjectionBinder>()
         appStartupCoordinator.start()
@@ -276,5 +260,3 @@ class LomoApplication :
         super.onTerminate()
     }
 }
-
-private const val SHARE_ROUTE_PAYLOAD_CACHE_DIR = "share-route-payloads"

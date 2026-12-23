@@ -18,23 +18,12 @@ internal fun resolveLanShareEligibleNetworkSnapshots(
 internal fun selectLanShareEligibleNetworkSnapshots(
     probes: List<LanShareNetworkProbe>,
 ): List<LanShareActiveNetworkSnapshot> = probes
-    .asSequence()
-    .mapNotNull { probe ->
-        val priority = probe.lanSharePriority() ?: return@mapNotNull null
-        val bindHost = probe.bindHost ?: return@mapNotNull null
-        priority to
-            LanShareActiveNetworkSnapshot(
-                networkKey = probe.networkKey,
-                bindHost = bindHost,
-                network = probe.network,
-            )
-    }.sortedWith(
-        compareBy<Pair<Int, LanShareActiveNetworkSnapshot>> { it.first }
-            .thenByDescending { (_, snapshot) ->
-                probes.firstOrNull { probe -> probe.networkKey == snapshot.networkKey }?.isActiveNetwork == true
-            },
-    ).map { it.second }
-    .toList()
+    .mapNotNull { probe -> probe.lanSharePriority()?.let { priority -> priority to probe } }
+    .sortedWith(compareBy<Pair<Int, LanShareNetworkProbe>> { it.first }.thenByDescending { it.second.isActiveNetwork })
+    .mapNotNull { (_, probe) ->
+        val host = probe.bindHost ?: return@mapNotNull null
+        LanShareActiveNetworkSnapshot(probe.networkKey, host, probe.network)
+    }
 
 internal fun selectLanShareEligibleInterfaceFallbackSnapshots(
     probes: List<LanShareInterfaceProbe>,

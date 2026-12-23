@@ -27,9 +27,9 @@ internal class NoLoopBoundaryIoRule(config: Config) :
     )
 
     private val forbiddenIoMethods = setOf(
-        "getMemo", "applyMemoCommand", "commitDocumentMutation", "queryMemos",
-        "queryCount", "findMemoSnapshot", "readWorkspaceScanPage", "startWorkspaceScan",
-        "startRebuild", "refreshMemos",
+        "getMemo", "getMemoById", "queryMemos", "queryGalleryPage", "queryCount",
+        "createMemo", "saveMemo", "updateMemo", "deleteMemo", "setPinned",
+        "restoreMemo", "restoreRevision", "deletePermanently", "startRebuild", "refreshMemos",
     )
 
     override fun visitForExpression(expression: KtForExpression) {
@@ -189,7 +189,6 @@ internal class NoFullRebuildInLocalMutationRule(config: Config) :
         "startRebuild",
         "refreshMemos",
         "publishRebuild",
-        "rebuildFromCurrentWorkspace",
     )
 
     override fun visitNamedFunction(function: KtNamedFunction) {

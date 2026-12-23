@@ -3,28 +3,6 @@ package com.lomo.domain.model
 import com.lomo.domain.testing.DomainFunSpec
 import io.kotest.matchers.shouldBe
 
-/*
- * Behavior Contract:
- * - Unit under test: SyncBackendType.fromStorageValue
- * - Owning layer: domain
- * - Priority tier: P0
- * - Capability: a persisted backend selection parses into its exact enum fact; an unrecognized
- *   value surfaces as UNKNOWN (unavailable) rather than collapsing into NONE and silently
- *   canceling the user's configured sync.
- *
- * Scenarios:
- * - Given each defined backend string, when parsed, then the matching enum is returned.
- * - Given an unrecognized string, when parsed, then UNKNOWN is returned.
- * - Given an absent or blank value, when parsed, then NONE (the never-selected state) is
- *   returned.
- *
- * Observable outcomes: parsed enum identity.
- *
- * TDD proof:
- * - Fails before the fix because UNKNOWN and fromStorageValue do not exist.
- *
- * Excludes: persistence IO, scheduler behavior.
- */
 class SyncBackendTypeTest : DomainFunSpec() {
     init {
         test("given defined backend strings when parsed then exact enum is returned") {

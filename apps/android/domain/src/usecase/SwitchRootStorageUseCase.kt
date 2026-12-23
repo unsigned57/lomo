@@ -13,7 +13,6 @@ import com.lomo.domain.repository.DirectorySettingsRepository
 import com.lomo.domain.repository.EngineReadinessRepository
 import com.lomo.domain.repository.WorkspaceCandidateValidator
 import com.lomo.domain.repository.WorkspaceMutationLease
-import com.lomo.domain.repository.WorkspaceStateResolver
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.sync.Mutex
@@ -40,9 +39,8 @@ import kotlinx.coroutines.withContext
  * runs under [NonCancellable]; blocking engine/SAF work is still dispatched off the caller thread
  * by the session layer.
  */
-open class SwitchRootStorageUseCase(
+class SwitchRootStorageUseCase(
     private val directorySettingsRepository: DirectorySettingsRepository,
-    private val workspaceStateResolver: WorkspaceStateResolver,
     private val workspaceMutationLease: WorkspaceMutationLease,
     private val engineReadinessRepository: EngineReadinessRepository,
     private val workspaceCandidateValidator: WorkspaceCandidateValidator =
@@ -67,7 +65,7 @@ open class SwitchRootStorageUseCase(
     }
 
     /** Rebinds an attachment grant after draining writes and retiring the workspace's sole owner. */
-    open suspend fun updateMediaLocation(update: StorageAreaUpdate) {
+    suspend fun updateMediaLocation(update: StorageAreaUpdate) {
         require(update.area == StorageArea.IMAGE || update.area == StorageArea.VOICE)
         val location = update.location
         completeWorkspaceTransition {
@@ -94,7 +92,7 @@ open class SwitchRootStorageUseCase(
         }
     }
 
-    open suspend fun updateRootLocation(location: StorageLocation) {
+    suspend fun updateRootLocation(location: StorageLocation) {
         completeWorkspaceTransition { updateRootLocationLocked(location) }
     }
 
@@ -160,10 +158,6 @@ open class SwitchRootStorageUseCase(
         }
         directorySettingsRepository.rollbackRootTransition(pending.id)
         return directorySettingsRepository.prepareRootTransition(location, mediaChange)
-    }
-
-    open suspend fun rebuildCurrentWorkspace() {
-        workspaceStateResolver.rebuildFromCurrentWorkspace()
     }
 
     private suspend fun resolveSwitchFailure(

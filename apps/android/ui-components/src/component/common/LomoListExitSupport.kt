@@ -252,17 +252,3 @@ fun <T> computeExitRenderKeyWindow(
     snapshotStartIndex = snapshotStartIndex,
     keys = List(renderList.size) { offset -> itemKey(renderList[offset].snapshotMemo) },
 )
-
-@Composable
-fun <T> rememberUniqueExitRenderListKeys(
-    snapshotStartIndex: Int,
-    renderList: ImmutableList<LomoListExitRenderEntry<T>>,
-    itemKey: (T) -> String,
-    itemSnapshotList: Any?,
-): ExitRenderKeyWindow = remember(snapshotStartIndex, renderList, itemSnapshotList) {
-    computeExitRenderKeyWindow(
-        snapshotStartIndex = snapshotStartIndex,
-        renderList = renderList,
-        itemKey = itemKey,
-    )
-}

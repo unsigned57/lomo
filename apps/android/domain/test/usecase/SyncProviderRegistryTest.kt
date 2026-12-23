@@ -6,26 +6,6 @@ import com.lomo.domain.testing.fakes.FakeUnifiedSyncProvider
 import io.kotest.assertions.throwables.shouldThrow
 import io.kotest.matchers.shouldBe
 
-/*
- * Behavior Contract:
- * - Unit under test: SyncProviderRegistry
- * - Owning layer: domain
- * - Priority tier: P0
- * - Capability: expose one canonical unified sync provider per backend.
- *
- * Scenarios:
- * - Given one provider per backend, when the registry is queried, then the matching provider is returned.
- * - Given two providers claim the same backend, when the registry is built, then the duplicate provider graph is rejected.
- *
- * Observable outcomes:
- * - Registry lookup result and thrown configuration error.
- *
- * TDD proof:
- * - RED: before this fix duplicate backend providers are silently overwritten by associateBy.
- *
- * Excludes:
- * - Koin graph creation, repository implementation details, and provider sync behavior.
- */
 class SyncProviderRegistryTest : DomainFunSpec() {
     init {
         test("given one provider per backend when queried then registry returns matching provider") {

@@ -29,8 +29,7 @@ appId: com.lomo.app
 - repeat:
     times: 3
     commands:
-      - tapOn:
-          id: "benchmark_main_create_fab"
+      - runFlow: common/new_memo.yaml
       - tapOn:
           id: "benchmark_input_editor"
       - inputText: "uitest-trash-clear-probe"
@@ -54,8 +53,7 @@ appId: com.lomo.app
     timeout: 2000
 - takeScreenshot: bulk-clear-empty
 - back
-- tapOn:
-    id: "benchmark_main_create_fab"
+- runFlow: common/new_memo.yaml
 - tapOn:
     id: "benchmark_input_editor"
 - inputText: "uitest-trash-last-probe"

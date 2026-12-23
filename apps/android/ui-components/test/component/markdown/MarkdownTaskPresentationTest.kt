@@ -9,18 +9,6 @@ import com.lomo.ui.testing.UiComponentsFunSpec
 import io.kotest.matchers.shouldBe
 import io.kotest.matchers.types.shouldBeInstanceOf
 
-/*
- * Behavior Contract:
- * Capability: completed task text keeps Markdown styling; owning layer: ui-components; priority: P1.
- * Scenarios:
- * - Given a completed task, when projected, then its text receives a strikethrough.
- * - Given an unchecked task, when projected, then its text has no completion decoration.
- * - Given an underlined completed task, when projected, then both decorations survive.
- * Observable outcomes: annotated display text and original action coordinates.
- * TDD proof: RED/GREEN ./kotlin test --include-module=ui-components
- * --include-classes=com.lomo.ui.component.markdown.MarkdownTaskPresentationTest (ui-bugs/markdown-*.log).
- * Excludes: Markdown parsing, checkbox pixel geometry and durable task mutations.
- */
 class MarkdownTaskPresentationTest : UiComponentsFunSpec() {
     init {
         test("given completed and open tasks when projecting then only completed text is struck") {

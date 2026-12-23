@@ -101,6 +101,7 @@ pub const fn field_label(field: SettingsField, s: &UiStrings) -> &'static str {
         SettingsField::TimeZone => s.text("Time zone", "时区"),
         SettingsField::DateFormat => s.text("Date format", "日期格式"),
         SettingsField::Editor => s.text("Editor", "编辑器"),
+        SettingsField::VideoPlayback => s.text("Video playback", "视频播放"),
         SettingsField::Player => s.text("Player", "播放器"),
     }
 }
@@ -128,6 +129,10 @@ pub const fn field_hint(field: SettingsField, s: &UiStrings) -> &'static str {
         SettingsField::Editor => s.text(
             "Command line like \"hx --wait\"; empty → $VISUAL/$EDITOR",
             "命令行如 \"hx --wait\"；留空则使用 $VISUAL/$EDITOR",
+        ),
+        SettingsField::VideoPlayback => s.text(
+            "auto · external (player) · terminal (mpv)",
+            "auto 自动 · external 外部播放器 · terminal 终端内 mpv",
         ),
         SettingsField::Player => s.text(
             "Command that opens media; empty → platform default",

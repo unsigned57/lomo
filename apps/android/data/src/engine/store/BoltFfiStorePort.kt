@@ -1,17 +1,23 @@
 package com.lomo.data.engine.store
 
+import com.lomo.data.engine.media.MediaPromotePlan
 import com.lomo.data.engine.toEngineCommandFailure
 import com.lomo.data.engine.withEngineFailureConversion
 import com.lomo.data.reminder.toNativeSnoozeInterval
+import com.lomo.data.repository.StoreInvalidationBus
+import com.lomo.domain.model.EditBaseline
 import com.lomo.domain.model.ReminderInterval
+import com.lomo.nativebridge.ReminderTokenMutationKind
 import com.lomo.nativebridge.SessionCreateMemoRequest
-import com.lomo.nativebridge.SessionDeleteMemoRequest
+import com.lomo.nativebridge.SessionMemoRequest
+import com.lomo.nativebridge.SessionMemoVersion
 import com.lomo.nativebridge.SessionPinMemoRequest
-import com.lomo.nativebridge.SessionRestoreRequest
+import com.lomo.nativebridge.SessionReminderAction
 import com.lomo.nativebridge.SessionRestoreRevisionRequest
 import com.lomo.nativebridge.SessionUpdateMemoRequest
 import com.lomo.nativebridge.MediaPromotePlanDto as BridgePromotePlan
 import com.lomo.nativebridge.MediaStagedDto as BridgeStaged
+import com.lomo.nativebridge.StoreMemoCommit as NativeCommit
 import com.lomo.nativebridge.StoreMemoQuery as BridgeMemoQuery
 import com.lomo.nativebridge.StoreMemoQueryBoundary as BridgeMemoQueryBoundary
 import com.lomo.nativebridge.StoreMemoSort as BridgeMemoSort
@@ -19,23 +25,12 @@ import com.lomo.nativebridge.StoreMemoSortField as BridgeMemoSortField
 import com.lomo.nativebridge.StorePageCursor as BridgePageCursor
 import com.lomo.nativebridge.StoreSortDirection as BridgeSortDirection
 
-/**
- * Production [StorePort] over [StoreNativeBridge] and [com.lomo.data.engine.SessionNativeBridge].
- *
- * Memo writes, including staged media promote, go through the application session. Store reads stay
- * on the projection query surface, including reminder plans which are session-owned.
- * Mapping logic is host-testable via fake bridges; real JNI stays behind the bridge only.
- *
- * Every call goes through [EngineFailureConvertingStoreBridge] or [com.lomo.data.engine.withEngineFailureConversion],
- * so an engine rejection always leaves this port as a typed
- * [com.lomo.domain.model.EngineCommandFailureException] and never as the message-less generated carrier.
- */
+/** Maps store queries and publishes every accepted Rust receipt at the native boundary. */
 internal class BoltFfiStorePort(
-    nativeBridge: StoreNativeBridge,
+    private val bridge: StoreNativeBridge,
     private val session: com.lomo.data.engine.SessionNativeBridge,
+    private val invalidation: StoreInvalidationBus,
 ) : StorePort {
-    private val bridge: StoreNativeBridge = EngineFailureConvertingStoreBridge(nativeBridge)
-
     override fun queryMemos(
         query: StoreMemoQuery,
         cursor: StorePageCursor?,
@@ -43,32 +38,19 @@ internal class BoltFfiStorePort(
         startMemoId: String?,
         backward: Boolean,
     ): StoreMemoPage {
-        val page =
+        val page = withEngineFailureConversion {
             bridge.queryMemos(
-                BridgeMemoQuery(
-                    searchText = query.searchText,
-                    filters =
-                    query.filters.toNativeFilters(),
-                    sort = query.sort.toNativeSort(),
-                    boundary =
-                    query.boundary?.let { boundary ->
-                        BridgeMemoQueryBoundary(
-                            isPinned = boundary.isPinned,
-                            primarySortMs = boundary.primarySortMs,
-                            createdAtMs = boundary.createdAtMs,
-                            memoId = boundary.memoId,
-                        )
-                    },
-                ),
+                query.toNativeQuery(),
                 cursor?.let { BridgePageCursor(encoded = it.encoded) },
                 pageSize.toUInt(),
                 startMemoId,
                 backward,
             )
+        }
         return StoreMemoPage(
             items = page.items.map { it.toStoreSummary() },
             nextCursor = page.nextCursor?.let { StorePageCursor(encoded = it.encoded) },
-            highWaterRevision = page.highWaterRevision.toLong(),
+            highWaterRevision = page.highWaterRevision.toStoreLong("high_water_revision"),
             queryFingerprint = page.queryFingerprint,
             prevCursor = page.prevCursor?.let { StorePageCursor(encoded = it.encoded) },
             itemsBefore = page.itemsBefore.toStoreLong("items_before"),
@@ -82,13 +64,14 @@ internal class BoltFfiStorePort(
         startMemoId: String?,
         backward: Boolean,
     ): StoreGalleryPage {
-        val page =
+        val page = withEngineFailureConversion {
             bridge.queryGalleryPage(
                 cursor?.let { BridgePageCursor(encoded = it.encoded) },
                 pageSize.toUInt(),
                 startMemoId,
                 backward,
             )
+        }
         return StoreGalleryPage(
             items =
             page.items.map { item ->
@@ -116,52 +99,22 @@ internal class BoltFfiStorePort(
             },
             nextCursor = page.nextCursor?.let { StorePageCursor(encoded = it.encoded) },
             prevCursor = page.prevCursor?.let { StorePageCursor(encoded = it.encoded) },
-            highWaterRevision = page.highWaterRevision.toLong(),
+            highWaterRevision = page.highWaterRevision.toStoreLong("high_water_revision"),
             queryFingerprint = page.queryFingerprint,
         )
     }
 
     override fun getMemo(memoId: String): StoreMemoSnapshot? {
-        val snap = bridge.getMemo(memoId) ?: return null
+        val snap = withEngineFailureConversion { bridge.getMemo(memoId) } ?: return null
         return StoreMemoSnapshot(summary = snap.summary.toStoreSummary(), body = snap.body)
     }
 
-    override fun queryCount(query: StoreMemoQuery): Long = bridge.queryCount(
-        BridgeMemoQuery(
-            searchText = query.searchText,
-            filters =
-            query.filters.toNativeFilters(),
-            sort =
-            BridgeMemoSort(
-                seed = query.sort.seed,
-                timeZone = query.sort.timeZone,
-                field =
-                when (query.sort.field) {
-                    StoreMemoSortField.CreatedAt -> BridgeMemoSortField.CREATED_AT
-                    StoreMemoSortField.UpdatedAt -> BridgeMemoSortField.UPDATED_AT
-                    StoreMemoSortField.ReviewMonth -> BridgeMemoSortField.REVIEW_MONTH
-                    StoreMemoSortField.ReviewRandom -> BridgeMemoSortField.REVIEW_RANDOM
-                },
-                direction =
-                when (query.sort.direction) {
-                    StoreSortDirection.Ascending -> BridgeSortDirection.ASCENDING
-                    StoreSortDirection.Descending -> BridgeSortDirection.DESCENDING
-                },
-            ),
-            boundary =
-            query.boundary?.let { boundary ->
-                BridgeMemoQueryBoundary(
-                    isPinned = boundary.isPinned,
-                    primarySortMs = boundary.primarySortMs,
-                    createdAtMs = boundary.createdAtMs,
-                    memoId = boundary.memoId,
-                )
-            },
-        ),
-    ).toStoreLong("query_count")
+    override fun queryCount(query: StoreMemoQuery): Long = withEngineFailureConversion {
+        bridge.queryCount(query.toNativeQuery()).toStoreLong("query_count")
+    }
 
     override fun sidebarProjection(): StoreSidebarProjection {
-        val projection = bridge.sidebarProjection()
+        val projection = withEngineFailureConversion { bridge.sidebarProjection() }
         require(projection.schemaVersion == 1u) { "Unsupported sidebar projection schema ${projection.schemaVersion}" }
         return StoreSidebarProjection(
             schemaVersion = projection.schemaVersion,
@@ -202,191 +155,119 @@ internal class BoltFfiStorePort(
 
     override fun recoverReminderSnooze() = withEngineFailureConversion { session.sessionRecoverReminderSnooze() }
 
-    override fun applyMemoCommand(
-        command: StoreMemoCommand,
-        onPublication: (StoreMemoCommandPublication) -> Unit,
-    ): StoreMemoCommit {
-        require(command.operationId.isNotBlank()) {
-            "Memo commands require a non-blank operationId frozen by their caller"
+    override fun createMemo(request: StoreMemoCreate, onAccepted: (String) -> Unit): StoreCreatedMemo {
+        val observer = CreateObserver(invalidation, onAccepted)
+        val result = try {
+            withEngineFailureConversion {
+                session.sessionCreateMemo(
+                    SessionCreateMemoRequest(
+                        operationId = request.operationId,
+                        relativePath = null,
+                        timeToken = null,
+                        content = request.content,
+                        expectedDocumentFingerprint = null,
+                        pinned = false,
+                        pendingPromotes = request.pendingPromotes.sessionPlans(request.operationId),
+                        chronologyEpochMs = request.chronologyEpochMs,
+                        dateFormat = request.dateFormat,
+                        timestampFormat = request.timestampFormat,
+                    ),
+                    observer,
+                )
+            }.also { invalidation.publish(it.toStoreCommit()) }
+        } catch (failure: Exception) {
+            observer.notification.exceptionOrNull()?.let(failure::addSuppressed)
+            throw failure
         }
-        val operationId = command.operationId
-        if (command.pendingPromotes.isNotEmpty() &&
-            command.kind != StoreMemoCommandKind.Create &&
-            command.kind != StoreMemoCommandKind.Update
-        ) {
-            error("pendingPromotes are only valid on create/update (session PlannedFile batch)")
-        }
-        val observer = ForwardingCreateObserver(onPublication)
-        val result =
-            try {
-                withEngineFailureConversion {
-                    applySessionMemoCommand(command, operationId, observer)
-                }
-            } catch (failure: Exception) {
-                observer.failure?.let(failure::addSuppressed)
-                throw failure
-            }
-        observer.failure?.let { throw it }
-        return result.toStoreCommit()
+        return StoreCreatedMemo(result.memoId, observer.notification)
     }
 
-    /**
-     * Forwards a create's mid-command publications from the engine thread. A Kotlin throwable must
-     * not cross the JNI callback, so a forwarding failure is held and rethrown once the command
-     * returns; the engine's own commit or withdrawal is unaffected by it.
-     */
-    private class ForwardingCreateObserver(private val onPublication: (StoreMemoCommandPublication) -> Unit) :
-        com.lomo.nativebridge.MemoCreateObserver {
+    /** A failure must never unwind across JNI or suppress a later withdrawal. */
+    private class CreateObserver(
+        private val invalidation: StoreInvalidationBus,
+        private val onAccepted: (String) -> Unit,
+    ) : com.lomo.nativebridge.MemoCreateObserver {
         @Volatile
-        var failure: Exception? = null
+        var notification = Result.success(Unit)
             private set
 
-        override fun accepted(publication: com.lomo.nativebridge.StoreMemoCommit) {
-            forward(StoreMemoCommandPublication.Accepted(publication.toStoreCommit()))
+        override fun accepted(publication: NativeCommit) = deliver {
+            invalidation.publish(publication.toStoreCommit())
+            onAccepted(publication.memoId)
         }
 
-        override fun withdrawn(publication: com.lomo.nativebridge.StoreMemoCommit) {
-            forward(StoreMemoCommandPublication.Withdrawn(publication.toStoreCommit()))
+        override fun withdrawn(publication: NativeCommit) = deliver {
+            invalidation.publish(publication.toStoreCommit())
         }
 
-        private fun forward(publication: StoreMemoCommandPublication) {
-            if (failure != null) return
-            try {
-                onPublication(publication)
-            } catch (error: Exception) {
-                failure = error
-            }
+        private inline fun deliver(block: () -> Unit) {
+            val outcome = runCatching(block)
+            val first = notification.exceptionOrNull()
+            if (first == null) notification = outcome else outcome.exceptionOrNull()?.let(first::addSuppressed)
         }
     }
 
-    private fun applySessionMemoCommand(
-        command: StoreMemoCommand,
+    private inline fun publish(write: () -> NativeCommit) {
+        invalidation.publish(withEngineFailureConversion { write() }.toStoreCommit())
+    }
+
+    override fun updateMemo(
         operationId: String,
-        observer: com.lomo.nativebridge.MemoCreateObserver,
-    ): com.lomo.nativebridge.StoreMemoCommit = when (command.kind) {
-        StoreMemoCommandKind.Create ->
-            session.sessionCreateMemo(
-                SessionCreateMemoRequest(
-                    operationId = operationId,
-                    relativePath = null,
-                    timeToken = null,
-                    content = command.content ?: error("session create requires content"),
-                    expectedDocumentFingerprint = command.expectedFingerprint,
-                    pinned = command.pin == true,
-                    pendingPromotes = command.sessionPromotePlans(operationId),
-                    chronologyEpochMs = command.chronologyEpochMs,
-                    dateFormat = command.dateFormat,
-                    timestampFormat = command.timestampFormat,
-                ),
-                observer,
-            )
-
-        StoreMemoCommandKind.Update ->
-            session.sessionUpdateMemo(
-                SessionUpdateMemoRequest(
-                    operationId = operationId,
-                    memoId = command.memoId,
-                    content = command.content ?: error("session update requires content"),
-                    expectedDocumentFingerprint =
-                    command.expectedFingerprint?.takeIf { fingerprint -> fingerprint.isNotBlank() }
-                        ?: error("session update requires expectedFingerprint"),
-                    pendingPromotes = command.sessionPromotePlans(operationId),
-                ),
-            )
-
-        StoreMemoCommandKind.Delete ->
-            session.sessionDeleteMemo(
-                SessionDeleteMemoRequest(
-                    operationId = operationId,
-                    memoId = command.memoId,
-                    expectedDocumentFingerprint =
-                    command.expectedFingerprint?.takeIf { fingerprint -> fingerprint.isNotBlank() }
-                        ?: error("session delete requires expectedFingerprint"),
-                ),
-            )
-
-        StoreMemoCommandKind.Pin,
-        StoreMemoCommandKind.Unpin,
-        ->
-            session.sessionPinMemo(
-                SessionPinMemoRequest(
-                    operationId = operationId,
-                    memoId = command.memoId,
-                    pinned = command.kind == StoreMemoCommandKind.Pin || command.pin == true,
-                ),
-            )
-
-        StoreMemoCommandKind.HistoryRestore -> {
-            val revision =
-                command.historyRevision
-                    ?: error("HistoryRestore requires historyRevision")
-            session.sessionRestoreRevision(
-                SessionRestoreRevisionRequest(
-                    operationId = operationId,
-                    memoId = command.memoId,
-                    revision = revision.toULong(),
-                ),
-            )
-        }
-
-        StoreMemoCommandKind.Restore ->
-            session.sessionRestoreMemo(SessionRestoreRequest(operationId, command.memoId))
-
-        StoreMemoCommandKind.PermanentDelete ->
-            session.sessionPermanentlyDeleteMemo(SessionRestoreRequest(operationId, command.memoId))
+        version: EditBaseline,
+        content: String,
+        pendingPromotes: List<MediaPromotePlan>,
+    ) = publish {
+        session.sessionUpdateMemo(
+            SessionUpdateMemoRequest(
+                operationId,
+                version.toNativeVersion(),
+                content,
+                pendingPromotes.sessionPlans(operationId),
+            ),
+        )
     }
 
-    private fun StoreMemoCommand.sessionPromotePlans(operationId: String): List<BridgePromotePlan> =
-        pendingPromotes.map { plan ->
-            val planOp = plan.operationId.trim()
-            require(planOp.isNotEmpty()) {
-                "pendingPromote.operationId must be non-blank (D4; never mint UUID)"
-            }
-            require(planOp == operationId) {
-                "pendingPromote.operationId must match memo command operationId (D4)"
-            }
-            BridgePromotePlan(
-                operationId = planOp,
-                staged =
-                BridgeStaged(
-                    digest = plan.staged.digest,
-                    size = plan.staged.size.toULong(),
-                    mime = plan.staged.mime,
-                    stagingPath = plan.staged.stagingPath,
-                    humanNameHint = plan.staged.humanNameHint,
-                    suggestedFinalRelativePath = plan.staged.suggestedFinalRelativePath,
-                ),
-                finalRelativePath = plan.finalRelativePath,
-            )
-        }
+    override fun deleteMemo(operationId: String, version: EditBaseline) = publish {
+        session.sessionDeleteMemo(SessionMemoRequest(operationId, version.toNativeVersion()))
+    }
 
-    override fun permanentDeleteMany(operationId: String, targets: List<StoreMemoDeleteTarget>): StoreMemoBatchCommit {
-        require(operationId.isNotBlank()) { "permanent delete batch operationId must be non-blank" }
-        require(targets.isNotEmpty()) { "permanent delete batch must contain at least one target" }
-        require(targets.all { it.memoId.isNotBlank() }) {
-            "permanent delete target memoId must be non-blank"
+    override fun setPinned(operationId: String, memoId: String, pinned: Boolean) = publish {
+        session.sessionPinMemo(SessionPinMemoRequest(operationId, memoId, pinned))
+    }
+
+    override fun restoreRevision(operationId: String, version: EditBaseline, recordId: String) = publish {
+        session.sessionRestoreRevision(SessionRestoreRevisionRequest(operationId, version.toNativeVersion(), recordId))
+    }
+
+    override fun restoreMemo(operationId: String, version: EditBaseline) = publish {
+        session.sessionRestoreMemo(SessionMemoRequest(operationId, version.toNativeVersion()))
+    }
+
+    override fun deletePermanently(operationId: String, version: EditBaseline) = publish {
+        session.sessionPermanentlyDeleteMemo(SessionMemoRequest(operationId, version.toNativeVersion()))
+    }
+
+    private fun List<MediaPromotePlan>.sessionPlans(operationId: String): List<BridgePromotePlan> = map { plan ->
+        val planOp = plan.operationId.trim()
+        require(planOp.isNotEmpty()) {
+            "pendingPromote.operationId must be non-blank (D4; never mint UUID)"
         }
-        // One session call owns the whole target list: Rust splits it into durable child batches,
-        // deletes the trash records, and commits each batch's projection rows in one transaction.
-        // Reminder facts travel back on the batch receipt, so no per-memo re-read is needed.
-        val result =
-            withEngineFailureConversion {
-                session.sessionPermanentlyDeleteMany(
-                    com.lomo.nativebridge.StoreMemoBatchDelete(
-                        operationId = operationId,
-                        targets =
-                        targets.sortedBy(StoreMemoDeleteTarget::memoId).map { target ->
-                            com.lomo.nativebridge.StoreMemoDeleteTarget(
-                                memoId = target.memoId,
-                                sourcePath = target.sourcePath,
-                                expectedRevision = target.expectedRevision.toULong(),
-                                expectedFingerprint = target.expectedFingerprint,
-                            )
-                        },
-                    ),
-                )
-            }
-        return result.toStoreBatchCommit()
+        require(planOp == operationId) {
+            "pendingPromote.operationId must match memo command operationId (D4)"
+        }
+        BridgePromotePlan(
+            operationId = planOp,
+            staged =
+            BridgeStaged(
+                digest = plan.staged.digest,
+                size = plan.staged.size.toULong(),
+                mime = plan.staged.mime,
+                stagingPath = plan.staged.stagingPath,
+                humanNameHint = plan.staged.humanNameHint,
+                suggestedFinalRelativePath = plan.staged.suggestedFinalRelativePath,
+            ),
+            finalRelativePath = plan.finalRelativePath,
+        )
     }
 
     override fun emptyTrash(operationId: String, isCancelled: () -> Boolean): StoreEmptyTrashResult {
@@ -398,10 +279,20 @@ internal class BoltFfiStorePort(
                     cancellation = ForwardingEmptyTrashCancellation(isCancelled),
                 )
             }
+        val deleted = result.batches.flatMap { batch ->
+            require(batch.deleted.isNotEmpty()) { "Store batch commit must delete at least one memo" }
+            invalidation.publish(
+                StoreCommit(
+                    coreRevision = batch.coreRevision.toStoreLong("core_revision"),
+                    eventSequence = batch.eventSequence.toStoreLong("event_sequence"),
+                    scopes = batch.scopes.map { it.toStoreInvalidationScope() },
+                    idempotentReplay = batch.idempotentReplay,
+                ),
+            )
+            batch.deleted.map { StoreMemoDeletedMemo(it.memoId, it.reminderIds) }
+        }
         return StoreEmptyTrashResult(
-            removed = result.removed.toStoreLong("removed"),
-            batches = result.batches.map { batch -> batch.toStoreBatchCommit() },
-            idempotentReplay = result.idempotentReplay,
+            deleted = deleted,
             cancelled = result.cancelled,
             failure = result.failure?.toEngineCommandFailure(),
         )
@@ -412,42 +303,40 @@ internal class BoltFfiStorePort(
         override fun isCancelled(): Boolean = cancellationRequested()
     }
 
-    override fun startRebuild(batchSize: Int): StoreRebuildResult {
-        val result = bridge.startRebuild(batchSize.toUInt())
-        return StoreRebuildResult(
-            memosIndexed = result.memosIndexed.toLong(),
-            fileCount = result.fileCount.toLong(),
-            attachmentCount = result.attachmentCount.toLong(),
-            workspaceDigest = result.workspaceDigest,
-            storeDigest = result.storeDigest,
-            corruptLomoIsolated = result.corruptLomoIsolated.toLong(),
-            highWaterRevision = result.highWaterRevision.toStoreLong("high_water_revision"),
-            rewritten = result.rewritten,
-        )
+    override fun mutateReminder(
+        operationId: String,
+        memoId: String,
+        reminderId: String,
+        mutation: ReminderTokenMutationKind,
+    ): Boolean {
+        val receipt = withEngineFailureConversion {
+            session.sessionMutateReminder(SessionReminderAction(operationId, memoId, reminderId, mutation))
+        } ?: return false
+        invalidation.publish(receipt.toStoreCommit())
+        return true
+    }
+
+    override fun startRebuild(batchSize: Int) {
+        val result = withEngineFailureConversion { bridge.startRebuild(batchSize.toUInt()) }
+        if (result.rewritten) {
+            invalidation.publishRebuild(result.highWaterRevision.toStoreLong("high_water_revision"))
+        }
     }
 }
 
-private fun com.lomo.nativebridge.StoreMemoBatchCommit.toStoreBatchCommit(): StoreMemoBatchCommit =
-    StoreMemoBatchCommit(
-        operationId = operationId,
-        deleted =
-        deleted.map { deleted ->
-            StoreMemoDeletedMemo(deleted.memoId, deleted.reminderIds)
-        },
-        coreRevision = coreRevision.toStoreLong("core_revision"),
-        eventSequence = eventSequence.toStoreLong("event_sequence"),
-        scopes = scopes.map { scope -> scope.toStoreInvalidationScope() },
-        idempotentReplay = idempotentReplay,
-    )
+private fun EditBaseline.toNativeVersion() = SessionMemoVersion(memoId, contentRevision.toULong(), fileFingerprint)
 
-internal fun com.lomo.nativebridge.StoreMemoCommit.toStoreCommit(): StoreMemoCommit = StoreMemoCommit(
-    operationId = operationId,
-    memoId = memoId,
+private fun StoreMemoQuery.toNativeQuery() = BridgeMemoQuery(
+    searchText = searchText,
+    filters = filters.toNativeFilters(),
+    sort = sort.toNativeSort(),
+    boundary = boundary?.let { BridgeMemoQueryBoundary(it.isPinned, it.primarySortMs, it.createdAtMs, it.memoId) },
+)
+
+internal fun NativeCommit.toStoreCommit(): StoreCommit = StoreCommit(
     coreRevision = coreRevision.toStoreLong("core_revision"),
     eventSequence = eventSequence.toStoreLong("event_sequence"),
-    contentRevision = contentRevision.toStoreLong("content_revision"),
-    fileFingerprint = fileFingerprint,
-    scopes = scopes.map { scope -> scope.toStoreInvalidationScope() },
+    scopes = scopes.map { it.toStoreInvalidationScope() },
     idempotentReplay = idempotentReplay,
 )
 

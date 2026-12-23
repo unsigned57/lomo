@@ -94,6 +94,7 @@ fun MemoCard(
     reminders: ImmutableList<ReminderMarker> = persistentListOf(),
     onReminderClick: (ReminderMarker) -> Unit = {},
     menuContent: (@Composable () -> Unit)? = null,
+    supplementaryPills: ImmutableList<MemoCardMetadataPill> = persistentListOf(),
     mediaPresentationResolver: MarkdownMediaPresentationResolver? = null,
     mediaContent: (@Composable (MarkdownMediaPresentation) -> Unit)? = null,
 ) {
@@ -108,21 +109,24 @@ fun MemoCard(
             density = density,
         )
     val collapsedHeightPx = remember(density) { with(density) { MemoCardTokens.CollapsedBodyMaxHeight.roundToPx() } }
-    val hasImages =
+    val hasVisualMedia =
         remember(renderDocument) {
-            renderDocument.attachments.any { it.mediaClass == com.lomo.domain.model.MediaClass.IMAGE }
+            renderDocument.attachments.any {
+                it.mediaClass == com.lomo.domain.model.MediaClass.IMAGE ||
+                    it.mediaClass == com.lomo.domain.model.MediaClass.VIDEO
+            }
         }
     val canExpand =
         shouldShowMemoCardExpand(
             contentHeightPx = heightState.heightPx,
             collapsedHeightPx = collapsedHeightPx,
             hasHiddenContent = shouldShowExpand,
-            hasImages = hasImages,
+            hasImages = hasVisualMedia,
         )
     val expansion =
         rememberMemoCardExpansion(
             timestamp = timestamp,
-            hasImages = hasImages,
+            hasImages = hasVisualMedia,
             isExpanded = isExpanded,
             shouldShowExpand = canExpand,
             processedContent = processedContent,
@@ -131,7 +135,7 @@ fun MemoCard(
         )
     val clampBodyHeight = shouldClampMemoCardBody(
         requestedExpanded = expansion.requestedExpanded,
-        hasImages = hasImages,
+        hasImages = hasVisualMedia,
     )
     val haptic = com.lomo.ui.util.LocalAppHapticFeedback.current
     val cardInteractionSource = remember { MutableInteractionSource() }
@@ -149,6 +153,7 @@ fun MemoCard(
             onMenuClick = onMenuClick,
         )
     MemoCardRenderedContent(
+        supplementaryPills = supplementaryPills,
         cardInteractionSource = cardInteractionSource,
         displayTimestamp = displayTimestamp,
         isPinned = isPinned,
@@ -181,6 +186,7 @@ fun MemoCard(
 
 @Composable
 private fun MemoCardRenderedContent(
+    supplementaryPills: ImmutableList<MemoCardMetadataPill>,
     cardInteractionSource: MutableInteractionSource,
     displayTimestamp: String,
     isPinned: Boolean,
@@ -255,6 +261,7 @@ private fun MemoCardRenderedContent(
             MemoCardFooter(
                 tags = tags,
                 reminders = reminders,
+                supplementaryPills = supplementaryPills,
                 shouldShowExpand = canExpand,
                 isExpanded = expansion.requestedExpanded,
                 haptic = haptic,
@@ -502,6 +509,7 @@ private fun MemoCardBody(
 private fun MemoCardFooter(
     tags: ImmutableList<String>,
     reminders: ImmutableList<ReminderMarker>,
+    supplementaryPills: ImmutableList<MemoCardMetadataPill>,
     shouldShowExpand: Boolean,
     isExpanded: Boolean,
     haptic: com.lomo.ui.util.AppHapticFeedback,
@@ -509,7 +517,7 @@ private fun MemoCardFooter(
     onToggleExpanded: () -> Unit,
     onReminderClick: (ReminderMarker) -> Unit,
 ) {
-    val hasMetadataPills = tags.isNotEmpty() || reminders.isNotEmpty()
+    val hasMetadataPills = tags.isNotEmpty() || reminders.isNotEmpty() || supplementaryPills.isNotEmpty()
     if (!shouldShowExpand && !hasMetadataPills) {
         return
     }
@@ -535,6 +543,7 @@ private fun MemoCardFooter(
                     haptic = haptic,
                     onReminderClick = onReminderClick,
                 )
+                MemoCardSupplementaryPills(pills = supplementaryPills, haptic = haptic)
             }
         } else {
             Spacer(modifier = Modifier.weight(1f))

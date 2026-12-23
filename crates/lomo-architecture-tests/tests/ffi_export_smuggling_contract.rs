@@ -1,64 +1,10 @@
-// adversarial re-audit (round 2) of the schema-2 FFI gate landed by 05-F8.
-//
-// The shipped gate code under test is `tests/policy/ffi.rs`, included verbatim via `#[path]`
-// (same technique as `ffi_reachability_contract`.rs): the crate-root `Violation`/`source_files` items
-// satisfy that file's `super::` references. Probes replay the exact fact shapes
-// `ResolvedCallGraphRule` emits or feed the syn surface scanner real attribute forms.
-// A RED result documents a live bypass or coverage hole in the current gate.
-#![cfg(test)]
-
-use std::path::{Path, PathBuf};
-
-#[derive(Debug)]
-struct Violation {
-    rule: &'static str,
-    #[expect(dead_code, reason = "fields mirror the real policy Violation payload")]
-    subject: String,
-    #[expect(dead_code, reason = "fields mirror the real policy Violation payload")]
-    detail: String,
-}
-
-impl Violation {
-    fn new(rule: &'static str, subject: &str, detail: String) -> Self {
-        Self {
-            rule,
-            subject: subject.to_owned(),
-            detail,
-        }
-    }
-}
-
-/// Fail-closed stand-in for `policy::source_files`; these probes exercise
-/// `exports`/`contract_violations` only, so any accidental inventory call must not pass.
-fn source_files(_root: &Path, _prefix: &str) -> Result<Vec<PathBuf>, String> {
-    Err("adversarial shim: source inventory is out of scope for these probes".to_owned())
-}
-
-#[expect(
-    dead_code,
-    reason = "the included policy file ships the full gate surface; probes call a subset"
-)]
-#[path = "policy/ffi.rs"]
-mod ffi;
-
 #[expect(
     clippy::expect_used,
     reason = "adversarial fixtures fail closed with explicit diagnostics"
 )]
 mod tests {
-    use super::ffi::{Export, ResolvedGraph, contract_violations, exports};
-    use std::collections::BTreeSet;
-
-    fn surface(source: &str) -> BTreeSet<Export> {
-        exports(source).expect("fixture parses")
-    }
-
-    fn dead_export_surface() -> (BTreeSet<Export>, BTreeSet<String>) {
-        (
-            surface("#[export] pub fn dead_export() {}"),
-            BTreeSet::from(["com.lomo.nativebridge.deadExport".to_owned()]),
-        )
-    }
+    use crate::ffi_contracts::dead_export_surface;
+    use crate::policy::ffi::{ResolvedGraph, contract_violations, exports};
 
     // ------------------------------------------------------------------
     // Export surface scan: cfg_attr conditions beyond the flat `path`/`path = value`
@@ -142,7 +88,7 @@ mod tests {
     }
 
     // ------------------------------------------------------------------
-    // Schema-3 reachability: callable references are recorded on a separate
+    // Callable references are recorded on a separate
     // `references` channel — `caller → target` only where the reference is handed to a
     // call as a value argument (the DI/factory registration shape). References evidence
     // instantiation for entry-point validation but never seed reachability, so a
@@ -254,7 +200,7 @@ mod tests {
     }
 
     /// Green control: a genuinely constructed holder still satisfies the contract under
-    /// the schema-3 edge model — `App` is manifest-declared, `Holder` is constructed by
+    /// the resolved edge model — `App` is manifest-declared, `Holder` is constructed by
     /// a real call edge `caller → ClassFQN`, `holder → member` containment applies.
     #[test]
     fn a_constructed_holder_still_satisfies_the_consumer_contract() {
@@ -283,7 +229,7 @@ mod tests {
                 "com.lomo.nativebridge.deadExport".to_owned(),
             ),
         ]);
-        assert!(contract_violations(&surface, &generated, &graph).is_empty());
+        assert_eq!(contract_violations(&surface, &generated, &graph), []);
     }
 
     /// Green control: member-level roots are still rejected (`ffi-graph-entry`) — the

@@ -32,15 +32,6 @@ internal object EmptyStateTokens {
     val ActionSpacing = AppSpacing.Medium
 }
 
-internal object LoadingOverlayTokens {
-    const val ZIndex = 100f
-    val MessageSpacing = AppSpacing.Medium
-
-    private const val BackgroundAlpha = 0.9f
-
-    fun backgroundColor(colorScheme: ColorScheme): Color = colorScheme.background.copy(alpha = BackgroundAlpha)
-}
-
 internal object DraggableScrollbarTokens {
     const val FadeOutDelayMillis = 1200L
     val TrackPadding = 2.dp
@@ -53,4 +44,10 @@ internal object DraggableScrollbarTokens {
     const val IdleAlpha = 0.12f
     const val ActiveAlpha = 0.25f
     const val DragAlpha = 0.55f
+}
+
+internal object ElevatedCapsuleTokens {
+    private const val OutlineAlpha = 0.35f
+
+    fun outline(scheme: ColorScheme): Color = scheme.outlineVariant.copy(alpha = OutlineAlpha)
 }

@@ -4,6 +4,7 @@ import com.lomo.data.engine.lan.LanInboxWait
 import com.lomo.data.engine.lan.LanMirrorPublication
 import com.lomo.data.engine.store.toStoreLong
 import com.lomo.data.repository.StoreInvalidationBus
+import com.lomo.data.source.isContentStorageUri
 import com.lomo.domain.model.DerivedIndexRebuildSummary
 import com.lomo.domain.model.EngineFailureCategory
 import com.lomo.domain.model.EngineReadiness
@@ -12,7 +13,6 @@ import com.lomo.domain.model.MediaDirectoryChange
 import com.lomo.domain.model.ProjectionFreshness
 import com.lomo.domain.model.RecoveryDiagnosticReport
 import com.lomo.domain.model.RecoveryWorkspaceKind
-import com.lomo.domain.model.StorageArea
 import com.lomo.domain.model.StorageLocation
 import com.lomo.domain.model.WorkspaceAuthority
 import com.lomo.domain.model.WorkspaceMount
@@ -74,7 +74,7 @@ internal class ManagedEngineSession(
      * `DateFormat::from_token` is the sole validator (foreign tokens fail closed at the FFI
      * boundary).
      */
-    private val candidateOpen: CandidateOpenContext,
+    candidateOpen: CandidateOpenContext,
     private val capabilityRegistry: CapabilityRegistry,
     private val directorySettingsRepository: DirectorySettingsRepository,
     private val appScope: CoroutineScope,
@@ -90,7 +90,6 @@ internal class ManagedEngineSession(
     private val retryDelayMillis: suspend (Long) -> Unit = { millis -> kotlinx.coroutines.delay(millis) },
 ) : ManagedEngineCapabilities(),
     EngineReadinessRepository,
-    WorkspaceLayoutMigrationBridge,
     AutoCloseable {
     private val closed = AtomicBoolean(false)
     private val mirrorPublication = AtomicReference<LanMirrorPublication>()
@@ -98,15 +97,13 @@ internal class ManagedEngineSession(
     private val adapterLease = ReentrantReadWriteLock()
     private val _mount = MutableStateFlow(WorkspaceMount.Opening)
     private val activationGeneration = AtomicLong(0)
+
+    // Installation capabilities (including LAN) also exist on the bootstrap adapter, before a workspace is selected.
+    private val installationCounter = AtomicLong(0)
+    private val _installedGeneration = MutableStateFlow<Long?>(null)
+    internal val installedGeneration: StateFlow<Long?> = _installedGeneration.asStateFlow()
     internal val previewCache: DataMemoPreviewCache = DataMemoPreviewCache(session = this, readiness = this)
-    private val candidatePreparer =
-        WorkspaceCandidatePreparer(
-            filesDir = candidateOpen.filesDir,
-            capabilityRegistry = capabilityRegistry,
-            openAdapter = candidateOpen.openAdapter,
-            isContentUri = candidateOpen.isContentUri,
-            sessionDateFormat = candidateOpen.sessionDateFormat,
-        )
+    private val candidatePreparer = WorkspaceCandidatePreparer(candidateOpen, capabilityRegistry)
 
     // behavior-contract: stateful-var-ok: this is process-owned resource/lease/job handle, not a query cache
     private var activeAdapter: RustEngineAdapter? = null
@@ -124,14 +121,7 @@ internal class ManagedEngineSession(
     private val recoveryAuthority = AtomicReference<EngineReadiness.ReadOnlyRecovery?>(null)
     private val holdRecoveryAuthority: (EngineReadiness.ReadOnlyRecovery) -> Unit = { recovery ->
         recoveryAuthority.set(recovery)
-        publishMount(
-            WorkspaceMount(
-                readiness = recovery,
-                location = _mount.value.location,
-                authority = null,
-                freshness = ProjectionFreshness.Unavailable,
-            ),
-        )
+        _mount.value = WorkspaceMount.Opening.copy(readiness = recovery, location = _mount.value.location)
     }
 
     private val engineStartRequested = AtomicBoolean(false)
@@ -147,9 +137,7 @@ internal class ManagedEngineSession(
             return readiness.value
         }
         if (engineStartRequested.compareAndSet(false, true)) {
-            appScope.launch {
-                startOwnedEngine()
-            }
+            appScope.launch(engineDispatcher) { startOwnedEngine() }
         }
         return mount.first { it.readiness !is EngineReadiness.Opening }.readiness
     }
@@ -167,10 +155,6 @@ internal class ManagedEngineSession(
     override suspend fun loadMemoPreviews(
         requests: List<com.lomo.domain.model.MemoPreviewRenderRequest>,
     ): Map<String, com.lomo.domain.model.markdown.MarkdownRenderDocument> = previewCache.loadPreviews(requests)
-
-    private fun publishMount(mount: WorkspaceMount) {
-        _mount.value = mount
-    }
 
     override suspend fun resnapshot() {
         check(!closed.get()) { "Managed engine session is closed" }
@@ -194,7 +178,7 @@ internal class ManagedEngineSession(
         val workspaceKind =
             when {
                 location == null -> RecoveryWorkspaceKind.NONE
-                candidateOpen.isContentUri(location.raw) -> RecoveryWorkspaceKind.SAF
+                isContentStorageUri(location.raw) -> RecoveryWorkspaceKind.SAF
                 else -> RecoveryWorkspaceKind.DIRECT
             }
         return recovery.toDiagnosticReport(workspaceKind)
@@ -267,19 +251,27 @@ internal class ManagedEngineSession(
                 }
                 val previousVerified = WorkspaceMountTransitions.verifiedOrNull(_mount.value)
                 val reopening = retireWorkspaceForReopen(location)
-                if (!reopening) WorkspaceMountTransitions.revalidating(previousVerified)?.let(::publishMount)
+                val firstSelection = current.readiness is EngineReadiness.AwaitingWorkspaceSelection
+                if (firstSelection) {
+                    _mount.value = WorkspaceMount.Opening
+                } else if (!reopening) {
+                    WorkspaceMountTransitions.revalidating(previousVerified)?.let { _mount.value = it }
+                }
                 try {
-                    promoteWorkspace(
+                    val prepared = candidatePreparer.prepare(
                         location,
                         directorySettingsRepository.mediaRootsFor(mediaChange),
                         allowRetainedProjection = mediaChange != null,
                     )
+                    promoteWorkspace(prepared, location)
                 } catch (failure: Exception) {
-                    if (reopening) {
+                    if (firstSelection && _mount.value == WorkspaceMount.Opening) {
+                        _mount.value = current
+                    } else if (reopening) {
                         holdRecoveryAuthority(recoveryFromThrowable(failure))
                     } else {
                         WorkspaceMountTransitions.restoreVerified(_mount.value, previousVerified)
-                            ?.let(::publishMount)
+                            ?.let { _mount.value = it }
                     }
                     throw failure
                 }
@@ -295,9 +287,7 @@ internal class ManagedEngineSession(
             val token = activeCapabilityToken ?: return@write null
             if (capabilityRegistry.resolve(token).stableWorkspaceId != identity) return@write null
             detachActiveAdapterLocked()
-            publishMount(
-                WorkspaceMount(EngineReadiness.Opening, location, null, ProjectionFreshness.Unavailable),
-            )
+            _mount.value = WorkspaceMount.Opening.copy(location = location)
             AdapterRetirement(token, runCatching(previous::close).exceptionOrNull())
         } ?: return false
         retirement.previousToken?.let(capabilityRegistry::revoke)
@@ -308,68 +298,24 @@ internal class ManagedEngineSession(
         return true
     }
 
-    /**
-     * Success path opens the persisted workspace engine only. Bootstrap is the no-workspace host,
-     * never a paid precondition of a configured vault.
-     */
-    private suspend fun startOwnedEngine() {
-        withContext(engineDispatcher) {
-            activationMutex.withLock {
-                if (closed.get() || recoveryAuthority.get() != null || _mount.value.authority != null) {
-                    return@withContext
-                }
-                val existing =
-                    try {
-                        directorySettingsRepository.recoverRootLocation()
-                    } catch (failure: Exception) {
-                        if (failure is kotlinx.coroutines.CancellationException) throw failure
-                        holdRecoveryAuthority(recoveryFromThrowable(failure))
-                        return@withContext
-                    }
-                if (existing != null && existing.raw.isNotBlank()) {
-                    try {
-                        val committed = directorySettingsRepository.currentRootLocation()
-                        val pending = directorySettingsRepository.pendingRootTransition()
-                        if (committed == existing && pending == null) {
-                            val mediaRoots = directorySettingsRepository.mediaRootsFor(null)
-                            retryColdStartSaf(
-                                isSaf = candidateOpen.isContentUri(existing.raw),
-                                retryDelay = retryDelayMillis,
-                                canRetry = { !closed.get() },
-                            ) {
-                                promoteWorkspace(existing, mediaRoots, allowRetainedProjection = true)
-                            }
-                        }
-                    } catch (cancelled: CancellationException) {
-                        throw cancelled
-                    } catch (failure: Exception) {
-                        holdRecoveryAuthority(recoveryFromThrowable(failure).copy(retryLocation = existing))
-                    }
-                }
-                if (!closed.get() && recoveryAuthority.get() == null && activeAdapter == null) {
-                    installBootstrapLocked()
-                }
-            }
+    private suspend fun startOwnedEngine() = activationMutex.withLock {
+        if (closed.get() || recoveryAuthority.get() != null || _mount.value.authority != null) {
+            return@withLock
+        }
+        candidatePreparer.restore(
+            directories = directorySettingsRepository,
+            retryDelay = retryDelayMillis,
+            canRetry = { !closed.get() },
+            onRecovery = holdRecoveryAuthority,
+            install = ::promoteWorkspace,
+        )
+        if (!closed.get() && recoveryAuthority.get() == null && activeAdapter == null) {
+            installBootstrapLocked()
         }
     }
 
-    /**
-     * Explicit switches require a verified candidate before promotion, so an indexing failure
-     * can still roll back the selection. Cold restore alone may present a retained projection
-     * read-only while revalidating it. A root without a retained projection is indexed during open.
-     * Caller holds [activationMutex]; the revalidation job queues behind it.
-     */
-    private suspend fun promoteWorkspace(
-        location: StorageLocation,
-        mediaRoots: Map<String, String>,
-        allowRetainedProjection: Boolean,
-    ) {
-        val prepared =
-            candidatePreparer.prepare(
-                location,
-                mediaRoots,
-                allowRetainedProjection = allowRetainedProjection,
-            )
+    /** Queue any retained projection's revalidation behind the current activation. */
+    private fun promoteWorkspace(prepared: ManagedWorkspaceCandidate, location: StorageLocation) {
         val authority = promoteCandidate(candidate = prepared, location = location)
         if (!prepared.projectionVerified && authority != null) {
             appScope.launch(engineDispatcher) {
@@ -381,7 +327,7 @@ internal class ManagedEngineSession(
     /** The activation mutex keeps the same installed adapter throughout retry. */
     private suspend fun revalidateRetainedProjection(adapter: RustEngineAdapter, authority: WorkspaceAuthority) {
         if (adapterLease.read { activeAdapter !== adapter } || closed.get()) return
-        val isSaf = _mount.value.location?.let { candidateOpen.isContentUri(it.raw) } == true
+        val isSaf = _mount.value.location?.let { isContentStorageUri(it.raw) } == true
         val result =
             try {
                 retryColdStartSaf(
@@ -406,11 +352,9 @@ internal class ManagedEngineSession(
                             recoveryFromThrowable(failure)
                                 .copy(workspaceStage = com.lomo.domain.model.WorkspaceFailureStage.INDEX)
                         recoveryAuthority.set(stageRecovery)
-                        publishMount(
-                            _mount.value.copy(
-                                readiness = stageRecovery,
-                                freshness = ProjectionFreshness.Retained(authority.projectionRevision),
-                            ),
+                        _mount.value = _mount.value.copy(
+                            readiness = stageRecovery,
+                            freshness = ProjectionFreshness.Retained(authority.projectionRevision),
                         )
                     }
                 }
@@ -420,12 +364,10 @@ internal class ManagedEngineSession(
             if (!closed.get() && activeAdapter === adapter) {
                 invalidation.reanchorProjection(result.highWaterRevision.toStoreLong("projection_revision"))
                 recoveryAuthority.set(null)
-                publishMount(
-                    _mount.value.copy(
-                        readiness = EngineReadiness.Ready,
-                        authority = authority.copy(projectionRevision = result.highWaterRevision),
-                        freshness = ProjectionFreshness.Verified(result.highWaterRevision),
-                    ),
+                _mount.value = _mount.value.copy(
+                    readiness = EngineReadiness.Ready,
+                    authority = authority.copy(projectionRevision = result.highWaterRevision),
+                    freshness = ProjectionFreshness.Verified(result.highWaterRevision),
                 )
             }
         }
@@ -447,12 +389,7 @@ internal class ManagedEngineSession(
                     installAdapterLocked(
                         candidate.adapter,
                         candidate.capabilityToken,
-                        WorkspaceMount(
-                            readiness = candidate.adapter.readiness.value,
-                            location = null,
-                            authority = null,
-                            freshness = ProjectionFreshness.Unavailable,
-                        ),
+                        WorkspaceMount.Opening.copy(readiness = candidate.adapter.readiness.value),
                     )
                 }
             }
@@ -480,14 +417,7 @@ internal class ManagedEngineSession(
                 val adapter = activeAdapter
                 detachActiveAdapterLocked()
                 recoveryAuthority.set(null)
-                publishMount(
-                    WorkspaceMount(
-                        readiness = EngineReadiness.ShuttingDown,
-                        location = null,
-                        authority = null,
-                        freshness = ProjectionFreshness.Unavailable,
-                    ),
-                )
+                _mount.value = WorkspaceMount.Opening.copy(readiness = EngineReadiness.ShuttingDown)
                 AdapterRetirement(
                     previousToken = token,
                     failure = adapter?.let { runCatching(it::close).exceptionOrNull() },
@@ -622,16 +552,29 @@ internal class ManagedEngineSession(
                         }
                     },
                 ),
+                manualAttachments = candidate.manualAttachments,
             )
             AdapterPromotion.Committed(token, authority)
         }
     }
 
-    private fun installAdapterLocked(adapter: RustEngineAdapter, capabilityToken: String?, mount: WorkspaceMount) {
+    private val configuredManualAttachments = AtomicReference(
+        com.lomo.domain.model.WorkspaceAttachmentDirectories(),
+    )
+
+    private fun installAdapterLocked(
+        adapter: RustEngineAdapter,
+        capabilityToken: String?,
+        mount: WorkspaceMount,
+        manualAttachments: com.lomo.domain.model.WorkspaceAttachmentDirectories =
+            com.lomo.domain.model.WorkspaceAttachmentDirectories(),
+    ) {
         mirrorJob?.cancel()
         activeAdapter = adapter
         activeCapabilityToken = capabilityToken
-        publishMount(mount)
+        configuredManualAttachments.set(manualAttachments)
+        _mount.value = mount
+        _installedGeneration.value = installationCounter.incrementAndGet()
         mirrorJob =
             appScope.launch {
                 adapter.readiness.collect { value ->
@@ -640,16 +583,12 @@ internal class ManagedEngineSession(
                             if (value is EngineReadiness.Ready) {
                                 val current = _mount.value
                                 if (current.authority != null) {
-                                    publishMount(current.copy(readiness = value))
+                                    _mount.value = current.copy(readiness = value)
                                 }
                             } else {
-                                publishMount(
-                                    WorkspaceMount(
-                                        readiness = value,
-                                        location = _mount.value.location,
-                                        authority = null,
-                                        freshness = ProjectionFreshness.Unavailable,
-                                    ),
+                                _mount.value = WorkspaceMount.Opening.copy(
+                                    readiness = value,
+                                    location = _mount.value.location,
                                 )
                             }
                         }
@@ -664,6 +603,7 @@ internal class ManagedEngineSession(
         mirrorJob = null
         mirrorPublication.set(null)
         activeAdapter = null
+        _installedGeneration.value = null
         activeCapabilityToken = null
     }
 
@@ -684,10 +624,37 @@ internal class ManagedEngineSession(
         invalidation.reanchorProjection(rebuilt.highWaterRevision.toStoreLong("projection_revision"))
     }
 
+    override fun chooseInitialLayout(sharded: Boolean) = withActiveWorkspaceAdapter {
+        it.chooseInitialLayout(sharded)
+        publishLayoutMode(sharded)
+    }
+
+    override fun workspaceLayoutMigrationProgress(): com.lomo.nativebridge.WorkspaceLayoutMigrationProgressDto? {
+        if (closed.get()) return null
+        return adapterLease.read {
+            activeAdapter?.takeIf { _mount.value.admitsProjectionReads }?.workspaceLayoutMigrationProgress()
+        }
+    }
+
+    private fun publishLayoutMode(sharded: Boolean) {
+        val current = mount.value
+        val root = checkNotNull(current.location)
+        capabilityRegistry.setYearlyLayout(checkNotNull(activeCapabilityToken), yearly = sharded)
+        val nextAttachments = if (sharded) {
+            com.lomo.domain.model.WorkspaceAttachmentDirectories(root, root, yearly = true)
+        } else {
+            configuredManualAttachments.get()
+        }
+        _mount.value = current.copy(attachments = nextAttachments)
+    }
+
     override fun migrateWorkspaceLayout(availableBytes: (StorageLocation) -> ULong?): ULong =
         withActiveWorkspaceAdapter {
             val location = checkNotNull(mount.value.location) { "Workspace location is unavailable" }
-            it.migrateWorkspaceLayout(availableBytes(location)).also { revision ->
+            capabilityRegistry.withYearlyDestinations(checkNotNull(activeCapabilityToken)) {
+                it.migrateWorkspaceLayout(availableBytes(location))
+            }.also { revision ->
+                publishLayoutMode(sharded = true)
                 invalidation.reanchorProjection(revision.toStoreLong("projection_revision"))
             }
         }
@@ -745,59 +712,6 @@ internal class ManagedEngineSession(
         private const val RECOVERY_REBUILD_BATCH_SIZE: UInt = 64u
     }
 }
-
-private suspend fun <T> retryColdStartSaf(
-    isSaf: Boolean,
-    retryDelay: suspend (Long) -> Unit,
-    canRetry: () -> Boolean,
-    operation: suspend () -> T,
-): T {
-    var attempt = 0
-    while (true) {
-        try {
-            return operation()
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (failure: Exception) {
-            val recovery = recoveryFromThrowable(failure)
-            val transient =
-                recovery.retryDisposition == EngineRetryDisposition.TRANSIENT ||
-                    recovery.code in TRANSIENT_SAF_COLD_START_CODES
-            if (!isSaf || attempt >= COLD_START_SAF_RETRY_DELAYS_MS.size || !transient || !canRetry()) {
-                throw failure
-            }
-            retryDelay(COLD_START_SAF_RETRY_DELAYS_MS[attempt])
-            attempt += 1
-        }
-    }
-}
-
-private val COLD_START_SAF_RETRY_DELAYS_MS = longArrayOf(150L, 350L)
-private val TRANSIENT_SAF_COLD_START_CODES = setOf(
-    "metadata_enumeration_loading",
-    "metadata_enumeration_incomplete",
-    "platform_provider_disconnected",
-    "platform_io_error",
-    "workspace_probe_incomplete",
-)
-
-private suspend fun DirectorySettingsRepository.mediaRootsFor(change: MediaDirectoryChange?): Map<String, String> =
-    buildMap {
-        currentLocation(StorageArea.IMAGE)?.let { put("images", it.raw) }
-        currentLocation(StorageArea.VOICE)?.let { put("voice", it.raw) }
-        if (change != null) {
-            val namespace = when (change.area) {
-                StorageArea.IMAGE -> "images"
-
-                StorageArea.VOICE -> "voice"
-
-                StorageArea.ROOT, StorageArea.SYNC_INBOX ->
-                    error("Invalid media transition area")
-            }
-            val candidate = change.candidate
-            if (candidate == null) remove(namespace) else put(namespace, candidate.raw)
-        }
-    }
 
 @OptIn(ExperimentalForInheritanceCoroutinesApi::class)
 private class ProjectedStateFlow<S, T>(private val source: StateFlow<S>, private val project: (S) -> T) :

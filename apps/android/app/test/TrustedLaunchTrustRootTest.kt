@@ -1,35 +1,3 @@
-/*
- * Behavior Contract:
- * Capability: migrate the install HMAC trust root out of plaintext SharedPreferences into a
- * non-exportable HMAC key whose material is the hex secret's UTF-8/ASCII bytes; owning layer: app;
- * priority: P0.
- * Scenarios:
- * - Given a stored hex `install_secret`, when the first HMAC is produced, then the Keystore entry
- *   is imported from those exact ASCII bytes, a software HMAC over the same ASCII key matches, a
- *   HMAC over hex-decoded 32-byte material does not match, and plaintext `install_secret` is gone.
- * - Given the HMAC alias already exists, when leftover plaintext holds a different hex string, then
- *   import is not called again (no second trust root) and leftover plaintext is cleared.
- * - Given Keystore import fails and plaintext already exists, when HMAC is requested, then the
- *   failure is `TrustedLaunchTrustRootUnavailable`, plaintext is kept for retry, and no generated
- *   second secret is written.
- * Observable outcomes: imported key bytes, HMAC digest equality, plaintext presence, import count,
- * typed failure code.
- * TDD proof: RED same command, 3 failed: `hmacKey.contains() expected true was false`; leftover
- * plaintext `"bbbb…"`; expected `TrustedLaunchTrustRootUnavailable` but no exception. GREEN 5 passed.
- * Excludes: live AndroidKeyStore TEE persistence, Auto Backup XML (T22), widget process scheduling.
- *
- * Test Change Justification:
- * Reason category: Mechanical formatting and import alignment for TrustedLaunchTrustRoot.
- * Old behavior/assertion being replaced: None; existing scenario bodies and expected results are retained.
- * Why old assertion is no longer correct: Existing assertions remain correct. Layout, imports, and equivalent
- * fixture declaration syntax do not change their behavior.
- * Coverage preserved by: The existing scenarios, including given hex install secret when first hmac runs then
- * ascii bytes are imported and plaintext is cleared; given hex install secret when used as hmac key then
- * ascii bytes differ from decoded 32-byte material.
- * Why this is not fitting the test to the implementation: No expected result is relaxed or replaced; the
- * original behavior locks remain executable.
- */
-
 package com.lomo.app
 
 import com.lomo.app.testing.AppFunSpec

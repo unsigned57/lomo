@@ -5,17 +5,6 @@ import androidx.compose.ui.text.input.TextFieldValue
 import com.lomo.app.testing.AppFunSpec
 import io.kotest.matchers.shouldBe
 
-/*
- * Behavior Contract:
- * Capability: coordinates cross the editor boundary as validated geo links; owner: app; P1.
- * Scenarios:
- * - Given out-of-range or nonfinite coordinates, when parsed, then insertion is rejected.
- * - Given signed boundary coordinates, when parsed, then a valid geo link is produced.
- * - Given a selected draft range, when inserting coordinates, then only that range changes and undo restores it.
- * Observable outcomes: validation states, inserted Markdown bytes, selection and undo.
- * TDD proof: toolbar-red.log observes the missing coordinate capability; coordinate-green.log verifies its typed boundary.
- * Excludes: OS positioning accuracy and Android permission prompts.
- */
 class MemoCoordinatesTest : AppFunSpec() {
     init {
         test("given invalid coordinates when parsed then insertion is rejected") {

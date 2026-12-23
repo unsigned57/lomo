@@ -271,6 +271,8 @@ pub struct MemoSummary {
     pub rank: Option<f64>,
     /// Durable + content-projected tags for list/sidebar surfaces.
     pub tags: Vec<String>,
+    /// Distinct visible sources with an unambiguous link to this entry.
+    pub backlink_count: u32,
     /// Non-audio attachment relative paths (gallery/image surfaces).
     pub image_urls: Vec<String>,
     pub reminders: Vec<lomo_workspace::ReminderReference>,
@@ -457,7 +459,7 @@ pub fn query_memos_starting_at(
         i64::from(page_size.get()),
     )?;
 
-    attach_tags(connection, &mut items)?;
+    attach_page_metadata(connection, &mut items)?;
     let (items_before, items_after) =
         positioned_page_ranks(connection, query, boundary, &resolved, &items, page_size)?;
     query_memo_page_tail(
@@ -537,7 +539,7 @@ pub fn query_memo_walk_page(
     } else {
         None
     };
-    attach_tags(connection, &mut items)?;
+    attach_page_metadata(connection, &mut items)?;
     Ok((items, next_cursor))
 }
 
@@ -588,7 +590,7 @@ pub fn hydrate_summaries_in_order(
         summary.rank = if has_query { key.rank } else { None };
         ordered.push(summary);
     }
-    attach_tags(connection, &mut ordered)?;
+    attach_page_metadata(connection, &mut ordered)?;
     Ok(ordered)
 }
 
@@ -1049,6 +1051,7 @@ fn memo_summary_from_row(row: &Row<'_>) -> Result<MemoSummary, lomo_core::LomoEr
             .get::<_, Option<f64>>(12)
             .map_err(|err| from_sqlite(&err))?,
         tags: Vec::new(),
+        backlink_count: 0,
         image_urls: serde_json::from_str(
             &row.get::<_, String>(17).map_err(|err| from_sqlite(&err))?,
         )
@@ -1373,7 +1376,7 @@ pub fn get_memo_projection(
         return Ok(None);
     };
     let mut summaries = [memo_summary_from_row(row)?];
-    attach_tags(connection, &mut summaries)?;
+    attach_page_metadata(connection, &mut summaries)?;
     let summary = summaries
         .into_iter()
         .next()
@@ -1498,7 +1501,7 @@ pub fn get_projected_memos(
                 );
             }
         }
-        attach_tags(connection, &mut summaries)?;
+        attach_page_metadata(connection, &mut summaries)?;
         for (summary, body) in summaries.into_iter().zip(bodies) {
             let body = body.ok_or_else(|| {
                 validation(
@@ -1891,10 +1894,21 @@ fn attach_gallery_image_geometry(
         .prepare(
             "SELECT refs.value, facts.source_key, facts.width, facts.height, facts.thumbhash
          FROM json_each(?1) AS refs
-         LEFT JOIN media_location AS locations
-           ON locations.scan = (SELECT active_scan FROM media_location_scan WHERE id = 1)
-           AND locations.relative_path = refs.value
-         JOIN media_index AS facts ON facts.source_key = coalesce(locations.location, refs.value)",
+         JOIN media_index AS facts ON facts.source_key = CASE
+           WHEN instr(refs.value, '/') = 0 THEN (
+             SELECT min(location) FROM (
+               SELECT location FROM media_location INDEXED BY idx_media_location_basename
+               WHERE scan = (SELECT active_scan FROM media_location_scan WHERE id = 1)
+                 AND basename = refs.value
+               LIMIT 2
+             ) HAVING count(*) = 1
+           )
+           ELSE coalesce((
+             SELECT location FROM media_location
+             WHERE scan = (SELECT active_scan FROM media_location_scan WHERE id = 1)
+               AND relative_path = refs.value
+           ), refs.value)
+         END",
         )
         .map_err(|error| from_sqlite(&error))?;
     let geometry = query
@@ -2173,56 +2187,61 @@ pub fn memo_ids_for_source_path(
     Ok(ids)
 }
 
-/// Loads tag names for one bounded page in a single statement.
-fn attach_tags(
+/// Hydrates tags and incoming-link counts inside the page snapshot. Keep the number of
+/// statements independent of the number of visible cards.
+fn attach_page_metadata(
     connection: &Connection,
     items: &mut [MemoSummary],
 ) -> Result<(), lomo_core::LomoError> {
     if items.is_empty() {
         return Ok(());
     }
-    let memo_ids = items
+    let ids = items
         .iter()
-        .map(|item| Value::Text(item.memo_id.clone()))
+        .map(|item| item.memo_id.as_str())
         .collect::<Vec<_>>();
-    let placeholders = std::iter::repeat_n("?", memo_ids.len())
-        .collect::<Vec<_>>()
-        .join(",");
-    let mut tags_by_memo = items
-        .iter()
-        .map(|item| (item.memo_id.clone(), Vec::<String>::new()))
+    let page = serde_json::to_string(&ids)
+        .map_err(|error| validation("invalid_page_ids", &error.to_string()))?;
+    let mut metadata = ids
+        .into_iter()
+        .map(|id| (id.to_owned(), (Vec::<String>::new(), 0_u32)))
         .collect::<BTreeMap<_, _>>();
+    let backlinks = crate::memo_reference::BACKLINKS;
     let mut stmt = connection
-        .prepare(&format!(
-            "SELECT mt.memo_id, tg.name FROM memo_tag mt \
-             JOIN tag tg ON tg.id = mt.tag_id \
-             WHERE mt.memo_id IN ({placeholders}) \
-             ORDER BY mt.memo_id, tg.name"
+        .prepare_cached(&format!(
+            "WITH page(id) AS (SELECT value FROM json_each(?1))
+             SELECT mt.memo_id, tg.name, 0 FROM memo_tag mt
+             JOIN tag tg ON tg.id = mt.tag_id
+             WHERE mt.memo_id IN (SELECT id FROM page)
+             UNION ALL
+             SELECT t.memo_id, NULL, count(DISTINCT s.memo_id)
+             {backlinks} AND t.memo_id IN (SELECT id FROM page)
+             GROUP BY t.memo_id
+             ORDER BY 1, 2"
         ))
         .map_err(|err| from_sqlite(&err))?;
-    let rows = stmt
-        .query_map(params_from_iter(memo_ids.iter()), |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })
-        .map_err(|err| from_sqlite(&err))?;
-    for row in rows {
-        let (memo_id, tag) = row.map_err(|err| from_sqlite(&err))?;
-        let tags = tags_by_memo.get_mut(&memo_id).ok_or_else(|| {
+    let mut rows = stmt.query([page]).map_err(|err| from_sqlite(&err))?;
+    while let Some(row) = rows.next().map_err(|err| from_sqlite(&err))? {
+        let id: String = row.get(0).map_err(|err| from_sqlite(&err))?;
+        let (tags, count) = metadata.get_mut(id.as_str()).ok_or_else(|| {
             validation(
-                "memo_tag_owner_missing",
-                "bulk tag query returned an owner outside the requested page",
+                "memo_metadata_owner_missing",
+                "metadata owner outside the requested page",
             )
         })?;
-        tags.push(tag);
+        if let Some(tag) = row
+            .get::<_, Option<String>>(1)
+            .map_err(|err| from_sqlite(&err))?
+        {
+            tags.push(tag);
+        } else {
+            *count = row.get(2).map_err(|err| from_sqlite(&err))?;
+        }
     }
-
     for item in items {
-        item.tags = tags_by_memo.remove(&item.memo_id).ok_or_else(|| {
-            validation(
-                "memo_tag_owner_missing",
-                "requested page item was missing from the bulk tag projection",
-            )
-        })?;
+        (item.tags, item.backlink_count) = metadata
+            .remove(&item.memo_id)
+            .ok_or_else(|| validation("memo_metadata_owner_missing", "missing page metadata"))?;
     }
     Ok(())
 }
@@ -2783,35 +2802,4 @@ pub fn memo_source_path(
         )
         .optional()
         .map_err(|err| from_sqlite(&err))
-}
-
-/// Only active reminder facts, without loading unrelated memo bodies or attachments.
-#[derive(Debug, Clone)]
-pub struct MemoReminderProjection {
-    pub memo_id: String,
-    pub reminders: Vec<lomo_workspace::ReminderReference>,
-}
-
-/// Reads the indexed active reminder partition.
-///
-/// # Errors
-/// Returns storage failures or malformed typed reminder projections.
-pub fn query_reminder_projections(
-    connection: &Connection,
-) -> Result<Vec<MemoReminderProjection>, lomo_core::LomoError> {
-    let mut statement = connection.prepare(
-        "SELECT memo_id,reminders_json FROM memo INDEXED BY idx_memo_reminders WHERE is_trashed=0 AND pending_operation_id IS NULL AND reminders_json!='[]'"
-    ).map_err(|error| from_sqlite(&error))?;
-    let rows = statement
-        .query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })
-        .map_err(|error| from_sqlite(&error))?;
-    rows.map(|row| {
-        let (memo_id, json) = row.map_err(|error| from_sqlite(&error))?;
-        let reminders = serde_json::from_str(&json)
-            .map_err(|error| corruption("invalid_reminder_projection", &error.to_string()))?;
-        Ok(MemoReminderProjection { memo_id, reminders })
-    })
-    .collect()
 }

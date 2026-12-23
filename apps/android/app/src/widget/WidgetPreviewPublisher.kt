@@ -1,7 +1,6 @@
 package com.lomo.app.widget
 
 import android.appwidget.AppWidgetManager
-import android.appwidget.AppWidgetProvider
 import android.appwidget.AppWidgetProviderInfo
 import android.content.ComponentName
 import android.content.Context
@@ -9,9 +8,7 @@ import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.os.Build
 import androidx.annotation.RequiresApi
-import androidx.glance.appwidget.GlanceAppWidget
 import androidx.glance.appwidget.composeForPreview
-import com.lomo.domain.usecase.DefaultDispatcherProvider
 import com.lomo.domain.usecase.DispatcherProvider
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.withContext
@@ -24,20 +21,6 @@ private const val WIDGET_PREVIEW_SCHEMA_VERSION = 1
 private const val WIDGET_PREVIEW_STAMP_FILE_NAME = "widget-preview-stamp.txt"
 private const val WIDGET_PREVIEW_TEMP_SUFFIX = ".tmp"
 
-internal enum class WidgetPreviewTarget {
-    QUICK_NOTES,
-    TASKS,
-    INSIGHTS,
-    REVIEW,
-}
-
-internal enum class WidgetPreviewPublishOutcome {
-    UnsupportedSdk,
-    UpToDate,
-    Published,
-    PartialFailure,
-}
-
 fun interface WidgetPreviewPublisher {
     suspend fun publishHomeScreenPreviewsIfNeeded()
 }
@@ -49,35 +32,24 @@ internal fun buildWidgetPreviewStamp(
     nightModeMask: Int,
 ): String = "$WIDGET_PREVIEW_SCHEMA_VERSION:$versionCode:$lastUpdateTime:$localeTag:$nightModeMask"
 
-internal class WidgetPreviewPublishCoordinator(
-    private val sdkInt: Int,
-    private val readStamp: suspend () -> String?,
-    private val writeStamp: suspend (String) -> Unit,
-    private val publishTarget: suspend (WidgetPreviewTarget) -> Boolean,
+internal suspend fun publishWidgetPreviews(
+    stampFile: File,
+    stamp: String,
+    ioDispatcher: CoroutineDispatcher,
+    publish: suspend (HomeWidget) -> Boolean,
 ) {
-    suspend fun publishIfNeeded(stamp: String): WidgetPreviewPublishOutcome {
-        if (sdkInt < Build.VERSION_CODES.VANILLA_ICE_CREAM) {
-            return WidgetPreviewPublishOutcome.UnsupportedSdk
-        }
-        if (readStamp() == stamp) {
-            return WidgetPreviewPublishOutcome.UpToDate
-        }
-        val allPublished =
-            WidgetPreviewTarget.entries.fold(true) { accumulated, target ->
-                val published = publishTarget(target)
-                accumulated && published
-            }
-        if (!allPublished) {
-            return WidgetPreviewPublishOutcome.PartialFailure
-        }
-        writeStamp(stamp)
-        return WidgetPreviewPublishOutcome.Published
+    if (withContext(ioDispatcher) { stampFile.isFile && stampFile.readText().trim() == stamp }) return
+    var complete = true
+    for (widget in HomeWidget.entries) {
+        // Platform rate limits can reject one preview while accepting the rest.
+        if (!publish(widget)) complete = false
     }
+    if (complete) writeStampAtomically(stampFile, stamp, ioDispatcher)
 }
 
 class AndroidWidgetPreviewPublisher(
     private val context: Context,
-    private val dispatcherProvider: DispatcherProvider = DefaultDispatcherProvider(),
+    private val dispatcherProvider: DispatcherProvider = DispatcherProvider.Default,
 ) : WidgetPreviewPublisher {
     private val stampFile: File = context.filesDir.resolve(WIDGET_PREVIEW_STAMP_FILE_NAME)
 
@@ -111,61 +83,19 @@ class AndroidWidgetPreviewPublisher(
                 localeTag = localeTag,
                 nightModeMask = nightModeMask,
             )
-        val providersByComponent =
-            appWidgetManager
-                .getInstalledProvidersForPackage(context.packageName, null)
-                .associateBy { it.provider }
-
-        val coordinator =
-            WidgetPreviewPublishCoordinator(
-                sdkInt = Build.VERSION.SDK_INT,
-                readStamp = {
-                    withContext(dispatcherProvider.io) {
-                        if (stampFile.isFile) stampFile.readText().trim() else null
-                    }
-                },
-                writeStamp = { newStamp ->
-                    writeStampAtomically(
-                        file = stampFile,
-                        value = newStamp,
-                        ioDispatcher = dispatcherProvider.io,
-                    )
-                },
-                publishTarget = { target ->
-                    val component = ComponentName(context, target.receiverClass())
-                    val info = providersByComponent[component]
-                    val remoteViews =
-                        withContext(dispatcherProvider.default) {
-                            target.glanceWidget().composeForPreview(
-                                context = context,
-                                widgetCategory = AppWidgetProviderInfo.WIDGET_CATEGORY_HOME_SCREEN,
-                                info = info,
-                            )
-                        }
-                    appWidgetManager.setWidgetPreview(
-                        component,
-                        AppWidgetProviderInfo.WIDGET_CATEGORY_HOME_SCREEN,
-                        remoteViews,
-                    )
-                },
-            )
-
-        coordinator.publishIfNeeded(stamp)
+        val providersByComponent by lazy {
+            appWidgetManager.getInstalledProvidersForPackage(context.packageName, null).associateBy { it.provider }
+        }
+        publishWidgetPreviews(stampFile, stamp, dispatcherProvider.io) { target ->
+            val component = ComponentName(context, target.receiver)
+            val info = providersByComponent[component]
+            val category = AppWidgetProviderInfo.WIDGET_CATEGORY_HOME_SCREEN
+            val remoteViews = withContext(dispatcherProvider.default) {
+                target.create().composeForPreview(context = context, widgetCategory = category, info = info)
+            }
+            appWidgetManager.setWidgetPreview(component, category, remoteViews)
+        }
     }
-}
-
-private fun WidgetPreviewTarget.receiverClass(): Class<out AppWidgetProvider> = when (this) {
-    WidgetPreviewTarget.QUICK_NOTES -> LomoWidgetReceiver::class.java
-    WidgetPreviewTarget.TASKS -> LomoTasksWidgetReceiver::class.java
-    WidgetPreviewTarget.INSIGHTS -> LomoInsightsWidgetReceiver::class.java
-    WidgetPreviewTarget.REVIEW -> LomoReviewWidgetReceiver::class.java
-}
-
-private fun WidgetPreviewTarget.glanceWidget(): GlanceAppWidget = when (this) {
-    WidgetPreviewTarget.QUICK_NOTES -> LomoWidget()
-    WidgetPreviewTarget.TASKS -> LomoTasksWidget()
-    WidgetPreviewTarget.INSIGHTS -> LomoInsightsWidget()
-    WidgetPreviewTarget.REVIEW -> LomoReviewWidget()
 }
 
 private suspend fun writeStampAtomically(file: File, value: String, ioDispatcher: CoroutineDispatcher) =

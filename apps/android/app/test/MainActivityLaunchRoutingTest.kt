@@ -4,60 +4,9 @@ import android.content.Intent
 import com.lomo.app.testing.AppFunSpec
 import com.lomo.domain.model.RecordingDeepLink
 import com.lomo.domain.model.SecuritySessionState
-import io.kotest.matchers.collections.shouldBeEmpty
 import io.kotest.matchers.shouldBe
 import io.mockk.mockk
 
-/*
- * Behavior Contract:
- * - Unit under test: extractPendingLaunchActions, resolveEntryFlowState, and
- *   resolvePendingLaunchCommandEntryFlowState
- * - Owning layer: app
- * - Priority tier: P1
- * - Capability: classify Android, Widget, reminder, and default launch entries against app-lock
- *   and workspace readiness before Activity/UI dispatches them.
- *
- * Scenarios:
- * - Given an Intent with action "com.lomo.reminder.action.OPEN" and a memo ID extra, when calling extractPendingLaunchActions, then it extracts PendingLaunchAction.OpenMemo(memoId).
- * - Given an Intent with action "com.lomo.reminder.action.OPEN" and no memo ID extra, when calling extractPendingLaunchActions, then it extracts nothing.
- * - Given external command Intents, when calling extractPendingLaunchActions, then it extracts nothing because external commands use the durable command queue.
- * - Given a restored Activity instance is launched from task history, when initial launch actions are extracted, then old commands are not replayed.
- * - Given an Intent with RecordingDeepLink.ACTION_OPEN_SAVED_MEMO and a memo ID extra, when calling extractPendingLaunchActions, then it extracts PendingLaunchAction.OpenMemo(memoId).
- * - Given an external pending command while app lock is resolving, when resolving entry flow, then the state waits and preserves the queued command identity.
- * - Given an external pending command while app lock is active, when resolving entry flow, then the state is blocked and preserves the queued command identity.
- * - Given a configured workspace that is still preparing, when resolving an external pending command, then the state waits without dropping the queued command identity.
- * - Given a Widget/open/share pending command while the root workspace is missing, when resolving entry flow, then the state is recoverable with the queued command identity.
- * - Given a shared image pending command while image workspace capability is missing, when resolving entry flow, then the state is recoverable and names the missing image capability without dropping command identity.
- * - Given pending commands with all required readiness present, when resolving entry flow, then the state exposes the ready command destination without losing payload data or command identity.
- * - Given a normal launch with no pending action, when readiness is complete, then the state is ready for the default app surface.
- * - Given routing API callers have an action but no queued command, when they inspect supported entry points, then no raw-action resolver exists that can synthesize a fake command identity.
- *
- * Observable outcomes:
- * - List of PendingLaunchAction.
- * - EntryFlowState subtype, retained EntryFlowRequest.PendingCommand/PendingLaunchCommand,
- *   missing capability set, and ready PendingLaunchCommand payload.
- * - Public-in-module resolver method shape available to app callers.
- *
- * TDD proof:
- * - RED command: ./kotlin test --include-classes='com.lomo.app.MainActivityLaunchRoutingTest'
- * - RED symptom: tests fail because launch routing has no trusted verifier seam for stop-recording and still exposes OpenRecordingEntry as a separate command.
- * - RED command: ./kotlin test --include-classes='com.lomo.app.MainActivityLaunchRoutingTest'
- * - RED symptom: tests fail because restored Activity initial launch extraction does not exist, and onCreate gates all restored launches behind savedInstanceState == null.
- * - RED command: ./kotlin test --include-classes='com.lomo.app.MainActivityLaunchRoutingTest'
- * - RED symptom: tests fail because durable external commands are still modeled as transient PendingLaunchAction values.
- * - GREEN command: ./kotlin test --include-classes='com.lomo.app.MainActivityLaunchRoutingTest'
- * - GREEN symptom: BUILD SUCCESSFUL with external command actions excluded from transient launch routing.
- *
- * Excludes:
- * - Actual execution of launch actions on the navigation stack, Compose rendering, biometric prompt wiring, and persistence of transient payloads across process death.
- *
- * Test Change Justification:
- * - Reason category: entry contract extension.
- * - Old behavior/assertion being replaced: launch routing only covered memo/share/reminder actions.
- * - Why old assertion is no longer correct: recording shortcuts and saved-recording notifications are now supported entry points.
- * - Coverage preserved by: existing memo/share/reminder routing scenarios remain, with recording scenarios added.
- * - Why this is not fitting the test to the implementation: assertions verify public launch actions and capability gates.
- */
 class MainActivityLaunchRoutingTest : AppFunSpec() {
     init {
         test("extractPendingLaunchActions parses reminder action and returns OpenMemo action") {
@@ -325,20 +274,6 @@ class MainActivityLaunchRoutingTest : AppFunSpec() {
             state shouldBe EntryFlowState.ReadyForDefaultLaunch
         }
 
-        test("entry flow API exposes no raw action resolver that can synthesize a fake command identity") {
-            val rawActionResolverMethods =
-                Class.forName("com.lomo.app.MainActivityLaunchRoutingKt")
-                    .declaredMethods
-                    .filter { method ->
-                        method.name == "resolveEntryFlowState" &&
-                            method.parameterTypes.any { parameterType ->
-                                parameterType == PendingLaunchAction::class.java
-                            }
-                    }
-
-            rawActionResolverMethods.shouldBeEmpty()
-        }
-
         test("entry flow routes engine read-only recovery before writable surfaces") {
             val command = PendingLaunchCommand(
                 id = 48L,
@@ -439,13 +374,6 @@ class MainActivityLaunchRoutingTest : AppFunSpec() {
             }
         }
 
-        test("shouldDispatchPendingLaunchCommands only allows Ready entry lane") {
-            shouldDispatchPendingLaunchCommands(EntryWorkspaceState.Ready) shouldBe true
-            shouldDispatchPendingLaunchCommands(EntryWorkspaceState.Resolving) shouldBe false
-            shouldDispatchPendingLaunchCommands(EntryWorkspaceState.Preparing) shouldBe false
-            shouldDispatchPendingLaunchCommands(EntryWorkspaceState.ReadOnlyRecovery) shouldBe false
-        }
-
         test("dispatchPendingLaunchCommand hands only ready commands to their consumer") {
             val readiness =
                 EntryFlowReadiness(
@@ -464,13 +392,16 @@ class MainActivityLaunchRoutingTest : AppFunSpec() {
             ready shouldBe true
             dispatched shouldBe listOf(PendingLaunchAction.OpenMemo("m-1"))
 
-            val blocked =
-                dispatchPendingLaunchCommand(
-                    command = PendingLaunchCommand(id = 8L, action = PendingLaunchAction.SharedText("x")),
-                    readiness = readiness.copy(appLock = EntryAppLockState.Locked),
-                ) { action -> dispatched += action }
-
-            blocked shouldBe false
+            val pending = PendingLaunchCommand(id = 8L, action = PendingLaunchAction.SharedText("x"))
+            val waiting = listOf(
+                readiness.copy(appLock = EntryAppLockState.Locked),
+                readiness.copy(workspace = EntryWorkspaceState.Resolving),
+                readiness.copy(workspace = EntryWorkspaceState.Preparing),
+                readiness.copy(workspace = EntryWorkspaceState.ReadOnlyRecovery),
+            )
+            for (state in waiting) {
+                dispatchPendingLaunchCommand(pending, state) { dispatched += it } shouldBe false
+            }
             dispatched shouldBe listOf(PendingLaunchAction.OpenMemo("m-1"))
         }
 

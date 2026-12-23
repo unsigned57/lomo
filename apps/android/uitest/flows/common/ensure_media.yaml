@@ -1,0 +1,32 @@
+# Select a dedicated folder before composing, so navigation never interrupts the draft.
+appId: com.lomo.app
+---
+- tapOn:
+    id: "benchmark_main_drawer_button"
+- tapOn: "Settings"
+- assertVisible:
+    id: "benchmark_settings_root"
+- waitForAnimationToEnd
+- runFlow:
+    when:
+      visible:
+        text: "Not set"
+        childOf:
+          id: "benchmark_settings_image_directory"
+    commands:
+      - evalScript: ${output.photoDir = "lomo-photos-" + Date.now()}
+      - tapOn:
+          id: "benchmark_settings_image_directory"
+      - tapOn:
+          id: "option_menu_create_dir"
+      - inputText: ${output.photoDir}
+      - tapOn: "OK"
+      - tapOn: "USE THIS FOLDER"
+      - tapOn: "Allow"
+      - extendedWaitUntil:
+          visible: ${output.photoDir}
+          timeout: 30000
+- tapOn:
+    id: "benchmark_settings_back_button"
+- assertVisible:
+    id: "benchmark_main_root"

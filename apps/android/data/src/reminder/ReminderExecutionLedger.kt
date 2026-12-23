@@ -1,7 +1,6 @@
 package com.lomo.data.reminder
 
 import android.content.Context
-import com.lomo.domain.usecase.DefaultDispatcherProvider
 import com.lomo.domain.usecase.DispatcherProvider
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -30,7 +29,7 @@ import java.util.concurrent.atomic.AtomicBoolean
  */
 internal class ReminderExecutionLedger(
     private val rootDir: File,
-    private val dispatcherProvider: DispatcherProvider = DefaultDispatcherProvider(),
+    private val dispatcherProvider: DispatcherProvider = DispatcherProvider.Default,
 ) {
     constructor(context: Context) : this(File(context.filesDir, "lomo-reminder-ledger"))
 

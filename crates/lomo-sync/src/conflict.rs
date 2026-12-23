@@ -6,6 +6,7 @@
 //! `SkipForNow`. Markdown `MergedBody` is re-parsed through the workspace owner parser + resource
 //! limits before acceptance.
 
+use crate::PublishObjectSource;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
@@ -13,9 +14,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::durable::{
-    SyncIdentityFence, SyncPaths, decode_sync_record, encode_sync_record, write_sync_record_atomic,
-};
+use crate::durable::{SyncIdentityFence, SyncPaths, decode_sync_record, write_sync_record_atomic};
 use crate::error::{conflict, corrupt_state, permission, resource_limit, storage, validation};
 use crate::limits::{
     MAX_CONFLICT_ARTIFACT_BYTES, MAX_CONFLICT_PAGE_ITEMS, MAX_DURABLE_RECORD_BYTES,
@@ -23,8 +22,7 @@ use crate::limits::{
 };
 use crate::pipeline::{
     ContentDigest, PathPublishStatus, PreparedRemoteBatch, ProviderNeutralIntent, PublishReceipt,
-    RemotePathEntry, RemotePublishContract, RemoteSnapshot, SyncPath, VerifiedRemoteState,
-    VerifyExpectation,
+    RemotePublishContract, RemoteSnapshot, SyncPath, VerifiedRemoteState, VerifyExpectation,
 };
 use crate::ports::RemoteSyncPort;
 use lomo_core::LomoError;
@@ -654,53 +652,6 @@ pub fn baseline_must_hold_for_path(session: &ConflictSession, path: &str) -> boo
     })
 }
 
-/// Removes conflict session file (recovery / identity reset). Does not touch user files.
-///
-/// # Errors
-///
-/// Storage when delete fails (missing is ok).
-pub fn clear_conflict_session(paths: &SyncPaths) -> Result<(), LomoError> {
-    if paths.conflicts.exists() {
-        fs::remove_file(&paths.conflicts).map_err(|err| {
-            storage(
-                "conflict_session_remove_failed",
-                &format!("cannot remove conflict session: {err}"),
-            )
-        })?;
-    }
-    Ok(())
-}
-
-/// Decodes raw framed conflict session bytes (for corrupt-state contracts).
-///
-/// # Errors
-///
-/// Corruption codes from the durable envelope.
-pub fn decode_conflict_session_bytes(bytes: &[u8]) -> Result<ConflictSession, LomoError> {
-    let (_schema, body) = decode_sync_record(bytes)?;
-    serde_json::from_str(&body).map_err(|err| {
-        corrupt_state(
-            "conflict_session_payload_invalid",
-            &format!("cannot decode conflict session payload: {err}"),
-        )
-    })
-}
-
-/// Encodes a session to framed bytes (test helper surface).
-///
-/// # Errors
-///
-/// Encoding errors.
-pub fn encode_conflict_session(session: &ConflictSession) -> Result<Vec<u8>, LomoError> {
-    let body = serde_json::to_string(session).map_err(|err| {
-        validation(
-            "conflict_session_encode_failed",
-            &format!("cannot serialize conflict session: {err}"),
-        )
-    })?;
-    encode_sync_record(SYNC_DURABLE_SCHEMA, &body)
-}
-
 fn read_conflict_revision(
     paths: &SyncPaths,
     expected_revision: u64,
@@ -716,12 +667,6 @@ fn read_conflict_revision(
         ));
     }
     Ok(session)
-}
-
-/// Resolves conflict artifact directory for a workspace (test/inspect).
-#[must_use]
-pub fn conflict_artifacts_dir(workspace_root: &Path) -> std::path::PathBuf {
-    SyncPaths::for_control_root(workspace_root).conflict_artifacts
 }
 
 /// Candidate body bytes for materializing durable conflict artifacts (local/remote/baseline).
@@ -805,39 +750,12 @@ impl ConflictBodySource {
 /// # Errors
 ///
 /// Validation when both sides are missing or a digest mismatches; storage/network from ports.
-pub fn load_conflict_bodies_for_open_pages(
-    workspace_root: &Path,
-    pages: &[PreparedRemoteBatch],
-    remote: &dyn RemoteSyncPort,
-) -> Result<ConflictBodySource, LomoError> {
-    let mut source = ConflictBodySource::empty();
-    for page in pages {
-        load_open_intent_bodies(workspace_root, &page.intents, remote, &mut source)?;
-    }
-    Ok(source)
-}
-
-/// Single-shot variant of [`load_conflict_bodies_for_open_pages`].
-///
-/// # Errors
-///
-/// Same as [`load_conflict_bodies_for_open_pages`].
 pub fn load_conflict_bodies_for_open_intents(
     workspace_root: &Path,
     intents: &[ProviderNeutralIntent],
     remote: &dyn RemoteSyncPort,
 ) -> Result<ConflictBodySource, LomoError> {
     let mut source = ConflictBodySource::empty();
-    load_open_intent_bodies(workspace_root, intents, remote, &mut source)?;
-    Ok(source)
-}
-
-fn load_open_intent_bodies(
-    workspace_root: &Path,
-    intents: &[ProviderNeutralIntent],
-    remote: &dyn RemoteSyncPort,
-    source: &mut ConflictBodySource,
-) -> Result<(), LomoError> {
     for intent in intents {
         let ProviderNeutralIntent::OpenConflict {
             path,
@@ -860,7 +778,7 @@ fn load_open_intent_bodies(
         }
         source.insert(path.as_str(), local, remote_bytes, None);
     }
-    Ok(())
+    Ok(source)
 }
 
 fn load_workspace_conflict_candidate(
@@ -933,55 +851,6 @@ pub fn materialize_conflicts_from_plan(
         &remote_tokens,
         bodies,
     )?;
-    write_open_conflict_session(paths, fence, session_id, records)
-}
-
-/// Materializes `OpenConflict` intents page-by-page into one durable session.
-///
-/// Each intent page uses only that page's remote tokens (page-bounded). Never builds a
-/// multi-page listing [`RemoteSnapshot`].
-///
-/// # Errors
-///
-/// Same as [`materialize_conflicts_from_plan`].
-pub fn materialize_conflicts_from_intent_pages(
-    paths: &SyncPaths,
-    fence: &SyncIdentityFence,
-    session_id: &str,
-    pages: &[PreparedRemoteBatch],
-    conflict_remote_entries: &[RemotePathEntry],
-    bodies: &ConflictBodySource,
-) -> Result<Option<ConflictSession>, LomoError> {
-    let token_by_path: BTreeMap<String, String> = conflict_remote_entries
-        .iter()
-        .filter_map(|entry| {
-            entry
-                .validator
-                .token()
-                .map(|token| (entry.path.as_str().to_owned(), token.to_owned()))
-        })
-        .collect();
-    let mut records = Vec::new();
-    for page in pages {
-        if page.open_conflict_count() == 0 {
-            continue;
-        }
-        let mut page_tokens = BTreeMap::new();
-        for intent in &page.intents {
-            if let ProviderNeutralIntent::OpenConflict { path, .. } = intent
-                && let Some(token) = token_by_path.get(path.as_str())
-            {
-                page_tokens.insert(path.as_str().to_owned(), token.clone());
-            }
-        }
-        records.extend(conflict_records_from_open_intents(
-            paths,
-            session_id,
-            &page.intents,
-            &page_tokens,
-            bodies,
-        )?);
-    }
     write_open_conflict_session(paths, fence, session_id, records)
 }
 
@@ -1415,7 +1284,7 @@ pub fn collect_resolved_present_bodies(
 /// - `ResolvedKeepLocal` / `ResolvedMerged` → load durable `local_artifact_ref` body, require
 ///   SHA-256(body) == session `local_digest`, then `EnsurePresent` with that digest and expected
 ///   remote token; verify; then baseline. The verified body map is returned as `publish_bodies` so
-///   adapters / `FakeRemotePort::with_objects` can bind an `ObjectSource` to the same bytes.
+///   adapters can bind an `ObjectSource` to the same bytes.
 /// - `ResolvedKeepRemote` → no remote write and **no** baseline advance here. Local workspace
 ///   apply uses [`collect_resolved_local_pull_mutations`] then `lomo-application::WorkspaceSession`
 ///   at the host/FFI edge, then [`advance_baseline_after_local_pull`]. Session status alone is

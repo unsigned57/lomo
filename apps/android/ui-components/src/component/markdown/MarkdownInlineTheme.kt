@@ -75,6 +75,7 @@ internal fun applyMarkdownInlineTheme(
             }
         }
         for (link in links) {
+            if (link.item !is androidx.compose.ui.text.LinkAnnotation.Url) continue
             addStyle(
                 SpanStyle(
                     color = colorScheme.primary,

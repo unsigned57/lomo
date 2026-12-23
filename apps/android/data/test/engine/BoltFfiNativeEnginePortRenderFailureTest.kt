@@ -15,24 +15,6 @@ import io.kotest.matchers.shouldBe
 import io.mockk.every
 import io.mockk.mockk
 
-/*
- * Behavior Contract:
- * Capability: the native render boundary converts every Rust refusal into a typed domain failure;
- *   owning layer: data engine port; priority: P0.
- * Scenarios:
- * - Given Rust refuses a render for its presentation budget (resource_limit /
- *   render_document_too_large), when the port renders, then MarkdownRenderContractException with
- *   that code surfaces — the same type the domain IR check raises for node-limit violations, so
- *   editor/preview consumers show their Failed state instead of crashing.
- * - Given Rust refuses a render for any other category, when the port renders, then a typed
- *   EngineCommandFailureException keeps the category, code and diagnostic.
- * Observable outcomes: thrown exception type, code and category.
- * TDD proof: RED 2026-11-10 (`./kotlin test --include-module=data
- *   --include-classes='com.lomo.data.engine.BoltFfiNativeEnginePortRenderFailureTest'`): the raw
- *   generated EngineError.Failure escaped — on emulator-5554 opening Edit on a memo beyond 8192
- *   render nodes crashed the main thread with it.
- * Excludes: Rust render budget semantics, Compose editor layout, workspace session routing.
- */
 class BoltFfiNativeEnginePortRenderFailureTest : DataFunSpec() {
     init {
         test("given a presentation budget refusal when rendering then a render contract failure carries its code") {

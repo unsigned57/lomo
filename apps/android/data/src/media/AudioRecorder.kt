@@ -7,7 +7,6 @@ import android.os.ParcelFileDescriptor
 import androidx.core.net.toUri
 import com.lomo.domain.model.StorageLocation
 import com.lomo.domain.repository.VoiceRecordingRepository
-import com.lomo.domain.usecase.DefaultDispatcherProvider
 import com.lomo.domain.usecase.DispatcherProvider
 import kotlinx.coroutines.withContext
 import timber.log.Timber
@@ -15,7 +14,7 @@ import kotlin.coroutines.cancellation.CancellationException
 
 class AudioRecorder(
     private val context: Context,
-    private val dispatcherProvider: DispatcherProvider = DefaultDispatcherProvider(),
+    private val dispatcherProvider: DispatcherProvider = DispatcherProvider.Default,
 ) : VoiceRecordingRepository {
     // behavior-contract: stateful-var-ok: this is process-owned resource/lease/job handle, not a query cache
     private var recorder: MediaRecorder? = null

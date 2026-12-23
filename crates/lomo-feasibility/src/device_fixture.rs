@@ -1018,11 +1018,16 @@ pub fn seed_device_git_remote(
     }
     std::fs::create_dir_all(bare).map_err(|error| err(format!("bare parent: {error}")))?;
     let mut bare_opts = RepositoryInitOptions::new();
-    bare_opts.bare(true).initial_head(GIT_BRANCH);
+    bare_opts
+        .bare(true)
+        .initial_head(GIT_BRANCH)
+        .map_err(|error| err(format!("initial branch: {error}")))?;
     Repository::init_opts(bare, &bare_opts).map_err(|error| err(format!("bare init: {error}")))?;
     std::fs::create_dir_all(seed).map_err(|error| err(format!("seed dir: {error}")))?;
     let mut work_opts = RepositoryInitOptions::new();
-    work_opts.initial_head(GIT_BRANCH);
+    work_opts
+        .initial_head(GIT_BRANCH)
+        .map_err(|error| err(format!("initial branch: {error}")))?;
     let work = Repository::init_opts(seed, &work_opts)
         .map_err(|error| err(format!("seed init: {error}")))?;
     let signature = Signature::now("lomo-perf-fixture", "perf@lomo.fixture")

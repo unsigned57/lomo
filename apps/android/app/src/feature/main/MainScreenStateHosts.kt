@@ -31,7 +31,9 @@ import com.lomo.app.feature.conflict.SyncConflictStateHost
 import com.lomo.app.feature.conflict.SyncConflictStateHostBindings
 import com.lomo.app.feature.image.ImageViewerRequest
 import com.lomo.app.feature.memo.MemoEditorHostBindings
+import com.lomo.app.feature.memo.MemoEditorScreenState
 import com.lomo.app.feature.memo.MemoMenuSelection
+import com.lomo.app.feature.memo.memoMenuPreferences
 import com.lomo.app.feature.memo.rememberMemoEditorController
 import com.lomo.domain.model.Memo
 import com.lomo.domain.model.MemoListFilter
@@ -40,8 +42,7 @@ import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.filter
-import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.launch
 import java.time.LocalDate
 
@@ -96,10 +97,7 @@ internal fun collectMainScreenUiSnapshot(
         quickSaveOnBackEnabled = appPreferences.quickSaveOnBackEnabled,
         scrollbarEnabled = appPreferences.scrollbarEnabled,
         quickBallConfig = appPreferences.quickBallConfig,
-        shareCardShowTime = appPreferences.shareCardShowTime,
-        shareCardShowSignature = appPreferences.shareCardShowBrand,
-        shareCardSignatureText = appPreferences.shareCardSignatureText,
-        customFontPath = appPreferences.customFontPath,
+        menuPreferences = appPreferences.memoMenuPreferences(),
         uiState = uiState,
         pendingNewMemoCreationEvent = pendingNewMemoCreationEvent,
     )
@@ -153,15 +151,15 @@ internal fun MainScreenDraftAutosaveEffect(
 ) {
     LaunchedEffect(editorController) {
         snapshotFlow {
-            DraftAutosaveState(
-                editingMemoId = editorController.editingMemo?.id,
-                text = editorController.inputValue.text,
-                isVisible = editorController.isVisible,
-            )
+            // A pending save owns the text. A late autosave must not recreate its cleared draft.
+            val creating = editorController.isVisible && editorController.editingMemo == null
+            if (creating && editorController.submission.canDismiss) {
+                editorController.inputValue.text
+            } else {
+                null
+            }
         }.debounce(DRAFT_AUTOSAVE_DEBOUNCE_MILLIS)
-            .distinctUntilChanged()
-            .filter { state -> state.editingMemoId == null && state.isVisible }
-            .map { state -> state.text }
+            .filterNotNull()
             .collect { text -> onSaveDraft(text) }
     }
 }
@@ -232,10 +230,7 @@ internal fun MainScreenContentHost(
         scope = hostState.scope,
         snackbarHostState = hostState.snackbarHostState,
         unknownErrorMessage = unknownErrorMessage,
-        shareCardShowTime = screenState.shareCardShowTime,
-        shareCardShowSignature = screenState.shareCardShowSignature,
-        shareCardSignatureText = screenState.shareCardSignatureText,
-        customFontPath = screenState.customFontPath,
+        menuPreferences = screenState.menuPreferences,
         quickSaveOnBackEnabled = screenState.quickSaveOnBackEnabled,
         inputToolbarToolOrder = screenState.inputToolbarToolOrder,
         availableTags = allTags,
@@ -249,7 +244,7 @@ internal fun MainScreenContentHost(
             hostState = hostState,
             contentBindings = contentBindings,
             onSidebarTagReorder = sidebarBindings.onUpdateTagOrder,
-            draftTextFlow = editorBindings.flows.draftText,
+            editorState = editorBindings.state,
             isRecordingFlow = recordingBindings.flows.isRecording,
             isRefreshing = isRefreshing,
             onNavigateToSettings = onNavigateToSettings,
@@ -275,7 +270,7 @@ private fun MainScreenNavigationContent(
     hostState: MainScreenHostState,
     contentBindings: MainContentHostBindings,
     onSidebarTagReorder: (List<String>) -> Unit,
-    draftTextFlow: StateFlow<String>,
+    editorState: StateFlow<MemoEditorScreenState>,
     isRecordingFlow: StateFlow<Boolean>,
     isRefreshing: Boolean,
     onNavigateToSettings: () -> Unit,
@@ -302,7 +297,7 @@ private fun MainScreenNavigationContent(
         rememberMainNavigationCallbacks(
             hostState = hostState,
             contentBindings = contentBindings,
-            draftTextFlow = draftTextFlow,
+            editorState = editorState,
             isRecordingFlow = isRecordingFlow,
             isWorkspaceReady = isWorkspaceReady,
             onNavigateToSettings = onNavigateToSettings,
@@ -506,7 +501,7 @@ private class MainNavigationCallbacks(
 private fun rememberMainNavigationCallbacks(
     hostState: MainScreenHostState,
     contentBindings: MainContentHostBindings,
-    draftTextFlow: StateFlow<String>,
+    editorState: StateFlow<MemoEditorScreenState>,
     isRecordingFlow: StateFlow<Boolean>,
     isWorkspaceReady: Boolean,
     onNavigateToSettings: () -> Unit,
@@ -517,7 +512,7 @@ private fun rememberMainNavigationCallbacks(
     return remember(
         hostState,
         contentBindings,
-        draftTextFlow,
+        editorState,
         isRecordingFlow,
         isWorkspaceReady,
         busyMessage,
@@ -535,10 +530,10 @@ private fun rememberMainNavigationCallbacks(
             },
             onOpenMemoFilterPanel = onOpenMemoFilterSheet,
             onOpenCreateMemo = {
-                hostState.editorController.openForCreate(draftTextFlow.value)
+                hostState.editorController.openForCreate(editorState.value.draftText)
             },
             onOpenLongText = {
-                hostState.editorController.openForCreate(draftTextFlow.value)
+                hostState.editorController.openForCreate(editorState.value.draftText)
                 hostState.editorController.setExpanded(true)
             },
             onStartRecording = {

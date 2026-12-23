@@ -1,67 +1,5 @@
 package com.lomo.domain.usecase
 
-/*
- * Behavior Contract:
- * Test Change Justification:
- * Reason category: explicit activation input adaptation.
- * Old behavior/assertion being replaced: root-only activations implicitly read attachment candidates from a journal.
- * Why old assertion is no longer correct: activation now receives a prepared attachment change explicitly;
- * these existing root-only calls select the committed attachment configuration with a null change.
- * Coverage preserved by: every existing mount, state and failure assertion is retained without weakening.
- * Why this is not fitting the test to the implementation: stale pending candidates must not influence restoration.
- * TDD proof: Regression preservation - transaction-green-first.log and verification-green.log under
- * target/lomo/reports/manual/directory-selection/; index-validation-red.log exposes premature activation.
- * Test Change Justification:
- * Reason category: unified storage transaction fixture adaptation.
- * Old behavior/assertion being replaced: root-only journal fixtures supplied a single candidate parameter.
- * Why old assertion is no longer correct: journal preparation also accepts a candidate attachment binding; these scenarios select only notes.
- * Coverage preserved by: every existing root transition outcome, journal-order and failure assertion is retained verbatim.
- * Why this is not fitting the test to the implementation: the added argument explicitly keeps these scenarios on their original root-only path.
- * TDD proof (transaction): target/lomo/reports/manual/directory-selection/transaction-red.log and verification-green.log.
- * - Unit under test: SwitchRootStorageUseCase.
- * - Owning layer: domain.
- * - Priority tier: P0.
- * - Capability: validate a candidate, durably prepare while committed selection remains unchanged,
- *   activate the engine-owned projection transaction, atomically commit, then reopen admissions.
- *   Failure restores previous engine authority, rolls back the journal, and reopens admissions.
- *   Soft non-Ready activation is a failure.
- *
- * Scenarios:
- * - Given a valid candidate, when switch succeeds, then the transition opens, selection persists,
- *   engine activation commits its projection, no second rebuild runs, and admissions reopen.
- * - Given candidate validation fails, when switch is requested, then nothing is persisted and no
- *   transition
- *   never begins.
- * - Given persist fails inside the transition, when switch aborts, then admissions reopen and rebuild
- *   does not run.
- * - Given activate fails after persist, when switch aborts, then previous selection and engine are
- *   restored through the same activation boundary, no external rebuild runs, and admissions reopen.
- * - Given Recovery on the committed location, when the same location is requested again, then a new
- *   activation generation runs without opening another root-transition journal.
- * - Given Ready on the committed location, when the same location is requested again, then activation
- *   is skipped.
- * - Given a prepared transition whose caller is cancelled mid-activation, when the caller abandons
- *   the wait, then the durable journal still reaches commit rather than staying prepared.
- *
- * Observable outcomes: ordered event log, transition count, admissibility, applied updates, activate calls,
- * absence of duplicate rebuilds.
- * TDD proof: fails before transition/validate/activate ordering is required by SwitchRootStorageUseCase;
- * A-SW-003 RED: successful activation still invoked the obsolete second rebuild owner.
- * Excludes: concrete SAF/engine open validation and UI navigation.
- *
- * Test Change Justification:
- * - Reason category: production memo persistence cutover from Room to lomo-store ports.
- * - Old behavior/assertion being replaced: switch and rollback paths invoked WorkspaceStateResolver
- *   after ManagedEngineSession activation had already rebuilt the Rust projection.
- * - Why old assertion is no longer correct: activation owns open, rebuild, verification, and promote
- *   as one transaction; a second rebuild duplicates SAF full scans and can desynchronize authority.
- * - Coverage preserved by: transition/validate/persist/activate ordering, restore-on-failure, and the
- *   explicit manual rebuild delegation scenario remain asserted.
- * - Coverage also preserved by: same-location Recovery retry reactivates; same-location Ready is a no-op.
- * - Why this is not fitting the test to the implementation: outcomes stay use-case event order and
- *   authority restore, not store SQL.
- */
-
 import com.lomo.domain.model.EngineFailureCategory
 import com.lomo.domain.model.EngineReadiness
 import com.lomo.domain.model.EngineRetryDisposition
@@ -72,7 +10,6 @@ import com.lomo.domain.testing.DomainFunSpec
 import com.lomo.domain.testing.fakes.FakeDirectorySettingsRepository
 import com.lomo.domain.testing.fakes.FakeEngineReadinessRepository
 import com.lomo.domain.testing.fakes.FakeWorkspaceMutationLease
-import com.lomo.domain.testing.fakes.FakeWorkspaceStateResolver
 import io.kotest.matchers.shouldBe
 import io.kotest.matchers.types.shouldBeInstanceOf
 import kotlinx.coroutines.CompletableDeferred
@@ -84,7 +21,6 @@ import kotlinx.coroutines.test.runTest
 class SwitchRootStorageUseCaseTest : DomainFunSpec() {
     private val eventLog = mutableListOf<String>()
     private val directorySettingsRepository = FakeDirectorySettingsRepository(eventLog)
-    private val workspaceStateResolver = FakeWorkspaceStateResolver(eventLog)
     private val workspaceMutationLease = FakeWorkspaceMutationLease()
     private val engineReadinessRepository = FakeEngineReadinessRepository()
     private lateinit var useCase: SwitchRootStorageUseCase
@@ -93,9 +29,6 @@ class SwitchRootStorageUseCaseTest : DomainFunSpec() {
         beforeTest {
             eventLog.clear()
             directorySettingsRepository.applyFailure = null
-            workspaceStateResolver.rebuildFailure = null
-            workspaceStateResolver.remainingRebuildFailures = 0
-            workspaceStateResolver.remainingRebuildFailure = null
             engineReadinessRepository.remainingActivateFailures = 0
             engineReadinessRepository.activateCount = 0
             engineReadinessRepository.clearCount = 0
@@ -103,7 +36,6 @@ class SwitchRootStorageUseCaseTest : DomainFunSpec() {
             useCase =
                 SwitchRootStorageUseCase(
                     directorySettingsRepository = directorySettingsRepository,
-                    workspaceStateResolver = workspaceStateResolver,
                     workspaceMutationLease = workspaceMutationLease,
                     engineReadinessRepository = engineReadinessRepository,
                     workspaceCandidateValidator =
@@ -123,7 +55,6 @@ class SwitchRootStorageUseCaseTest : DomainFunSpec() {
                 useCase.updateRootLocation(location)
 
                 directorySettingsRepository.appliedUpdates shouldBe emptyList()
-                workspaceStateResolver.rebuildCallCount shouldBe 0
                 engineReadinessRepository.activateCount shouldBe 1
                 engineReadinessRepository.lastActivated shouldBe location
                 workspaceMutationLease.transitionCount shouldBe 1
@@ -174,7 +105,6 @@ class SwitchRootStorageUseCaseTest : DomainFunSpec() {
                 val failing =
                     SwitchRootStorageUseCase(
                         directorySettingsRepository = directorySettingsRepository,
-                        workspaceStateResolver = workspaceStateResolver,
                         workspaceMutationLease = workspaceMutationLease,
                         engineReadinessRepository = engineReadinessRepository,
                         workspaceCandidateValidator =
@@ -188,7 +118,6 @@ class SwitchRootStorageUseCaseTest : DomainFunSpec() {
 
                 error.shouldBeInstanceOf<IllegalStateException>()
                 directorySettingsRepository.appliedUpdates shouldBe emptyList()
-                workspaceStateResolver.rebuildCallCount shouldBe 0
                 engineReadinessRepository.activateCount shouldBe 0
                 workspaceMutationLease.transitionCount shouldBe 0
                 eventLog shouldBe listOf("workspace.validateCandidate")
@@ -205,7 +134,6 @@ class SwitchRootStorageUseCaseTest : DomainFunSpec() {
 
                 error.shouldBeInstanceOf<IllegalStateException>()
                 directorySettingsRepository.appliedUpdates shouldBe emptyList()
-                workspaceStateResolver.rebuildCallCount shouldBe 0
                 engineReadinessRepository.activateCount shouldBe 0
                 workspaceMutationLease.transitionCount shouldBe 1
                 workspaceMutationLease.isWritable() shouldBe true
@@ -226,7 +154,6 @@ class SwitchRootStorageUseCaseTest : DomainFunSpec() {
                 error.shouldBeInstanceOf<IllegalStateException>()
                 // The candidate remains uncommitted; recovery reopens the previous authority.
                 directorySettingsRepository.appliedUpdates shouldBe emptyList()
-                workspaceStateResolver.rebuildCallCount shouldBe 0
                 // activate attempted for candidate then for restore
                 engineReadinessRepository.activateCount shouldBe 2
                 workspaceMutationLease.transitionCount shouldBe 1
@@ -318,15 +245,6 @@ class SwitchRootStorageUseCaseTest : DomainFunSpec() {
                 engineReadinessRepository.activateCount shouldBe 0
                 workspaceMutationLease.transitionCount shouldBe 0
                 eventLog shouldBe listOf("workspace.validateCandidate")
-            }
-        }
-
-        test("rebuildCurrentWorkspace delegates to local workspace resolver") {
-            runTest {
-                useCase.rebuildCurrentWorkspace()
-
-                workspaceStateResolver.rebuildCallCount shouldBe 1
-                eventLog shouldBe listOf("workspace.rebuildFromCurrentWorkspace")
             }
         }
 

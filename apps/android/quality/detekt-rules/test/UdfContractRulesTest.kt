@@ -15,51 +15,6 @@ import java.nio.file.Files
 import kotlin.io.path.createDirectories
 import kotlin.io.path.writeText
 
-/*
- * Behavior Contract:
- * - Unit under test: PagingDataCachedInRule, NoWriteOnlyStateFlowRule, NoCollaboratorDefaultArgRule
- * - Owning layer: quality (UDF contract guardrails for paging, write-only state, and collaborator wiring;
- *   quality/udf-contract.md)
- * - Priority tier: P1
- *
- * Capability:
- * - Flow<PagingData<*>> surfaces in app/src production must terminate in cachedIn(...) before exposure
- *   (Audit F10 audit-01 / D6 audit-07).
- * - A private MutableStateFlow that is only ever written (.value assignment / update receiver) and never
- *   read in its class is a leaking accumulator and must be read through the screen-state machine or deleted
- *   (Audit RF4 audit-04); write-only-flow-ok registers cross-file readers.
- * - A constructor value parameter must not default-instantiate a configured collaborator token
- *   (Bus/Registry/Coordinator) — default values mint orphan collaborators outside the composition root
- *   (Audit Q6 audit-03); collaborator-default-ok registers the exception.
- *
- * Scenarios:
- * - Given an app/src Flow<PagingData> property/function whose chain lacks cachedIn, when linted, then it is
- *   reported; a cachedIn chain, or a pure pass-through delegation without any call, is legal.
- * - Given a private write-only MutableStateFlow, when linted, then it is reported; any read occurrence
- *   (bare reference, .value read, collection) keeps it legal, as does the write-only-flow-ok marker.
- * - Given a constructor value parameter with a default whose type contains a configured token, when linted,
- *   then it is reported; without a default, without a token match, or with collaborator-default-ok it is legal.
- *
- * Observable outcomes:
- * - Registered rule presence, finding counts, and finding message content for production fixtures.
- *
- * TDD proof:
- * - Fails before the rules exist because uncached PagingData, write-only StateFlow, and defaulted
- *   collaborator constructors compile without findings.
- *
- * Excludes:
- * - Type resolution across files, non-Flow PagingData surfaces, and test-source configurations.
- *
- * Test Change Justification:
- * Reason category: Documentation-location migration
- * Old behavior/assertion being replaced: `message shouldContain "docs/udf-contract.md"`.
- * Why old assertion is no longer correct: the contract lives in quality/ now (engineering contracts sit
- *   with quality/, not with the user-facing docs/ assets), and the rules cite the moved path.
- * Coverage preserved by: the same four assertions still require each targeted finding to cite the contract
- *   path, so a rule that stops citing the contract still fails.
- * Why this is not fitting the test to the implementation: only the cited directory changed; the rule
- *   detection logic, finding counts, and the "finding must cite the contract" guard are unchanged.
- */
 class UdfContractRulesTest :
     FunSpec({
         test("registers PagingDataCachedIn, NoWriteOnlyStateFlow, and NoCollaboratorDefaultArg in rule set") {

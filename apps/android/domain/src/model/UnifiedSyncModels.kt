@@ -44,7 +44,10 @@ sealed interface UnifiedSyncState {
 sealed interface UnifiedSyncResult {
     val provider: SyncBackendType
 
-    data class Success(override val provider: SyncBackendType, val message: String) : UnifiedSyncResult
+    /** A probe or reset finishes synchronously and cannot enqueue work or open a review. */
+    sealed interface Immediate : UnifiedSyncResult
+
+    data class Success(override val provider: SyncBackendType, val message: String) : Immediate
 
     /**
      * The work was accepted by the scheduler — **not** a completed sync.
@@ -54,9 +57,9 @@ sealed interface UnifiedSyncResult {
      */
     data class Accepted(override val provider: SyncBackendType, val message: String) : UnifiedSyncResult
 
-    data class Error(override val provider: SyncBackendType, val error: UnifiedSyncError) : UnifiedSyncResult
+    data class Error(override val provider: SyncBackendType, val error: UnifiedSyncError) : Immediate
 
-    data class NotConfigured(override val provider: SyncBackendType, val error: UnifiedSyncError) : UnifiedSyncResult
+    data class NotConfigured(override val provider: SyncBackendType, val error: UnifiedSyncError) : Immediate
 
     data class Conflict(override val provider: SyncBackendType, val message: String, val conflicts: SyncConflictSet) :
         UnifiedSyncResult

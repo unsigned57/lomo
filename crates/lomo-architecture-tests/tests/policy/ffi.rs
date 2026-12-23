@@ -951,57 +951,102 @@ pub fn install_app_data_koin_runtime_edge(
     Ok(())
 }
 
+impl ResolvedGraph {
+    /// Only a manifest entry or a registration reachable from one can start a live path.
+    fn reachable<'a>(
+        &'a self,
+        edges: impl Iterator<Item = (&'a str, &'a str)>,
+    ) -> BTreeSet<&'a str> {
+        let registrations = self
+            .references
+            .iter()
+            .filter(|(_, target)| self.roots.contains(target) && self.classes.contains(target))
+            .map(|(from, to)| (from.as_str(), to.as_str()));
+        let mut outgoing: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for (from, to) in edges.chain(registrations) {
+            outgoing.entry(from).or_default().push(to);
+        }
+        let mut pending: Vec<_> = self
+            .roots
+            .intersection(&self.manifest)
+            .filter(|name| self.classes.contains(*name))
+            .map(String::as_str)
+            .collect();
+        let mut live = BTreeSet::new();
+        while let Some(node) = pending.pop() {
+            if live.insert(node)
+                && let Some(targets) = outgoing.get(node)
+            {
+                pending.extend(targets);
+            }
+        }
+        live
+    }
+
+    fn use_case_violations(&self) -> Vec<Violation> {
+        let use_cases: BTreeSet<_> = self
+            .classes
+            .iter()
+            .map(String::as_str)
+            .filter(|name| name.starts_with("com.lomo.domain.") && name.ends_with("UseCase"))
+            .collect();
+        if use_cases.is_empty() {
+            return Vec::new();
+        }
+        // Koin binds every use case. That alone cannot make a dependency cycle live.
+        // A resolved method call (or a bound callback supplied to a consumer) reaches
+        // its receiver, including dependencies constructed by that receiver.
+        let members: BTreeMap<_, _> = self
+            .edges
+            .iter()
+            .chain(&self.references)
+            .filter_map(|(_, target)| {
+                let (owner, _) = target.rsplit_once('.')?;
+                use_cases
+                    .contains(owner)
+                    .then_some((target.as_str(), owner))
+            })
+            .collect();
+        let callbacks = self
+            .references
+            .iter()
+            .filter(|(_, target)| members.contains_key(target.as_str()));
+        let calls = self
+            .edges
+            .iter()
+            .chain(callbacks)
+            .filter(|(from, to)| {
+                !(from.contains(".di.")
+                    && (use_cases.contains(to.as_str()) || members.contains_key(to.as_str())))
+            })
+            .map(|(from, to)| (from.as_str(), to.as_str()));
+        let live =
+            self.reachable(calls.chain(members.iter().map(|(&method, &owner)| (method, owner))));
+        use_cases
+            .difference(&live)
+            .map(|name| {
+                Violation::new(
+                    "domain-use-case-consumer",
+                    *name,
+                    "no live production consumer outside dependency injection",
+                )
+            })
+            .collect()
+    }
+}
+
 pub fn contract_violations(
     exports: &BTreeSet<Export>,
     generated: &BTreeSet<String>,
     graph: &ResolvedGraph,
 ) -> Vec<Violation> {
-    let mut violations = Vec::new();
-    // Instantiation evidence must come from a *live* context. Manifest registration
-    // is unconditional platform evidence, so manifest-declared holder classes seed
-    // reachability directly. A construction edge or a factory reference mints an
-    // entry point only when its *source* is reachable — `X()` or `register(::X)`
-    // inside dead code constructs nothing at runtime. The worklist therefore
-    // interleaves evidence validation with propagation: every edge target becomes
-    // reachable, and a `references` target that is a declared root class becomes an
-    // entry point when the registration site itself is live.
-    let mut reachable: BTreeSet<String> = BTreeSet::new();
-    let mut queue: Vec<String> = Vec::new();
-    for root in &graph.roots {
-        if graph.classes.contains(root)
-            && graph.manifest.contains(root)
-            && reachable.insert(root.clone())
-        {
-            queue.push(root.clone());
-        }
-    }
-    let mut calls: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-    for (from, to) in &graph.edges {
-        calls.entry(from).or_default().push(to);
-    }
-    let mut registrations: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-    for (from, to) in &graph.references {
-        registrations.entry(from).or_default().push(to);
-    }
-    while let Some(from) = queue.pop() {
-        if let Some(targets) = calls.get(from.as_str()) {
-            for target in targets {
-                if reachable.insert((*target).to_owned()) {
-                    queue.push((*target).to_owned());
-                }
-            }
-        }
-        if let Some(targets) = registrations.get(from.as_str()) {
-            for target in targets {
-                if graph.roots.contains(*target)
-                    && graph.classes.contains(*target)
-                    && reachable.insert((*target).to_owned())
-                {
-                    queue.push((*target).to_owned());
-                }
-            }
-        }
-    }
+    let mut violations = graph.use_case_violations();
+    let reachable = graph.reachable(
+        graph
+            .edges
+            .iter()
+            .map(|(from, to)| (from.as_str(), to.as_str())),
+    );
     for root in &graph.roots {
         if !graph.classes.contains(root) {
             violations.push(Violation::new(
@@ -1009,7 +1054,7 @@ pub fn contract_violations(
                 root,
                 format!("{root} is not a declared production holder class"),
             ));
-        } else if !reachable.contains(root) {
+        } else if !reachable.contains(root.as_str()) {
             violations.push(Violation::new(
                 "ffi-graph-entry",
                 root,
@@ -1031,14 +1076,14 @@ pub fn contract_violations(
         }
         let consumed = match export.kind {
             ExportKind::Callback => graph.edges.iter().any(|(base, implementation)| {
-                base == &export.kotlin && reachable.contains(implementation)
+                base == &export.kotlin && reachable.contains(implementation.as_str())
             }),
-            ExportKind::Callable => reachable.contains(&export.kotlin),
+            ExportKind::Callable => reachable.contains(export.kotlin.as_str()),
             ExportKind::Class => {
                 let member_prefix = format!("{}.", export.kotlin);
-                reachable.contains(&export.kotlin)
+                reachable.contains(export.kotlin.as_str())
                     || reachable.iter().any(|symbol| {
-                        symbol.starts_with(&member_prefix) && generated.contains(symbol)
+                        symbol.starts_with(&member_prefix) && generated.contains(*symbol)
                     })
             }
         };
@@ -1480,28 +1525,6 @@ pub fn workspace_exports(root: &Path) -> Result<BTreeSet<Export>, String> {
 }
 
 /// Reads a `[from, to]` pair list from a fact document into `target`.
-fn read_pairs(
-    facts: &serde_json::Value,
-    key: &str,
-    target: &mut BTreeSet<(String, String)>,
-) -> Result<(), String> {
-    for edge in facts
-        .get(key)
-        .and_then(serde_json::Value::as_array)
-        .ok_or_else(|| format!("{key} edges missing"))?
-    {
-        let values = edge.as_array().ok_or("call edge must be an array")?;
-        let [from, to] = values.as_slice() else {
-            return Err(format!("{key} edge requires two symbols"));
-        };
-        target.insert((
-            from.as_str().ok_or("caller identity")?.to_owned(),
-            to.as_str().ok_or("callee identity")?.to_owned(),
-        ));
-    }
-    Ok(())
-}
-
 /// `namespace:` declared in a module's `module.yaml` — the package the manifest's
 /// relative component names resolve against.
 fn module_namespace(root: &Path, module: &str) -> Result<String, String> {
@@ -1859,34 +1882,33 @@ fn mint_manifest_component(
     Ok(())
 }
 
-fn read_json(path: &Path) -> Result<serde_json::Value, String> {
-    serde_json::from_slice(&fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?)
-        .map_err(|error| error.to_string())
+#[derive(serde::Deserialize)]
+struct SymbolFile {
+    schema_version: u32,
+    path: PathBuf,
+    source_digest: String,
+    declarations: BTreeSet<String>,
+    // The generated ABI catalogue carries declarations only.
+    #[serde(flatten)]
+    relations: Option<Relations>,
 }
 
-fn string<'a>(value: &'a serde_json::Value, key: &str) -> Result<&'a str, String> {
-    value
-        .get(key)
-        .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| format!("missing string {key}"))
+#[derive(serde::Deserialize)]
+struct Relations {
+    classes: BTreeSet<String>,
+    roots: BTreeSet<String>,
+    edges: BTreeSet<(String, String)>,
+    references: BTreeSet<(String, String)>,
+    invoked_parameters: BTreeSet<String>,
+    arguments: Vec<(String, String, String)>,
 }
 
-fn strings(value: &serde_json::Value, key: &str) -> Result<BTreeSet<String>, String> {
-    value
-        .get(key)
-        .and_then(serde_json::Value::as_array)
-        .ok_or_else(|| format!("missing list {key}"))?
-        .iter()
-        .map(|value| {
-            value
-                .as_str()
-                .map(str::to_owned)
-                .ok_or_else(|| format!("invalid symbol in {key}"))
-        })
-        .collect()
+fn read_symbols(path: &Path) -> Result<Vec<SymbolFile>, String> {
+    let bytes = fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    serde_json::from_slice(&bytes).map_err(|error| format!("{}: {error}", path.display()))
 }
 
-/// Loads schema-3 resolved symbol facts for every production source file, plus the
+/// Loads resolved symbol facts for every production source file, plus the
 /// manifest-declared components each module's `AndroidManifest.xml` registers.
 ///
 /// # Errors
@@ -1900,37 +1922,37 @@ pub fn load_graph(
 ) -> Result<(BTreeSet<String>, ResolvedGraph), String> {
     let mut graph = ResolvedGraph::default();
     let mut generated = None;
+    let mut arguments = Vec::new();
+    let mut invoked = BTreeSet::new();
+    let bridge = root.join("apps/android/native-bindings/src/LomoNativeBridge.kt");
     for module in ["app", "data", "domain", "ui-components"] {
         graph.manifest.extend(manifest_components(root, module)?);
-        let index = read_json(&facts_root.join(format!("index-{module}.json")))?;
-        let directory = Path::new(string(&index, "directory")?);
-        let mut observed = BTreeSet::new();
-        for entry in fs::read_dir(directory).map_err(|error| error.to_string())? {
-            let path = entry.map_err(|error| error.to_string())?.path();
-            if path.extension().is_none_or(|extension| extension != "json") {
-                continue;
-            }
-            let facts = read_json(&path)?;
-            if facts
-                .get("schema_version")
-                .and_then(serde_json::Value::as_u64)
-                != Some(3)
-            {
+        let mut expected: BTreeSet<_> =
+            super::source_files(root, &format!("apps/android/{module}/src"))?
+                .into_iter()
+                .filter(|path| path.extension().is_some_and(|extension| extension == "kt"))
+                .collect();
+        expected.insert(bridge.clone());
+        for facts in read_symbols(&facts_root.join(format!("index-{module}.json")))? {
+            if facts.schema_version != 4 {
                 return Err("unsupported resolved graph schema".to_owned());
             }
-            let source = Path::new(string(&facts, "path")?);
+            let source = &facts.path;
+            if !expected.remove(source) {
+                return Err(format!(
+                    "unexpected or duplicate symbol input for {module}: {}",
+                    source.display()
+                ));
+            }
             let bytes = fs::read(source).map_err(|error| error.to_string())?;
-            if lomo_core::hex_encode(&Sha256::digest(bytes)) != string(&facts, "source_digest")? {
+            if lomo_core::hex_encode(&Sha256::digest(bytes)) != facts.source_digest {
                 return Err(format!(
                     "stale resolved symbol facts for {}",
                     source.display()
                 ));
             }
-            let declarations = strings(&facts, "declarations")?;
-            if path
-                .file_name()
-                .is_some_and(|name| name == "generated.json")
-            {
+            let declarations = facts.declarations;
+            if source == &bridge {
                 if let Some(previous) = &generated
                     && previous != &declarations
                 {
@@ -1939,27 +1961,28 @@ pub fn load_graph(
                 generated = Some(declarations);
                 continue;
             }
-            if !source.starts_with(root.join(format!("apps/android/{module}/src"))) {
-                return Err(format!("non-production symbol input {}", source.display()));
-            }
-            observed.insert(source.to_owned());
             graph.declarations.extend(declarations);
-            graph.classes.extend(strings(&facts, "classes")?);
-            graph.roots.extend(strings(&facts, "roots")?);
-            read_pairs(&facts, "edges", &mut graph.edges)?;
-            read_pairs(&facts, "references", &mut graph.references)?;
+            let relations = facts
+                .relations
+                .ok_or_else(|| format!("missing resolved calls for {}", source.display()))?;
+            graph.classes.extend(relations.classes);
+            graph.roots.extend(relations.roots);
+            graph.edges.extend(relations.edges);
+            graph.references.extend(relations.references);
+            arguments.extend(relations.arguments);
+            invoked.extend(relations.invoked_parameters);
         }
-        let expected: BTreeSet<_> =
-            super::source_files(root, &format!("apps/android/{module}/src"))?
-                .into_iter()
-                .filter(|path| path.extension().is_some_and(|extension| extension == "kt"))
-                .collect();
-        if observed != expected {
+        if !expected.is_empty() {
             return Err(format!(
-                "incomplete resolved call graph for {module}: missing {:?}, unexpected {:?}",
-                expected.difference(&observed).collect::<Vec<_>>(),
-                observed.difference(&expected).collect::<Vec<_>>()
+                "incomplete resolved call graph for {module}: missing {expected:?}"
             ));
+        }
+    }
+    // A function value alone is inert. Match its resolved parameter across files
+    // before connecting the actual caller to the implementation it executes.
+    for (caller, parameter, target) in arguments {
+        if invoked.contains(&parameter) {
+            graph.edges.insert((caller, target));
         }
     }
     install_app_data_koin_runtime_edge(root, &mut graph)?;

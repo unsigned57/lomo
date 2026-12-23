@@ -5,11 +5,7 @@ import androidx.compose.runtime.remember
 import androidx.paging.compose.LazyPagingItems
 import com.lomo.ui.component.common.uniqueMemoListRenderKeys
 import kotlinx.collections.immutable.ImmutableList
-import kotlinx.collections.immutable.ImmutableSet
 import kotlinx.collections.immutable.toPersistentList
-
-private const val MEMO_LIST_SCROLLBAR_CONTENT_HASH_MULTIPLIER = 31
-private const val MEMO_LIST_SCROLLBAR_CONTENT_HASH_SAMPLE_COUNT = 20
 
 internal fun memoListItemKey(
     index: Int,
@@ -84,46 +80,6 @@ internal fun rememberMemoListRenderKeys(
                 pagedMemos = pagedMemos,
             )
         },
-    )
-}
-
-@Composable
-internal fun rememberMemoListScrollbarContentGeneration(
-    snapshotMemos: List<MemoUiModel>,
-    deletingIds: ImmutableSet<String>,
-    scrollbarItemCount: Int,
-): MemoListScrollbarContentGeneration = remember(snapshotMemos, deletingIds, scrollbarItemCount) {
-    buildMemoListScrollbarContentGeneration(
-        snapshotMemos = snapshotMemos,
-        deletingIds = deletingIds,
-        scrollbarItemCount = scrollbarItemCount,
-    )
-}
-
-internal data class MemoListScrollbarContentGeneration(
-    val itemCount: Int,
-    val contentHash: Int,
-    val deletingIdsHash: Int,
-)
-
-private fun buildMemoListScrollbarContentGeneration(
-    snapshotMemos: List<MemoUiModel>,
-    deletingIds: ImmutableSet<String>,
-    scrollbarItemCount: Int,
-): MemoListScrollbarContentGeneration {
-    var contentHash = 1
-    snapshotMemos.take(MEMO_LIST_SCROLLBAR_CONTENT_HASH_SAMPLE_COUNT).forEach { uiModel ->
-        val memo = uiModel.memo
-        contentHash = MEMO_LIST_SCROLLBAR_CONTENT_HASH_MULTIPLIER * contentHash + memo.id.hashCode()
-        contentHash = MEMO_LIST_SCROLLBAR_CONTENT_HASH_MULTIPLIER * contentHash + memo.updatedAt.hashCode()
-        contentHash = MEMO_LIST_SCROLLBAR_CONTENT_HASH_MULTIPLIER * contentHash + memo.rawContent.hashCode()
-        contentHash = MEMO_LIST_SCROLLBAR_CONTENT_HASH_MULTIPLIER * contentHash + uiModel.imageUrls.hashCode()
-        contentHash = MEMO_LIST_SCROLLBAR_CONTENT_HASH_MULTIPLIER * contentHash + uiModel.shouldShowExpand.hashCode()
-    }
-    return MemoListScrollbarContentGeneration(
-        itemCount = scrollbarItemCount,
-        contentHash = contentHash,
-        deletingIdsHash = deletingIds.hashCode(),
     )
 }
 

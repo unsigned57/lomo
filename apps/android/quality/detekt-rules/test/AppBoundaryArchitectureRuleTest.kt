@@ -12,32 +12,6 @@ import java.nio.file.Files
 import kotlin.io.path.createDirectories
 import kotlin.io.path.writeText
 
-/*
- * Behavior Contract:
- * - Unit under test: AppManifestBoundary through the registered Detekt provider.
- * - Owning layer: quality; priority P0.
- * - Capability: app packaging may register data background services/receivers, while UI/application
- *   components remain outside the data boundary.
- * Scenarios:
- * - Given a data activity/application component, when parsed under any Android namespace prefix, then it is rejected.
- * - Given a data receiver/service, when registered by app packaging, then it is accepted.
- * - Given comments or app-owned components, when parsed, then they create no forbidden edge.
- * - Given malformed XML or a document type, when checked, then invalid input is surfaced.
- * Observable outcomes: Detekt findings identify component names or invalid manifest input.
- * TDD proof: the previous regex failed both comment and namespace-prefix scenarios (7 run, 2 failed).
- * Excludes: manifest merging, product implementation, and dependency direction (owned by the
- * Rust architecture tests using parsed Amper YAML).
- * Test Change Justification:
- * Reason category: packaging boundary correction required by observed APK omissions.
- * Old behavior/assertion being replaced: all data component registrations were forbidden.
- * Why old assertion is no longer correct: library AARs discard source manifests, so app packaging
- *   must register background services/receivers for the OS to reach data implementations.
- * Coverage preserved by: activity/application rejections, namespace-prefix controls, malformed
- *   XML rejection, and positive receiver/service fixtures; Kotlin compile scope stays runtime-only.
- * Why this is not fitting the test to the implementation: the installed pre-fix APK lacks actual
- *   permissions/components; target/lomo/reports/manual/reminder-alarm/package-before.txt records RED.
-
- */
 class AppBoundaryArchitectureRuleTest :
     FunSpec({
         test("reports a data activity in the app manifest") {

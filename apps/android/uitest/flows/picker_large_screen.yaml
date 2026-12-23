@@ -1,10 +1,8 @@
 # Run on a landscape tablet window; clock controls and pinned actions must remain reachable.
 appId: com.lomo.app
 ---
-- launchApp
 - runFlow: setup_workspace.yaml
-- tapOn:
-    id: "benchmark_main_create_fab"
+- runFlow: common/new_memo.yaml
 - runFlow:
     when:
       notVisible: "Backfill Memo"

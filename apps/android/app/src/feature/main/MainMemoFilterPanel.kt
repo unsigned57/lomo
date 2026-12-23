@@ -51,7 +51,6 @@ import com.lomo.ui.component.common.rememberModalSheetPresentation
 import com.lomo.ui.component.picker.ExpressiveDatePickerSurface
 import com.lomo.ui.component.picker.ExpressivePickerDialog
 import com.lomo.ui.icon.LomoIcon
-import com.lomo.ui.icon.LomoIconSpec
 import com.lomo.ui.icon.LomoIcons
 import com.lomo.ui.theme.AppShapes
 import com.lomo.ui.theme.AppSpacing
@@ -232,7 +231,7 @@ internal fun MainMemoDateRangeSectionCard(
 internal fun MainMemoSortButton(
     text: String,
     directionLabel: String?,
-    icon: LomoIconSpec,
+    icon: LomoIcons,
     selected: Boolean,
     modifier: Modifier = Modifier,
     benchmarkTag: String? = null,

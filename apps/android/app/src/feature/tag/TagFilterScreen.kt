@@ -37,10 +37,9 @@ import com.lomo.app.feature.memo.MemoCardList
 import com.lomo.app.feature.memo.MemoEditorSessionState
 import com.lomo.app.feature.memo.MemoInteractionHost
 import com.lomo.app.feature.memo.MemoMenuContextAction
-import com.lomo.app.feature.memo.MemoMenuPresentationState
 import com.lomo.app.feature.memo.MemoMenuSelection
 import com.lomo.app.feature.memo.existingMemoEditorSurface
-import com.lomo.app.feature.memo.handleMemoJumpToMain
+import com.lomo.app.feature.memo.memoMenuPreferences
 import com.lomo.app.feature.memo.rememberAutoSaveCommittedNotifier
 import com.lomo.app.feature.memo.rememberFullMemoEditorOpener
 import com.lomo.app.feature.memo.rememberMemoEditorController
@@ -85,7 +84,6 @@ internal fun resolveTagFilterContentState(itemCount: Int, refreshState: LoadStat
 @OptIn(ExperimentalMaterial3Api::class, androidx.compose.foundation.ExperimentalFoundationApi::class)
 @Composable
 fun TagFilterScreen(
-    tagName: String,
     onBackClick: () -> Unit,
     onNavigateToImage: (ImageViewerRequest) -> Unit,
     modifier: Modifier = Modifier,
@@ -97,48 +95,31 @@ fun TagFilterScreen(
     viewModel: TagFilterViewModel = injectedKoinViewModel(),
 ) {
     val pagedItems = viewModel.pagedUiMemos.collectAsLazyPagingItems()
-    val appPreferences by viewModel.appPreferences.collectAsStateWithLifecycle()
-    val rootDirectory by viewModel.rootDir.collectAsStateWithLifecycle()
-    val imageDirectory by viewModel.imageDir.collectAsStateWithLifecycle()
-    val imageMap by viewModel.imageMap.collectAsStateWithLifecycle()
-    val errorMessage by viewModel.errorMessage.collectAsStateWithLifecycle()
+    val collection = viewModel.collection
+    val state by viewModel.uiState.collectAsStateWithLifecycle()
+    val appPreferences by collection.appPreferences.collectAsStateWithLifecycle()
+    val rootDirectory by collection.rootDirectory.collectAsStateWithLifecycle()
+    val imageDirectory by collection.imageDirectory.collectAsStateWithLifecycle()
+    val imageMap by collection.imageMap.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
     val haptic = com.lomo.ui.util.LocalAppHapticFeedback.current
     val editorController = rememberMemoEditorController()
     val openFullMemoEditor =
-        rememberFullMemoEditorOpener(editorController, viewModel::reportError)
+        rememberFullMemoEditorOpener(editorController, collection::reportError)
 
     TagFilterScreenEffects(
-        errorMessage = errorMessage,
+        errorMessage = state.errorMessage,
         snackbarHostState = snackbarHostState,
-        onClearError = viewModel::clearError,
+        onClearError = collection.actions::clearError,
     )
     val mainViewModel: com.lomo.app.feature.main.MainViewModel = com.lomo.app.util.activityKoinViewModel()
     val memoMenuCommandHandler =
         rememberMemoMenuCommandHandler(
-            presentationState =
-            MemoMenuPresentationState(
-                shareCardShowTime = appPreferences.shareCardShowTime,
-                shareCardShowSignature = appPreferences.shareCardShowBrand,
-                shareCardSignatureText = appPreferences.shareCardSignatureText,
-                customFontPath = appPreferences.customFontPath,
-            ),
+            presentationState = appPreferences.memoMenuPreferences(),
             onEditMemo = openFullMemoEditor,
-            onDeleteMemo = viewModel::deleteMemo,
-            onLanShare =
-            if (lanShareEnabled) {
-                { request -> onNavigateToShare(request.content, request.timestamp) }
-            } else {
-                null
-            },
-            contextAction =
-            MemoMenuContextAction.Jump { state ->
-                handleMemoJumpToMain(
-                    selection = state,
-                    requestFocusMemo = onRequestFocusMemo,
-                    navigateToMain = onNavigateToMain,
-                )
-            },
+            onDeleteMemo = collection::deleteMemo,
+            onLanShare = onNavigateToShare.takeIf { lanShareEnabled },
+            contextAction = MemoMenuContextAction.Jump(onRequestFocusMemo, onNavigateToMain),
             onVersionHistory = { selection -> mainViewModel.loadVersionHistory(selection.memo) },
         )
 
@@ -147,26 +128,26 @@ fun TagFilterScreen(
             session =
             MemoEditorSessionState(
                 imageDirectory = imageDirectory,
-                ownerDraftId = viewModel.ownerDraftId,
+                ownerDraftId = collection.ownerDraftId,
                 rootPath = rootDirectory,
                 imageMap = imageMap,
             ),
             toolbarToolOrder = appPreferences.inputToolbarToolOrder,
-            onUpdateMemo = viewModel::submitMemoUpdate,
-            submissionState = viewModel.editorSubmissionState,
-            onSaveImages = viewModel::saveImages,
-            onToolbarOrderChanged = viewModel.updateInputToolbarToolOrder,
+            onUpdateMemo = collection::submitMemoUpdate,
+            submissionState = collection.editorSubmissionState,
+            onSaveImages = collection::saveImages,
+            onToolbarOrderChanged = collection.updateInputToolbarToolOrder,
         )
 
     MemoInteractionHost(
         menuCommandHandler = memoMenuCommandHandler,
         controller = editorController,
         editorSurface = editorSurface,
-        onEditorOpenFailure = viewModel::reportError,
+        onEditorOpenFailure = collection::reportError,
         onAutoSaveCommitted = rememberAutoSaveCommittedNotifier(snackbarHostState),
     ) { showMenu, openEditor ->
         TagFilterScreenScaffold(
-            tagName = tagName,
+            tagName = state.tagName,
             snackbarHostState = snackbarHostState,
             onBackClick = {
                 haptic.medium()
@@ -174,15 +155,15 @@ fun TagFilterScreen(
             },
         ) { paddingValues ->
             TagFilterScreenContent(
-                tagName = tagName,
+                tagName = state.tagName,
                 pagedItems = pagedItems,
                 doubleTapEditEnabled = appPreferences.doubleTapEditEnabled,
                 freeTextCopyEnabled = appPreferences.freeTextCopyEnabled,
-                exitAnimationRegistry = viewModel.exitAnimationRegistry,
+                exitAnimationRegistry = collection.actions.exitAnimationRegistry,
                 onMemoEdit = openEditor,
                 onShowMenu = showMenu,
                 onImageClick = onNavigateToImage,
-                onTodoClick = viewModel::toggleTodo,
+                onTodoClick = collection::toggleTodo,
                 onNavigateToTag = onNavigateToTag,
                 modifier = modifier.padding(paddingValues),
             )

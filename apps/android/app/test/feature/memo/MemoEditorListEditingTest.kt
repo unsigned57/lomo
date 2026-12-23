@@ -5,19 +5,6 @@ import androidx.compose.ui.text.input.TextFieldValue
 import com.lomo.app.testing.AppFunSpec
 import io.kotest.matchers.shouldBe
 
-/*
- * Behavior Contract:
- * Capability: coherent ordered draft edits; owning layer: app editor; priority: P1.
- * Scenarios:
- * - Given adjacent ordered items, when Enter inserts an item, then later siblings renumber.
- * - Given nested items and a subsequent separate list, when inserting, then only siblings change.
- * - Given fenced code, when Enter follows a number, then source remains literal.
- * - Given undo, when the insertion is undone, then numbering and selection restore together.
- * Observable outcomes: draft bytes, cursor, undo and redo snapshots.
- * TDD proof: RED/GREEN ./kotlin test --include-module=app
- * --include-classes=com.lomo.app.feature.memo.MemoEditorListEditingTest (ui-bugs/app-red.log and app-green.log).
- * Excludes: durable document parsing and IME hardware.
- */
 class MemoEditorListEditingTest : AppFunSpec() {
     init {
         test("given ordered siblings when inserting in the middle then numbering and undo stay coherent") {

@@ -80,13 +80,20 @@ const COMMANDS: &[CommandSpec] = &[
     ),
     command(
         "bindings",
-        "",
-        "Regenerate ignored Kotlin bindings",
+        "[--jvm-test]",
+        "Generate Kotlin bindings and optionally link the JVM test engine",
         |w, args| {
-            no_args(args, || {
-                native::generate_bindings(w)?;
-                Ok(json!({"directory": w.root.join("apps/android/native-bindings/src")}))
-            })
+            ensure!(
+                args.is_empty() || args == ["--jvm-test"],
+                "usage: bindings [--jvm-test]"
+            );
+            native::generate_bindings(w)?;
+            let directory = w.generated_bindings();
+            if args.is_empty() {
+                Ok(json!({"directory": directory}))
+            } else {
+                Ok(json!({"directory": directory, "library": native::jvm_test_library(w)?}))
+            }
         },
     ),
     command(

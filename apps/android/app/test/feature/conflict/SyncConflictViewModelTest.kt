@@ -6,7 +6,6 @@ import com.lomo.app.testing.fakes.FakeMemoMutationRepository
 import com.lomo.app.testing.fakes.FakeMemoStore
 import com.lomo.domain.model.RemoteSyncBackendLabel
 import com.lomo.domain.model.RemoteSyncBinaryConflictFacts
-import com.lomo.domain.model.RemoteSyncConfigSummary
 import com.lomo.domain.model.RemoteSyncConflictPage
 import com.lomo.domain.model.RemoteSyncConflictPath
 import com.lomo.domain.model.RemoteSyncConflictPathStatus
@@ -14,6 +13,7 @@ import com.lomo.domain.model.RemoteSyncConflictResolution
 import com.lomo.domain.model.RemoteSyncConflictResolveResult
 import com.lomo.domain.model.RemoteSyncConflictSessionState
 import com.lomo.domain.model.RemoteSyncMarkdownConflictFacts
+import com.lomo.domain.model.RemoteSyncOverview
 import com.lomo.domain.model.RemoteSyncSessionPhase
 import com.lomo.domain.model.RemoteSyncSessionProgress
 import com.lomo.domain.model.SyncBackendType
@@ -34,7 +34,6 @@ import com.lomo.domain.model.UnifiedSyncState
 import com.lomo.domain.repository.RemoteSyncCenterRepository
 import com.lomo.domain.repository.SyncConflictBackupRepository
 import com.lomo.domain.repository.UnifiedSyncProvider
-import com.lomo.domain.usecase.BackupSyncConflictFilesUseCase
 import com.lomo.domain.usecase.RemoteSyncConflictDialogUseCase
 import com.lomo.domain.usecase.SyncProviderRegistry
 import com.lomo.domain.usecase.SyncReviewResolutionUseCase
@@ -48,31 +47,6 @@ import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
 
-/*
- * Behavior Contract:
- * - Capability: Original conflict dialog over Rust RemoteSyncCenterRepository + independent
- *   Sync Inbox review path.
- * - Scenarios:
- *   - Given a remote OpenSession, when shown, then dialog exposes bodies and suggested choices.
- *   - Given heuristics, when S3 remote is strict superset, then KEEP_REMOTE is preselected.
- *   - Given apply with Rust session, when resolve succeeds, then backup + expected-revision resolve
- *     hide the dialog.
- *   - Given apply without remote session, when applyResolution, then fail-closed (no Kotlin engine).
- *   - Given inbox review, when apply, then SyncReviewResolutionUseCase path runs independently.
- * - Observable outcomes: ViewModel state, backup log, remote resolve kinds/revision.
- * - TDD proof: RED before the dialog contract; fail-closed apply without a remote session and
- *   suggestion-driven preselection are asserted through ViewModel state.
- * - Excludes: Compose UI, BoltFFI/JNI, Sync Center list-detail as primary UX.
- * Test Change Justification:
- * - Reason category: domain contract change (T20 owner-side merge suggestions).
- * - Old behavior/assertion being replaced: conflict-item fixtures carried no suggestion.
- * - Why old assertion is no longer correct: conflict items now carry a typed SyncMergeSuggestion
- *   that the ViewModel surfaces as suggested/safe choices.
- * - Coverage preserved by: all existing pane/dialog assertions are unchanged; fixtures only
- *   gained the suggestion field.
- * - Why this is not fitting the test to the implementation: suggestions are the declared domain
- *   contract asserted through observable pane state.
- */
 @OptIn(ExperimentalCoroutinesApi::class)
 class SyncConflictViewModelTest : AppFunSpec() {
     private val dispatcher = StandardTestDispatcher()
@@ -364,7 +338,7 @@ class SyncConflictViewModelTest : AppFunSpec() {
                 viewModel.state.value shouldBe SyncConflictDialogState.Hidden
                 operationLog shouldBe
                     listOf(
-                        ConflictOperation.Backup(session.conflictSet.files),
+                        ConflictOperation.Backup(mapOf("memos/2026_03_24.md" to "start\nlocal memo\nend")),
                     )
                 remoteRepo.lastExpectedRevision shouldBe session.conflictRevision
                 remoteRepo.lastResolutions shouldBe
@@ -392,6 +366,7 @@ class SyncConflictViewModelTest : AppFunSpec() {
 
                 val state = viewModel.state.value as SyncConflictDialogState.Showing
                 state.isResolving shouldBe false
+                remoteRepo.lastResolutions shouldBe null
                 operationLog shouldBe emptyList()
                 remoteRepo.lastResolutions shouldBe null
             }
@@ -415,6 +390,7 @@ class SyncConflictViewModelTest : AppFunSpec() {
                 val state = viewModel.state.value as SyncConflictDialogState.Showing
                 state.conflictSet shouldBe session.conflictSet
                 state.isResolving shouldBe false
+                remoteRepo.lastResolutions shouldBe null
                 operationLog shouldBe emptyList()
             }
         }
@@ -526,12 +502,12 @@ class SyncConflictViewModelTest : AppFunSpec() {
         RemoteSyncConflictDialogUseCase(
             remoteSyncCenterRepository = remoteRepo,
             memoRepository = FakeMemoMutationRepository(memoRepository),
+            backups = backupRepository,
         ),
         syncReviewResolutionUseCase =
         SyncReviewResolutionUseCase(
             syncProviderRegistry = SyncProviderRegistry(setOf(inboxProvider)),
         ),
-        backupSyncConflictFilesUseCase = BackupSyncConflictFilesUseCase(backupRepository),
     )
 
     private fun conflictFiles(): List<SyncConflictFile> = listOf(
@@ -581,7 +557,7 @@ class SyncConflictViewModelTest : AppFunSpec() {
     )
 
     private sealed interface ConflictOperation {
-        data class Backup(val files: List<SyncConflictFile>) : ConflictOperation
+        data class Backup(val files: Map<String, String>) : ConflictOperation
 
         data class ResolveReview(val review: SyncReviewSession, val resolution: SyncReviewResolution) :
             ConflictOperation
@@ -591,10 +567,7 @@ class SyncConflictViewModelTest : AppFunSpec() {
         SyncConflictBackupRepository {
         var failure: Throwable? = null
 
-        override suspend fun backupFiles(
-            files: List<SyncConflictFile>,
-            localFileReader: suspend (String) -> ByteArray?,
-        ) {
+        override suspend fun backupFiles(files: Map<String, String>) {
             failure?.let { throw it }
             operationLog += ConflictOperation.Backup(files)
         }
@@ -642,23 +615,16 @@ class SyncConflictViewModelTest : AppFunSpec() {
 
         private var afterResolve = false
 
-        override suspend fun configSummary(workspaceRoot: String): RemoteSyncConfigSummary = RemoteSyncConfigSummary(
+        override suspend fun overview(workspaceRoot: String): RemoteSyncOverview = RemoteSyncOverview(
+            session = RemoteSyncSessionProgress(RemoteSyncSessionPhase.ConflictOpen, 0, null, false),
             backend = RemoteSyncBackendLabel.Git,
             attentionCount = 0,
             lastVerifiedAtEpochMillis = null,
             schedulePolicyLabel = null,
         )
 
-        override suspend fun sessionProgress(workspaceRoot: String): RemoteSyncSessionProgress =
-            RemoteSyncSessionProgress(
-                phase = RemoteSyncSessionPhase.ConflictOpen,
-                completedActions = 0,
-                totalActions = null,
-                canCancel = false,
-            )
-
         override suspend fun requestCancel(workspaceRoot: String): RemoteSyncSessionProgress =
-            sessionProgress(workspaceRoot)
+            overview(workspaceRoot).session
 
         override fun listConflicts(workspaceRoot: String, cursor: Int, limit: Int): RemoteSyncConflictPage {
             val items =

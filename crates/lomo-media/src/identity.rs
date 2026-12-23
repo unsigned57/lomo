@@ -1,6 +1,6 @@
 //! Content identity: streaming SHA-256 digest + self-held magic-byte MIME table.
 
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::Path;
 
 use lomo_core::LomoError;
@@ -113,6 +113,8 @@ pub enum MediaMime {
     AudioAac,
     AudioWav,
     AudioOgg,
+    VideoMp4,
+    VideoQuickTime,
 }
 
 impl MediaMime {
@@ -128,6 +130,8 @@ impl MediaMime {
             Self::ImageHeif => "image/heif",
             Self::ImageAvif => "image/avif",
             Self::AudioM4a => "audio/mp4",
+            Self::VideoQuickTime => "video/quicktime",
+            Self::VideoMp4 => "video/mp4",
             Self::AudioMp3 => "audio/mpeg",
             Self::AudioAac => "audio/aac",
             Self::AudioWav => "audio/wav",
@@ -151,13 +155,15 @@ impl MediaMime {
             "image/heif" => Ok(Self::ImageHeif),
             "image/avif" => Ok(Self::ImageAvif),
             "audio/mp4" => Ok(Self::AudioM4a),
+            "video/quicktime" => Ok(Self::VideoQuickTime),
+            "video/mp4" => Ok(Self::VideoMp4),
             "audio/mpeg" => Ok(Self::AudioMp3),
             "audio/aac" => Ok(Self::AudioAac),
             "audio/wav" => Ok(Self::AudioWav),
             "audio/ogg" => Ok(Self::AudioOgg),
             _ => Err(validation(
                 "unsupported_media_mime",
-                "media mime is not a supported image or audio type",
+                "media mime is not a supported image, video or audio type",
             )),
         }
     }
@@ -175,6 +181,8 @@ impl MediaMime {
             Self::ImageHeif => "heif",
             Self::ImageAvif => "avif",
             Self::AudioM4a => "m4a",
+            Self::VideoQuickTime => "mov",
+            Self::VideoMp4 => "mp4",
             Self::AudioMp3 => "mp3",
             Self::AudioAac => "aac",
             Self::AudioWav => "wav",
@@ -186,8 +194,7 @@ impl MediaMime {
     ///
     /// ISO-BMFF containers branded `isom`/`mp41`/`mp42` are ambiguous at magic level: the same
     /// container carries audio-only `.m4a` captures and `.mp4` video. The extension witness
-    /// disambiguates — `.m4a` resolves to audio, `.mp4`/absent hints fail as unsupported video
-    /// or unproven containers instead of silently folding video into the audio lane.
+    /// distinguishes audio from video. Missing hints leave the container ambiguous.
     ///
     /// # Errors
     ///
@@ -197,7 +204,7 @@ impl MediaMime {
         let magic = detect_magic(header).ok_or_else(|| {
             validation(
                 "unsupported_media_magic",
-                "media magic bytes are not a supported image or audio type",
+                "media magic bytes are not a supported image, video or audio type",
             )
         })?;
         let extension = extension_hint.map(|ext| ext.trim_start_matches('.').to_ascii_lowercase());
@@ -205,37 +212,26 @@ impl MediaMime {
         match magic {
             MagicClass::Mime(mime) => match from_ext {
                 None => Ok(mime),
-                Some(ExtensionClass::Mime(ext_mime)) if ext_mime == mime => Ok(mime),
+                Some(ext_mime) if ext_mime == mime => Ok(mime),
                 Some(_) => Err(validation(
                     "media_magic_extension_conflict",
                     "file extension conflicts with magic-byte media type",
                 )),
             },
             MagicClass::Mp4Container => match from_ext {
-                Some(ExtensionClass::Mime(Self::AudioM4a)) => Ok(Self::AudioM4a),
-                Some(ExtensionClass::Mime(_)) => Err(validation(
+                Some(mime @ (Self::AudioM4a | Self::VideoMp4)) => Ok(mime),
+                Some(_) => Err(validation(
                     "media_magic_extension_conflict",
                     "file extension conflicts with magic-byte media type",
                 )),
-                Some(ExtensionClass::Video) => Err(validation(
-                    "unsupported_media_mime",
-                    "video mp4 container is not a supported media type",
-                )),
+
                 None => Err(validation(
                     "unsupported_media_mime",
-                    "mp4-family container cannot be proven audio-only without an .m4a extension",
+                    "ambiguous MP4 container requires an audio or video extension",
                 )),
             },
         }
     }
-}
-
-/// Extension-side classification: supported media mime, a recognized video container the product
-/// does not support, or no opinion at all.
-#[doc(hidden)]
-pub enum ExtensionClass {
-    Mime(MediaMime),
-    Video,
 }
 
 /// Magic-side classification: a definite supported mime or an ambiguous ISO-BMFF container whose
@@ -247,22 +243,23 @@ enum MagicClass {
 
 #[doc(hidden)]
 #[must_use]
-pub fn classify_extension(ext: &str) -> Option<ExtensionClass> {
+pub fn classify_extension(ext: &str) -> Option<MediaMime> {
     match ext {
-        "png" => Some(ExtensionClass::Mime(MediaMime::ImagePng)),
-        "jpg" | "jpeg" => Some(ExtensionClass::Mime(MediaMime::ImageJpeg)),
-        "gif" => Some(ExtensionClass::Mime(MediaMime::ImageGif)),
-        "webp" => Some(ExtensionClass::Mime(MediaMime::ImageWebp)),
-        "bmp" => Some(ExtensionClass::Mime(MediaMime::ImageBmp)),
-        "heic" => Some(ExtensionClass::Mime(MediaMime::ImageHeic)),
-        "heif" => Some(ExtensionClass::Mime(MediaMime::ImageHeif)),
-        "avif" => Some(ExtensionClass::Mime(MediaMime::ImageAvif)),
-        "m4a" => Some(ExtensionClass::Mime(MediaMime::AudioM4a)),
-        "mp3" => Some(ExtensionClass::Mime(MediaMime::AudioMp3)),
-        "aac" => Some(ExtensionClass::Mime(MediaMime::AudioAac)),
-        "wav" => Some(ExtensionClass::Mime(MediaMime::AudioWav)),
-        "ogg" | "oga" => Some(ExtensionClass::Mime(MediaMime::AudioOgg)),
-        "mp4" | "m4v" | "mov" => Some(ExtensionClass::Video),
+        "png" => Some(MediaMime::ImagePng),
+        "jpg" | "jpeg" => Some(MediaMime::ImageJpeg),
+        "gif" => Some(MediaMime::ImageGif),
+        "webp" => Some(MediaMime::ImageWebp),
+        "bmp" => Some(MediaMime::ImageBmp),
+        "heic" => Some(MediaMime::ImageHeic),
+        "heif" => Some(MediaMime::ImageHeif),
+        "avif" => Some(MediaMime::ImageAvif),
+        "m4a" => Some(MediaMime::AudioM4a),
+        "mp3" => Some(MediaMime::AudioMp3),
+        "aac" => Some(MediaMime::AudioAac),
+        "wav" => Some(MediaMime::AudioWav),
+        "ogg" | "oga" => Some(MediaMime::AudioOgg),
+        "mov" => Some(MediaMime::VideoQuickTime),
+        "mp4" | "m4v" => Some(MediaMime::VideoMp4),
         _ => None,
     }
 }
@@ -299,7 +296,16 @@ fn detect_magic(header: &[u8]) -> Option<MagicClass> {
         if brand == b"M4A " {
             return Some(MagicClass::Mime(MediaMime::AudioM4a));
         }
-        if brand == b"mp41" || brand == b"mp42" || brand == b"isom" {
+        if brand == b"M4V " {
+            return Some(MagicClass::Mime(MediaMime::VideoMp4));
+        }
+        if brand == b"qt  " {
+            return Some(MagicClass::Mime(MediaMime::VideoQuickTime));
+        }
+        if matches!(
+            brand,
+            b"mp41" | b"mp42" | b"isom" | b"iso2" | b"iso5" | b"iso6"
+        ) {
             return Some(MagicClass::Mp4Container);
         }
     }
@@ -343,24 +349,4 @@ pub fn read_magic_header(path: &Path) -> Result<Vec<u8>, LomoError> {
     })?;
     header.truncate(read);
     Ok(header)
-}
-
-/// Writes `bytes` to `path` (test helper surface; production staging uses paths from Kotlin/OS).
-///
-/// # Errors
-///
-/// Returns storage on write failure.
-pub fn write_bytes_for_tests(path: &Path, bytes: &[u8]) -> Result<(), LomoError> {
-    let mut file = std::fs::File::create(path).map_err(|error| {
-        storage(
-            "media_write_failed",
-            &format!("failed to create test media file: {error}"),
-        )
-    })?;
-    file.write_all(bytes).map_err(|error| {
-        storage(
-            "media_write_failed",
-            &format!("failed to write test media file: {error}"),
-        )
-    })
 }

@@ -38,9 +38,8 @@ mod tests {
 
     use lomo_sync::{
         BatchAtomicity, ContentDigest, PathPublishStatus, PreparedRemoteBatch,
-        ProviderNeutralIntent, RemoteSyncPort, S3WorkspaceFileObjectSource, SyncPath,
-        VerifyExpectation, VerifyStatus, WebDavWorkspaceFileObjectSource, connect_workspace_s3,
-        connect_workspace_webdav,
+        ProviderNeutralIntent, RemoteSyncPort, SyncPath, VerifyExpectation, VerifyStatus,
+        WorkspaceFileObjectSource, connect_workspace_s3, connect_workspace_webdav,
     };
 
     const SMOKE_TIMEOUT: Duration = Duration::from_mins(1);
@@ -270,7 +269,7 @@ mod tests {
             &required_env(user_key),
             &required_env(password_key),
             exchange.path(),
-            WebDavWorkspaceFileObjectSource::new(workspace.path()),
+            WorkspaceFileObjectSource::new(workspace.path()),
             SMOKE_TIMEOUT,
         )
         .expect("webdav adapter must connect with the supplied smoke credentials");
@@ -296,7 +295,7 @@ mod tests {
             &required_env(&format!("{prefix_env}_ACCESS_KEY_ID")),
             &required_env(&format!("{prefix_env}_SECRET_ACCESS_KEY")),
             exchange.path(),
-            S3WorkspaceFileObjectSource::new(workspace.path()),
+            WorkspaceFileObjectSource::new(workspace.path()),
             "provider-smoke|smoke-dataset|smoke-identity",
             SMOKE_TIMEOUT,
         )

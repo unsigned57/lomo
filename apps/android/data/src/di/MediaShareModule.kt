@@ -5,12 +5,12 @@ import com.lomo.data.engine.lan.AndroidLanDeviceKey
 import com.lomo.data.engine.lan.LanDeviceKey
 import com.lomo.data.engine.lan.LanRuntimeCoordinator
 import com.lomo.data.engine.lan.RustLanShareService
-import com.lomo.data.media.AudioPlaybackUriResolverImpl
 import com.lomo.data.media.AudioRecorder
+import com.lomo.data.media.WorkspaceMediaResolver
 import com.lomo.data.share.NsdDiscoveryService
-import com.lomo.domain.repository.AudioPlaybackResolverRepository
 import com.lomo.domain.repository.EngineReadinessRepository
 import com.lomo.domain.repository.LanShareService
+import com.lomo.domain.repository.MediaSourceResolver
 import com.lomo.domain.repository.VoiceRecordingRepository
 import com.lomo.domain.repository.WorkspaceMirrorService
 import org.koin.android.ext.koin.androidContext
@@ -22,8 +22,8 @@ val mediaShareModule = module {
     single { AudioRecorder(androidContext(), get()) } bind VoiceRecordingRepository::class
     single {
         val session = get<EngineReadinessRepository>()
-        AudioPlaybackUriResolverImpl({ session.mount.value }, get(), get())
-    } bind AudioPlaybackResolverRepository::class
+        WorkspaceMediaResolver({ session.mount.value }, documents = get(), dispatcherProvider = get())
+    } bind MediaSourceResolver::class
 
     single<LanDeviceKey> { AndroidLanDeviceKey() }
     single { NsdDiscoveryService(androidContext()) }
@@ -41,6 +41,7 @@ val mediaShareModule = module {
             context = androidContext(),
             preferences = get(),
             engine = get(),
+            media = get(),
             runtime = get(),
             deviceKey = get(),
             appScope = get(named("ApplicationScope")),

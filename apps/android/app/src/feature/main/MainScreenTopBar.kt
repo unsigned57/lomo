@@ -24,7 +24,6 @@ import com.lomo.app.benchmark.BenchmarkAnchorContract
 import com.lomo.ui.benchmark.benchmarkAnchor
 import com.lomo.ui.component.common.LomoIconButton
 import com.lomo.ui.icon.LomoIcon
-import com.lomo.ui.icon.LomoIconSpec
 import com.lomo.ui.icon.LomoIcons
 import com.lomo.ui.theme.LocalLomoMotion
 import com.lomo.ui.util.LocalAppHapticFeedback
@@ -121,7 +120,7 @@ internal fun MainTopBar(
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 private fun MainTopBarIconButton(
-    icon: LomoIconSpec,
+    icon: LomoIcons,
     contentDescription: String,
     modifier: Modifier = Modifier,
     isHighlighted: Boolean = false,
@@ -154,7 +153,7 @@ private fun MainSidebarToggle.contentDescriptionRes(): Int = when (this) {
     MainSidebarToggle.ExpandPane -> R.string.cd_expand_sidebar
 }
 
-private fun MainSidebarToggle.icon(): LomoIconSpec = when (this) {
+private fun MainSidebarToggle.icon(): LomoIcons = when (this) {
     MainSidebarToggle.CollapsePane -> LomoIcons.MenuOpen
     MainSidebarToggle.OpenDrawer, MainSidebarToggle.ExpandPane -> LomoIcons.Menu
 }

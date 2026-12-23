@@ -22,6 +22,8 @@ pub(super) struct IdentityMapWire {
     bindings: Vec<MemoBinding>,
     unbound: Vec<MemoLocator>,
     conflicts: Vec<MemoIdentityConflict>,
+    #[serde(default)]
+    archived_conflicts: Vec<MemoIdentityConflict>,
     allocated_ids: BTreeSet<MemoId>,
     retired_ids: BTreeSet<MemoId>,
     operations: Vec<MemoIdentityOperation>,
@@ -43,6 +45,7 @@ impl TryFrom<IdentityMapWire> for MemoIdentityMap {
             bindings: wire.bindings,
             unbound: wire.unbound,
             conflicts: wire.conflicts,
+            archived_conflicts: wire.archived_conflicts,
             allocated_ids: wire.allocated_ids,
             retired_ids: wire.retired_ids,
             operations: wire.operations,
@@ -92,6 +95,23 @@ impl MemoIdentityMap {
                 return Err(reused_id());
             }
             self.validate_conflict(conflict, &locations)?;
+        }
+        let mut detached = BTreeSet::new();
+        for item in &self.archived_conflicts {
+            let old = &item.previous;
+            let mut seen = BTreeSet::new();
+            if !self.retired_ids.contains(&old.memo_id)
+                || !detached.insert(&old.memo_id)
+                || old.locator.root_id() != self.root_id
+                || item.candidates.iter().any(|candidate| {
+                    candidate.root_id() != self.root_id
+                        || candidate.path() != old.locator.path()
+                        || candidate.fingerprint() != &item.observed_fingerprint
+                        || !seen.insert(candidate.block_index())
+                })
+            {
+                return Err(invalid_mapping());
+            }
         }
         let accounted: BTreeSet<_> = active_ids.union(&self.retired_ids).cloned().collect();
         if !active_ids.is_disjoint(&self.retired_ids) || accounted != self.allocated_ids {
@@ -178,6 +198,14 @@ impl MemoIdentityMap {
                 }
                 IdentityTransition::Patch(change) => allocation.apply(change)?,
                 IdentityTransition::Discover(ids) => allocation.reserve(ids)?,
+                IdentityTransition::Detach(ids) => {
+                    if ids.is_empty() || fingerprint != Some(&operation.after) {
+                        return Err(invalid_journal());
+                    }
+                    for id in ids {
+                        allocation.apply(&MemoIdentityChange::Remove(id.clone()))?;
+                    }
+                }
                 IdentityTransition::RetireAbsent(ids) => {
                     for id in ids {
                         allocation.apply(&MemoIdentityChange::Remove(id.clone()))?;

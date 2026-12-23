@@ -228,5 +228,5 @@ PY
 fi
 
 echo "kotlin-android-lint-check: ok ($report_html)"
-python3 "$repo_root/quality/scripts/test/android_lint_runtime_contract_test.py" \
+python3 -E "$repo_root/quality/scripts/test/android_lint_runtime_contract_test.py" \
   "$project_xml" "$build_dir" "$kotlin_android_sdk" "$lint_bin"

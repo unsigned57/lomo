@@ -1,35 +1,3 @@
-// Dependency upgrade — Test Change Justification:
-// Reason category: mechanical migration.
-// Old behavior/assertion being replaced: old dependency API spelling and boolean empty checks.
-// Why old assertion is no longer correct: updated APIs and Rust 1.99 diagnostics require explicit
-// byte encoding, image geometry types and equality assertions that print failing collections.
-// Coverage preserved by: the same scenarios, input bytes, expected values, ordering and failures.
-// Why this is not fitting the test to the implementation: observable behavior and golden vectors
-// are unchanged; only equivalent API/assertion syntax and fixture construction are migrated.
-//
-//! Behavior Contract
-//! Capability: architectural enforcement survives syntax variations, inactive edges and source evasion.
-//! Scenarios: given aliased/optional/target/build dependencies, real package identity is checked;
-//! given quoted/inline/anchored YAML, direction and dependency scope are preserved;
-//! given macro/cfg lint bypasses or unstaged source, the same source policy applies;
-//! given ordinary strings/comments and a legal dependency, no violation is invented.
-//! Observable outcomes: structured rule IDs, offending owners/paths and parser errors.
-//! TDD proof: `architecture::module_dependency_syntax_cannot_hide_edges` failed before the parser
-//! replacement with `left=[]` and `right=["data"]`. Historical rule RED/GREEN evidence:
-//! audit/03-客户端与工程门禁修复计划.md#history-evidence.
-//! Excludes: product transactions, platform drivers, compiler type inference and performance timing.
-//!
-//! Dependency policy TDD proof: `cargo test -p lomo-architecture-tests --test architecture
-//! new_dependency_ --locked` failed both new-library cases against the identity allowlists;
-//! the same command passes with declared capabilities. Full policy tests retain boundary controls.
-//! Test Change Justification:
-//! Reason category: authorized dependency-selection contract change.
-//! Old behavior/assertion being replaced: every external library needed admission in test code.
-//! Why old assertion is no longer correct: library choice is an implementation fact; authority is not.
-//! Coverage preserved by: typed capability, alias, build/optional/target, internal-edge and path tests.
-//! Why this is not fitting the test to the implementation: new portable libraries must work while
-//! database/network/UI/FFI capabilities remain rejected at the wrong owner, independent of names.
-
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -621,6 +589,17 @@ rusqlite = ["database"]
         let source = include_str!("../../../quality/detekt/config/app.yml");
         assert_eq!(checked(policy::detekt_config_violations("app", source)), []);
         for modified in [
+            source.replace(
+                "NoUnreferencedTopLevelDeclaration:\n    active: true",
+                "NoUnreferencedTopLevelDeclaration:\n    active: true\n    includes: ['**/unused/**']",
+            ),
+            source.replace(
+                "NoCrossFileDuplicateTopLevel:\n    active: true",
+                "NoCrossFileDuplicateTopLevel:\n    active: true\n    excludes: ['**/feature/**']",
+            ),
+            source.replace("ResolvedCallGraph:\n    active: true", "ResolvedCallGraph:\n    active: false"),
+            source.replace("lomo-architecture:\n  active: true", "lomo-architecture:\n  active: true\n  severity: warning"),
+            source.replace("  NoHardcodedVisibleText:\n    active: true\n", ""),
             source.replace(
                 "NoHandwrittenNativeDeclaration:\n    active: true",
                 "NoHandwrittenNativeDeclaration:\n    active: false",

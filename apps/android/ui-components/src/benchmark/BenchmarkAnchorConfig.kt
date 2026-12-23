@@ -9,11 +9,11 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.testTagsAsResourceId
 
 @Immutable
-data class BenchmarkAnchorConfig(val enabled: Boolean)
+data class BenchmarkAnchorConfig(val enabled: Boolean, val taskCheckbox: String?)
 
 val LocalBenchmarkAnchorConfig =
     staticCompositionLocalOf {
-        BenchmarkAnchorConfig(enabled = false)
+        BenchmarkAnchorConfig(enabled = false, taskCheckbox = null)
     }
 
 @Composable

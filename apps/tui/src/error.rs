@@ -5,6 +5,8 @@ use lomo_core::LomoError;
 /// Fail-closed TUI composition-root errors. Missing tools are reported, never forged as success.
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum TuiError {
+    #[error("image payload exceeds the {limit} byte budget")]
+    ImageTooLarge { limit: usize },
     #[error("config: {diagnostic}")]
     Config { diagnostic: String },
     #[error("config: $XDG_RUNTIME_DIR is required for process locks")]

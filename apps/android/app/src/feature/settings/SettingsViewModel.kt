@@ -5,164 +5,76 @@ import androidx.lifecycle.viewModelScope
 import com.lomo.app.feature.common.appWhileSubscribed
 import com.lomo.app.feature.update.AppUpdateChecker
 import com.lomo.app.feature.update.AppUpdateDownloadManager
-import com.lomo.domain.usecase.ExportEncryptedSettingsUseCase
-import com.lomo.domain.usecase.GetCurrentAppVersionUseCase
-import com.lomo.domain.usecase.ImportAllNotesArchiveUseCase
-import com.lomo.domain.usecase.ImportEncryptedSettingsUseCase
+import com.lomo.domain.model.EngineDiagnosticsRecorder
+import com.lomo.domain.usecase.GetCurrentAppBuildVersionUseCase
+import com.lomo.domain.usecase.MigrationUseCase
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.stateIn
 
 class SettingsViewModel(
-    coordinatorFactory: SettingsCoordinatorFactory,
-    importAllNotesArchiveUseCase: ImportAllNotesArchiveUseCase,
-    exportEncryptedSettingsUseCase: ExportEncryptedSettingsUseCase,
-    importEncryptedSettingsUseCase: ImportEncryptedSettingsUseCase,
+    config: SettingsPreferences,
+    sync: SettingsSyncServices,
+    diagnostics: EngineDiagnosticsRecorder,
+    migration: MigrationUseCase,
     appUpdateChecker: AppUpdateChecker,
-    getCurrentAppVersionUseCase: GetCurrentAppVersionUseCase,
+    version: GetCurrentAppBuildVersionUseCase,
     appUpdateDownloadManager: AppUpdateDownloadManager,
 ) : ViewModel() {
-    private val appConfigCoordinator =
-        coordinatorFactory.createAppConfigCoordinator(viewModelScope)
-
-    private val lanShareCoordinator =
-        coordinatorFactory.createLanShareCoordinator(viewModelScope)
-
-    private val gitCoordinator =
-        coordinatorFactory.createGitCoordinator(viewModelScope)
-
-    private val webDavCoordinator =
-        coordinatorFactory.createWebDavCoordinator(viewModelScope)
-
-    private val s3Coordinator =
-        coordinatorFactory.createS3Coordinator(viewModelScope)
-
-    private val _operationError = MutableStateFlow<SettingsOperationError?>(null)
-    private val operationErrorFlow = _operationError.asStateFlow()
-    private val errorMapper = coordinatorFactory.createErrorMapper()
-    private val actionCoordinator =
-        SettingsActionCoordinator(
-            scope = viewModelScope,
-            lanShareCoordinator = lanShareCoordinator,
-            gitCoordinator = gitCoordinator,
-            webDavCoordinator = webDavCoordinator,
-            s3Coordinator = s3Coordinator,
-            errorMapper = errorMapper,
-        ) { message ->
-            _operationError.value = message
-        }
-    private val stateProvider =
-        SettingsStateProvider(
-            appConfigCoordinator = appConfigCoordinator,
-            lanShareCoordinator = lanShareCoordinator,
-            gitCoordinator = gitCoordinator,
-            webDavCoordinator = webDavCoordinator,
-            s3Coordinator = s3Coordinator,
-            operationError = operationErrorFlow,
-            scope = viewModelScope,
-        )
+    private val operationError = MutableStateFlow<SettingsOperationError?>(null)
+    private val credentials = SettingsCredentialCoordinator(sync.credentials) { operationError.value = it }
+    private val lan = SettingsLanShareCoordinator(sync.lan, viewModelScope)
+    private val git = SettingsGitCoordinator(sync.git, credentials, viewModelScope)
+    private val dav = SettingsWebDavCoordinator(sync.webDav, credentials, viewModelScope)
+    private val s3 = SettingsS3Coordinator(sync.s3, credentials, viewModelScope)
+    private val errorMapper = SettingsOperationErrorMapper(diagnostics)
+    private val operations = SettingsOperations(viewModelScope) { operationError.value = it }
+    private val screen = SettingsStateProvider(
+        config,
+        lan,
+        git,
+        dav,
+        s3,
+        operationError,
+        viewModelScope,
+    )
 
     val uiState: StateFlow<SettingsScreenUiState> =
-        stateProvider.uiState.stateIn(
+        screen.changes.stateIn(viewModelScope, appWhileSubscribed(), screen.initial)
+
+    val features = SettingsFeatures(
+        storage = SettingsStorageActions(
             viewModelScope,
-            appWhileSubscribed(),
-            stateProvider.uiState.value,
-        )
-
-    val connectionTestState: StateFlow<RemoteProviderConnectionTestState> = stateProvider.connectionTestState
-    val operationError: StateFlow<SettingsOperationError?> = stateProvider.operationError
-
-    val storageFeature =
-        SettingsStorageFeatureViewModel(
+            config.repository,
+            config.switchRoot,
+            config.inbox,
+            config.engine.mount,
+        ) {
+            operationError.value = errorMapper.workspace(it)
+        },
+        display = SettingsDisplayActions(viewModelScope, config.repository, config.fonts, config.fontHost),
+        shareCard = SettingsShareCardActions(viewModelScope, config.repository),
+        snapshot = SettingsSnapshotActions(viewModelScope, config.snapshots),
+        interaction = SettingsInteractionActions(viewModelScope, config.repository),
+        system = SettingsSystemActions(
+            viewModelScope,
+            config.repository,
+            appUpdateChecker,
+            version,
+            appUpdateDownloadManager,
+        ),
+        migration = SettingsMigrationActions(
             scope = viewModelScope,
-            appConfigCoordinator = appConfigCoordinator,
-            mount = coordinatorFactory.mount(),
-            onError = { error ->
-                _operationError.value = errorMapper.workspace(error)
-            },
-        )
-    val displayFeature =
-        coordinatorFactory.createDisplayFeature(
-            scope = viewModelScope,
-            appConfigCoordinator = appConfigCoordinator,
-        )
-    val shareCardFeature =
-        SettingsShareCardFeatureViewModel(
-            scope = viewModelScope,
-            appConfigCoordinator = appConfigCoordinator,
-        )
-    val snapshotFeature =
-        SettingsSnapshotFeatureViewModel(
-            scope = viewModelScope,
-            appConfigCoordinator = appConfigCoordinator,
-        )
-    val interactionFeature =
-        SettingsInteractionFeatureViewModel(
-            scope = viewModelScope,
-            appConfigCoordinator = appConfigCoordinator,
-        )
-    val systemFeature =
-        SettingsSystemFeatureViewModel(
-            scope = viewModelScope,
-            appConfigCoordinator = appConfigCoordinator,
-            appUpdateChecker = appUpdateChecker,
-            getCurrentAppVersionUseCase = getCurrentAppVersionUseCase,
-            appUpdateDownloadManager = appUpdateDownloadManager,
-        )
-    val migrationFeature =
-        SettingsMigrationFeatureViewModel(
-            scope = viewModelScope,
-            importAllNotesArchiveUseCase = importAllNotesArchiveUseCase,
-            exportEncryptedSettingsUseCase = exportEncryptedSettingsUseCase,
-            importEncryptedSettingsUseCase = importEncryptedSettingsUseCase,
+            migration = migration,
             errorMapper = errorMapper,
-        )
-    val lanShareFeature =
-        SettingsLanShareFeatureViewModel(
-            actionCoordinator = actionCoordinator,
-        )
-    val gitFeature =
-        SettingsGitFeatureViewModel(
-            providerActions = actionCoordinator,
-            gitActions = actionCoordinator,
-            gitCoordinator = gitCoordinator,
-        )
-    val webDavFeature =
-        SettingsWebDavFeatureViewModel(
-            providerActions = actionCoordinator,
-            webDavActions = actionCoordinator,
-            webDavCoordinator = webDavCoordinator,
-        )
-    val s3Feature =
-        SettingsS3FeatureViewModel(
-            providerActions = actionCoordinator,
-            s3Actions = actionCoordinator,
-            s3Coordinator = s3Coordinator,
-        )
-
-    val features =
-        SettingsFeatures(
-            storage = storageFeature,
-            display = displayFeature,
-            shareCard = shareCardFeature,
-            snapshot = snapshotFeature,
-            interaction = interactionFeature,
-            system = systemFeature,
-            migration = migrationFeature,
-            lanShare = lanShareFeature,
-            git = gitFeature,
-            webDav = webDavFeature,
-            s3 = s3Feature,
-        )
-
-    init {
-        actionCoordinator.refreshPatConfigured()
-        actionCoordinator.refreshWebDavPasswordConfigured()
-        actionCoordinator.refreshS3CredentialConfigured()
-    }
+        ),
+        lanShare = LanShareSettingsActions(operations, lan, errorMapper),
+        git = GitSettingsActions(operations, git),
+        webDav = WebDavSettingsActions(operations, dav),
+        s3 = S3SettingsActions(operations, s3),
+    )
 
     fun clearOperationError() {
-        _operationError.value = null
+        operationError.value = null
     }
 }

@@ -9,23 +9,21 @@ import com.lomo.data.engine.CapabilityRegistry
 import com.lomo.data.engine.ContentResolverPlatformDocumentsGateway
 import com.lomo.data.engine.DataMemoPreviewCache
 import com.lomo.data.engine.ExchangeResolver
-import com.lomo.data.engine.LeasedMarkdownWorkspace
 import com.lomo.data.engine.MAX_PARALLEL_READS
 import com.lomo.data.engine.ManagedEngineSession
 import com.lomo.data.engine.NativeEngineOpenRequest
 import com.lomo.data.engine.SessionNativeBridge
 import com.lomo.data.engine.WorkspaceCandidateProbe
+import com.lomo.data.engine.WorkspaceLayoutBridge
 import com.lomo.data.engine.currentProcessName
 import com.lomo.data.repository.DataMemoryCacheTrimRepository
 import com.lomo.data.repository.StoreInvalidationBus
-import com.lomo.data.source.isContentStorageUri
 import com.lomo.domain.model.WorkspaceProcessDuty
 import com.lomo.domain.repository.DirectorySettingsRepository
 import com.lomo.domain.repository.EngineReadinessRepository
-import com.lomo.domain.repository.MarkdownReminderRepository
 import com.lomo.domain.repository.MarkdownWorkspaceRepository
 import com.lomo.domain.repository.MemoryCacheTrimRepository
-import com.lomo.domain.repository.PreferencesRepository
+import com.lomo.domain.repository.StoragePreferencesRepository
 import com.lomo.domain.repository.WorkspaceCandidateValidator
 import com.lomo.nativebridge.eventSequenceRequiresFullInvalidate
 import kotlinx.coroutines.flow.first
@@ -105,7 +103,7 @@ val engineModule =
             WorkspaceCandidateProbe(
                 context = androidContext(),
                 dispatcherProvider = get(),
-                documents = get<com.lomo.data.engine.PlatformDocumentsGateway>(),
+                documentsProvider = { get<com.lomo.data.engine.PlatformDocumentsGateway>() },
             )
         }
         single {
@@ -116,34 +114,33 @@ val engineModule =
         }
         single {
             val filesDir = androidContext().filesDir
-            val registry = get<CapabilityRegistry>()
             val executor = get<AndroidPlatformActionExecutor>()
             val invalidation = get<StoreInvalidationBus>()
             val handleStore = get<BindableSafDocumentHandleStore>()
+            CandidateOpenContext(
+                filesDir = filesDir,
+                openAdapter = { request ->
+                    BoltFfiNativeEngineFactory.openAdapter(
+                        request,
+                        executor,
+                        invalidation,
+                        handleStore,
+                    )
+                },
+                // Storage filename token is read verbatim at each candidate open; Rust
+                // `DateFormat::from_token` is the single authority that validates it.
+                sessionDateFormat = {
+                    get<StoragePreferencesRepository>().getStorageFilenameFormat().first()
+                },
+            )
+        }
+        single {
             ManagedEngineSession(
-                candidateOpen =
-                CandidateOpenContext(
-                    filesDir = filesDir,
-                    openAdapter = { request ->
-                        BoltFfiNativeEngineFactory.openAdapter(
-                            request,
-                            executor,
-                            invalidation,
-                            handleStore,
-                        )
-                    },
-                    isContentUri = ::isContentStorageUri,
-                    // Storage filename token is read verbatim at each candidate open; Rust
-                    // `DateFormat::from_token` is the single authority that validates it.
-                    sessionDateFormat =
-                    com.lomo.data.engine.SessionDateFormatSource {
-                        get<PreferencesRepository>().getStorageFilenameFormat().first()
-                    },
-                ),
-                capabilityRegistry = registry,
+                candidateOpen = get(),
+                capabilityRegistry = get(),
                 directorySettingsRepository = get<DirectorySettingsRepository>(),
                 appScope = get(named("ApplicationScope")),
-                invalidation = invalidation,
+                invalidation = get(),
                 ownsNativeEngine = get(),
             )
         } withOptions {
@@ -153,13 +150,9 @@ val engineModule =
         }
         single<EngineReadinessRepository> { get<ManagedEngineSession>() }
         single<SessionNativeBridge> { get<ManagedEngineSession>() }
+        single<WorkspaceLayoutBridge> { get<ManagedEngineSession>() }
+        single<com.lomo.domain.repository.MemoReferenceRepository> { get<ManagedEngineSession>() }
         single<DataMemoPreviewCache> { get<ManagedEngineSession>().previewCache }
         single<MemoryCacheTrimRepository> { DataMemoryCacheTrimRepository(get(), get(), get()) }
-        // Task mutations acquire the shared lease in this adapter. Reminder plans are read-only;
-        // the coordinator holds that same lease across planning and the canonical store update.
-        single {
-            LeasedMarkdownWorkspace(delegate = get<ManagedEngineSession>(), lease = get())
-        }
-        single<MarkdownWorkspaceRepository> { get<LeasedMarkdownWorkspace>() }
-        single<MarkdownReminderRepository> { get<LeasedMarkdownWorkspace>() }
+        single<MarkdownWorkspaceRepository> { get<ManagedEngineSession>() }
     }

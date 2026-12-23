@@ -8,10 +8,9 @@ use std::sync::Arc;
 
 use boltffi::{data, export};
 use lomo_application::{
-    CreateMemoRequest, DeleteMemoRequest, EmptyTrashRequest, PermanentDeleteRequest,
-    PinMemoRequest, PinPolicy, RestoreMemoRequest, RestoreRevisionRequest, SearchMode,
-    SearchOutcome, SearchRequest, ToggleTaskRequest, UpdateMemoRequest, WorkspaceSession,
-    WorkspaceSessionConfig,
+    CreateMemoRequest, DeleteMemoRequest, EmptyTrashRequest, MemoVersion, PinMemoRequest,
+    PinPolicy, RestoreRevisionRequest, SearchMode, SearchOutcome, SearchRequest, TaskTarget,
+    TrashAction, TrashMemoRequest, UpdateMemoRequest, WorkspaceSession, WorkspaceSessionConfig,
     calendar::{CivilDate, DateFormat, TimestampFormat},
     statistics::StatisticsSnapshot,
 };
@@ -26,17 +25,17 @@ use crate::{
     ActionOutcome, ActionResult, DocumentKind, DocumentMetadata, EmptyTrashCancellation,
     EngineError, ExpectedFingerprint, LomoEngine, MemoCreateObserver, MetadataPage, PlatformAction,
     PlatformActionBatch, PlatformActionOutput, PlatformBatchHost, PlatformBatchResult,
-    StoreMemoBatchCommit, StoreMemoBatchDelete, StoreMemoCommand, StoreMemoCommit,
-    StoreMemoDeletedMemo, StoreMemoHistoryPage, StoreMemoHistoryRevision, StoreMemoPage,
-    StoreMemoQuery, StoreMemoSnapshot, StorePageCursor, StorePlannedAlarm, StoreRebuildResult,
-    StoreReminderPlan, StoreSafMemoProjection, StoreSidebarDateCount, StoreSidebarProjection,
-    StoreSidebarTagCount, VerifiedAbsence, artifact_from_ffi, artifact_to_ffi, batch_to_ffi,
-    evidence_from_ffi, evidence_to_ffi, failure_from_core, failure_to_core,
+    StoreMemoBatchCommit, StoreMemoCommit, StoreMemoDeletedMemo, StoreMemoHistoryPage,
+    StoreMemoHistoryRevision, StoreMemoPage, StoreMemoQuery, StoreMemoSnapshot, StorePageCursor,
+    StorePlannedAlarm, StoreRebuildResult, StoreReminderPlan, StoreSidebarDateCount,
+    StoreSidebarProjection, StoreSidebarTagCount, VerifiedAbsence, artifact_from_ffi,
+    artifact_to_ffi, batch_to_ffi, evidence_from_ffi, evidence_to_ffi, failure_from_core,
+    failure_to_core,
     media_ffi::{MediaPromotePlanDto, pending_promotes_from_ffi},
     result_from_ffi,
     store_ffi::{
         decode_cursor, encode_cursor, ffi_query_start, memo_page_to_ffi, memo_query_from_ffi,
-        scopes_to_ffi, summary_to_ffi, workspace_document_facts_mutation,
+        scopes_to_ffi, summary_to_ffi,
     },
     target_from_ffi, target_to_ffi,
 };
@@ -89,38 +88,47 @@ pub struct SessionCreateMemoRequest {
 
 #[data]
 #[derive(Clone, Debug)]
+pub struct SessionMemoVersion {
+    pub memo_id: String,
+    pub content_revision: u64,
+    pub file_fingerprint: String,
+}
+
+impl TryFrom<SessionMemoVersion> for MemoVersion {
+    type Error = EngineError;
+
+    fn try_from(value: SessionMemoVersion) -> Result<Self, EngineError> {
+        Ok(Self {
+            id: MemoId::parse(&value.memo_id).map_err(EngineError::from)?,
+            revision: value.content_revision,
+            fingerprint: value.file_fingerprint,
+        })
+    }
+}
+
+#[data]
+#[derive(Clone, Debug)]
 pub struct SessionUpdateMemoRequest {
     pub operation_id: String,
-    pub memo_id: String,
+    pub version: SessionMemoVersion,
     pub content: String,
-    pub expected_document_fingerprint: String,
     pub pending_promotes: Vec<MediaPromotePlanDto>,
 }
 
 #[data]
 #[derive(Clone, Debug)]
-pub struct SessionReminderRewriteRequest {
-    pub memo_id: String,
-    pub reminder_id: String,
-    pub expected_token: String,
-    pub replacement: String,
-}
-
-#[data]
-#[derive(Clone, Debug)]
-pub struct SessionReminderRewritePlan {
-    pub memo_id: String,
-    pub expected_revision: u64,
-    pub expected_fingerprint: String,
-    pub content: String,
-}
-
-#[data]
-#[derive(Clone, Debug)]
-pub struct SessionDeleteMemoRequest {
+pub struct SessionReminderAction {
     pub operation_id: String,
     pub memo_id: String,
-    pub expected_document_fingerprint: String,
+    pub reminder_id: String,
+    pub mutation: crate::ReminderTokenMutationKind,
+}
+
+#[data]
+#[derive(Clone, Debug)]
+pub struct SessionMemoRequest {
+    pub operation_id: String,
+    pub version: SessionMemoVersion,
 }
 
 #[data]
@@ -129,19 +137,6 @@ pub struct SessionPinMemoRequest {
     pub operation_id: String,
     pub memo_id: String,
     pub pinned: bool,
-}
-
-#[data]
-#[derive(Clone, Debug)]
-pub struct SessionMemoView {
-    pub memo_id: String,
-    pub source_path: String,
-    pub file_fingerprint: String,
-    pub body: String,
-    pub is_pinned: bool,
-    pub is_trashed: bool,
-    pub created_at_ms: i64,
-    pub updated_at_ms: i64,
 }
 
 #[data]
@@ -205,8 +200,31 @@ pub enum SessionSearchOutcome {
 
 #[data]
 #[derive(Clone, Debug)]
+pub struct SessionReferenceRequest {
+    pub target_id: String,
+    pub editor_id: Option<String>,
+    pub quote: bool,
+    pub selection: Option<String>,
+}
+#[data]
+#[derive(Clone, Debug)]
+pub struct SessionReferencePage {
+    pub ids: Vec<String>,
+    pub total: u32,
+}
+
+#[data]
+#[derive(Clone, Debug)]
+pub struct SessionTaskTarget {
+    pub version: SessionMemoVersion,
+    pub start: u64,
+    pub end: u64,
+}
+
+#[data]
+#[derive(Clone, Debug)]
 pub struct SessionTaskItem {
-    pub memo_id: String,
+    pub target: SessionTaskTarget,
     pub line_index: u32,
     pub done: bool,
     pub text: String,
@@ -217,9 +235,7 @@ pub struct SessionTaskItem {
 #[derive(Clone, Debug)]
 pub struct SessionToggleTaskRequest {
     pub operation_id: String,
-    pub memo_id: String,
-    pub line_index: u32,
-    pub done: bool,
+    pub target: SessionTaskTarget,
 }
 
 #[data]
@@ -234,17 +250,10 @@ pub struct SessionCivilDate {
 
 #[data]
 #[derive(Clone, Debug)]
-pub struct SessionRestoreRequest {
-    pub operation_id: String,
-    pub memo_id: String,
-}
-
-#[data]
-#[derive(Clone, Debug)]
 pub struct SessionRestoreRevisionRequest {
     pub operation_id: String,
-    pub memo_id: String,
-    pub revision: u64,
+    pub version: SessionMemoVersion,
+    pub record_id: String,
 }
 
 #[data]
@@ -578,9 +587,9 @@ impl LomoEngine {
         let session = session_arc(self)?;
         let accepted = session.accept_create(inner).map_err(EngineError::from)?;
         let admitted = accepted.publication().clone();
-        observer.accepted(commit_to_ffi(&admitted.memo_id, admitted.clone()));
+        observer.accepted(commit_to_ffi(admitted.clone()));
         match accepted.commit() {
-            Ok(result) => Ok(commit_to_ffi(result.memo_id.as_str(), result.commit_result)),
+            Ok(result) => Ok(commit_to_ffi(result.commit_result)),
             Err(withdrawn) => {
                 if let Ok(Some(withdrawal)) = &withdrawn.withdrawal {
                     observer.withdrawn(StoreMemoCommit {
@@ -608,16 +617,14 @@ impl LomoEngine {
         &self,
         request: SessionUpdateMemoRequest,
     ) -> Result<StoreMemoCommit, EngineError> {
-        let memo_id = request.memo_id.clone();
         let inner = UpdateMemoRequest {
             operation_id: OperationId::parse(&request.operation_id).map_err(EngineError::from)?,
-            memo_id: MemoId::parse(&request.memo_id).map_err(EngineError::from)?,
+            version: request.version.try_into()?,
             content: request.content,
-            expected_document_fingerprint: request.expected_document_fingerprint,
             pending_promotes: pending_promotes_from_ffi(&request.pending_promotes)?,
         };
         with_session(self, |session| session.update_memo(inner))
-            .map(|result| commit_to_ffi(&memo_id, result.commit_result))
+            .map(|result| commit_to_ffi(result.commit_result))
     }
 
     /// Soft-deletes one memo through the shared write transaction.
@@ -627,17 +634,15 @@ impl LomoEngine {
     /// Session, identity, conflict, or platform I/O failures.
     pub fn session_delete_memo(
         &self,
-        request: SessionDeleteMemoRequest,
+        request: SessionMemoRequest,
     ) -> Result<StoreMemoCommit, EngineError> {
-        let memo_id = request.memo_id.clone();
         let inner = DeleteMemoRequest {
             operation_id: OperationId::parse(&request.operation_id).map_err(EngineError::from)?,
-            memo_id: MemoId::parse(&request.memo_id).map_err(EngineError::from)?,
-            expected_document_fingerprint: request.expected_document_fingerprint,
+            version: request.version.try_into()?,
             trashed_at_ms: None,
         };
         with_session(self, |session| session.delete_memo(inner))
-            .map(|result| commit_to_ffi(&memo_id, result.commit_result))
+            .map(|result| commit_to_ffi(result.commit_result))
     }
 
     /// Runs the media orphan sweep while guarding references held by external editor drafts.
@@ -684,7 +689,6 @@ impl LomoEngine {
         &self,
         request: SessionPinMemoRequest,
     ) -> Result<StoreMemoCommit, EngineError> {
-        let memo_id = request.memo_id.clone();
         let pin = if request.pinned {
             PinPolicy::Pinned { at_ms: None }
         } else {
@@ -697,7 +701,7 @@ impl LomoEngine {
         )
         .map_err(EngineError::from)?;
         with_session(self, |session| session.pin_memo(inner))
-            .map(|result| commit_to_ffi(&memo_id, result.commit_result))
+            .map(|result| commit_to_ffi(result.commit_result))
     }
 
     /// Runs dual-mode Tantivy retrieval through the application session.
@@ -809,50 +813,59 @@ impl LomoEngine {
             .map(|items| items.into_iter().map(map_task_item).collect())
     }
 
+    /// Formats one portable link or quotation for the active workspace.
+    /// # Errors
+    /// Returns session, address or content errors.
+    pub fn session_format_memo_reference(
+        &self,
+        request: SessionReferenceRequest,
+    ) -> Result<String, EngineError> {
+        with_session(self, move |session| {
+            session.format_memo_reference(
+                &request.target_id,
+                request.editor_id.as_deref(),
+                request.quote,
+                request.selection.as_deref(),
+            )
+        })
+    }
+
+    /// Reads the possible targets of a link or a page of incoming links.
+    /// # Errors
+    /// Returns session or projection errors.
+    pub fn session_memo_references(
+        &self,
+        memo_id: String,
+        link: Option<String>,
+        offset: u32,
+    ) -> Result<SessionReferencePage, EngineError> {
+        with_session(self, move |session| {
+            session.memo_references(&memo_id, link.as_deref(), offset)
+        })
+        .map(|page| SessionReferencePage {
+            ids: page.ids,
+            total: page.total,
+        })
+    }
+
     /// Toggles one task marker through the shared write transaction.
     ///
     /// # Errors
     ///
     /// Session, identity, conflict, or platform I/O failures.
-    #[expect(
-        clippy::needless_pass_by_value,
-        reason = "BoltFFI boundary requires owned request wire types"
-    )]
     pub fn session_toggle_task(
         &self,
         request: SessionToggleTaskRequest,
     ) -> Result<StoreMemoCommit, EngineError> {
-        let memo_id = request.memo_id.clone();
-        let inner = ToggleTaskRequest {
-            operation_id: OperationId::parse(&request.operation_id).map_err(EngineError::from)?,
-            memo_id: MemoId::parse(&request.memo_id).map_err(EngineError::from)?,
-            line_index: request.line_index,
-            done: request.done,
+        let operation = OperationId::parse(&request.operation_id).map_err(EngineError::from)?;
+        let marker = request.target;
+        let target = TaskTarget {
+            version: marker.version.try_into()?,
+            start: marker.start,
+            end: marker.end,
         };
-        with_session(self, |session| session.toggle_task(inner))
-            .map(|result| commit_to_ffi(&memo_id, result.commit_result))
-    }
-
-    /// Toggles an exact rendered task span using the durable memo identity.
-    ///
-    /// # Errors
-    /// Invalid marker, missing identity, conflict, or platform failures.
-    pub fn session_toggle_task_marker(
-        &self,
-        operation_id: String,
-        memo_id: String,
-        start: u64,
-        end: u64,
-    ) -> Result<StoreMemoCommit, EngineError> {
-        let operation = OperationId::parse(&operation_id).map_err(EngineError::from)?;
-        let id = MemoId::parse(&memo_id).map_err(EngineError::from)?;
-        drop(operation_id);
-        let result = with_session(self, |session| {
-            session.toggle_task_marker(operation, id, start, end)
-        })
-        .map(|result| commit_to_ffi(&memo_id, result.commit_result));
-        drop(memo_id);
-        result
+        with_session(self, |session| session.toggle_task(operation, target))
+            .map(|result| commit_to_ffi(result.commit_result))
     }
 
     /// Aggregates heatmap statistics from the session projection.
@@ -922,7 +935,7 @@ impl LomoEngine {
                     revision: item.revision,
                     created_at_ms: item.created_at_ms,
                     content: item.content,
-                    file_fingerprint: item.file_fingerprint,
+                    record_id: item.record_id,
                 })
                 .collect(),
             next_cursor: page.next_cursor,
@@ -934,21 +947,16 @@ impl LomoEngine {
     /// # Errors
     ///
     /// Session, trash, identity, or platform I/O failures.
-    #[expect(
-        clippy::needless_pass_by_value,
-        reason = "BoltFFI boundary requires owned request wire types"
-    )]
     pub fn session_restore_memo(
         &self,
-        request: SessionRestoreRequest,
+        request: SessionMemoRequest,
     ) -> Result<StoreMemoCommit, EngineError> {
-        let memo_id = request.memo_id.clone();
-        let inner = RestoreMemoRequest {
+        let inner = TrashMemoRequest {
             operation_id: OperationId::parse(&request.operation_id).map_err(EngineError::from)?,
-            memo_id: MemoId::parse(&request.memo_id).map_err(EngineError::from)?,
+            version: request.version.try_into()?,
+            action: TrashAction::Restore,
         };
-        with_session(self, |session| session.restore_memo(&inner))
-            .map(|result| commit_to_ffi(&memo_id, result.commit_result))
+        with_session(self, |session| session.apply_trash_action(&inner)).map(commit_to_ffi)
     }
 
     /// Restores one history revision through the shared write transaction.
@@ -956,22 +964,17 @@ impl LomoEngine {
     /// # Errors
     ///
     /// Session, history, conflict, or platform I/O failures.
-    #[expect(
-        clippy::needless_pass_by_value,
-        reason = "BoltFFI boundary requires owned request wire types"
-    )]
     pub fn session_restore_revision(
         &self,
         request: SessionRestoreRevisionRequest,
     ) -> Result<StoreMemoCommit, EngineError> {
-        let memo_id = request.memo_id.clone();
         let inner = RestoreRevisionRequest {
             operation_id: OperationId::parse(&request.operation_id).map_err(EngineError::from)?,
-            memo_id: MemoId::parse(&request.memo_id).map_err(EngineError::from)?,
-            revision: request.revision,
+            version: request.version.try_into()?,
+            record_id: request.record_id,
         };
         with_session(self, |session| session.restore_revision(inner))
-            .map(|result| commit_to_ffi(&memo_id, result.commit_result))
+            .map(|result| commit_to_ffi(result.commit_result))
     }
 
     /// Permanently deletes one trashed memo through the shared write transaction.
@@ -979,77 +982,16 @@ impl LomoEngine {
     /// # Errors
     ///
     /// Session, trash, or platform I/O failures.
-    #[expect(
-        clippy::needless_pass_by_value,
-        reason = "BoltFFI boundary requires owned request wire types"
-    )]
     pub fn session_permanently_delete_memo(
         &self,
-        request: SessionRestoreRequest,
+        request: SessionMemoRequest,
     ) -> Result<StoreMemoCommit, EngineError> {
-        let memo_id = request.memo_id.clone();
-        let inner = PermanentDeleteRequest {
+        let inner = TrashMemoRequest {
             operation_id: OperationId::parse(&request.operation_id).map_err(EngineError::from)?,
-            memo_id: MemoId::parse(&request.memo_id).map_err(EngineError::from)?,
+            version: request.version.try_into()?,
+            action: TrashAction::PermanentDelete,
         };
-        with_session(self, |session| session.permanently_delete_memo(&inner))
-            .map(|result| commit_to_ffi(&memo_id, result.commit_result))
-    }
-
-    /// Permanently deletes a bounded trash batch through the shared write transaction.
-    ///
-    /// The session splits targets into durable child batches; each committed child owns one
-    /// projection transaction and one replayable receipt.
-    ///
-    /// # Errors
-    ///
-    /// Session, trash membership, stale baseline, resource-budget, or platform I/O failures.
-    #[expect(
-        clippy::needless_pass_by_value,
-        reason = "BoltFFI boundary requires owned request wire types"
-    )]
-    pub fn session_permanently_delete_many(
-        &self,
-        request: StoreMemoBatchDelete,
-    ) -> Result<StoreMemoBatchCommit, EngineError> {
-        let operation_id = request.operation_id.clone();
-        let inner = lomo_application::PermanentDeleteManyRequest {
-            operation_id: OperationId::parse(&request.operation_id).map_err(EngineError::from)?,
-            targets: request
-                .targets
-                .iter()
-                .map(|target| {
-                    Ok(lomo_application::PermanentDeleteManyTarget {
-                        memo_id: MemoId::parse(&target.memo_id).map_err(EngineError::from)?,
-                        source_path: target.source_path.clone(),
-                        expected_revision: target.expected_revision,
-                        expected_fingerprint: target.expected_fingerprint.clone(),
-                    })
-                })
-                .collect::<Result<Vec<_>, EngineError>>()?,
-        };
-        with_session(self, |session| session.permanently_delete_many(&inner)).map(|result| {
-            StoreMemoBatchCommit {
-                operation_id,
-                deleted: result
-                    .batches
-                    .iter()
-                    .flat_map(|batch| {
-                        batch
-                            .deleted_memos
-                            .iter()
-                            .map(|deleted| StoreMemoDeletedMemo {
-                                memo_id: deleted.memo_id.clone(),
-                                reminder_ids: deleted.reminder_ids.clone(),
-                            })
-                    })
-                    .collect(),
-                core_revision: result.commit_result.core_revision,
-                event_sequence: result.commit_result.event_sequence,
-                scopes: scopes_to_ffi(result.commit_result.scopes),
-                idempotent_replay: result.idempotent_replay,
-            }
-        })
+        with_session(self, |session| session.apply_trash_action(&inner)).map(commit_to_ffi)
     }
 
     /// Permanently empties the trash lane in bounded replay-safe child batches while polling
@@ -1110,33 +1052,36 @@ impl LomoEngine {
         }
     }
 
-    /// Plans a reminder body edit without performing durable writes.
+    /// Applies a notification action in one version-checked document transaction.
+    /// A retired alarm has no commit and needs no new platform delivery.
     ///
     /// # Errors
-    ///
-    /// Session, zone, or projection failures.
+    /// Propagates session, validation, conflict and I/O failures.
     #[expect(
         clippy::needless_pass_by_value,
         reason = "BoltFFI boundary requires an owned request DTO for foreign callers"
     )]
-    pub fn session_plan_reminder_rewrite(
+    pub fn session_mutate_reminder(
         &self,
-        request: SessionReminderRewriteRequest,
-    ) -> Result<SessionReminderRewritePlan, EngineError> {
+        request: SessionReminderAction,
+    ) -> Result<Option<StoreMemoCommit>, EngineError> {
+        let action = match request.mutation {
+            crate::ReminderTokenMutationKind::MarkDone => {
+                lomo_workspace::ReminderTokenMutation::MarkDone
+            }
+            crate::ReminderTokenMutationKind::RecordFired => {
+                lomo_workspace::ReminderTokenMutation::RecordFired
+            }
+        };
         with_session(self, |session| {
-            session.plan_reminder_rewrite(
+            session.mutate_reminder(
+                OperationId::parse(&request.operation_id)?,
                 &MemoId::parse(&request.memo_id)?,
                 &request.reminder_id,
-                &request.expected_token,
-                &request.replacement,
+                action,
             )
         })
-        .map(|plan| SessionReminderRewritePlan {
-            memo_id: plan.memo_id,
-            expected_revision: plan.expected_revision,
-            expected_fingerprint: plan.expected_fingerprint,
-            content: plan.content,
-        })
+        .map(|result| result.map(|updated| commit_to_ffi(updated.commit_result)))
     }
 
     /// Plans the next bounded set of alarm occurrences from the session projection.
@@ -1705,7 +1650,7 @@ pub fn session_rebuild_projection(engine: &LomoEngine) -> Result<StoreRebuildRes
 }
 
 /// Imports an archive over the live workspace through the session-owned generation switch:
-/// stage, activate, migrate legacy record trees, then rebuild the private projection.
+/// stage, migrate legacy record trees, activate, then rebuild the private projection.
 ///
 /// # Errors
 ///
@@ -1740,27 +1685,10 @@ pub fn archive_rebuild_to_ffi(result: lomo_store::RebuildResult) -> StoreRebuild
     }
 }
 
-pub fn session_commit_workspace_document_facts(
-    engine: &LomoEngine,
-    command: StoreMemoCommand,
-    projection: StoreSafMemoProjection,
-) -> Result<StoreMemoCommit, EngineError> {
-    let memo_id = command.memo_id.clone();
-    let mutation = workspace_document_facts_mutation(command, projection)?;
-    with_session(engine, |session| {
-        session.commit_workspace_document_facts(&mutation)
-    })
-    .map(|result| commit_to_ffi(&memo_id, result))
-}
-
-pub fn commit_to_ffi(memo_id: &str, result: SafProjectionCommitResult) -> StoreMemoCommit {
+pub fn commit_to_ffi(result: SafProjectionCommitResult) -> StoreMemoCommit {
     StoreMemoCommit {
         operation_id: result.operation_id,
-        memo_id: if result.memo_id.is_empty() {
-            memo_id.to_owned()
-        } else {
-            result.memo_id
-        },
+        memo_id: result.memo_id,
         core_revision: result.core_revision,
         event_sequence: result.event_sequence,
         content_revision: result.content_revision,
@@ -1916,7 +1844,15 @@ fn lomo_from_engine(error: EngineError) -> LomoError {
 
 fn map_task_item(item: lomo_application::TaskItem) -> SessionTaskItem {
     SessionTaskItem {
-        memo_id: item.memo_id,
+        target: SessionTaskTarget {
+            version: SessionMemoVersion {
+                memo_id: item.target.version.id.as_str().to_owned(),
+                content_revision: item.target.version.revision,
+                file_fingerprint: item.target.version.fingerprint,
+            },
+            start: item.target.start,
+            end: item.target.end,
+        },
         line_index: item.line_index,
         done: item.done,
         text: item.text,

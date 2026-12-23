@@ -660,10 +660,11 @@ pub fn is_owned_sync_user_path(path: &str) -> bool {
     let Some(first) = path.split(['/', '\\']).next() else {
         return false;
     };
-    matches!(
-        first,
-        "memo" | MEDIA_ROOT_NAME | IMAGES_ROOT_NAME | VOICE_ROOT_NAME
-    )
+    lomo_workspace::layout::is_year_media(path)
+        || matches!(
+            first,
+            "memo" | MEDIA_ROOT_NAME | IMAGES_ROOT_NAME | VOICE_ROOT_NAME
+        )
 }
 
 fn is_markdown_path_suffix(path: &str) -> bool {
@@ -757,15 +758,4 @@ impl VerifiedRemoteState {
             })
             .collect()
     }
-}
-
-/// Pipeline stage tag for diagnostics / session pages.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PipelineStage {
-    RemoteSnapshot,
-    ProviderNeutralIntent,
-    PreparedRemoteBatch,
-    PublishReceipt,
-    VerifiedRemoteState,
 }

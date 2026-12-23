@@ -16,44 +16,6 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 
-/*
- * Behavior Contract:
- * - Unit under test: NewMemoCreationCoordinator rank-oracle failure and in-flight release.
- * - Owning layer: app.
- * - Priority tier: P0.
- * - Capability: a presentation-only rank oracle failure degrades to skipping the reveal
- *   animation, and submissionInFlight releases on every failure/cancellation path.
- *
- * Scenarios:
- * - Given a throwing rank oracle, when a new memo is created, then the failure does not escape
- *   as an unhandled coroutine failure.
- * - Given a cancelled scope, when submission is in flight, then the slot frees instead of
- *   wedging forever.
- * - Given a reveal timeout, when a second submit is queued behind it, then the slot still frees.
- *
- * Observable outcomes: coroutine exception handler invocations, submissionInFlight state,
- * subsequent submissions proceeding.
- *
- * TDD proof:
- * - Each arm fails RED while oracle throws escaped the launch scope or in-flight leaked.
- *
- * Production scope: apps/android/app/src/feature/main/NewMemoCreationCoordinator.kt
- * Test Change Justification:
- * Reason category: mechanical interface migration.
- * Old behavior/assertion being replaced: baseline and deferred reveal callback signatures.
- * Why old assertion is no longer correct: the API now binds committed identity and acknowledges layout.
- * Coverage preserved by: all existing failure, cancellation, timeout and retry assertions remain.
- * Why this is not fitting the test to the implementation: crash and release behavior is unchanged.
- * Test Change Justification (owner-scope scheduling):
- * Reason category: owner-thread presentation correction.
- * Old behavior/assertion being replaced: advanceUntilIdle drained backgroundScope work only because
- * Unconfined bypassed the owner dispatcher. That operation stops when only background work remains.
- * Coverage preserved by: unchanged timeout, release, retry and event-order assertions; runCurrent
- * drains ready owner work explicitly. CreationScopeAffinityTest independently rejects worker UI access,
- * so this scheduler correction does not fit the test to a broken production implementation.
- * Excludes:
- * - The memo write itself and UI animation frames.
- */
 @OptIn(ExperimentalCoroutinesApi::class)
 class NewMemoCreationOracleContractTest :
     FunSpec({

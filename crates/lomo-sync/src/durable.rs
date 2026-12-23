@@ -354,13 +354,6 @@ impl TombstoneSet {
         self.entries.iter().find(|entry| entry.path == path)
     }
 
-    /// True when the path is tombstoned with the given content digest (same-bytes reappear).
-    #[must_use]
-    pub fn matches_digest(&self, path: &str, digest: &str) -> bool {
-        self.get(path)
-            .is_some_and(|entry| entry.content_digest == digest)
-    }
-
     /// Inserts or replaces a permanent tombstone for a path under a dataset.
     pub fn upsert(&mut self, path: &str, remote_dataset_id: &str, content_digest: &str) {
         if let Some(existing) = self.entries.iter_mut().find(|entry| entry.path == path) {
@@ -995,17 +988,8 @@ pub fn read_baseline_under(
                 "baseline schema does not match SYNC_DURABLE_SCHEMA",
             ));
         }
-        let rows = if let Some(partitions) = partitions {
-            let mut rows = Vec::new();
-            for partition in partitions {
-                rows.extend(store.load_baseline_under(partition.prefix())?);
-            }
-            rows
-        } else {
-            store.load_baseline()?
-        };
-        let mut entries = Vec::with_capacity(rows.len());
-        for row in rows {
+        let mut entries = Vec::new();
+        let mut decode = |row: SyncBaselineRecord| {
             let entry: BaselineEntry =
                 serde_json::from_str(&row.raw_entry_json).map_err(|err| {
                     corrupt_state(
@@ -1023,6 +1007,14 @@ pub fn read_baseline_under(
                 ));
             }
             entries.push(entry);
+            Ok(())
+        };
+        if let Some(partitions) = partitions {
+            for partition in partitions {
+                store.visit_baseline(Some(partition.prefix()), &mut decode)?;
+            }
+        } else {
+            store.visit_baseline(None, decode)?;
         }
         return Ok(BaselineHead {
             schema: meta.schema,
@@ -1096,17 +1088,8 @@ pub fn read_tombstones_under(
                 "tombstone schema does not match SYNC_DURABLE_SCHEMA",
             ));
         }
-        let rows = if let Some(partitions) = partitions {
-            let mut rows = Vec::new();
-            for partition in partitions {
-                rows.extend(store.load_tombstones_under(partition.prefix())?);
-            }
-            rows
-        } else {
-            store.load_tombstones()?
-        };
-        let mut entries = Vec::with_capacity(rows.len());
-        for row in rows {
+        let mut entries = Vec::new();
+        let mut decode = |row: SyncTombstoneRecord| {
             let entry: TombstoneEntry =
                 serde_json::from_str(&row.raw_entry_json).map_err(|err| {
                     corrupt_state(
@@ -1124,6 +1107,14 @@ pub fn read_tombstones_under(
                 ));
             }
             entries.push(entry);
+            Ok(())
+        };
+        if let Some(partitions) = partitions {
+            for partition in partitions {
+                store.visit_tombstones(Some(partition.prefix()), &mut decode)?;
+            }
+        } else {
+            store.visit_tombstones(None, decode)?;
         }
         return Ok(TombstoneSet {
             schema: meta.schema,

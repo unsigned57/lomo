@@ -10,19 +10,43 @@ import com.lomo.ui.component.input.removeInputTextRange
 import io.kotest.matchers.shouldBe
 import java.time.LocalDateTime
 
-/*
- * Behavior Contract:
- * Capability: Rust-recognized reminders become cancellable editor date chips; owner: app; priority: P1.
- * Scenarios:
- * - Given Chinese/emoji source and a recognized reminder, when projected, then UTF-8 spans hide the exact UTF-16 token.
- * - Given a reminder capsule, when cancelled then undone, then only the reminder is removed and exact source returns.
- * - Given a token in code, when projected, then it remains text without a reminder capsule.
- * Observable outcomes: formatted date, visible text, cancellation bytes and undo restoration.
- * TDD proof: device reminder_capsules RED reports missing benchmark_input_reminder_badge after confirmation.
- * Excludes: parsing grammar, permission dialogs and AlarmManager scheduling.
- */
 class MemoEditorReminderProjectionTest : AppFunSpec() {
     init {
+        test("Chinese Wiki aliases after emoji and metadata use the parser's source offsets") {
+            val reminder = "@2026-11-07-10:30"
+            val prefix = "🏃 $reminder 看 "
+            val label = "河边晨跑"
+            val target = "🏔️/计划#07:35"
+            val link = "[[$target|$label]]"
+            val source = "$prefix$link 且代码 `[[literal]]`"
+            fun span(text: String): MarkdownSourceSpan {
+                val start = source.substringBefore(text).encodeToByteArray().size.toULong()
+                return MarkdownSourceSpan(start, start + text.encodeToByteArray().size.toULong())
+            }
+            val all = span(source)
+            val nodes = listOf(
+                MarkdownRenderInline.Reminder(span(reminder), reminder),
+                MarkdownRenderInline.WikiReference(
+                    span(link),
+                    target,
+                    listOf(MarkdownRenderInline.Text(span(label), label)),
+                ),
+                MarkdownRenderInline.Code(span("`[[literal]]`"), "[[literal]]"),
+            )
+            val document = MarkdownRenderDocument(
+                all.endByte,
+                "",
+                emptyList(),
+                emptyList(),
+                listOf(MarkdownRenderBlock.Paragraph(all, nodes)),
+            )
+            val annotations = projectMemoEditorAnnotations(source, document) { LocalDateTime.of(2026, 11, 7, 10, 30) }
+            val wiki = annotations.links.single()
+            source.substring(wiki.range.start, wiki.range.end) shouldBe link
+            source.substring(wiki.label.start, wiki.label.end) shouldBe label
+            annotations.reminders.single().label shouldBe "2026-11-07 10:30"
+        }
+
         test("given Unicode source when a reminder is cancelled then offsets and undo preserve the rest") {
             val prefix = "你好😀 "
             val token = "@2026-11-07-10:30"
@@ -42,11 +66,11 @@ class MemoEditorReminderProjectionTest : AppFunSpec() {
                     MarkdownRenderBlock.Paragraph(all, listOf(MarkdownRenderInline.Reminder(tokenSpan, token))),
                 ),
             )
-            val chips = projectMemoEditorReminders(
+            val chips = projectMemoEditorAnnotations(
                 source,
                 document,
                 { LocalDateTime.of(2026, 11, 7, 10, 30) },
-            )
+            ).reminders
             chips.single().label shouldBe "2026-11-07 10:30"
             inputEditorVisibleText(source, chips.map { it.range }) shouldBe prefix.trimEnd() + suffix
             val controller = MemoEditorController()
@@ -68,11 +92,11 @@ class MemoEditorReminderProjectionTest : AppFunSpec() {
                 emptyList(),
                 listOf(MarkdownRenderBlock.CodeBlock(span, null, source)),
             )
-            projectMemoEditorReminders(
+            projectMemoEditorAnnotations(
                 source,
                 document,
                 { error("Code is not reminder metadata") },
-            ) shouldBe emptyList()
+            ).reminders shouldBe emptyList()
         }
     }
 }

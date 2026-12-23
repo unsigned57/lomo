@@ -38,7 +38,7 @@ import androidx.glance.text.TextAlign
 import androidx.glance.text.TextStyle
 import androidx.glance.unit.ColorProvider
 import com.lomo.app.R
-import com.lomo.domain.usecase.DefaultDispatcherProvider
+import com.lomo.domain.usecase.DispatcherProvider
 import kotlinx.serialization.SerializationException
 import timber.log.Timber
 import java.io.IOException
@@ -68,14 +68,42 @@ internal data class WidgetRenderSnapshot(
     val tasks: List<WidgetGlanceTaskItem> = emptyList(),
     val stats: WidgetGlanceStats? = null,
     val reviews: List<WidgetGlanceReviewItem> = emptyList(),
-)
+) {
+    val quickNotes: QuickNotesContent
+        get() = when (availability) {
+            WidgetSnapshotAvailability.UNAVAILABLE -> QuickNotesContent.Notice.Unavailable
+
+            WidgetSnapshotAvailability.REDACTED -> if (items.isEmpty()) {
+                QuickNotesContent.Notice.Locked
+            } else {
+                QuickNotesContent.Notice.HiddenPreview
+            }
+
+            WidgetSnapshotAvailability.READY -> if (items.isEmpty()) {
+                QuickNotesContent.Notice.EmptyNotebook
+            } else {
+                QuickNotesContent.Notes(items)
+            }
+        }
+}
+
+internal sealed interface QuickNotesContent {
+    enum class Notice(val target: WidgetLaunchTarget = WidgetLaunchTarget.DefaultMain) : QuickNotesContent {
+        Unavailable,
+        Locked,
+        HiddenPreview,
+        EmptyNotebook(WidgetLaunchTarget.CreateMemo),
+    }
+
+    data class Notes(val items: List<WidgetGlanceSnapshotItem>) : QuickNotesContent
+}
 
 internal suspend fun readWidgetRenderSnapshot(context: Context): WidgetRenderSnapshot {
     val snapshot =
         try {
             WidgetGlanceSnapshotStore(
                 file = context.filesDir.resolve(WIDGET_GLANCE_SNAPSHOT_FILE_NAME),
-                ioDispatcher = DefaultDispatcherProvider().io,
+                ioDispatcher = DispatcherProvider.Default.io,
             ).read()
         } catch (failure: SerializationException) {
             Timber.w(failure, "Widget snapshot unreadable; rendering unavailable state")

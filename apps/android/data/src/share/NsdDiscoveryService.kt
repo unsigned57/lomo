@@ -29,8 +29,6 @@ interface LanShareDiscoveryCoordinator {
     fun startDiscovery(deviceId: String): Boolean
 
     fun stopDiscovery()
-
-    fun mergeDiscoveredDevices(devices: List<DiscoveredDevice>)
 }
 
 class NsdDiscoveryService(
@@ -163,13 +161,6 @@ class NsdDiscoveryService(
         unregisterAllServiceInfoCallbacks()
         endpointRegistry.clear()
         _discoveredDevices.value = emptyList()
-    }
-
-    override fun mergeDiscoveredDevices(devices: List<DiscoveredDevice>) {
-        if (devices.isEmpty()) return
-        _discoveredDevices.update { existing ->
-            mergeLanShareDiscoveredDevices(existing = existing, incoming = devices)
-        }
     }
 
     private fun resolveService(serviceInfo: NsdServiceInfo) {

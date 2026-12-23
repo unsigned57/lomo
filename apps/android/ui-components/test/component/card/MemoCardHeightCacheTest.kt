@@ -1,15 +1,5 @@
 package com.lomo.ui.component.card
 
-/*
- * Behavior Contract:
- * - Unit under test: MemoCardHeightCache
- * - Owning layer: ui-components
- * - Priority tier: P1
- * - Capability: remember and look up measured memo card body heights keyed by content, render
- *   document byte length, presentation plan, density, and font scale while evicting least-recently
- *   used entries beyond the 256-entry capacity.
- */
-
 import com.lomo.domain.model.markdown.MarkdownRenderDocument
 import com.lomo.ui.component.markdown.MarkdownIrPresentationPlan
 import com.lomo.ui.testing.UiComponentsFunSpec

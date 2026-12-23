@@ -7,13 +7,11 @@ import com.lomo.domain.model.MemoPreviewRenderState
 import com.lomo.domain.model.WorkspaceAuthority
 import com.lomo.domain.model.markdown.MarkdownRenderDocument
 import com.lomo.domain.repository.EngineReadinessRepository
-import com.lomo.domain.usecase.DefaultDispatcherProvider
 import com.lomo.domain.usecase.DispatcherProvider
 import com.lomo.nativebridge.SessionMemoPreviewOutcome
 import com.lomo.nativebridge.SessionMemoPreviewRequest
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.withContext
 import java.util.concurrent.atomic.AtomicLong
 
@@ -60,7 +58,7 @@ private data class PendingPreviewEntry(
 internal class DataMemoPreviewCache(
     private val session: SessionNativeBridge,
     private val readiness: EngineReadinessRepository,
-    private val dispatcherProvider: DispatcherProvider = DefaultDispatcherProvider(),
+    private val dispatcherProvider: DispatcherProvider = DispatcherProvider.Default,
 ) {
     private val cacheLock = Any()
     private val hits = AtomicLong()
@@ -325,37 +323,6 @@ internal class DataMemoPreviewCache(
             }
         }
     }
-}
-
-internal suspend fun fetchUncachedMemoPreviews(
-    session: SessionNativeBridge,
-    ioDispatcher: CoroutineDispatcher,
-    requests: List<MemoPreviewRenderRequest>,
-): Map<String, MarkdownRenderDocument> {
-    if (requests.isEmpty()) {
-        return emptyMap()
-    }
-    val results = LinkedHashMap<String, MarkdownRenderDocument>(requests.size)
-    withContext(ioDispatcher) {
-        for ((schemaVersion, group) in requests.groupBy(MemoPreviewRenderRequest::schemaVersion)) {
-            for (chunk in group.chunked(PREVIEW_BATCH_LIMIT)) {
-                val outcomes = executeMemoPreviewBatchChunk(session, chunk, schemaVersion)
-                require(outcomes.size == chunk.size) {
-                    "preview render batch outcome count ${outcomes.size} did not match request count ${chunk.size}"
-                }
-                for ((request, outcome) in chunk.zip(outcomes)) {
-                    if (outcome is SessionMemoPreviewOutcome.Rendered &&
-                        outcome.memoId == request.memoId &&
-                        outcome.contentRevision == request.contentRevision.toULong() &&
-                        outcome.sourceByteLength == request.expectedBodyPreview.encodeToByteArray().size.toULong()
-                    ) {
-                        results[request.memoId] = outcome.document.toDomainDocument(outcome.sourceByteLength)
-                    }
-                }
-            }
-        }
-    }
-    return results
 }
 
 private fun executeMemoPreviewBatchChunk(

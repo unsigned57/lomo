@@ -18,10 +18,12 @@ use lomo_media::{
     MediaTrashEntry,
 };
 
+use lomo_workspace::WorkspaceLayoutMode;
+
 use crate::{
     csprng::generate_hex_token,
     draft::GuardedDraftBody,
-    error::{corruption, storage, validation},
+    error::{conflict, corruption, storage, validation},
     media_index::AttachmentIndex,
     session::WorkspaceSession,
     workspace_io::WorkspaceIo,
@@ -119,13 +121,20 @@ impl WorkspaceSession {
         let io = self.io();
         // Phase one: enumerate candidates and trash outside the mutation lock.
         let mut report = MediaSweepReport::default();
-        let candidates = Self::sweep_candidates(&io, &mut report)?;
+        let layout = self.media_sweep_layout()?;
+        let candidates = Self::sweep_candidates(&io, layout, &mut report)?;
         let trash = Self::trash_entries(&io, recovery_window_ms, &mut report)?;
         report.candidates = u64::try_from(candidates.len())
             .map_err(|error| resource_overflow("media_sweep_candidates", error.to_string()))?;
 
         // Phase two: inside the write lock recompute protection and re-verify every candidate.
         let _held = self.write_behind.exclusive()?;
+        if self.media_sweep_layout()? != layout {
+            return Err(conflict(
+                "workspace_layout_conflict",
+                "workspace layout changed while enumerating media",
+            ));
+        }
         let index = self.attachment_index_guarding(external_drafts)?;
         let mut run = SweepRun {
             io: &io,
@@ -144,14 +153,41 @@ impl WorkspaceSession {
         Ok(run.report)
     }
 
+    // Before the first journal commits, the initial choice is the only authorization
+    // for the media directory. Scanning both layouts would admit unrelated files.
+    fn media_sweep_layout(&self) -> Result<WorkspaceLayoutMode, LomoError> {
+        self.with_control(|control| match control.workspace_layout_mode()? {
+            Some(bound) => Ok(bound),
+            None => Ok(control
+                .workspace_layout_preference()?
+                .unwrap_or(WorkspaceLayoutMode::FlatLegacy)),
+        })
+    }
+
     fn sweep_candidates(
         io: &WorkspaceIo<'_>,
+        layout: WorkspaceLayoutMode,
         report: &mut MediaSweepReport,
     ) -> Result<Vec<SweepCandidate>, LomoError> {
         let mut candidates = Vec::new();
-        let mut pending_dirs = vec![RelativeWorkspacePath::parse(MEDIA_DIR)?];
+        let mut pending_dirs = Vec::new();
+        if layout == WorkspaceLayoutMode::Sharded {
+            for item in list_dir(io, &WorkspaceTarget::Root)? {
+                if let WorkspaceTarget::Relative(year) = item.target()
+                    && item.kind() == DocumentKind::Directory
+                    && lomo_workspace::layout::is_layout_year(year.as_str())
+                {
+                    pending_dirs.push(RelativeWorkspacePath::parse(&format!(
+                        "{}/{MEDIA_DIR}",
+                        year.as_str()
+                    ))?);
+                }
+            }
+        } else {
+            pending_dirs.push(RelativeWorkspacePath::parse(MEDIA_DIR)?);
+        }
         while let Some(dir) = pending_dirs.pop() {
-            for item in list_dir(io, &dir)? {
+            for item in list_dir(io, &WorkspaceTarget::Relative(dir))? {
                 let WorkspaceTarget::Relative(path) = item.target().clone() else {
                     continue;
                 };
@@ -176,7 +212,7 @@ impl WorkspaceSession {
     ) -> Result<Vec<TrashCandidate>, LomoError> {
         let dir = RelativeWorkspacePath::parse(MEDIA_TRASH_DIR_NAME)?;
         let mut out = Vec::new();
-        for item in list_dir(io, &dir)? {
+        for item in list_dir(io, &WorkspaceTarget::Relative(dir))? {
             let WorkspaceTarget::Relative(path) = item.target().clone() else {
                 continue;
             };
@@ -349,17 +385,18 @@ impl WorkspaceSession {
 /// Lists one workspace directory; a missing directory is an empty listing, never an error.
 fn list_dir(
     io: &WorkspaceIo<'_>,
-    dir: &RelativeWorkspacePath,
+    dir: &WorkspaceTarget,
 ) -> Result<Vec<DocumentMetadata>, LomoError> {
     let mut items = Vec::new();
     let mut cursor = None;
     loop {
-        let action = PlatformAction::list_children(
+        let action = PlatformAction::list_directory(
             ActionId::parse(&format!("sweep-list-{}", generate_hex_token(8)?))?,
             io.config.capability.clone(),
             dir.clone(),
             cursor,
             PageSize::new(512)?,
+            lomo_core::ListingView::Workspace,
         );
         let output = match io.execute(action) {
             Ok(output) => output,

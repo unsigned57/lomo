@@ -757,14 +757,9 @@ fn confirm_target(confirmation: &Confirmation, s: &UiStrings) -> Option<String> 
                 format!("{when} · {preview}")
             })
         }
-        Confirmation::RestoreRevision {
-            revision,
-            stamp,
-            preview,
-            ..
-        } => {
-            let mut target = format!("r{revision}");
-            for part in [stamp.as_str(), preview.as_str()] {
+        Confirmation::RestoreRevision { row, .. } => {
+            let mut target = format!("r{}", row.revision);
+            for part in [row.stamp.as_str(), row.preview.as_str()] {
                 if !part.is_empty() {
                     target.push_str(" · ");
                     target.push_str(part);
@@ -824,9 +819,7 @@ const fn overlay_title<'a>(model: &'a AppModel, s: &UiStrings) -> &'a str {
             PickerKind::Tags(_) => s.text("Filter by tag", "按标签筛选"),
             PickerKind::Dates => s.text("Filter by date", "按日期筛选"),
             PickerKind::Attachments(_) => s.text("Attachments", "附件"),
-            PickerKind::History { .. } => {
-                s.text("History · Enter restores", "版本历史 · Enter 恢复")
-            }
+            PickerKind::History(_) => s.text("History · Enter restores", "版本历史 · Enter 恢复"),
         },
         InputMode::Date { .. } => s.text("Custom date range", "自定义日期范围"),
         InputMode::Confirm(_) => s.text("Confirm", "确认"),
@@ -948,14 +941,14 @@ fn draw_picker(
             PickerKind::Tags(_) if picker.text.text().is_empty() => {
                 s.text("No tags yet", "还没有标签")
             }
-            PickerKind::History { .. } if picker.text.text().is_empty() => {
+            PickerKind::History(_) if picker.text.text().is_empty() => {
                 s.text("No earlier revisions", "没有更早的版本")
             }
             PickerKind::Palette { .. }
             | PickerKind::Tags(_)
             | PickerKind::Dates
             | PickerKind::Attachments(_)
-            | PickerKind::History { .. } => s.text("No matches", "没有匹配项"),
+            | PickerKind::History(_) => s.text("No matches", "没有匹配项"),
         };
         frame.render_widget(
             Paragraph::new(format!("  {text}")).style(Style::default().fg(Color::DarkGray)),

@@ -12,20 +12,6 @@ import kotlinx.coroutines.test.TestCoroutineScheduler
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.runTest
 
-/*
- * Behavior Contract:
- * Capability: image chrome responds on release while zoom retains double taps; owner: app; P1.
- * Scenarios:
- * - Given a released tap, when received, then chrome toggles without advancing virtual time.
- * - Given two nearby taps within the double-tap window, then chrome toggles only once.
- * - Given cancelled gestures or a long press, then chrome does not toggle.
- * - Given a later tap or a distant tap, then a new chrome toggle is accepted.
- * Observable outcomes: chrome visibility transitions and event delivery time.
- * TDD proof: upstream 0.19.0 detectTapAndQuickZoomGestures waits for awaitSecondDown before
- * onTap; regression tests exercise the replacement release stream without that timeout.
- * GREEN: ui-bugs/image-taps-green.log. This host test does not claim an instrumented RED.
- * Excludes: Telephoto gesture recognition, device frame timing and pinch rendering.
- */
 @OptIn(ExperimentalCoroutinesApi::class)
 class ImageChromeTapInteractionsTest : AppFunSpec() {
     init {

@@ -1,28 +1,5 @@
 package com.lomo.data.security
 
-/*
- * Behavior Contract:
- * Capability: UI, credential reads, and background work consume one security session; DataStore
- * IOException is StorageFailure, not lock-off; owning layer: data; priority: P0.
- * Scenarios:
- * - Given Unreadable preference, when authorizeCredentialRead runs, then Denied PreferenceUnreadable.
- * - Given Enabled and never authenticated, when authorizeCredentialRead runs, then Denied locked.
- * - Given Enabled, when recordAuthenticated then authorize, then Authorized; backgrounding denies again.
- * - Given Disabled, when authorizeCredentialRead runs, then Authorized without authentication.
- * - Given Locked worker demand, when session later Unlocks, then AuthorizedWorkResume fires once.
- * Observable outcomes: CredentialReadAuthorization, SecuritySessionState, resume invocations.
- * TDD proof: ./kotlin test --include-module=data --include-classes='com.lomo.data.security.DataStoreSecuritySessionPolicyTest'
- * Excludes: BiometricPrompt, FLAG_SECURE window, Keystore userAuthenticationRequired, foreground timer.
- *
- * Test Change Justification:
- * - Reason category: formatting-only realignment under the corruption-witness datastore change.
- * - Old behavior/assertion being replaced: none — a call site was re-wrapped to satisfy the line
- *   length limit; every scenario and assertion is unchanged.
- * - Why old assertion is no longer correct: not applicable; no assertion was replaced.
- * - Coverage preserved by: all session/credential-read scenarios run identically.
- * - Why this is not fitting the test to the implementation: the diff contains no semantic change.
- */
-
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import com.lomo.data.local.datastore.AppSecurityStoreImpl

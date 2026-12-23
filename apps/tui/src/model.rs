@@ -1,6 +1,7 @@
 //! Presentation state: one active view and one input owner.
 use std::{collections::HashSet, sync::Arc};
 
+pub use lomo_application::MemoVersion;
 use lomo_application::{MemoFilters, PageCursor, SearchMode};
 use lomo_core::RelativeWorkspacePath;
 use lomo_workspace::MemoId;
@@ -119,13 +120,6 @@ pub struct MemoCard {
     pub pinned: bool,
     pub trashed: bool,
     pub excerpt: Option<lomo_application::search_excerpt::SearchExcerpt>,
-}
-
-#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub struct MemoVersion {
-    pub id: MemoId,
-    pub revision: u64,
-    pub fingerprint: String,
 }
 
 impl MemoCard {
@@ -316,7 +310,7 @@ pub enum PendingKind {
     DraftCommit { revision: u64 },
     /// Open the history picker for this memo; parks while another input owns
     /// the focus and is delivered once the model returns to `Browse`.
-    History { id: MemoId },
+    History { version: MemoVersion },
     /// Refresh the tag dictionary. Issuing a new one supersedes older pending
     /// tag refreshes — latest dictionary wins.
     Tags,
@@ -346,17 +340,11 @@ pub enum PendingKind {
     Quit,
 }
 
-/// A receipt that needs the input focus while another input mode is live.
-///
-/// It waits parked; `AppModel::drain_parked` delivers it once the model
-/// returns to `Browse`. Replies are never silently dropped because a dialog
-/// was open.
+/// The version stays attached while a history result waits behind another dialog.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub enum ParkedReply {
-    History {
-        id: MemoId,
-        revisions: Vec<RevisionRow>,
-    },
+pub struct MemoHistory {
+    pub version: MemoVersion,
+    pub revisions: Vec<RevisionRow>,
 }
 
 /// Cancellation flag a worker lane checks before and during execution.
@@ -809,8 +797,7 @@ impl FeedState {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TaskRow {
-    pub memo_id: MemoId,
-    pub line: u32,
+    pub target: lomo_application::TaskTarget,
     pub text: String,
     pub date: String,
     pub done: bool,
@@ -892,6 +879,7 @@ impl View {
 /// One durable revision of a memo, ready for a picker row.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RevisionRow {
+    pub record_id: String,
     pub revision: u64,
     /// Local `YYYY-MM-DD HH:MM:SS`, or empty for snapshots recorded without a timestamp.
     pub stamp: String,
@@ -922,10 +910,7 @@ pub enum PickerKind {
     Tags(lomo_application::TagSelectionMode),
     Dates,
     Attachments(Box<MemoCard>),
-    History {
-        id: MemoId,
-        revisions: Vec<RevisionRow>,
-    },
+    History(MemoHistory),
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Picker {
@@ -990,10 +975,8 @@ pub enum Confirmation {
     },
     Restore(Box<MemoCard>),
     RestoreRevision {
-        id: MemoId,
-        revision: u64,
-        stamp: String,
-        preview: String,
+        version: MemoVersion,
+        row: RevisionRow,
     },
     /// `preview` is the draft's first line — the dialog shows what it drops.
     DiscardDraft {
@@ -1173,7 +1156,7 @@ pub struct AppModel {
     /// here, and every receipt claims its `req` before mutating anything.
     pub pending: Pending,
     /// Receipts that needed the input focus while another mode was live.
-    pub parked: std::collections::VecDeque<ParkedReply>,
+    pub parked: std::collections::VecDeque<MemoHistory>,
     serial: u64,
     pub last_created: Option<MemoId>,
     /// The last classified notice — `:` replays it via `ShowNotice`.
@@ -1564,23 +1547,22 @@ impl AppModel {
     /// after every command and message application so a parked receipt lands
     /// as soon as the model settles back to `Browse`.
     pub fn drain_parked(&mut self) {
-        while self.input == InputMode::Browse {
-            let Some(parked) = self.parked.pop_front() else {
-                break;
-            };
-            match parked {
-                ParkedReply::History { id, revisions } => {
-                    let mut picker = Picker {
-                        kind: PickerKind::History { id, revisions },
-                        text: TextBuffer::default(),
-                        selected: 0,
-                        identity: None,
-                    };
-                    picker.rebind(&crate::menu::entries(self, &picker));
-                    self.input = InputMode::Picker(picker);
-                }
-            }
+        if self.input == InputMode::Browse
+            && let Some(history) = self.parked.pop_front()
+        {
+            self.open_picker(PickerKind::History(history));
         }
+    }
+
+    pub(crate) fn open_picker(&mut self, kind: PickerKind) {
+        let mut picker = Picker {
+            kind,
+            text: TextBuffer::default(),
+            selected: 0,
+            identity: None,
+        };
+        picker.rebind(&crate::menu::entries(self, &picker));
+        self.input = InputMode::Picker(picker);
     }
 }
 

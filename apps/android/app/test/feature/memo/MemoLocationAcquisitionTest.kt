@@ -10,25 +10,12 @@ import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import java.util.concurrent.TimeUnit
 
-/*
- * Behavior Contract:
- * Capability: bounded foreground coordinate acquisition accepts the earliest usable fix; owner: app; P1.
- * Scenarios:
- * - Given caches using elapsed and wall clocks, when acquiring coordinates, then the freshest valid cache inserts without a live wait.
- * - Given invalid newest cache or an invalid live fix, when acquiring coordinates, then another valid fix remains eligible.
- * - Given an older usable cache, when refreshing coordinates, then the refresh wait is bounded to one second.
- * - Given a cold provider returning within the existing eight-second limit, when acquiring coordinates, then its valid fix inserts.
- * - Given cancellation or deadline expiry, when acquisition stops, then the update stream is released; revoked permission is explicit.
- * Observable outcomes: returned coordinates/failure, virtual elapsed time and active update lifetime.
- * TDD proof: target/lomo/reports/manual/memo-location/acquisition-red.log and acquisition-green-final.log.
- * RED: wrong cache chosen, invalid fix terminates, five-second cache wait; no extra cold-start wait is added.
- * Excludes: physical GNSS signal and vendor network positioning; device tests use explicit mock-provider evidence.
- */
 @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
 class MemoLocationAcquisitionTest : AppFunSpec() {
     init {
@@ -125,6 +112,18 @@ class MemoLocationAcquisitionTest : AppFunSpec() {
                 testScheduler.currentTime - startedAt shouldBe 100L
             }
         }
+        test("an invalid location cannot insert a geo link even when it is the only response") {
+            runTest {
+                val request = acquireMemoLocation(
+                    cached = emptyList(),
+                    updates = flowOf(location(Double.NaN, ELAPSED_NOW_MS, WALL_NOW_MS)),
+                    nowElapsedNanos = { TimeUnit.MILLISECONDS.toNanos(ELAPSED_NOW_MS) },
+                    nowWallClockMillis = { WALL_NOW_MS },
+                )
+                request shouldBe MemoLocationResult.Failed(MemoLocationFailure.InvalidFix)
+            }
+        }
+
         test("given no fix when the existing deadline expires then the update stream is released") {
             runTest {
                 val startedAt = testScheduler.currentTime

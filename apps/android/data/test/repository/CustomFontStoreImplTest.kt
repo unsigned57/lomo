@@ -5,7 +5,7 @@ import com.lomo.domain.model.CustomFontImportResult
 import com.lomo.domain.model.CustomFontNameState
 import com.lomo.domain.model.CustomFontRejection
 import com.lomo.domain.model.CustomFontSource
-import com.lomo.domain.usecase.SingleDispatcherProvider
+import com.lomo.domain.usecase.DispatcherProvider
 import io.kotest.matchers.collections.shouldHaveSize
 import io.kotest.matchers.shouldBe
 import io.kotest.matchers.types.shouldBeInstanceOf
@@ -15,54 +15,6 @@ import kotlinx.coroutines.test.runTest
 import java.io.File
 import java.util.UUID
 
-/*
- * Behavior Contract:
- * - Unit under test: CustomFontStoreImpl
- * - Owning layer: data
- * - Priority tier: P0
- * - Capability: imported fonts keep their original display name on a sanitized unique file
- *   identity, stream through a byte budget, pass font validation before atomic publish, and
- *   legacy UUID-named files surface a recognizable migration state instead of a fabricated name.
- *
- * Scenarios:
- * - Given a valid ttf stream named Foo.ttf, when import runs, then the stored file is Foo.ttf
- *   and the display name is Foo with an original name state.
- * - Given Foo.ttf already exists, when another Foo.ttf imports, then a conflict suffix keeps
- *   both identities stable without overwriting.
- * - Given a stream longer than the byte budget, when import runs, then the rejection is typed
- *   and no file is materialized.
- * - Given bytes without an sfnt magic header, when import runs, then the rejection is typed
- *   and no file is materialized.
- * - Given bytes the platform font validator rejects, when import runs, then the rejection is
- *   typed and no file is materialized.
- * - Given a UUID-named file from the pre-migration layout, when fonts are scanned, then the
- *   info carries the legacy-import name state rather than an invented display name.
- * - Given a rejected import, when fonts are scanned afterwards, then no temp or partial file
- *   is left behind.
- * - Given a variable font with OpenType `fvar` + `name` tables, when imported and scanned, then
- *   [CustomFontInfo.variableAxes] captures its axes and bounds without losing metadata.
- *
- * Observable outcomes: CustomFontImportResult branches, on-disk file names, name states,
- * variable-axis metadata, absence of leftover artifacts.
- *
- * TDD proof:
- * - Fails before the fix because the contract surface under test did not exist; the variable-axis
- *   scenario fails until CustomFontStoreImpl invokes OpenTypeVariableFontParser on import/scan.
- * Excludes: platform Typeface rasterization, Compose FontFamily construction, UI toasts.
- *
- * Production scope: apps/android/data/src/repository/CustomFontStoreImpl.kt
- *
- * Test Change Justification:
- * - Reason category: additive variable-font capability on CustomFontStoreImpl.
- * - Old behavior/assertion being replaced: existing test cases tested static font import and
- *   scanning without asserting variable-axis extraction (all 13 existing assertions kept intact).
- * - Why old assertion is no longer correct: CustomFontInfo gained variableAxes extracted from
- *   OpenType `fvar` + `name` tables, so a new variable-font import/scan test case is required.
- * - Coverage preserved by: all 13 existing static import, validation, legacy UUID scan, and
- *   deletion assertions remain unmodified alongside the new variable-axis test.
- * - Why this is not fitting the test to the implementation: asserts the real OpenType `fvar`
- *   standard axis bounds and labels decoded through CustomFontStoreImpl import and scan.
- */
 class CustomFontStoreImplTest : DataFunSpec() {
     init {
         test("given valid ttf stream when imported then original name is kept on the file and display") {
@@ -324,7 +276,7 @@ private fun newStore(
 ): CustomFontStoreImpl = CustomFontStoreImpl(
     fontDir = fontDir,
     fontFileValidator = validator,
-    dispatcherProvider = SingleDispatcherProvider(Dispatchers.Unconfined),
+    dispatcherProvider = DispatcherProvider(Dispatchers.Unconfined),
     maxFontFileBytes = maxFontFileBytes,
 )
 

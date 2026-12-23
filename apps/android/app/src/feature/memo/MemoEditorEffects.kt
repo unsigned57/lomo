@@ -8,6 +8,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import com.lomo.domain.model.MemoEditDraft
+import com.lomo.domain.model.MemoEditSession
 import com.lomo.domain.model.markdown.MarkdownRenderContractException
 import com.lomo.domain.repository.MarkdownWorkspaceRepository
 import com.lomo.domain.repository.MemoEditDraftRepository
@@ -81,7 +82,7 @@ internal fun rememberMemoEditorContentState(
         contentState = withContext(dispatcherProvider.default) {
             try {
                 val document = repository.renderMarkdown(sourceText)
-                val reminders = projectMemoEditorReminders(
+                val annotations = projectMemoEditorAnnotations(
                     sourceText,
                     document,
                     tokenFactory::dueAt,
@@ -96,7 +97,7 @@ internal fun rememberMemoEditorContentState(
                 } else {
                     document
                 }
-                MemoEditorContentState(sourceText, MarkdownRenderState.Ready(previewDocument), reminders)
+                MemoEditorContentState(sourceText, MarkdownRenderState.Ready(previewDocument), annotations)
             } catch (failure: MarkdownRenderContractException) {
                 MemoEditorContentState(sourceText, MarkdownRenderState.Failed(failure.code))
             } catch (failure: IllegalStateException) {

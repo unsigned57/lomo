@@ -92,6 +92,29 @@ pub fn lan_verify_pairing_codes(a: &Value, b: &Value) -> Result<()> {
     Ok(())
 }
 
+// Android can expose a clickable card as one label or as a name and endpoint under
+// the card. Keep the search inside each peer row so the local name editor never counts.
+fn peer_names(tree: &Value, names: &mut Vec<String>) -> Result<()> {
+    if tree
+        .pointer("/attributes/resource-id")
+        .and_then(Value::as_str)
+        .is_some_and(|id| id.rsplit('/').next() == Some(PEER_NAME))
+    {
+        let row = uishot_flatten_hierarchy(tree);
+        let name = row
+            .iter()
+            .filter_map(|node| node["text"].as_str())
+            .find_map(|text| text.split_whitespace().next())
+            .context("discovered device row has no name")?;
+        names.push(name.to_owned());
+    } else if let Some(children) = tree.get("children").and_then(Value::as_array) {
+        for child in children {
+            peer_names(child, names)?;
+        }
+    }
+    Ok(())
+}
+
 /// Verifies real discovery is deduplicated and never lists the local device.
 ///
 /// # Errors
@@ -101,17 +124,8 @@ pub fn lan_verify_discovery(tree: &Value, local: &str, peer: &str) -> Result<Val
         !local.chars().any(char::is_whitespace) && !peer.chars().any(char::is_whitespace),
         "LAN test device names must be single tokens"
     );
-    // A clickable Material card merges its name and endpoint text in accessibility.
-    let rows = texts(tree, PEER_NAME)?;
-    let names = rows
-        .iter()
-        .map(|row| {
-            row.split_whitespace()
-                .next()
-                .map(str::to_owned)
-                .context("discovered device row has no name")
-        })
-        .collect::<Result<Vec<_>>>()?;
+    let mut names = Vec::new();
+    peer_names(tree, &mut names)?;
     ensure!(
         names.iter().filter(|name| name.as_str() == peer).count() == 1,
         "discovery must show exactly one {peer}; observed {names:?}"

@@ -6,17 +6,6 @@ import com.lomo.ui.testing.UiComponentsFunSpec
 import io.kotest.assertions.throwables.shouldThrow
 import io.kotest.matchers.shouldBe
 
-/*
- * Behavior Contract:
- * Capability: hidden editor metadata remains an atomic source-backed edit; owner: ui-components; priority: P1.
- * Scenarios:
- * - Given hidden metadata, when displaying, then only visible text is projected by the framework output transformation.
- * - Given backspace touching metadata, when editing, then the complete hidden atom is removed.
- * - Given stale or overlapping ranges, when projecting/removing text, then invalid input is rejected.
- * Observable outcomes: visible text, cursor offsets, edited source and classified boundary rejection.
- * TDD proof: device reminder_capsules RED lacks the badge after confirming; host GREEN verifies source preservation.
- * Excludes: grammar recognition, durable reminder scheduling and IME implementation details.
- */
 class InputEditorHiddenTextTest : UiComponentsFunSpec() {
     init {
         test("given hidden metadata when displaying then only visible text is projected") {

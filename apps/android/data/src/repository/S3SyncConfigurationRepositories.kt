@@ -1,24 +1,16 @@
 package com.lomo.data.repository
 
 import com.lomo.data.engine.sync.RustSyncCycleStatusStore
-import com.lomo.data.engine.sync.toS3SyncState
 import com.lomo.data.local.datastore.LomoDataStore
-import com.lomo.data.s3.S3CredentialStore
+import com.lomo.data.security.DefaultCredentialRepository
 import com.lomo.data.sync.SyncIdentityResetPolicy
-import com.lomo.domain.model.CredentialField
 import com.lomo.domain.model.CredentialProvider
-import com.lomo.domain.model.CredentialState
 import com.lomo.domain.model.S3EncryptionMode
 import com.lomo.domain.model.S3PathStyle
 import com.lomo.domain.model.S3RcloneFilenameEncoding
 import com.lomo.domain.model.S3RcloneFilenameEncryption
-import com.lomo.domain.model.S3SyncState
-import com.lomo.domain.model.StoredCredentialStatus
-import com.lomo.domain.model.isConfigured
-import com.lomo.domain.repository.CredentialRepository
 import com.lomo.domain.repository.S3SyncConfigurationMutationRepository
 import com.lomo.domain.repository.S3SyncConfigurationRepository
-import com.lomo.domain.repository.S3SyncStateRepository
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
@@ -78,10 +70,9 @@ class S3SyncConfigurationRepositoryImpl(
  * (secret keys, session token, local directory, path style, encryption, autosync) leave
  * durable state untouched.
  */
-class S3SyncConfigurationMutationRepositoryImpl(
+internal class S3SyncConfigurationMutationRepositoryImpl(
     private val dataStore: LomoDataStore,
-    private val credentialRepository: CredentialRepository,
-    private val credentialStore: S3CredentialStore,
+    private val credentialRepository: DefaultCredentialRepository,
     private val identityReset: SyncIdentityResetPolicy,
 ) : S3SyncConfigurationMutationRepository {
     override suspend fun setEndpointUrl(url: String) {
@@ -117,21 +108,9 @@ class S3SyncConfigurationMutationRepositoryImpl(
     }
 
     override suspend fun setAccessKeyId(accessKeyId: String) {
-        // The access-key id is non-secret canonical identity; compare through the credential
-        // store so re-writing the same key does not wipe the durable sync tree.
-        resetIfIdentityChanged(
-            credentialStore.getSecret(CredentialField.S3_ACCESS_KEY_ID).orEmpty(),
-            accessKeyId,
-        )
-        credentialRepository.writeSecret(CredentialField.S3_ACCESS_KEY_ID, accessKeyId)
-    }
-
-    override suspend fun setSecretAccessKey(secretAccessKey: String) {
-        credentialRepository.writeSecret(CredentialField.S3_SECRET_ACCESS_KEY, secretAccessKey)
-    }
-
-    override suspend fun setSessionToken(sessionToken: String) {
-        credentialRepository.writeSecret(CredentialField.S3_SESSION_TOKEN, sessionToken)
+        credentialRepository.updateIdentity(CredentialProvider.S3, accessKeyId) {
+            identityReset.resetIdentityScopedSyncState()
+        }
     }
 
     override suspend fun setPathStyle(pathStyle: S3PathStyle) {
@@ -162,41 +141,6 @@ class S3SyncConfigurationMutationRepositoryImpl(
         dataStore.updateS3RcloneEncryptedSuffix(s3RcloneEncryptedSuffixToPreference(suffix))
     }
 
-    override suspend fun setEncryptionPassword(password: String) {
-        credentialRepository.writeSecret(CredentialField.S3_ENCRYPTION_PASSWORD, password)
-    }
-
-    override suspend fun setEncryptionPassword2(password: String) {
-        credentialRepository.writeSecret(CredentialField.S3_ENCRYPTION_PASSWORD2, password)
-    }
-
-    override suspend fun getAccessKeyStatus(): StoredCredentialStatus =
-        credentialState().statusFor(CredentialField.S3_ACCESS_KEY_ID)
-
-    override suspend fun getSecretAccessKeyStatus(): StoredCredentialStatus =
-        credentialState().statusFor(CredentialField.S3_SECRET_ACCESS_KEY)
-
-    override suspend fun getSessionTokenStatus(): StoredCredentialStatus =
-        credentialState().statusFor(CredentialField.S3_SESSION_TOKEN)
-
-    override suspend fun getEncryptionPasswordStatus(): StoredCredentialStatus =
-        credentialState().statusFor(CredentialField.S3_ENCRYPTION_PASSWORD)
-
-    override suspend fun getEncryptionPassword2Status(): StoredCredentialStatus =
-        credentialState().statusFor(CredentialField.S3_ENCRYPTION_PASSWORD2)
-
-    override suspend fun getCredentialState(): CredentialState = credentialState()
-
-    override suspend fun isAccessKeyConfigured(): Boolean = getAccessKeyStatus().isConfigured
-
-    override suspend fun isSecretAccessKeyConfigured(): Boolean = getSecretAccessKeyStatus().isConfigured
-
-    override suspend fun isSessionTokenConfigured(): Boolean = getSessionTokenStatus().isConfigured
-
-    override suspend fun isEncryptionPasswordConfigured(): Boolean = getEncryptionPasswordStatus().isConfigured
-
-    override suspend fun isEncryptionPassword2Configured(): Boolean = getEncryptionPassword2Status().isConfigured
-
     override suspend fun setAutoSyncEnabled(enabled: Boolean) {
         dataStore.updateS3AutoSyncEnabled(enabled)
     }
@@ -215,13 +159,6 @@ class S3SyncConfigurationMutationRepositoryImpl(
             identityReset.resetIdentityScopedSyncState()
         }
     }
-
-    private suspend fun credentialState(): CredentialState = credentialRepository.credentialState(CredentialProvider.S3)
-}
-
-/** Durable sync state for S3 — real cycle-record reads, never an in-memory `Idle` seed. */
-class S3SyncStateRepositoryImpl(private val cycleStatus: RustSyncCycleStatusStore) : S3SyncStateRepository {
-    override fun syncState(): Flow<S3SyncState> = cycleStatus.observe().map { status -> status.toS3SyncState() }
 }
 
 internal val S3PathStyle.preferenceValue: String
@@ -253,15 +190,5 @@ internal fun s3RcloneFilenameEncodingFromPreference(value: String): S3RcloneFile
     S3RcloneFilenameEncoding.entries.firstOrNull {
         it.preferenceValue == value.lowercase(java.util.Locale.ROOT)
     } ?: S3RcloneFilenameEncoding.BASE64
-
-internal fun s3RcloneEncryptedSuffixFromPreference(value: String): String {
-    val normalized = value.trim()
-    return when {
-        normalized.isBlank() -> ".bin"
-        normalized.equals("none", ignoreCase = true) -> ""
-        normalized.startsWith(".") -> normalized
-        else -> ".$normalized"
-    }
-}
 
 internal fun s3RcloneEncryptedSuffixToPreference(value: String): String = value.trim().ifBlank { "none" }

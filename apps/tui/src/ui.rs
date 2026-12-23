@@ -3,7 +3,9 @@ use crate::event::{Availability, Command};
 use crate::feed_layout::feed_window;
 use crate::i18n::UiStrings;
 use crate::layout::{ReadingLayout, reading_layout};
-use crate::model::{AppModel, FeedKind, FeedState, InputMode, LoadStatus, SaveState, View};
+use crate::model::{
+    AppModel, FeedKind, FeedState, InputMode, LoadStatus, SaveState, Screen, SelectionList, View,
+};
 use crate::text_layout::{cursor_position, plain_lines, wrap_lines};
 use ratatui::{
     Frame,
@@ -134,20 +136,48 @@ fn draw_header(frame: &mut Frame, area: Rect) {
     );
 }
 
+fn paged_list_title<T>(title: &str, list: &SelectionList<T>, s: &UiStrings) -> String {
+    let mut parts = vec![title.to_owned()];
+    if list.previous.is_some() {
+        parts.push(s.text("↑ prev", "↑ 上一页").to_owned());
+    }
+    if list.next.is_some() {
+        parts.push(s.text("↓ next", "↓ 下一页").to_owned());
+    }
+    parts.join("  ·  ")
+}
+
 fn feed_count(feed: &FeedState, s: &UiStrings) -> String {
     use crate::i18n::UiLanguage;
     let loaded = feed.memos.len();
-    let mut label = match (feed.total, s.language) {
-        (Some(total), UiLanguage::English) if u64::try_from(loaded) == Ok(total) => {
-            format!("{total} total")
+    let mut label = if feed.window_offset > 0 && loaded > 0 {
+        let start = feed.window_offset.saturating_add(1);
+        let end = feed
+            .window_offset
+            .saturating_add(u64::try_from(loaded).unwrap_or(u64::MAX));
+        match (feed.total, s.language) {
+            (Some(total), UiLanguage::English) => format!("{start}–{end} of {total}"),
+            (Some(total), UiLanguage::ChineseSimplified) => {
+                format!("第 {start}–{end} / {total} 条")
+            }
+            (None, UiLanguage::English) => format!("{start}–{end} loaded"),
+            (None, UiLanguage::ChineseSimplified) => format!("已加载第 {start}–{end} 条"),
         }
-        (Some(total), UiLanguage::ChineseSimplified) if u64::try_from(loaded) == Ok(total) => {
-            format!("共 {total} 条")
+    } else {
+        match (feed.total, s.language) {
+            (Some(total), UiLanguage::English) if u64::try_from(loaded) == Ok(total) => {
+                format!("{total} total")
+            }
+            (Some(total), UiLanguage::ChineseSimplified) if u64::try_from(loaded) == Ok(total) => {
+                format!("共 {total} 条")
+            }
+            (Some(total), UiLanguage::English) => format!("{loaded} of {total} loaded"),
+            (Some(total), UiLanguage::ChineseSimplified) => {
+                format!("已加载 {loaded} / {total} 条")
+            }
+            (None, UiLanguage::English) => format!("{loaded} loaded"),
+            (None, UiLanguage::ChineseSimplified) => format!("已加载 {loaded} 条"),
         }
-        (Some(total), UiLanguage::English) => format!("{loaded} of {total} loaded"),
-        (Some(total), UiLanguage::ChineseSimplified) => format!("已加载 {loaded} / {total} 条"),
-        (None, UiLanguage::English) => format!("{loaded} loaded"),
-        (None, UiLanguage::ChineseSimplified) => format!("已加载 {loaded} 条"),
     };
     // The load verdict rides the count label: a failed refresh leaves its
     // diagnostic beside the stale rows it could not replace, long after the
@@ -218,9 +248,9 @@ fn draw_filters(frame: &mut Frame, model: &AppModel, area: Rect, s: &UiStrings) 
             labels.join("  ·  ")
         }
         View::Reader { .. } => s.text("Reading", "阅读全文").to_owned(),
-        view @ (View::Tasks(_)
-        | View::Statistics(_)
-        | View::Attachments(_)
+        View::Tasks(list) => paged_list_title(s.screen_title(Screen::Tasks), list, s),
+        View::Attachments(list) => paged_list_title(s.screen_title(Screen::Attachments), list, s),
+        view @ (View::Statistics(_)
         | View::Settings(_)
         | View::Loading { .. }
         | View::Failed { .. }) => s.screen_title(view.screen()).to_owned(),

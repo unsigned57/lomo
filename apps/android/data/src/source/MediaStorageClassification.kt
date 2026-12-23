@@ -6,17 +6,7 @@ import com.lomo.domain.model.EngineFailureCategory
 import com.lomo.domain.model.EngineRetryDisposition
 import com.lomo.nativebridge.MediaClass
 import com.lomo.nativebridge.attachmentClassificationLimits
-import com.lomo.nativebridge.attachmentMediaClass
 import com.lomo.nativebridge.classifyAttachmentNames
-
-/**
- * Asks the Rust workspace media owner whether a storage file name is an image attachment.
- *
- * Storage enumeration uses the same owner classifier as render and query facts; Kotlin never
- * inspects MIME prefixes or extensions itself. This single-name entry serves point lookups; an
- * inventory walk goes through [ImageEntrySelector] instead.
- */
-internal fun isImageAttachmentFileName(name: String): Boolean = attachmentMediaClass(name) == MediaClass.IMAGE
 
 /** The most names and UTF-8 name bytes one classification batch may carry. */
 internal data class AttachmentNameBatchLimits(val maxNames: Int, val maxUtf8Bytes: Int)

@@ -1,34 +1,40 @@
 package com.lomo.data.security
 
-import com.lomo.data.git.GitCredentialStore
-import com.lomo.data.s3.S3CredentialStore
-import com.lomo.data.webdav.WebDavCredentialStore
+import android.content.Context
 import com.lomo.domain.model.CredentialField
+import com.lomo.domain.model.CredentialFieldState
 import com.lomo.domain.model.CredentialProvider
 import com.lomo.domain.model.CredentialReadAuthorization
 import com.lomo.domain.model.CredentialSecretReadResult
 import com.lomo.domain.model.CredentialState
+import com.lomo.domain.model.identityField
 import com.lomo.domain.repository.CredentialRepository
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.flow.onStart
+import kotlinx.coroutines.flow.update
 
-class DefaultCredentialRepository(
-    private val gitCredentialStore: GitCredentialStore,
-    private val webDavCredentialStore: WebDavCredentialStore,
-    private val s3CredentialStore: S3CredentialStore,
-) : CredentialRepository {
-    private val changes = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
+internal class DefaultCredentialRepository(openStore: (String) -> SecureStringStore) : CredentialRepository {
+    constructor(context: Context) : this({ name ->
+        KeystoreBackedPreferences(context, preferenceFileName = name, keyAlias = name)
+    })
 
-    override fun observeCredentialState(provider: CredentialProvider): Flow<CredentialState> = changes
-        .onStart { emit(Unit) }
-        .map { credentialState(provider) }
+    private val stores = CredentialProvider.entries.associateWith { provider ->
+        lazy { openStore(provider.storeName()) }
+    }
+    private val revisions = CredentialProvider.entries.associateWith { MutableStateFlow(0L) }
 
-    override suspend fun credentialState(provider: CredentialProvider): CredentialState = when (provider) {
-        CredentialProvider.GIT -> gitCredentialStore.credentialState
-        CredentialProvider.WEBDAV -> webDavCredentialStore.credentialState
-        CredentialProvider.S3 -> s3CredentialStore.credentialState
+    override fun observeCredentialState(provider: CredentialProvider): Flow<CredentialState> =
+        revisions.getValue(provider).map { credentialState(provider) }
+
+    override suspend fun credentialState(provider: CredentialProvider): CredentialState {
+        val store = stores.getValue(provider).value
+        return CredentialState(
+            provider,
+            CredentialField.entries.filter { it.provider == provider }.map { field ->
+                CredentialFieldState(field, store.credentialStatus(field.storageKey()))
+            },
+        )
     }
 
     override suspend fun readSecret(
@@ -38,56 +44,56 @@ class DefaultCredentialRepository(
         if (authorization is CredentialReadAuthorization.Denied) {
             return CredentialSecretReadResult.Unauthorized(authorization.reason)
         }
-        return when (field) {
-            CredentialField.GIT_TOKEN -> gitCredentialStore.readToken()
-
-            CredentialField.GIT_USERNAME -> gitCredentialStore.readUsername()
-
-            CredentialField.WEBDAV_USERNAME -> webDavCredentialStore.readUsername()
-
-            CredentialField.WEBDAV_PASSWORD -> webDavCredentialStore.readPassword()
-
-            CredentialField.S3_ACCESS_KEY_ID,
-            CredentialField.S3_SECRET_ACCESS_KEY,
-            CredentialField.S3_SESSION_TOKEN,
-            CredentialField.S3_ENCRYPTION_PASSWORD,
-            CredentialField.S3_ENCRYPTION_PASSWORD2,
-            -> s3CredentialStore.readSecret(field)
-        }.toCredentialSecretReadResult()
-    }
-
-    override suspend fun writeSecrets(values: Map<CredentialField, String?>) {
-        // The underlying store writes are plain non-suspending calls, so the batch commits
-        // without a suspension point: a pending cancellation is observed before this call
-        // resumes or after it returns — never between two fields of one batch.
-        values.forEach { (field, value) -> put(field, value) }
-        if (values.isNotEmpty()) {
-            changes.tryEmit(Unit)
+        return when (val read = stores.getValue(field.provider).value.readString(field.storageKey())) {
+            SecureStringReadResult.Missing -> CredentialSecretReadResult.Missing
+            is SecureStringReadResult.Present -> CredentialSecretReadResult.Present(read.value)
+            is SecureStringReadResult.Unreadable -> CredentialSecretReadResult.Unreadable
         }
     }
 
-    private fun put(field: CredentialField, value: String?) {
-        when (field) {
-            CredentialField.GIT_TOKEN -> gitCredentialStore.setToken(value)
+    override suspend fun writeSecrets(values: Map<CredentialField, String?>) {
+        // No suspension between fields. A storage failure can still leave a committed prefix.
+        val touched = mutableSetOf<CredentialProvider>()
+        try {
+            for ((field, value) in values) {
+                touched += field.provider
+                stores.getValue(field.provider).value.putString(field.storageKey(), value)
+            }
+        } finally {
+            touched.forEach { provider -> revisions.getValue(provider).update { it + 1 } }
+        }
+    }
 
-            CredentialField.GIT_USERNAME -> gitCredentialStore.setUsername(value)
+    /** Compare account identifiers without exposing their contents to settings writers. */
+    suspend fun updateIdentity(provider: CredentialProvider, value: String, beforeChange: suspend () -> Unit) {
+        val field = provider.identityField()
+        if (stores.getValue(provider).value.getString(field.storageKey()).orEmpty() != value) beforeChange()
+        writeSecret(field, value)
+    }
 
-            CredentialField.WEBDAV_USERNAME -> webDavCredentialStore.setUsername(value)
-
-            CredentialField.WEBDAV_PASSWORD -> webDavCredentialStore.setPassword(value)
-
-            CredentialField.S3_ACCESS_KEY_ID,
-            CredentialField.S3_SECRET_ACCESS_KEY,
-            CredentialField.S3_SESSION_TOKEN,
-            CredentialField.S3_ENCRYPTION_PASSWORD,
-            CredentialField.S3_ENCRYPTION_PASSWORD2,
-            -> s3CredentialStore.setSecret(field, value)
+    suspend fun importLegacyWebDavUsername(username: String) {
+        val field = CredentialField.WEBDAV_USERNAME
+        if (stores.getValue(field.provider).value.getString(field.storageKey()).isNullOrBlank()) {
+            writeSecret(field, username)
         }
     }
 }
 
-internal fun SecureStringReadResult.toCredentialSecretReadResult(): CredentialSecretReadResult = when (this) {
-    SecureStringReadResult.Missing -> CredentialSecretReadResult.Missing
-    is SecureStringReadResult.Present -> CredentialSecretReadResult.Present(value)
-    is SecureStringReadResult.Unreadable -> CredentialSecretReadResult.Unreadable
+// Existing installations use these names for both the preferences file and its Keystore alias.
+private fun CredentialProvider.storeName(): String = when (this) {
+    CredentialProvider.GIT -> "git_credentials"
+    CredentialProvider.WEBDAV -> "webdav_credentials"
+    CredentialProvider.S3 -> "s3_credentials"
+}
+
+private fun CredentialField.storageKey(): String = when (this) {
+    CredentialField.GIT_TOKEN -> "github_pat"
+    CredentialField.GIT_USERNAME -> "git_username"
+    CredentialField.WEBDAV_USERNAME -> "webdav_username"
+    CredentialField.WEBDAV_PASSWORD -> "webdav_password"
+    CredentialField.S3_ACCESS_KEY_ID -> "s3_access_key_id"
+    CredentialField.S3_SECRET_ACCESS_KEY -> "s3_secret_access_key"
+    CredentialField.S3_SESSION_TOKEN -> "s3_session_token"
+    CredentialField.S3_ENCRYPTION_PASSWORD -> "s3_encryption_password"
+    CredentialField.S3_ENCRYPTION_PASSWORD2 -> "s3_encryption_password2"
 }

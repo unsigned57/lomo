@@ -1,7 +1,5 @@
 package com.lomo.data.util
 
-import com.lomo.domain.model.PreferenceDefaults
-
 /**
  * Centralized preference key constants to avoid magic strings and ensure consistency across the
  * app.
@@ -84,71 +82,4 @@ object PreferenceKeys {
 
     // Draft
     const val DRAFT_TEXT = "draft_text"
-
-    // Default values
-    object Defaults {
-        const val HAPTIC_FEEDBACK_ENABLED = PreferenceDefaults.HAPTIC_FEEDBACK_ENABLED
-        const val CHECK_UPDATES_ON_STARTUP = PreferenceDefaults.CHECK_UPDATES_ON_STARTUP
-        const val SHOW_INPUT_HINTS = PreferenceDefaults.SHOW_INPUT_HINTS
-        const val DOUBLE_TAP_EDIT_ENABLED = PreferenceDefaults.DOUBLE_TAP_EDIT_ENABLED
-        const val FREE_TEXT_COPY_ENABLED = PreferenceDefaults.FREE_TEXT_COPY_ENABLED
-        const val AUTO_OPEN_INPUT_ON_FOREGROUND = PreferenceDefaults.AUTO_OPEN_INPUT_ON_FOREGROUND
-        const val INPUT_TOOLBAR_TOOL_ORDER = PreferenceDefaults.INPUT_TOOLBAR_TOOL_ORDER
-        const val SIDEBAR_TAG_ORDER = PreferenceDefaults.SIDEBAR_TAG_ORDER
-        const val QUICK_SAVE_ON_BACK_ENABLED = PreferenceDefaults.QUICK_SAVE_ON_BACK_ENABLED
-        const val SCROLLBAR_ENABLED = PreferenceDefaults.SCROLLBAR_ENABLED
-        const val APP_LOCK_ENABLED = PreferenceDefaults.APP_LOCK_ENABLED
-        const val LAN_SHARE_ENABLED = PreferenceDefaults.LAN_SHARE_ENABLED
-        const val THEME_MODE = PreferenceDefaults.THEME_MODE
-        const val CALENDAR_HEATMAP_THRESHOLDS = PreferenceDefaults.CALENDAR_HEATMAP_THRESHOLDS
-        const val COLOR_SOURCE = PreferenceDefaults.COLOR_SOURCE
-        const val CONTRAST_LEVEL = PreferenceDefaults.CONTRAST_LEVEL
-        const val FONT_PREFERENCE = PreferenceDefaults.FONT_PREFERENCE
-        const val SHARE_CARD_SHOW_TIME = PreferenceDefaults.SHARE_CARD_SHOW_TIME
-        const val SHARE_CARD_SHOW_BRAND = PreferenceDefaults.SHARE_CARD_SHOW_BRAND
-        const val SHARE_CARD_SIGNATURE_TEXT = PreferenceDefaults.SHARE_CARD_SIGNATURE_TEXT
-        const val SYNC_INBOX_ENABLED = PreferenceDefaults.SYNC_INBOX_ENABLED
-        const val MEMO_SNAPSHOTS_ENABLED = PreferenceDefaults.MEMO_SNAPSHOTS_ENABLED
-        const val MEMO_SNAPSHOT_MAX_COUNT = PreferenceDefaults.MEMO_SNAPSHOT_MAX_COUNT
-        const val MEMO_SNAPSHOT_MAX_AGE_DAYS = PreferenceDefaults.MEMO_SNAPSHOT_MAX_AGE_DAYS
-        const val REMINDER_INTERVAL_MILLIS = PreferenceDefaults.REMINDER_INTERVAL_MILLIS
-
-        // Typography
-        const val TYPOGRAPHY_FONT_SIZE_SCALE = PreferenceDefaults.TYPOGRAPHY_FONT_SIZE_SCALE
-        const val TYPOGRAPHY_LINE_HEIGHT_SCALE = PreferenceDefaults.TYPOGRAPHY_LINE_HEIGHT_SCALE
-        const val TYPOGRAPHY_LETTER_SPACING_SCALE = PreferenceDefaults.TYPOGRAPHY_LETTER_SPACING_SCALE
-        const val TYPOGRAPHY_PARAGRAPH_SPACING_SCALE = PreferenceDefaults.TYPOGRAPHY_PARAGRAPH_SPACING_SCALE
-
-        // Storage Defaults
-        const val STORAGE_FILENAME_FORMAT = PreferenceDefaults.STORAGE_FILENAME_FORMAT
-        const val STORAGE_TIMESTAMP_FORMAT = PreferenceDefaults.STORAGE_TIMESTAMP_FORMAT
-
-        // Git Sync Defaults
-        const val GIT_SYNC_ENABLED = PreferenceDefaults.GIT_SYNC_ENABLED
-        const val GIT_AUTO_SYNC_ENABLED = PreferenceDefaults.GIT_AUTO_SYNC_ENABLED
-        const val GIT_AUTO_SYNC_INTERVAL = PreferenceDefaults.GIT_AUTO_SYNC_INTERVAL
-        const val GIT_AUTHOR_NAME = PreferenceDefaults.GIT_AUTHOR_NAME
-        const val GIT_AUTHOR_EMAIL = PreferenceDefaults.GIT_AUTHOR_EMAIL
-        const val GIT_BRANCH = PreferenceDefaults.GIT_BRANCH
-        const val GIT_SYNC_ON_REFRESH = PreferenceDefaults.GIT_SYNC_ON_REFRESH
-        const val SYNC_BACKEND_TYPE = PreferenceDefaults.SYNC_BACKEND_TYPE
-        const val WEBDAV_SYNC_ENABLED = PreferenceDefaults.WEBDAV_SYNC_ENABLED
-        const val WEBDAV_PROVIDER = PreferenceDefaults.WEBDAV_PROVIDER
-        const val WEBDAV_AUTO_SYNC_ENABLED = PreferenceDefaults.WEBDAV_AUTO_SYNC_ENABLED
-        const val WEBDAV_AUTO_SYNC_INTERVAL = PreferenceDefaults.WEBDAV_AUTO_SYNC_INTERVAL
-        const val WEBDAV_SYNC_ON_REFRESH = PreferenceDefaults.WEBDAV_SYNC_ON_REFRESH
-        const val S3_SYNC_ENABLED = PreferenceDefaults.S3_SYNC_ENABLED
-        const val S3_PATH_STYLE = PreferenceDefaults.S3_PATH_STYLE
-        const val S3_ENCRYPTION_MODE = PreferenceDefaults.S3_ENCRYPTION_MODE
-        const val S3_RCLONE_FILENAME_ENCRYPTION = PreferenceDefaults.S3_RCLONE_FILENAME_ENCRYPTION
-        const val S3_RCLONE_FILENAME_ENCODING = PreferenceDefaults.S3_RCLONE_FILENAME_ENCODING
-        const val S3_RCLONE_DIRECTORY_NAME_ENCRYPTION =
-            PreferenceDefaults.S3_RCLONE_DIRECTORY_NAME_ENCRYPTION
-        const val S3_RCLONE_DATA_ENCRYPTION_ENABLED =
-            PreferenceDefaults.S3_RCLONE_DATA_ENCRYPTION_ENABLED
-        const val S3_RCLONE_ENCRYPTED_SUFFIX = PreferenceDefaults.S3_RCLONE_ENCRYPTED_SUFFIX
-        const val S3_AUTO_SYNC_ENABLED = PreferenceDefaults.S3_AUTO_SYNC_ENABLED
-        const val S3_AUTO_SYNC_INTERVAL = PreferenceDefaults.S3_AUTO_SYNC_INTERVAL
-        const val S3_SYNC_ON_REFRESH = PreferenceDefaults.S3_SYNC_ON_REFRESH
-    }
 }

@@ -13,8 +13,7 @@ internal class NoPerTestInitBlockRule(config: Config) :
     override fun visitClass(klass: KtClass) {
         super.visitClass(klass)
         val file = klass.containingKtFile
-        val path = file.getViewProvider().getVirtualFile().getPath().replace('\\', '/')
-        if (!path.contains("/test/") && !path.contains("/test@android/")) return
+        if (!file.isTestFile()) return
 
         if (!klass.looksLikeKotestSpec()) return
 

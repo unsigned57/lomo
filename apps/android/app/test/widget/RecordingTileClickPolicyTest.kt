@@ -1,32 +1,3 @@
-/*
- * Behavior Contract:
- * - Unit under test: RecordingTileClickPolicy
- * - Owning layer: app
- * - Priority tier: P1
- * - Capability: map Quick Settings recording tile clicks to trusted Activity launch commands.
- *
- * Scenarios:
- * - Given the session is idle, when the tile is clicked, then the trusted Activity start-recording command is launched.
- * - Given the session is recording, when the tile is clicked, then the stop command addresses
- *   the capture identity independently of the receiving draft.
- * - Given the tile observes session state, when presentation is resolved, then idle maps to Start and recording maps to Stop.
- *
- * Observable outcomes: TileClickAction returned by the policy.
- *
- * TDD proof:
- * - RED before implementation because the tile policy still accepted background-recording preconditions and could return direct recording actions.
- *
- * Excludes: TileService lifecycle, Android permission APIs, app-lock prompt UI, and RecordingSession side effects.
- * Test Change Justification:
- * - Reason category: domain contract change (draft identity).
- * - Old behavior/assertion being replaced: recording launch carried no draft identity.
- * - Why old assertion is no longer correct: tile taps now attach a DraftId so staged recording
- *   lands on an identifiable draft.
- * - Coverage preserved by: existing click-policy scenarios are unchanged; draftId was added to
- *   the recorded calls.
- * - Why this is not fitting the test to the implementation: DraftId is the declared domain type
- *   for draft-owned work.
- */
 package com.lomo.app.widget
 
 import com.lomo.app.testing.AppFunSpec

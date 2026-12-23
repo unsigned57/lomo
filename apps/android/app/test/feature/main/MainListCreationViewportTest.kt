@@ -20,37 +20,6 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 
-/*
- * Behavior Contract:
- * Capability: start creation entry as soon as its exact row and viewport are ready; owner: app; P1.
- * Scenarios:
- * - Given the committed row already placed at the top, when entry is acknowledged, then no
- *   new animation frame is required to acknowledge the already settled viewport.
- * - Given positioning is needed, when the layout has not acknowledged it, then entry waits;
- *   when the exact row and anchor arrive, then acknowledgement completes without another frame.
- * - Given an unmeasured held row below pinned memos, when placement is requested, then entry starts without waiting for its own height.
- * - Given a different paging identity, when the viewport is ready, then it cannot reveal that row.
- * Observable outcomes: acknowledgement completion before a new frame and exact-identity rejection.
- * TDD proof: viewport-red.log fails because acknowledgement is still suspended with a ready viewport;
- * viewport-green.log verifies the fix under target/lomo/reports/manual/creation-start-latency/.
- * Test Change Justification:
- * Reason category: eliminate an idle layout barrier after a verified head reaches a settled top.
- * Old behavior/assertion being replaced: none; an additional scenario covers the previous layout still showing the old head.
- * Why old assertion is no longer correct: existing assertions remain valid; a measured new head is not required to start its own first frame.
- * Coverage preserved by: exact identity rejection, below-top waiting, and already-measured-head acknowledgement.
- * Why this is not fitting the test to the implementation: completion is constrained by the committed paging identity and actual scroll state.
- * Additional TDD proof: target/lomo/reports/manual/four-bugs/viewport-red.log fails with result.isCompleted=false; GREEN uses the same spec.
- * Pinned-row TDD proof: target/lomo/reports/manual/directory-interaction-bugs/lomo-viewport-red.log
- * reports isCompleted=false before the first frame; lomo-bugs-app-green.log verifies immediate placement.
- * Production scope: apps/android/app/src/feature/main/MainListCreationViewport.kt
- * Excludes: persistence, Android layout cost, and animation phase ordering.
- * Fixture refactor: keep scenario names, completion/identity assertions, and failure cases unchanged;
- * consolidate framework setup in a viewport fixture instead of repeating it across scenarios.
- * Regression preservation: initial CI verification passed app 952/data 855 tests before this
- * fixture cleanup. After cleanup, data passed 855 tests and the widget dispatch target passed
- * all six scenarios; the final CI gate rechecks the complete workspace.
- * Evidence: reports/manual/directory-tidy-2026-11-14/test-fixtures.stdout.log and widget-fixture.stdout.log.
- */
 @OptIn(ExperimentalCoroutinesApi::class)
 class MainListCreationViewportTest :
     FunSpec({

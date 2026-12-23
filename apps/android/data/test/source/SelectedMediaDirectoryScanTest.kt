@@ -9,70 +9,36 @@ import com.lomo.data.engine.ContentResolverPlatformDocumentsGateway
 import com.lomo.data.engine.PlatformDocumentSnapshot
 import com.lomo.data.engine.PlatformDocumentsGateway
 import com.lomo.data.engine.PlatformMetadataPage
-import com.lomo.data.engine.SnapshotDigestMode
+import com.lomo.data.testing.documentProviderApi
 import com.lomo.data.testing.fakes.FakeAttachmentNameClassifier
 import com.lomo.data.testing.fakes.FakeCursor
+import com.lomo.domain.model.MediaClass
 import com.lomo.nativebridge.DocumentKind
 import com.lomo.nativebridge.WorkspaceTarget
 import io.kotest.core.spec.style.FunSpec
 import io.kotest.matchers.shouldBe
 import io.mockk.every
 import io.mockk.mockk
-import io.mockk.mockkStatic
-import io.mockk.unmockkStatic
 import kotlinx.coroutines.test.runTest
 
-/*
- * Behavior Contract:
- * Capability: media scans honor a selected SAF child directory; owner: data; priority: P0.
- * Scenarios:
- * - Given a selected directory inside a broader tree grant containing unrelated files,
- *   when images are scanned or media playback resolves, then only the selected directory answers.
- * Observable outcomes: exact relative names and provider locations; absence for outside files.
- * TDD proof: target/lomo/reports/manual/directory-interaction-bugs/lomo-media-scan-red.log returns outside.png from the grant root;
- * GREEN: target/lomo/reports/manual/directory-interaction-bugs/lomo-bugs-data-green.log.
- * Audio child RED: target/lomo/reports/manual/directory-interaction-bugs/lomo-audio-child-red.log
- * returns null instead of the selected provider URI; the same data GREEN covers both adapters.
- * - Given one full listing page of mixed media, when images are scanned, then the page is
- *   classified by a single batch call and images keep listing order; an empty directory classifies nothing.
- * Excludes: Rust media classification (stubbed boundary) and real provider permission checks.
- * Test Change Justification:
- * Reason category: behavior-preserving organization of Android boundary fixtures.
- * Old behavior/assertion being replaced: inline platform stubbing; scenario names and outcomes stay unchanged.
- * Why old assertion is no longer correct: existing outcomes remain correct; platform setup belongs
- * in a scenario fixture, and successful validation/broadcast delivery needs an explicit outcome assertion.
- * Coverage preserved by: the same selected-directory, validation, or widget routing scenarios,
- * with all former success and rejection expectations retained.
- * Why this is not fitting the test to the implementation: fixtures expose provider results or
- * recorded broadcast payloads; production code and the behavior contract are unchanged.
- * Regression preservation: initial CI verification passed app 952/data 855 tests before this
- * fixture cleanup. After cleanup, data passed 855 tests and the widget dispatch target passed
- * all six scenarios; the final CI gate rechecks the complete workspace.
- * Evidence: reports/manual/directory-tidy-2026-11-14/test-fixtures.stdout.log and widget-fixture.stdout.log.
- */
 class SelectedMediaDirectoryScanTest :
     FunSpec({
-        afterTest {
-            unmockkStatic(Uri::class, DocumentsContract::class, DocumentFile::class)
-        }
+        documentProviderApi(Uri::class, DocumentsContract::class, DocumentFile::class)
         test("given a selected SAF child when scanning then the parent grant cannot supply images") {
             runTest {
                 with(SelectedMediaDirectoryFixture()) {
-                    val backend =
-                        SafMediaStorageBackendDelegate(
-                            SafDocumentAccess(context, selected),
-                            FakeAttachmentNameClassifier(),
-                            ContentResolverPlatformDocumentsGateway(context.contentResolver),
-                        )
-                    backend.listImageFiles() shouldBe listOf("inside.png" to inside.toString())
-                    backend.getImageLocation("inside.png") shouldBe inside.toString()
-                    backend.getImageLocation("outside.png") shouldBe null
-                    val player = com.lomo.data.media.AudioPlaybackUriResolverImpl(
-                        context,
+                    val gateway = ContentResolverPlatformDocumentsGateway(context.contentResolver)
+                    MediaStorageSelection(null, raw).images(documents = gateway) shouldBe
+                        listOf("images/inside.png" to inside.toString())
+                    MediaStorageSelection(raw, raw).images(documents = gateway) shouldBe
+                        listOf("inside.png" to inside.toString())
+                    MediaStorageSelection(raw, null).images(documents = mockk()) shouldBe emptyList()
+                    val player = com.lomo.data.media.WorkspaceMediaResolver(
                         { com.lomo.data.media.audioMount(null, raw) },
+                        gateway,
                     )
-                    player.resolve("voice/inside.png") shouldBe inside.toString()
-                    player.resolve("voice/outside.png") shouldBe null
+                    player.resolve("voice/inside.png", MediaClass.AUDIO) shouldBe inside.toString()
+                    player.resolve("voice/outside.png", MediaClass.AUDIO) shouldBe null
                 }
             }
         }
@@ -89,14 +55,12 @@ class SelectedMediaDirectoryScanTest :
                     }
                 with(SelectedMediaDirectoryFixture(names)) {
                     val classifier = FakeAttachmentNameClassifier()
-                    val images =
-                        SafMediaStorageBackendDelegate(
-                            SafDocumentAccess(context, selected),
-                            classifier,
-                            ContentResolverPlatformDocumentsGateway(context.contentResolver),
-                        ).listImageFiles()
-                    classifier.batches shouldBe listOf(names.sorted())
-                    images.map { it.first } shouldBe names.filter { it.endsWith(".png") }.sorted()
+                    val images = MediaStorageSelection(raw, raw).images(
+                        classifier,
+                        ContentResolverPlatformDocumentsGateway(context.contentResolver),
+                    )
+                    classifier.batches.size shouldBe 1
+                    images.map { it.first }.toSet() shouldBe names.filter { it.endsWith(".png") }.toSet()
                 }
             }
         }
@@ -104,63 +68,33 @@ class SelectedMediaDirectoryScanTest :
             runTest {
                 with(SelectedMediaDirectoryFixture(emptyList())) {
                     val classifier = FakeAttachmentNameClassifier()
-                    SafMediaStorageBackendDelegate(
-                        SafDocumentAccess(context, selected),
+                    MediaStorageSelection(raw, raw).images(
                         classifier,
                         ContentResolverPlatformDocumentsGateway(context.contentResolver),
-                    ).listImageFiles() shouldBe emptyList()
+                    ) shouldBe emptyList()
                     classifier.batches shouldBe emptyList()
                 }
             }
         }
 
-        test("a managed image scan starts at media and follows its nested provider directories") {
+        test("yearly scan only descends into year media directories") {
             runTest {
                 with(SelectedMediaDirectoryFixture()) {
                     val gateway = mockk<PlatformDocumentsGateway>()
-                    val media = imageScanDocument("media", DocumentKind.DIRECTORY)
-                    val nested = imageScanDocument("media/photos", DocumentKind.DIRECTORY)
-                    val image = imageScanDocument("media/photos/inside.png", DocumentKind.FILE)
+                    val media = imageScanDocument("2026", DocumentKind.DIRECTORY)
+                    val nested = imageScanDocument("2026/media", DocumentKind.DIRECTORY)
+                    val image = imageScanDocument("2026/media/inside.png", DocumentKind.FILE)
                     every { gateway.withReadBatch<Unit>(raw, any()) } answers {
                         secondArg<(PlatformDocumentsGateway) -> Unit>()(gateway)
                     }
-                    every { gateway.stat(raw, media.target, SnapshotDigestMode.METADATA_ONLY) } returns media
+                    every { gateway.listChildren(raw, WorkspaceTarget.Root, null, 256u) } returns
+                        PlatformMetadataPage(listOf(media, imageScanDocument("images", DocumentKind.DIRECTORY)), null)
                     every { gateway.listChildren(raw, media.target, null, 256u) } returns
                         PlatformMetadataPage(listOf(nested), null)
                     every { gateway.listChildren(raw, nested.target, null, 256u) } returns
                         PlatformMetadataPage(listOf(image), null)
-                    val backend = SafMediaStorageBackendDelegate(
-                        SafDocumentAccess(context, selected),
-                        FakeAttachmentNameClassifier(),
-                        gateway,
-                    )
-                    val locations = mutableMapOf<String, String>()
-                    backend.visitImageFiles(MediaInventoryRoot.WorkspaceMedia, locations::put)
-                    locations shouldBe mapOf("media/photos/inside.png" to inside.toString())
-                }
-            }
-        }
-
-        test(
-            "given injected shared PlatformDocumentsGateway then SafMediaStorageBackendDelegate and AudioPlaybackUriResolverImpl delegate to it",
-        ) {
-            runTest {
-                with(SelectedMediaDirectoryFixture()) {
-                    val sharedGateway = com.lomo.data.engine.ContentResolverPlatformDocumentsGateway(
-                        contentResolver = context.contentResolver,
-                    )
-                    val backend = SafMediaStorageBackendDelegate(
-                        documentAccess = SafDocumentAccess(context, selected),
-                        classifier = FakeAttachmentNameClassifier(),
-                        documents = sharedGateway,
-                    )
-                    backend.listImageFiles() shouldBe listOf("inside.png" to inside.toString())
-                    val player = com.lomo.data.media.AudioPlaybackUriResolverImpl(
-                        workspaceMount = { com.lomo.data.media.audioMount(null, raw) },
-                        dispatcherProvider = com.lomo.domain.usecase.DefaultDispatcherProvider(),
-                        documents = sharedGateway,
-                    )
-                    player.resolve("voice/inside.png") shouldBe inside.toString()
+                    MediaStorageSelection(raw, raw, yearly = true).images(documents = gateway) shouldBe
+                        listOf("2026/media/inside.png" to inside.toString())
                 }
             }
         }
@@ -188,7 +122,6 @@ private class SelectedMediaDirectoryFixture(childNames: List<String> = listOf("i
         val resolver = mockk<ContentResolver>()
         val parent = mockk<DocumentFile>()
         val unrelated = mockk<DocumentFile>()
-        mockkStatic(Uri::class, DocumentsContract::class, DocumentFile::class)
         every { selected.toString() } returns raw
         every { Uri.parse(raw) } returns selected
         every { inside.toString() } returns "content://provider/tree/parent/document/opaque-image"

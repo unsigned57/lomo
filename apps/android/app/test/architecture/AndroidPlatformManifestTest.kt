@@ -1,20 +1,10 @@
 package com.lomo.app.architecture
 
-/*
- * Behavior Contract:
- * Capability: the app packaging manifest declares executable reminder/recording capabilities;
- * owning layer: Android composition root; priority: P0.
- * Scenarios:
- * - Given the app manifest consumed by the toolchain, when parsed, then notification, exact
- *   alarm, boot and microphone permissions and background component registrations are present.
- * Observable outcomes: parsed Android permission/component names and microphone service type.
- * TDD proof: RED/GREEN logs under target/lomo/reports/manual/reminder-alarm/manifest-*.log;
- *   pre-fix installed APK lacks these declarations in package-before.txt.
- * Excludes: runtime grants, alarm delivery and manufacturer battery policies.
- */
-
+// architectural-boundary-check: Android consumes these packaging resources independently of Kotlin.
 import com.lomo.app.testing.AppFunSpec
+import io.kotest.matchers.collections.shouldContain
 import io.kotest.matchers.collections.shouldContainAll
+import io.kotest.matchers.collections.shouldContainExactlyInAnyOrder
 import io.kotest.matchers.shouldBe
 import org.w3c.dom.Element
 import java.io.File
@@ -22,19 +12,8 @@ import javax.xml.parsers.DocumentBuilderFactory
 
 class AndroidPlatformManifestTest : AppFunSpec() {
     init {
-        test("given the packaging manifest when parsed then reminder and recording capabilities are registered") {
-            val root = generateSequence(File(checkNotNull(System.getProperty("user.dir")))) { it.parentFile }
-                .first { it.resolve("apps/android/app/src/AndroidManifest.xml").isFile }
-            val document = DocumentBuilderFactory.newInstance().apply { isNamespaceAware = true }
-                .newDocumentBuilder().parse(root.resolve("apps/android/app/src/AndroidManifest.xml"))
-            fun elements(tag: String): List<Element> {
-                val nodes = document.getElementsByTagName(tag)
-                return (0 until nodes.length).map { nodes.item(it) as Element }
-            }
-            fun Element.android(attribute: String) =
-                getAttributeNS("http://schemas.android.com/apk/res/android", attribute)
-
-            elements("uses-permission").map { it.android("name") }.shouldContainAll(
+        test("reminders and recording have their permissions and private actions stay private") {
+            manifest.children("uses-permission").map { it.android("name") }.shouldContainAll(
                 "android.permission.POST_NOTIFICATIONS",
                 "android.permission.SCHEDULE_EXACT_ALARM",
                 "android.permission.USE_EXACT_ALARM",
@@ -43,70 +22,108 @@ class AndroidPlatformManifestTest : AppFunSpec() {
                 "android.permission.FOREGROUND_SERVICE",
                 "android.permission.FOREGROUND_SERVICE_MICROPHONE",
             )
-            val receivers = elements("receiver").associateBy { it.android("name") }
+            val receivers = application.children("receiver").associateBy { it.android("name") }
+            receivers.values.flatMap { it.actions() }.none {
+                it.android("name") == "android.intent.action.LOCKED_BOOT_COMPLETED"
+            } shouldBe true
             listOf("ReminderAlarmReceiver", "ReminderActionReceiver").forEach { name ->
                 receivers.getValue("com.lomo.data.reminder.$name").android("exported") shouldBe "false"
             }
             receivers.getValue("com.lomo.data.reminder.ReminderBootReceiver").android("exported") shouldBe "true"
             receivers.getValue("com.lomo.data.recording.RecordingActionReceiver").android("exported") shouldBe "false"
-            val recording = elements("service").single {
+            val recording = application.children("service").single {
                 it.android("name") == "com.lomo.data.recording.RecordingForegroundService"
             }
             recording.android("foregroundServiceType") shouldBe "microphone"
             recording.android("exported") shouldBe "false"
         }
 
-        test("given the packaging manifest when parsed then MainActivity registers process text toolbar support") {
-            val root = generateSequence(File(checkNotNull(System.getProperty("user.dir")))) { it.parentFile }
-                .first { it.resolve("apps/android/app/src/AndroidManifest.xml").isFile }
-            val document = DocumentBuilderFactory.newInstance().apply { isNamespaceAware = true }
-                .newDocumentBuilder().parse(root.resolve("apps/android/app/src/AndroidManifest.xml"))
-            fun Element.android(attribute: String) =
-                getAttributeNS("http://schemas.android.com/apk/res/android", attribute)
-            fun Element.childElements(tag: String): List<Element> = (0 until childNodes.length)
-                .mapNotNull { index -> childNodes.item(index) as? Element }
-                .filter { it.tagName == tag }
-
-            val activities = document.getElementsByTagName("activity")
-            val mainActivity =
-                (0 until activities.length)
-                    .map { activities.item(it) as Element }
-                    .single { it.android("name") == ".MainActivity" }
-
-            val processTextFilters =
-                mainActivity.childElements("intent-filter").filter { filter ->
-                    filter.childElements("action").any { it.android("name") == "android.intent.action.PROCESS_TEXT" }
+        test("selected plain text can be saved from the system toolbar in either language") {
+            val save = application.children("activity").filter { it.android("exported") == "true" }
+                .flatMap { it.children("intent-filter") }
+                .single { filter ->
+                    filter.children("action").any { it.android("name") == "android.intent.action.PROCESS_TEXT" }
                 }
+            save.children("category").map { it.android("name") }.shouldContainAll("android.intent.category.DEFAULT")
+            save.children("data").map { it.android("mimeType") }.shouldContainAll("text/plain")
+            string(save.android("label"), "values") shouldBe "Save to Lomo"
+            string(save.android("label"), "values-zh-rCN") shouldBe "保存到 Lomo"
+        }
 
-            processTextFilters.size shouldBe 1
-            val filter = processTextFilters.single()
-            filter.android("label") shouldBe "@string/process_text_save_to_lomo"
-            filter.childElements("category").map { it.android("name") }.shouldContainAll(
-                "android.intent.category.DEFAULT",
-            )
-            filter.childElements("data").map { it.android("mimeType") }.shouldContainAll(
-                "text/plain",
-            )
-
-            fun readStringResource(relativePath: String, key: String): String? {
-                val stringsDoc = DocumentBuilderFactory.newInstance()
-                    .newDocumentBuilder()
-                    .parse(root.resolve(relativePath))
-                val nodes = stringsDoc.getElementsByTagName("string")
-                return (0 until nodes.length)
-                    .map { nodes.item(it) as Element }
-                    .firstOrNull { it.getAttribute("name") == key }
-                    ?.textContent
+        test("Android offers English and Chinese and persists the selection on pre-33 devices") {
+            xml(application.android("localeConfig")).children("locale").map { it.android("name") }
+                .shouldContainAll("en", "zh-CN")
+            val holder = application.children("service").single {
+                it.android("name") == "androidx.appcompat.app.AppLocalesMetadataHolderService"
             }
+            holder.android("enabled") shouldBe "false"
+            holder.children("meta-data").single { it.android("name") == "autoStoreLocales" }
+                .android("value") shouldBe "true"
+        }
 
-            readStringResource(
-                "apps/android/app/res/values/strings.xml",
-                "process_text_save_to_lomo",
-            ) shouldBe "Save to Lomo"
-            readStringResource(
-                "apps/android/app/res/values-zh-rCN/strings.xml",
-                "process_text_save_to_lomo",
-            ) shouldBe "保存到 Lomo"
+        test("cloud backup and device transfer exclude secrets, launch commands, work and settings") {
+            application.android("allowBackup") shouldBe "false"
+            application.android("fullBackupContent") shouldBe "false"
+            val rules = xml(application.android("dataExtractionRules"))
+            for (domain in listOf("cloud-backup", "device-transfer")) {
+                rules.children(domain).single().children("exclude")
+                    .map { it.getAttribute("domain") to it.getAttribute("path").trimEnd('/') }
+                    .shouldContainAll(
+                        "sharedpref" to "git_credentials.xml",
+                        "sharedpref" to "webdav_credentials.xml",
+                        "sharedpref" to "s3_credentials.xml",
+                        "sharedpref" to "trusted_launch_intents.xml",
+                        "sharedpref" to "external_app_commands.xml",
+                        "database" to "androidx.work.workdb",
+                        "file" to "datastore",
+                    )
+            }
+        }
+
+        test("the launcher discovers four localized home screen widgets in the isolated process") {
+            val providers = application.children("receiver").filter { receiver ->
+                receiver.actions().any { it.android("name") == "android.appwidget.action.APPWIDGET_UPDATE" }
+            }
+            providers.map { receiver ->
+                receiver.android("process") shouldBe ":widget"
+                receiver.android("exported") shouldBe "true"
+                val metadata = receiver.children("meta-data").single {
+                    it.android("name") == "android.appwidget.provider"
+                }
+                val widget = xml(metadata.android("resource"))
+                widget.tagName shouldBe "appwidget-provider"
+                widget.android("widgetCategory").split("|").shouldContain("home_screen")
+                val label = receiver.android("label")
+                string(label, "values") to string(label, "values-zh-rCN")
+            }.shouldContainExactlyInAnyOrder(
+                "Quick Notes" to "速记与动态",
+                "Tasks" to "待办清单",
+                "Heatmap & Streak" to "热力图与统计",
+                "Daily Memory" to "每日回顾",
+            )
         }
     }
+
+    private val app = generateSequence(File(checkNotNull(System.getProperty("user.dir")))) { it.parentFile }
+        .map { it.resolve("apps/android/app") }.first { it.resolve("src/AndroidManifest.xml").isFile }
+    private val manifest = readXml("src/AndroidManifest.xml")
+    private val application = manifest.children("application").single()
+
+    private fun readXml(path: String): Element = DocumentBuilderFactory.newInstance().apply { isNamespaceAware = true }
+        .newDocumentBuilder().parse(app.resolve(path)).documentElement
+
+    private fun xml(reference: String): Element {
+        require(reference.startsWith("@xml/"))
+        return readXml("res/" + reference.removePrefix("@") + ".xml")
+    }
+
+    private fun string(reference: String, folder: String): String = readXml("res/$folder/strings.xml")
+        .children("string").single { it.getAttribute("name") == reference.removePrefix("@string/") }.textContent
+
+    private fun Element.android(name: String) = getAttributeNS("http://schemas.android.com/apk/res/android", name)
+
+    private fun Element.actions() = children("intent-filter").flatMap { it.children("action") }
+
+    private fun Element.children(tag: String) = (0 until childNodes.length)
+        .mapNotNull { childNodes.item(it) as? Element }.filter { it.tagName == tag }
 }

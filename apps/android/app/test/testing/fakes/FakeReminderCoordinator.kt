@@ -8,9 +8,7 @@ import kotlinx.coroutines.flow.StateFlow
 class FakeReminderCoordinator : ReminderCoordinator {
     override val globalInterval: StateFlow<ReminderInterval> = MutableStateFlow(ReminderInterval.ONE_MINUTE)
 
-    var lastMarkedDoneMemoId: String? = null
-    var lastMarkedDoneTokenRaw: String? = null
-    var markDoneCalledCount = 0
+    val completed = mutableSetOf<Pair<String, String>>()
     var markDoneFailure: Throwable? = null
 
     override suspend fun setGlobalInterval(interval: ReminderInterval) = Unit
@@ -25,9 +23,7 @@ class FakeReminderCoordinator : ReminderCoordinator {
 
     override suspend fun markDone(memoId: String, reminderId: String) {
         markDoneFailure?.let { throw it }
-        lastMarkedDoneMemoId = memoId
-        lastMarkedDoneTokenRaw = reminderId
-        markDoneCalledCount++
+        completed += memoId to reminderId
     }
 
     override suspend fun recordFired(memoId: String, reminderId: String) = Unit

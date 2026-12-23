@@ -1,5 +1,6 @@
 package com.lomo.app.feature.memo
 
+import android.widget.Toast
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.runtime.Composable
@@ -10,12 +11,16 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
+import com.lomo.app.R
 import com.lomo.app.benchmark.BenchmarkAnchorContract
 import com.lomo.domain.model.Memo
+import com.lomo.domain.model.MemoEditSession
 import com.lomo.domain.repository.MarkdownWorkspaceRepository
 import com.lomo.domain.repository.MemoEditDraftRepository
+import com.lomo.domain.repository.MemoReferenceRepository
 import com.lomo.ui.component.input.InputEditorActionBadge
 import com.lomo.ui.component.input.InputEditorCapabilities
 import com.lomo.ui.component.input.InputEditorCommand
@@ -76,27 +81,20 @@ internal constructor() {
 
     internal val backfillSelection = MemoBackfillSelectionState()
 
+    var pendingQuote: PendingMemoQuote? by mutableStateOf(null)
+        internal set
+
     val canUndo: Boolean
         get() = inputState.undoState.canUndo
 
     val canRedo: Boolean
         get() = inputState.undoState.canRedo
 
-    fun openForCreate(initialText: String = "") {
-        submission.reset()
-        editingSession = null
-        inputValue = TextFieldValue(initialText, TextRange(initialText.length))
-        inputState.undoState.clearHistory()
-        mode = MemoEditorMode.Compact
-        displayMode = InputEditorDisplayMode.Edit
-        backfillSelection.clear()
-        isVisible = true
-        focusRequestToken += 1L
-    }
+    fun openForCreate(initialText: String = "") = open(null, initialText)
 
-    /** Opens an edit session, optionally replacing only the editor buffer with a validated
-     * durable draft bound to that session's CAS baseline. */
-    internal fun openForEditContent(session: MemoEditSession, content: String) {
+    internal fun openForEdit(session: MemoEditSession) = open(session, session.initialContent)
+
+    private fun open(session: MemoEditSession?, content: String) {
         submission.reset()
         editingSession = session
         inputValue = TextFieldValue(content, TextRange(content.length))
@@ -104,6 +102,7 @@ internal constructor() {
         mode = MemoEditorMode.Compact
         displayMode = InputEditorDisplayMode.Edit
         backfillSelection.clear()
+        pendingQuote = null
         isVisible = true
         focusRequestToken += 1L
     }
@@ -164,13 +163,9 @@ internal constructor() {
         mode = MemoEditorMode.Compact
         displayMode = InputEditorDisplayMode.Edit
         backfillSelection.clear()
+        pendingQuote = null
         submission.reset()
     }
-}
-
-/** Convenience edit entry kept outside the state holder so the controller remains a small state machine. */
-internal fun MemoEditorController.openForEdit(session: MemoEditSession) {
-    openForEditContent(session, session.snapshot.memo.content)
 }
 
 internal fun MemoEditorController.cancelBackfillSelection() {
@@ -203,6 +198,9 @@ fun MemoEditorSheetHost(
 
     val session = surface.session
     val markdownWorkspaceRepository = koinInject<MarkdownWorkspaceRepository>()
+    val memoReferenceRepository = koinInject<MemoReferenceRepository>()
+    val context = LocalContext.current
+    var showReferenceSearch by remember { mutableStateOf(false) }
     var showBackfillDialog by remember { mutableStateOf(false) }
     var showReminderDialog by remember { mutableStateOf(false) }
     val insertCoordinates = rememberMemoCoordinateInsertAction(controller)
@@ -210,11 +208,8 @@ fun MemoEditorSheetHost(
     val mediaActions =
         rememberMemoEditorMediaActions(
             controller = controller,
-            imageDirectory = session.imageDirectory,
-            ownerDraftId = session.ownerDraftId,
+            session = session,
             onSaveImages = surface.operations.onSaveImages,
-            onImageDirectoryMissing = session.onImageDirectoryMissing,
-            onCameraCaptureError = session.onCameraCaptureError,
         )
     val contentState =
         rememberMemoEditorContentState(
@@ -229,49 +224,27 @@ fun MemoEditorSheetHost(
             contentState = contentState,
         )
     val editorCommandHandler =
-        InputEditorCommandHandler { command ->
-            when (command) {
-                InputEditorCommand.Undo -> controller.undo()
-
-                InputEditorCommand.Redo -> controller.redo()
-
-                is InputEditorCommand.RemoveText -> controller.removeText(command)
-
-                is InputEditorCommand.Action ->
-                    when (command.id) {
-                        MemoEditorToolbarActionIds.camera -> mediaActions.onCameraClick()
-
-                        MemoEditorToolbarActionIds.image -> mediaActions.onImageClick()
-
-                        MemoEditorToolbarActionIds.backfill -> {
-                            if (shouldOpenMemoBackfillDialog(isEditingExistingMemo = controller.editingMemo != null)) {
-                                showBackfillDialog = true
-                            }
-                        }
-
-                        MemoEditorToolbarActionIds.clearBackfill -> controller.cancelBackfillSelection()
-
-                        MemoEditorToolbarActionIds.reminder -> onReminderRequested()
-
-                        MemoEditorToolbarActionIds.location -> insertCoordinates()
-
-                        else -> surface.commands.dispatch(command)
-                    }
-
-                else -> surface.commands.dispatch(command)
-            }
-        }
+        rememberMemoEditorCommandHandler(
+            controller = controller,
+            surface = surface,
+            mediaActions = mediaActions,
+            insertCoordinates = insertCoordinates,
+            onReminderRequested = onReminderRequested,
+            onShowBackfillDialog = { showBackfillDialog = true },
+            onToggleReferenceSearch = { showReferenceSearch = !showReferenceSearch },
+        )
     val sheetCallbacks =
         buildMemoEditorSheetCallbacks(
             controller = controller,
             surface = surface,
             editorCommandHandler = editorCommandHandler,
+            memoReferenceRepository = memoReferenceRepository,
+            onQuoteFormatFailed = {
+                Toast.makeText(context, R.string.reference_failed, Toast.LENGTH_SHORT).show()
+            },
             onAutoSaveCommitted = onAutoSaveCommitted,
         )
 
-    // The editor lock is a projection of the owning submission state. Collecting it here means a
-    // torn-down acknowledgement path cannot leave the sheet locked: the next composition reads the
-    // owner's current terminal state and resolves the session.
     LaunchedEffect(controller, surface.operations.submissionState) {
         surface.operations.submissionState.collect { state ->
             controller.submission.onOwnerState(state)
@@ -281,32 +254,108 @@ fun MemoEditorSheetHost(
     com.lomo.ui.component.input.InputSheet(
         state = sheetState,
         callbacks = sheetCallbacks,
+        slots = com.lomo.ui.component.input.InputSheetSlots(
+            topAttachment = {
+                PendingMemoQuoteBanner(
+                    quote = controller.pendingQuote,
+                    onClear = controller::clearPendingQuote,
+                )
+            },
+            picker = rememberMemoReferencePicker(
+                controller = controller,
+                state = contentState,
+                manual = showReferenceSearch,
+                onExpand = { showReferenceSearch = true },
+                onClose = { showReferenceSearch = false },
+            ),
+        ),
         benchmarkRootTag = BenchmarkAnchorContract.INPUT_SHEET_ROOT,
         benchmarkEditorTag = BenchmarkAnchorContract.INPUT_EDITOR,
         benchmarkSubmitTag = BenchmarkAnchorContract.INPUT_SUBMIT,
         benchmarkExpandTag = BenchmarkAnchorContract.INPUT_EDITOR_EXPAND,
     )
 
+    MemoEditorAuxDialogs(
+        controller = controller,
+        showBackfillDialog = showBackfillDialog,
+        showReminderDialog = showReminderDialog,
+        onDismissBackfill = { showBackfillDialog = false },
+        onDismissReminder = { showReminderDialog = false },
+    )
+}
+
+private fun rememberMemoEditorCommandHandler(
+    controller: MemoEditorController,
+    surface: MemoEditorSurface,
+    mediaActions: MemoEditorMediaActions,
+    insertCoordinates: () -> Unit,
+    onReminderRequested: () -> Unit,
+    onShowBackfillDialog: () -> Unit,
+    onToggleReferenceSearch: () -> Unit,
+): InputEditorCommandHandler = InputEditorCommandHandler { command ->
+    when (command) {
+        InputEditorCommand.Undo -> controller.undo()
+
+        InputEditorCommand.Redo -> controller.redo()
+
+        is InputEditorCommand.RemoveText -> controller.removeText(command)
+
+        is InputEditorCommand.Action ->
+            when (command.id) {
+                MemoEditorToolbarActionIds.camera -> mediaActions.onCameraClick()
+
+                MemoEditorToolbarActionIds.video -> mediaActions.onVideoClick()
+
+                MemoEditorToolbarActionIds.image -> mediaActions.onImageClick()
+
+                MemoEditorToolbarActionIds.backfill -> {
+                    if (shouldOpenMemoBackfillDialog(isEditingExistingMemo = controller.editingMemo != null)) {
+                        onShowBackfillDialog()
+                    }
+                }
+
+                MemoEditorToolbarActionIds.clearBackfill -> controller.cancelBackfillSelection()
+
+                MemoEditorToolbarActionIds.reference -> onToggleReferenceSearch()
+
+                MemoEditorToolbarActionIds.reminder -> onReminderRequested()
+
+                MemoEditorToolbarActionIds.location -> insertCoordinates()
+
+                else -> surface.commands.dispatch(command)
+            }
+
+        else -> surface.commands.dispatch(command)
+    }
+}
+
+@Composable
+private fun MemoEditorAuxDialogs(
+    controller: MemoEditorController,
+    showBackfillDialog: Boolean,
+    showReminderDialog: Boolean,
+    onDismissBackfill: () -> Unit,
+    onDismissReminder: () -> Unit,
+) {
     if (showBackfillDialog) {
         MemoBackfillDateTimeDialog(
             initialTimestampMillis = controller.backfillSelection.timestampMillis,
-            onDismiss = { showBackfillDialog = false },
+            onDismiss = onDismissBackfill,
             onConfirm = { timestampMillis ->
                 controller.backfillSelection.setTimestampForCreate(
                     timestampMillis = timestampMillis,
                     isEditingExistingMemo = controller.editingMemo != null,
                 )
-                showBackfillDialog = false
+                onDismissBackfill()
             },
         )
     }
-
     if (showReminderDialog) {
         ReminderInsertDialog(
-            onDismiss = { showReminderDialog = false },
+            onDismiss = onDismissReminder,
             onConfirm = { token ->
                 controller.updateInputValue(buildReminderInsertionValue(controller.inputValue, token))
-                showReminderDialog = false
+                onDismissReminder()
             },
         )
     }
@@ -318,11 +367,12 @@ private fun buildMemoEditorSheetState(
     contentState: MemoEditorContentState,
 ): InputSheetState {
     val session = surface.session
-    val reminders = if (contentState.sourceText == controller.inputValue.text) {
-        contentState.reminders
+    val annotations = if (contentState.sourceText == controller.inputValue.text) {
+        contentState.annotations
     } else {
-        kotlinx.collections.immutable.persistentListOf()
+        MemoEditorAnnotations()
     }
+    val reminders = annotations.reminders
     return InputSheetState(
         surface = InputEditorSurfaceState(
             inputState = controller.inputState,
@@ -356,7 +406,9 @@ private fun buildMemoEditorSheetState(
                     canBackfill = controller.editingMemo == null,
                 ),
             ),
+            links = annotations.links,
             hiddenTextRanges = com.lomo.ui.component.input.mergeInputHiddenRanges(reminders.map { it.range }),
+            canSubmitWhenTextBlank = controller.pendingQuote != null,
             actionBadges = buildList {
                 controller.backfillSelection.timestampMillis?.let { timestampMillis ->
                     add(
@@ -391,6 +443,8 @@ private fun buildMemoEditorSheetCallbacks(
     controller: MemoEditorController,
     surface: MemoEditorSurface,
     editorCommandHandler: InputEditorCommandHandler,
+    memoReferenceRepository: MemoReferenceRepository,
+    onQuoteFormatFailed: () -> Unit,
     onAutoSaveCommitted: () -> Unit,
 ): InputSheetCallbacks = InputSheetCallbacks(
     onInputValueChange = controller::updateInputValue,
@@ -409,21 +463,40 @@ private fun buildMemoEditorSheetCallbacks(
         if (submissionId == null) {
             false
         } else {
-            val committed =
-                surface.operations.onSubmit(
-                    submissionId,
-                    controller.editingSession,
-                    content,
-                    controller.backfillSelection.timestampMillisForCreateSubmit(
-                        isEditingExistingMemo = controller.editingMemo != null,
-                    ),
+            val timestampMillis =
+                controller.backfillSelection.timestampMillisForCreateSubmit(
+                    isEditingExistingMemo = controller.editingMemo != null,
                 )
-            if (committed) {
-                controller.submission.commit(submissionId)
-                true
-            } else {
-                controller.submission.fail(submissionId)
-                false
+            val resolution =
+                resolveSubmittedContentWithPendingQuote(
+                    pendingQuote = controller.pendingQuote,
+                    body = content,
+                    editorId = controller.editingMemo?.id,
+                    memoReferenceRepository = memoReferenceRepository,
+                )
+            when (resolution) {
+                QuoteSubmitResolution.FormatFailed -> {
+                    controller.submission.fail(submissionId)
+                    onQuoteFormatFailed()
+                    false
+                }
+
+                is QuoteSubmitResolution.Ready -> {
+                    val committed =
+                        surface.operations.onSubmit(
+                            submissionId,
+                            controller.editingSession,
+                            resolution.content,
+                            timestampMillis,
+                        )
+                    if (committed) {
+                        controller.submission.commit(submissionId)
+                        true
+                    } else {
+                        controller.submission.fail(submissionId)
+                        false
+                    }
+                }
             }
         }
     },

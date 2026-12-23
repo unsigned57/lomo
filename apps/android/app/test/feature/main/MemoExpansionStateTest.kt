@@ -7,45 +7,6 @@ import kotlinx.collections.immutable.persistentListOf
 import java.time.LocalDate
 import java.time.ZoneId
 
-/*
- * Behavior Contract:
- * - Unit under test: memo list expansion state helpers (expandedRowCardModel,
- *   updateExpandedMemoIds).
- * - Owning layer: app
- * - Priority tier: P1
- * - Capability: a row whose collapsed preview truncates the body — or that is inside a live
- *   expansion session — always presents the expand/collapse affordance on its card model.
- *   The expanded Full snapshot's own predicate is calibrated to a different budget and must not
- *   decide the row affordance.
- *
- * Scenarios:
- * - Given a Full snapshot model whose body is below the card expand budget
- *   (shouldShowExpand=false), when the row requires the affordance, then the presented card
- *   model keeps it so the footer toggle and body-tap stay armed.
- * - Given the same model, when the row does not require the affordance, then the model is
- *   returned untouched.
- * - Given a model that already reports the affordance, when required, then no copy is produced.
- *
- * Observable outcomes: MemoUiModel.shouldShowExpand on the presented card model; identity of the
- * returned instance.
- *
- * TDD proof:
- * - Fails before the M3E D1 fix: the row presented the expanded Full model verbatim, so a
- *   200..600-char body expanded into a card whose footer hid the collapse toggle, whose body tap
- *   was inert, and whose collapsed row lost the re-expand pill once the expansion ended.
- * - RED: `./kotlin test --include-module=app --include-classes='com.lomo.app.feature.main.MemoExpansionStateTest'` failed 3/9 tests (AssertionFailedError expected:<false> but was:<true> / expected:<true> but was:<false>) because expandedRowSourceModel returned the cached Full/Refreshing snapshot verbatim when pin/pending flags changed without advancing contentRevision; GREEN: same command + MemoRefreshContinuityTest passed 10/10 after projecting live preview flags onto expanded rows.
- *
- * Excludes: Compose rendering, LazyListState, the expand coordinator's paging fetches.
- * Production scope: apps/android/app/src/feature/main/MemoExpansionState.kt
- * Test Change Justification:
- * Reason category: additional regression coverage for live row metadata.
- * Old behavior/assertion being replaced: none; existing expansion and affordance assertions remain.
- * Why old assertion is no longer correct: existing assertions remain correct but did not cover pin
- * and pending changes while the full snapshot stays cached.
- * Coverage preserved by: all existing cases plus expanded/refreshing snapshot metadata assertions.
- * Why this is not fitting the test to the implementation: the displayed body must stay expanded
- * while pin and pending indicators reflect the current preview publication.
- */
 class MemoExpansionStateTest : AppFunSpec() {
     init {
         test("row that requires the affordance keeps it even when the Full model reports none") {

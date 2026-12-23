@@ -1,26 +1,3 @@
-/*
- * Behavior Contract:
- * - Unit under test: EngineCommandFailure / EngineCommandFailureException / engine failure vocabulary.
- * - Owning layer: domain.
- * - Priority tier: P0.
- * - Capability: one structured engine rejection survives every boundary with its code, category,
- *   retry disposition and diagnostic intact, so no layer has to fall back to a blank message.
- *
- * Scenarios:
- * - Given a Rust rejection with a code and diagnostic, when it is carried as an exception, then the
- *   exception message is non-blank and names both the code and the diagnostic.
- * - Given a blank code, when a failure is constructed, then construction is rejected.
- * - Given each stable wire category/retry token, when parsed, then it maps to the typed value and
- *   round-trips back to the same token.
- * - Given an unrecognized wire token, when parsed leniently, then the result is null so the caller
- *   can preserve the original failure instead of losing it.
- *
- * Observable outcomes: constructor rejection, exception message text, parsed enum values.
- * TDD proof: fails before EngineCommandFailure exists; previously a Rust rejection reached the UI as
- *   an exception with a null message and every code was erased.
- * Excludes: FFI conversion, presentation strings, Rust-side error construction.
- */
-
 package com.lomo.domain.model
 
 import com.lomo.domain.testing.DomainFunSpec

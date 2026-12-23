@@ -67,7 +67,7 @@ pub enum Command {
     EmptyTrash,
     Restore,
     History,
-    RestoreRevision(u64),
+    RestoreRevision(String),
     OpenMemo(MemoId),
     ToggleTask,
     ImportClipboard,

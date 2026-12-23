@@ -330,8 +330,8 @@ impl<'a> RepositoryRunner<'a> {
     fn command(&self, task: &Task) -> Result<Command> {
         match &task.action {
             TaskAction::KotlinRules
-            | TaskAction::KotlinFormat
-            | TaskAction::KotlinTestStyle
+            | TaskAction::KotlinFormat { .. }
+            | TaskAction::KotlinTestStyle { .. }
             | TaskAction::KotlinTests { .. }
             | TaskAction::KotlinLight { .. }
             | TaskAction::KotlinFull { .. }
@@ -347,7 +347,6 @@ impl<'a> RepositoryRunner<'a> {
             | TaskAction::Bindings
             | TaskAction::ShellContracts
             | TaskAction::QuickContracts
-            | TaskAction::UseCaseReachability
             | TaskAction::KotlinToolchainCheck
             | TaskAction::BaselineProfile => {
                 anyhow::bail!("task uses an owned executor")
@@ -428,8 +427,8 @@ impl<'a> RepositoryRunner<'a> {
                 ));
             }
             TaskAction::KotlinRules
-            | TaskAction::KotlinFormat
-            | TaskAction::KotlinTestStyle
+            | TaskAction::KotlinFormat { .. }
+            | TaskAction::KotlinTestStyle { .. }
             | TaskAction::KotlinTests { .. }
             | TaskAction::KotlinLight { .. }
             | TaskAction::KotlinFull { .. }
@@ -440,7 +439,6 @@ impl<'a> RepositoryRunner<'a> {
             | TaskAction::Bindings
             | TaskAction::ShellContracts
             | TaskAction::QuickContracts
-            | TaskAction::UseCaseReachability
             | TaskAction::KotlinToolchainCheck
             | TaskAction::BaselineProfile => {
                 anyhow::bail!("task uses an owned executor")
@@ -459,16 +457,21 @@ impl<'a> RepositoryRunner<'a> {
                     .arg(&workspace.kotlin_build);
                 Ok(command)
             }
-            TaskAction::KotlinFormat => {
+            TaskAction::KotlinFormat { files } => {
                 let mut command =
                     util::policy_script(workspace, "quality/scripts/kotlin_detekt_format.sh");
                 command.arg("check");
+                if let Some(files) = files {
+                    command.args(files);
+                }
                 Ok(command)
             }
-            TaskAction::KotlinTestStyle => {
+            TaskAction::KotlinTestStyle { modules } => {
                 let mut command =
                     util::policy_script(workspace, "quality/scripts/kotlin_test_style_check.sh");
-                command.env("LOMO_KOTLIN_BUILD_DIR", &workspace.kotlin_build);
+                command
+                    .env("LOMO_KOTLIN_BUILD_DIR", &workspace.kotlin_build)
+                    .args(modules);
                 Ok(command)
             }
             TaskAction::KotlinTests { module } => {
@@ -519,7 +522,6 @@ impl<'a> RepositoryRunner<'a> {
             | TaskAction::AndroidLint
             | TaskAction::ShellContracts
             | TaskAction::QuickContracts
-            | TaskAction::UseCaseReachability
             | TaskAction::KotlinToolchainCheck
             | TaskAction::BaselineProfile => {
                 anyhow::bail!("task does not use the Kotlin command executor")
@@ -614,10 +616,6 @@ impl CommandRunner for RepositoryRunner<'_> {
                 quality::run_quick_contracts(self.workspace)?;
                 return Ok(TaskOutcome::Success { tests: None });
             }
-            TaskAction::UseCaseReachability => {
-                crate::usecase_reachability::check_usecase_reachability(&self.workspace.root)?;
-                return Ok(TaskOutcome::Success { tests: None });
-            }
             TaskAction::KotlinToolchainCheck => {
                 crate::toolchain_parity::check_kotlin_toolchain_parity(&self.workspace.root)?;
                 return Ok(TaskOutcome::Success { tests: None });
@@ -630,8 +628,8 @@ impl CommandRunner for RepositoryRunner<'_> {
             | TaskAction::RustDocs
             | TaskAction::Machete
             | TaskAction::KotlinRules
-            | TaskAction::KotlinFormat
-            | TaskAction::KotlinTestStyle
+            | TaskAction::KotlinFormat { .. }
+            | TaskAction::KotlinTestStyle { .. }
             | TaskAction::KotlinLight { .. }
             | TaskAction::AnalysisInput { .. }
             | TaskAction::KotlinFull { .. }

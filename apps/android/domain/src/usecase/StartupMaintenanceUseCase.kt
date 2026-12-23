@@ -11,31 +11,20 @@ import kotlinx.coroutines.launch
 
 class StartupMaintenanceUseCase(
     private val mediaRepository: MediaRepository,
-    private val initializeWorkspaceUseCase: InitializeWorkspaceUseCase,
     private val syncAndRebuildUseCase: SyncAndRebuildUseCase,
     private val syncProviderRegistry: SyncProviderRegistry,
     private val appVersionRepository: AppVersionRepository,
     private val syncInboxRepository: SyncInboxRepository,
 ) {
-    suspend fun initializeRootDirectory(): String? = initializeWorkspaceUseCase.currentRootLocation()?.raw
-
     suspend fun runDeferredStartupTasks(rootDir: String?, currentVersion: String) {
         coroutineScope {
-            val imageWarmup =
-                launch {
-                    warmImageCacheOnStartup()
-                }
-            val inboxProcessing =
-                launch {
-                    processSyncInboxOnStartup()
-                }
-            imageWarmup.join()
-            inboxProcessing.join()
+            launch { warmImageCacheOnStartup() }
+            launch { processSyncInboxOnStartup() }
         }
-        resyncCachesIfAppVersionChanged(rootDir = rootDir, currentVersion = currentVersion)
+        resyncCachesIfAppVersionChanged(rootDir, currentVersion)
     }
 
-    private suspend fun warmImageCacheOnStartup() {
+    private suspend fun refreshImages() {
         try {
             mediaRepository.refreshImageLocations()
         } catch (error: CancellationException) {
@@ -43,7 +32,10 @@ class StartupMaintenanceUseCase(
         } catch (ignored: Exception) {
             // behavior-contract: silent-result-ok: image-map warmup is optional; missing Direct root is ignored
         }
-        // D6: deterministic orphan reclaim at maintenance boundary (media-trash / expiry).
+    }
+
+    private suspend fun warmImageCacheOnStartup() {
+        refreshImages()
         try {
             mediaRepository.runOrphanSweepAtOperationBoundary()
         } catch (error: CancellationException) {
@@ -54,20 +46,18 @@ class StartupMaintenanceUseCase(
     }
 
     private suspend fun processSyncInboxOnStartup() {
-        try {
+        val failure = try {
             syncInboxRepository.ensureDirectoryStructure()
-            syncProviderRegistry
-                .get(SyncBackendType.INBOX)
-                ?.sync(UnifiedSyncOperation.PROCESS_PENDING_CHANGES)
-                ?.toSyncFailureOrNull()
-                ?.let(::raiseInboxSyncFailure)
-        } catch (error: CancellationException) {
-            throw error
-        } catch (error: SyncConflictException) {
-            throw error
-        } catch (ignored: Exception) {
-            // behavior-contract: silent-result-ok: inbox import is optional; a missing inbox must not block startup
+            syncProviderRegistry.get(SyncBackendType.INBOX)?.run {
+                sync(UnifiedSyncOperation.PROCESS_PENDING_CHANGES).toSyncFailureOrNull()
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            error
         }
+        // Optional inbox failures must not block startup. Cancellation and conflicts must surface.
+        if (failure is SyncConflictException || failure is CancellationException) throw failure
     }
 
     private suspend fun resyncCachesIfAppVersionChanged(rootDir: String?, currentVersion: String) {
@@ -75,21 +65,9 @@ class StartupMaintenanceUseCase(
         if (lastVersion == currentVersion) return
 
         if (rootDir != null) {
-            syncAndRebuildUseCase(forceSync = false)
-
-            try {
-                mediaRepository.refreshImageLocations()
-            } catch (error: CancellationException) {
-                throw error
-            } catch (ignored: Exception) {
-                // behavior-contract: silent-result-ok: image-map rebuild is optional;
-                // a missing Direct root is ignored
-            }
+            syncAndRebuildUseCase()
+            refreshImages()
         }
-
         appVersionRepository.updateLastAppVersion(currentVersion)
     }
 }
-
-/** Surfaces a sync failure without adding a throw site to the suspend boundary. */
-private fun raiseInboxSyncFailure(failure: Exception): Nothing = throw failure

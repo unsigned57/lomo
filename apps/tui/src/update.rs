@@ -9,7 +9,7 @@ use crate::event::{Availability, Command, MemoAction};
 use crate::input::TextBuffer;
 use crate::model::{
     AppModel, BodyState, Confirmation, FeedKind, FeedState, InputMode, LoadStatus, PaletteScope,
-    Pending, PendingKind, Picker, PickerKind, Screen, View,
+    Pending, PendingKind, PickerKind, Screen, View,
 };
 
 #[must_use]
@@ -303,18 +303,6 @@ pub fn watcher_fallback(
     })
 }
 
-fn picker(model: &mut AppModel, kind: PickerKind) {
-    let mut picker = Picker {
-        kind,
-        text: TextBuffer::default(),
-        selected: 0,
-        identity: None,
-    };
-    // Stamp the selection identity immediately — the mark and Enter then
-    // name the same row for the picker's whole life.
-    picker.rebind(&crate::menu::entries(model, &picker));
-    model.input = InputMode::Picker(picker);
-}
 #[derive(Clone, Copy)]
 enum InputStart {
     Compose,
@@ -333,17 +321,16 @@ fn begin_input(model: &mut AppModel, start: InputStart) -> Option<Effect> {
             return Some(tag_request(model));
         }
         InputStart::Tags => {
-            picker(
-                model,
-                PickerKind::Tags(timeline_query(model).filters.tag_selection),
-            );
+            model.open_picker(PickerKind::Tags(
+                timeline_query(model).filters.tag_selection,
+            ));
             return Some(tag_request(model));
         }
         InputStart::Palette(scope) => {
             let item = model.palette_item();
-            picker(model, PickerKind::Palette { item, scope });
+            model.open_picker(PickerKind::Palette { item, scope });
         }
-        InputStart::Date => picker(model, PickerKind::Dates),
+        InputStart::Date => model.open_picker(PickerKind::Dates),
         InputStart::CustomDate => {
             model.input = InputMode::Date {
                 req: None,
@@ -711,7 +698,7 @@ pub fn apply_to_memo(
         }
         MemoAction::Edit => editor_for_memo(model, memo),
         MemoAction::Attachments => {
-            picker(model, PickerKind::Attachments(Box::new(memo.clone())));
+            model.open_picker(PickerKind::Attachments(Box::new(memo.clone())));
             None
         }
         MemoAction::Pin => {
@@ -724,7 +711,7 @@ pub fn apply_to_memo(
         }
         MemoAction::History => {
             let req = model.request(PendingKind::History {
-                id: memo.id.clone(),
+                version: memo.version(),
             });
             Some(Effect::History {
                 req,
@@ -787,8 +774,7 @@ fn editor_for_memo(model: &mut AppModel, memo: &crate::model::MemoCard) -> Optio
             Some(Effect::Edit {
                 req,
                 target: EditTarget::Memo {
-                    id: memo.id.clone(),
-                    fingerprint: memo.fingerprint.clone(),
+                    version: memo.version(),
                     body,
                 },
             })

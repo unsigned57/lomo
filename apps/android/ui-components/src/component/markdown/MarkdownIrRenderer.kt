@@ -1,13 +1,17 @@
 package com.lomo.ui.component.markdown
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.HorizontalDivider
@@ -25,6 +29,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
@@ -34,9 +39,16 @@ import androidx.compose.ui.unit.isSpecified
 import com.lomo.domain.model.MediaClass
 import com.lomo.domain.model.markdown.MarkdownRenderDocument
 import com.lomo.domain.model.markdown.MarkdownSourceSpan
+import com.lomo.ui.benchmark.LocalBenchmarkAnchorConfig
+import com.lomo.ui.benchmark.benchmarkAnchor
+import com.lomo.ui.icon.LomoIcon
+import com.lomo.ui.icon.LomoIcons
+import com.lomo.ui.text.LocalMemoTextActions
 import com.lomo.ui.text.MemoTextSelectionRegistrar
+import com.lomo.ui.theme.AppShapes
 import com.lomo.ui.theme.memoBodyTextStyle
 import com.lomo.ui.theme.memoParagraphBlockSpacing
+import com.lomo.ui.util.LocalAppHapticFeedback
 
 /** Compose renderer over the validated Rust-owned IR. This surface never accepts Markdown source. */
 @Composable
@@ -186,6 +198,14 @@ private fun MarkdownIrBlockDisplay(
                 nestedSpacing = nestedSpacing,
             )
 
+        is MarkdownIrBlockDisplay.MemoQuote ->
+            MarkdownIrMemoQuoteCard(
+                blocks = display.blocks,
+                source = display.source,
+                context = context,
+                nestedSpacing = nestedSpacing,
+            )
+
         is MarkdownIrBlockDisplay.ListBlock ->
             Column(
                 modifier = Modifier.fillMaxWidth(),
@@ -303,6 +323,66 @@ private fun MarkdownIrBlockQuote(
 }
 
 @Composable
+private fun MarkdownIrMemoQuoteCard(
+    blocks: List<MarkdownIrBlockDisplay>,
+    source: MarkdownMemoQuoteSource,
+    context: MarkdownIrRenderContext,
+    nestedSpacing: Dp,
+) {
+    val colorScheme = MaterialTheme.colorScheme
+    val textActions = LocalMemoTextActions.current
+    val haptic = LocalAppHapticFeedback.current
+    val quoteContext =
+        context.copy(
+            contentColorOverride = colorScheme.onSurfaceVariant,
+            enableTextSelection = false,
+            textSelectionRegistrar = null,
+            onTextTapFeedback = null,
+            onTextBodyClick = null,
+            onTextDoubleClick = null,
+            onTextLongClick = null,
+        )
+    val clickModifier =
+        if (textActions != null) {
+            Modifier.clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = LocalIndication.current,
+                role = Role.Button,
+            ) {
+                haptic.light()
+                textActions.open(source.target)
+            }
+        } else {
+            Modifier
+        }
+    MemoQuote(
+        label = source.label,
+        modifier = Modifier.clip(AppShapes.Small).then(clickModifier),
+        trailing = {
+            if (textActions != null) {
+                LomoIcon(
+                    icon = LomoIcons.ArrowOutward,
+                    contentDescription = null,
+                    tint = colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(18.dp),
+                )
+            }
+        },
+    ) {
+        if (blocks.isNotEmpty()) {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(nestedSpacing),
+            ) {
+                blocks.forEach { child ->
+                    MarkdownIrBlockDisplay(display = child, context = quoteContext, blockSpacing = nestedSpacing)
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun MarkdownIrHtmlBlock(literal: String) {
     val colorScheme = MaterialTheme.colorScheme
     Surface(
@@ -339,7 +419,9 @@ private fun MarkdownIrListItem(
                 Checkbox(
                     checked = checked,
                     onCheckedChange = if (onTaskClick == null) null else ({ onTaskClick(actionSpan) }),
-                    modifier = Modifier.padding(end = 6.dp),
+                    modifier = Modifier
+                        .padding(end = 6.dp)
+                        .benchmarkAnchor(LocalBenchmarkAnchorConfig.current.taskCheckbox),
                 )
             }
         } else {
@@ -410,11 +492,14 @@ private fun MarkdownIrParagraph(
                 val media = context.mediaPresentationResolver?.invoke(presentationImage)
                 if (media != null && context.mediaContent != null) {
                     context.mediaContent(media)
+                } else if (presentationImage.mediaClass == MediaClass.VIDEO) {
+                    // Draft previews and static exports have no playback host.
+                    Text(presentationImage.destination.substringAfterLast('/'))
                 } else if (presentationImage.mediaClass != MediaClass.AUDIO) {
                     if (customImageContent != null) {
                         customImageContent(presentationImage)
                     } else {
-                        // Non-audio destinations enter the image request lane; MarkdownImageBlock
+                        // Non-player destinations enter the image request lane; MarkdownImageBlock
                         // judges real image-ness fail-closed through the Coil load state.
                         MarkdownImageBlock(presentationImage, context.onImageClick)
                     }

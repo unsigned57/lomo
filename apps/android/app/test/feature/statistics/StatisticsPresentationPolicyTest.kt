@@ -1,37 +1,3 @@
-/*
- * Behavior Contract:
- * - Unit under test: statistics presentation date policy.
- * - Owning layer: app
- * - Priority tier: P1
- * - Capability: render statistics activity and period windows from the domain
- *   snapshot date rather than the host UI clock.
- *
- * Scenarios:
- * - Given statistics were computed for a business date, when presentation dates
- *   are resolved, then today equals the snapshot date and week period days are
- *   derived from that same date.
- *
- * Observable outcomes:
- * - resolved today date and weekDays value.
- *
- * TDD proof:
- * - RED before the fix because statistics presentation date resolution is
- *   embedded in StatisticsContent as `LocalDate.now()` and has no snapshot-date
- *   policy function.
- *
- * Excludes:
- * - Compose rendering, chart drawing, repository calculations, and PNG sharing.
- *
- * Test Change Justification:
- * Reason category: Mechanical formatting and import alignment for StatisticsPresentationPolicy.
- * Old behavior/assertion being replaced: None; existing scenario bodies and expected results are retained.
- * Why old assertion is no longer correct: Existing assertions remain correct. Layout, imports, and equivalent
- * fixture declaration syntax do not change their behavior.
- * Coverage preserved by: The existing scenarios, including given statistics snapshot date when resolving
- * presentation dates then snapshot date drives reports.
- * Why this is not fitting the test to the implementation: No expected result is relaxed or replaced; the
- * original behavior locks remain executable.
- */
 package com.lomo.app.feature.statistics
 
 import com.lomo.app.testing.AppFunSpec

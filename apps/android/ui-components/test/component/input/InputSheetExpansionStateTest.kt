@@ -14,35 +14,6 @@ import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlin.math.abs
 
-/*
- * Behavior Contract:
- * Capability: one owner drives the compact ⇄ long-form expansion for the toggle, back and drag gestures;
- *   owning layer: ui-components input; priority: P1.
- * Scenarios:
- * - Given a compact sheet, when it is told to expand, then the expansion rises across several frames and settles at 1.
- * - Given an expansion in flight, when the target reverses, then motion continues from the current value without
- *   a jump and settles at 0 (the old owner swapped to a second, independently timed settle transition).
- * - Given a measured drag span, when the finger drags up by half the span, then the expansion follows to 0.5,
- *   and a longer drag clamps to the long-form.
- * - Given no measured span, when a drag arrives, then the expansion does not move.
- * - Given a released drag, when the settle target resolves, then a fling beyond the threshold wins over position,
- *   and a slow release settles to the nearer form.
- * Observable outcomes: expansion samples per frame and the resolved settle target.
- * TDD proof: RED `./kotlin test --include-module=ui-components --include-classes='com.lomo.ui.component.input.InputSheetExpansionStateTest'`
- *   with a stub that snaps and ignores drags (the old surface had no drag path) failed the frame, reversal, drag
- *   and fling scenarios; GREEN after the mutex-owned animation and drag implementation.
- * Excludes: Compose gesture detection, spring tuning and device frame pacing.
- *
- * Test Change Justification:
- * Reason category: domain contract change — the eight-state presentation machine was replaced by one expansion.
- * Old behavior/assertion being replaced: InputSheetPresentationTimingTest asserted ExpandingToEdit/ExpandedEdit
- *   presentation states settling after registered child animations.
- * Why old assertion is no longer correct: there are no transitional presentation states left to settle; geometry
- *   and chrome read the expansion directly.
- * Coverage preserved by: "rises across frames and settles" (completion follows motion, not a timeout) and
- *   "reversal continues without a jump" (latest target wins) below.
- * Why this is not fitting the test to the implementation: it samples the user-visible expansion per frame.
- */
 @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
 class InputSheetExpansionStateTest : UiComponentsFunSpec() {
     init {

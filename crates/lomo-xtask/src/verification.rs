@@ -187,6 +187,7 @@ pub enum RequiredTool {
 pub enum Resource {
     Cargo,
     KotlinBuild,
+    AndroidLintInputs,
     Bindings,
     Reports,
 }
@@ -209,25 +210,44 @@ pub enum ArchitectureScope {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "kebab-case")]
 pub enum TaskAction {
-    Architecture { scope: ArchitectureScope },
+    Architecture {
+        scope: ArchitectureScope,
+    },
     FfiContract,
     RustFmt,
-    RustClippy { package: String },
-    RustTests { package: String },
+    RustClippy {
+        package: String,
+    },
+    RustTests {
+        package: String,
+    },
     RustDocs,
     Machete,
     Bindings,
     KotlinRules,
-    KotlinFormat,
-    KotlinTestStyle,
-    KotlinLight { modules: BTreeSet<String> },
-    AnalysisInput { modules: BTreeSet<String> },
-    KotlinFull { modules: BTreeSet<String> },
-    KotlinTests { module: String },
+    KotlinFormat {
+        /// Omitted for a full scan of the Kotlin roots.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        files: Option<BTreeSet<PathBuf>>,
+    },
+    KotlinTestStyle {
+        modules: BTreeSet<String>,
+    },
+    KotlinLight {
+        modules: BTreeSet<String>,
+    },
+    AnalysisInput {
+        modules: BTreeSet<String>,
+    },
+    KotlinFull {
+        modules: BTreeSet<String>,
+    },
+    KotlinTests {
+        module: String,
+    },
     AndroidLint,
     ShellContracts,
     QuickContracts,
-    UseCaseReachability,
     KotlinToolchainCheck,
     BaselineProfile,
 }
@@ -262,10 +282,22 @@ impl Task {
         self.dependencies.insert(dependency.to_owned());
         self
     }
-    fn using(mut self, tool: RequiredTool, resource: Resource) -> Self {
+
+    // Android Lint and full Detekt each read a stable compiler model. Any Amper
+    // invocation can refresh the outputs under them, so it excludes both readers.
+    fn compiles_kotlin(mut self) -> Self {
+        self.resources.insert(Resource::AndroidLintInputs);
+        self.using(RequiredTool::Kotlin, Resource::KotlinBuild)
+    }
+
+    fn requiring(mut self, tool: RequiredTool) -> Self {
         self.tools.insert(tool);
-        self.resources.insert(resource);
         self
+    }
+
+    fn using(mut self, tool: RequiredTool, resource: Resource) -> Self {
+        self.resources.insert(resource);
+        self.requiring(tool)
     }
 }
 
@@ -298,13 +330,12 @@ impl VerificationPlan {
         } else {
             impacted.clone()
         };
-        if selected.contains("lomo-native")
-            && (changes.complete
-                || changes
-                    .paths
-                    .iter()
-                    .any(|path| ImpactGraph::binding_input(path)))
-        {
+        let ffi_changed = changes.complete
+            || changes
+                .paths
+                .iter()
+                .any(|path| ImpactGraph::binding_input(path));
+        if selected.contains("lomo-native") && ffi_changed {
             selected.extend(
                 ["native-bindings", "domain", "data", "app", "ui-components"].map(str::to_owned),
             );
@@ -319,28 +350,18 @@ impl VerificationPlan {
             excluded_owners,
             tasks: Vec::new(),
         };
-        let rust: BTreeSet<_> = selected
-            .iter()
-            .filter(|name| {
-                graph
-                    .owners
-                    .get(*name)
-                    .is_some_and(|owner| owner.kind == OwnerKind::Rust)
-            })
-            .cloned()
-            .collect();
-        let kotlin: BTreeSet<_> = selected
-            .iter()
-            .filter(|name| {
-                graph
-                    .owners
-                    .get(*name)
-                    .is_some_and(|owner| owner.kind == OwnerKind::Kotlin)
-            })
-            .cloned()
-            .collect();
+        let owners = |kind| {
+            graph
+                .owners
+                .values()
+                .filter(|owner| owner.kind == kind && selected.contains(&owner.name))
+                .map(|owner| owner.name.clone())
+                .collect::<BTreeSet<_>>()
+        };
+        let rust = owners(OwnerKind::Rust);
+        let kotlin = owners(OwnerKind::Kotlin);
         if mode != PlanMode::Tests {
-            plan.add_policy_tasks(&rust, &kotlin);
+            plan.add_policy_tasks(graph, changes, mode, &rust, &kotlin);
         }
         if mode == PlanMode::Preflight {
             plan.finish(graph)?;
@@ -361,28 +382,41 @@ impl VerificationPlan {
                 .using(RequiredTool::Rust, Resource::Cargo),
             );
         }
-        plan.add_rust_tasks(rust, mode);
-        let ffi_changed = changes.complete
-            || changes
-                .paths
+        let mut analysis = BTreeSet::new();
+        if mode != PlanMode::Tests {
+            let products: BTreeSet<_> = kotlin
                 .iter()
-                .any(|path| ImpactGraph::binding_input(path));
-        let product_modules: BTreeSet<_> = kotlin
-            .iter()
-            .filter(|module| !matches!(module.as_str(), "native-bindings" | "detekt-rules"))
-            .cloned()
-            .collect();
-        plan.add_kotlin_tasks(graph, &kotlin, &product_modules, changes, ffi_changed, mode)?;
+                .filter(|module| !matches!(module.as_str(), "native-bindings" | "detekt-rules"))
+                .cloned()
+                .collect();
+            if !products.is_empty() {
+                plan.add_kotlin_test_style(products.clone());
+                if mode == PlanMode::Check || !graph.kotlin_tests_only(changes) {
+                    analysis = products;
+                }
+            }
+        }
+        plan.add_kotlin_tasks(graph, &kotlin, &analysis, changes, ffi_changed, mode)?;
+        // Bindings need Cargo and unblock the Kotlin build. Queue them before independent
+        // package checks so slow native tests cannot keep the entire Android suite idle.
+        plan.add_rust_tasks(rust, mode);
         // The toolchain parity check reads module.yaml manifests (Kotlin owners), the xtask
         // workspace.rs pins, and workflow files — schedule it exactly when one of its inputs
         // can be in scope. A workflow change selects every owner, so it is covered too.
         let toolchain_scope = !kotlin.is_empty() || selected.contains("lomo-xtask");
-        plan.add_evidence_tasks(&product_modules, toolchain_scope, mode);
+        plan.add_evidence_tasks(&analysis, toolchain_scope, mode);
         plan.finish(graph)?;
         Ok(plan)
     }
 
-    fn add_policy_tasks(&mut self, rust: &BTreeSet<String>, kotlin: &BTreeSet<String>) {
+    fn add_policy_tasks(
+        &mut self,
+        graph: &ImpactGraph,
+        changes: &ChangeInventory,
+        mode: PlanMode,
+        rust: &BTreeSet<String>,
+        kotlin: &BTreeSet<String>,
+    ) {
         self.tasks.push(Task::new(
             "quick-contracts",
             TaskAction::QuickContracts,
@@ -394,16 +428,52 @@ impl VerificationPlan {
                     .using(RequiredTool::Rust, Resource::Cargo),
             );
         }
-        if !kotlin.is_empty() {
-            self.tasks.push(
-                Task::new(
-                    "kotlin-format",
-                    TaskAction::KotlinFormat,
-                    "ktlint layout of every Kotlin source and test root",
-                )
-                .using(RequiredTool::Java, Resource::Reports),
-            );
+        if kotlin.is_empty() {
+            return;
         }
+        let full = mode != PlanMode::Dev
+            || changes.complete
+            || changes.paths.iter().any(|path| {
+                path.ends_with(".editorconfig")
+                    || path.starts_with("quality/detekt")
+                    || path.starts_with("quality/scripts")
+            });
+        let files = if full {
+            None
+        } else {
+            let files: BTreeSet<_> = changes
+                .paths
+                .difference(&changes.removed)
+                .filter(|path| {
+                    matches!(
+                        path.extension().and_then(|ext| ext.to_str()),
+                        Some("kt" | "kts")
+                    )
+                })
+                .filter(|path| {
+                    graph
+                        .owner_of(path)
+                        .is_some_and(|owner| kotlin.contains(&owner.name))
+                })
+                .cloned()
+                .collect();
+            if files.is_empty() {
+                return;
+            }
+            Some(files)
+        };
+        self.tasks.push(
+            Task::new(
+                "kotlin-format",
+                TaskAction::KotlinFormat { files },
+                if full {
+                    "ktlint layout of all Kotlin roots"
+                } else {
+                    "ktlint layout of changed Kotlin files"
+                },
+            )
+            .requiring(RequiredTool::Java),
+        );
     }
 
     fn finish(&mut self, graph: &ImpactGraph) -> Result<()> {
@@ -432,7 +502,9 @@ impl VerificationPlan {
         }
         // Generation is incremental and validates its input/output digest; native packaging is
         // never a prerequisite for host Kotlin compilation.
-        if !product_modules.is_empty() || kotlin.contains("native-bindings") {
+        let bindings = !product_modules.is_empty()
+            || graph.kotlin_closure(kotlin)?.contains("native-bindings");
+        if bindings {
             self.tasks.push(
                 Task::new(
                     "bindings",
@@ -455,10 +527,9 @@ impl VerificationPlan {
                         .file_name()
                         .is_some_and(|name| name == "AndroidManifest.xml" || name == "module.yaml")
             });
-        let android_lint = mode != PlanMode::Tests
-            && !product_modules.is_empty()
-            && (resource_change || mode == PlanMode::Check);
-        if mode != PlanMode::Tests && !product_modules.is_empty() {
+        let android_lint =
+            !product_modules.is_empty() && (resource_change || mode == PlanMode::Check);
+        if !product_modules.is_empty() {
             // Lint analyzes every packaged product module's sources, so its compile models must
             // be current even when the selected scope is narrower than the packaged closure.
             let mut analysis_inputs = product_modules.clone();
@@ -467,7 +538,21 @@ impl VerificationPlan {
             }
             self.add_kotlin_analysis_tasks(product_modules, analysis_inputs);
         }
-        self.add_kotlin_test_tasks(kotlin);
+        self.add_kotlin_test_tasks(kotlin, bindings);
+        if !product_modules.is_empty() {
+            self.tasks.push(
+                Task::new(
+                    "kotlin-full",
+                    TaskAction::KotlinFull {
+                        modules: product_modules.clone(),
+                    },
+                    "type-resolved module checks",
+                )
+                .after("kotlin-light")
+                .after("kotlin-analysis-input")
+                .using(RequiredTool::Java, Resource::Reports),
+            );
+        }
         if android_lint {
             self.tasks.push(
                 Task::new(
@@ -476,7 +561,7 @@ impl VerificationPlan {
                     "Android sources, resources and manifests of the packaged module closure",
                 )
                 .after("kotlin-analysis-input")
-                .using(RequiredTool::AndroidSdk, Resource::KotlinBuild),
+                .using(RequiredTool::AndroidSdk, Resource::AndroidLintInputs),
             );
         }
         // Device-collected profiles are packaging inputs. Validate their receipt and official
@@ -495,28 +580,31 @@ impl VerificationPlan {
         Ok(())
     }
 
-    fn add_kotlin_analysis_tasks(
-        &mut self,
-        product_modules: &BTreeSet<String>,
-        analysis_inputs: BTreeSet<String>,
-    ) {
+    fn add_kotlin_test_style(&mut self, modules: BTreeSet<String>) {
         self.tasks.push(
             Task::new(
                 "kotlin-rules",
                 TaskAction::KotlinRules,
                 "compile the current rule JAR",
             )
-            .using(RequiredTool::Kotlin, Resource::KotlinBuild),
+            .compiles_kotlin(),
         );
         self.tasks.push(
             Task::new(
                 "kotlin-test-style",
-                TaskAction::KotlinTestStyle,
+                TaskAction::KotlinTestStyle { modules },
                 "test-source style rules shared with the CI Kotlin gate",
             )
             .after("kotlin-rules")
             .using(RequiredTool::Java, Resource::Reports),
         );
+    }
+
+    fn add_kotlin_analysis_tasks(
+        &mut self,
+        product_modules: &BTreeSet<String>,
+        analysis_inputs: BTreeSet<String>,
+    ) {
         self.tasks.push(
             Task::new(
                 "kotlin-light",
@@ -537,23 +625,11 @@ impl VerificationPlan {
                 "exact compile context for selected modules",
             )
             .after("bindings")
-            .using(RequiredTool::Kotlin, Resource::KotlinBuild),
-        );
-        self.tasks.push(
-            Task::new(
-                "kotlin-full",
-                TaskAction::KotlinFull {
-                    modules: product_modules.clone(),
-                },
-                "type-resolved module checks",
-            )
-            .after("kotlin-light")
-            .after("kotlin-analysis-input")
-            .using(RequiredTool::Java, Resource::Reports),
+            .compiles_kotlin(),
         );
     }
 
-    fn add_kotlin_test_tasks(&mut self, kotlin: &BTreeSet<String>) {
+    fn add_kotlin_test_tasks(&mut self, kotlin: &BTreeSet<String>, bindings: bool) {
         for module in kotlin {
             if module == "native-bindings" {
                 continue;
@@ -565,8 +641,8 @@ impl VerificationPlan {
                 },
                 "selected module host specifications",
             )
-            .using(RequiredTool::Kotlin, Resource::KotlinBuild);
-            if module != "detekt-rules" {
+            .compiles_kotlin();
+            if bindings && module != "detekt-rules" {
                 task = task.after("bindings");
             }
             self.tasks.push(task);
@@ -597,29 +673,18 @@ impl VerificationPlan {
                 .using(RequiredTool::Machete, Resource::Cargo),
             );
         }
-        if mode != PlanMode::Tests
-            && ["app", "domain", "data", "ui-components"]
-                .iter()
-                .all(|module| product_modules.contains(*module))
+        if ["app", "domain", "data", "ui-components"]
+            .iter()
+            .all(|module| product_modules.contains(*module))
         {
             self.tasks.push(
                 Task::new(
                     "ffi-contract",
                     TaskAction::FfiContract,
-                    "explicit exports, generated declarations and resolved consumers",
+                    "resolved production consumers of domain use cases and native exports",
                 )
                 .after("kotlin-full")
                 .using(RequiredTool::Rust, Resource::Cargo),
-            );
-        }
-        if mode != PlanMode::Tests && !product_modules.is_empty() {
-            self.tasks.push(
-                Task::new(
-                    "usecase-reachability",
-                    TaskAction::UseCaseReachability,
-                    "domain usecases must stay reachable from production pipelines",
-                )
-                .using(RequiredTool::Rust, Resource::Reports),
             );
         }
         if mode != PlanMode::Tests {
@@ -673,14 +738,13 @@ impl VerificationPlan {
                 | TaskAction::RustTests { .. }
                 | TaskAction::RustDocs
                 | TaskAction::Machete
-                | TaskAction::KotlinFormat
-                | TaskAction::KotlinTestStyle
+                | TaskAction::KotlinFormat { .. }
+                | TaskAction::KotlinTestStyle { .. }
                 | TaskAction::KotlinLight { .. }
                 | TaskAction::KotlinTests { .. }
                 | TaskAction::AndroidLint
                 | TaskAction::ShellContracts
                 | TaskAction::QuickContracts
-                | TaskAction::UseCaseReachability
                 | TaskAction::KotlinToolchainCheck => {}
             }
         }
@@ -781,7 +845,7 @@ pub(crate) fn run(
     let results = execute(&plan, &runner)?;
     let evidence = runner.write_report(&plan, &results)?;
     if mode != PlanMode::Preflight {
-        crate::cache::prune_after_verification(workspace);
+        crate::cache::prune_after_verification(workspace, &plan);
     }
     if let Some(failed) = results
         .iter()

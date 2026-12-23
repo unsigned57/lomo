@@ -3,44 +3,17 @@ package com.lomo.data.engine
 import android.content.ContentResolver
 import android.net.Uri
 import android.provider.DocumentsContract
+import com.lomo.data.testing.documentProviderApi
 import com.lomo.data.testing.fakes.FakeCursor
 import com.lomo.nativebridge.WorkspaceTarget
 import io.kotest.core.spec.style.FunSpec
 import io.kotest.matchers.shouldBe
 import io.mockk.every
 import io.mockk.mockk
-import io.mockk.mockkStatic
-import io.mockk.unmockkStatic
 
-/*
- * Behavior Contract:
- * Capability: a selected directory document stays the capability root inside its broader tree grant; owner: data; P0.
- * Scenarios:
- * - Given a child-directory document URI, when stat or listing targets Root, then only the child is addressed.
- * - Given a selected child and its parent grant, when identity is derived, then the child has its own directory identity.
- * Observable outcomes: observed document id, enumerated parent id, and canonical identity equality.
- * TDD proof: target/lomo/reports/manual/four-bugs/saf-child-red.log observes parent instead of parent/images; GREEN uses the selected document id.
- * Excludes: real provider permissions and AndroidX DocumentFile implementation.
- * Test Change Justification:
- * Reason category: behavior-preserving organization of Android boundary fixtures.
- * Old behavior/assertion being replaced: inline platform stubbing; scenario names and outcomes stay unchanged.
- * Why old assertion is no longer correct: existing outcomes remain correct; platform setup belongs
- * in a scenario fixture, and successful validation/broadcast delivery needs an explicit outcome assertion.
- * Coverage preserved by: the same selected-directory, validation, or widget routing scenarios,
- * with all former success and rejection expectations retained.
- * Why this is not fitting the test to the implementation: fixtures expose provider results or
- * recorded broadcast payloads; production code and the behavior contract are unchanged.
- * Regression preservation: initial CI verification passed app 952/data 855 tests before this
- * fixture cleanup. After cleanup, data passed 855 tests and the widget dispatch target passed
- * all six scenarios; the final CI gate rechecks the complete workspace.
- * Evidence: reports/manual/directory-tidy-2026-11-14/test-fixtures.stdout.log and widget-fixture.stdout.log.
- */
 class SafSelectedDirectoryTest :
     FunSpec({
-        afterTest {
-            unmockkStatic(Uri::class)
-            unmockkStatic(DocumentsContract::class)
-        }
+        documentProviderApi(Uri::class, DocumentsContract::class)
         test("given a selected child document when observing root then the parent tree is never substituted") {
             with(SafSelectedDirectoryFixture()) {
                 gateway.stat(
@@ -76,8 +49,6 @@ private class SafSelectedDirectoryFixture {
         val selectedChildren = mockk<Uri>()
         val parentChildren = mockk<Uri>()
         val imageUri = mockk<Uri>()
-        mockkStatic(Uri::class)
-        mockkStatic(DocumentsContract::class)
         every { Uri.parse(raw) } returns root
         every { DocumentsContract.getTreeDocumentId(root) } returns "parent"
         every { DocumentsContract.getDocumentId(root) } returns "parent/images"

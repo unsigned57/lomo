@@ -27,33 +27,6 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.test.runTest
 
-/*
- * Behavior Contract:
- * - Unit under test: RecordingSessionImpl.startRecording failure path.
- * - Owning layer: data.
- * - Priority tier: P0.
- * - Capability: a durable capture target allocated before the recorder starts must be discarded
- *   when start fails; a failure after allocation can never leak a staged capture file.
- *
- * Scenarios:
- * - Given the capture target is allocated, when the recording service fails to start, then the
- *   staged capture is discarded via removeVoiceCapture.
- *
- * Observable outcomes: removeVoiceCapture invoked for the allocated entry; no leaked stage bytes.
- *
- * TDD proof:
- * - RED while the failure path skipped removeVoiceCapture (captureLocation = null); GREEN once the
- *   allocated target is discarded on every post-allocation failure.
- *
- * Excludes:
- * - Successful recording sessions and playback; foreground-service permission UI.
- * Test Change Justification:
- * Reason category: contract clarification.
- * Old behavior/assertion being replaced: The allocated capture cleanup assertions remain unchanged.
- * Why old assertion is no longer correct: existing outcome assertions remain valid and retained.
- * Coverage preserved by: The actual allocated entry and discarded staged bytes remain observable.
- * Why this is not fitting the test to the implementation: no expected product outcome is weakened.
- */
 @OptIn(ExperimentalCoroutinesApi::class)
 class RecordingStartFailureCleanupContractTest : DataFunSpec() {
     init {
@@ -126,8 +99,6 @@ class RecordingStartFailureCleanupContractTest : DataFunSpec() {
         private val locations = MutableStateFlow<Map<MediaEntryId, MediaImageDescriptor>>(emptyMap())
 
         override suspend fun importImage(source: StorageLocation, draftId: DraftId): StorageLocation = source
-
-        override suspend fun removeImage(entryId: MediaEntryId, draftId: DraftId) = Unit
 
         override fun observeImageLocations(): Flow<ImageLocationSnapshot> = locations.map {
             ImageLocationSnapshot.Ready(

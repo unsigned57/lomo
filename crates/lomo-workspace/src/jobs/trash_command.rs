@@ -147,6 +147,7 @@ struct TrashCommandState {
 
 #[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
 enum TrashCommandPhase {
+    ObserveMarker,
     Read,
     WriteMarker,
     WriteSource,
@@ -215,20 +216,11 @@ impl JobDriver for TrashCommandDriver {
                     "workspace trash command request JSON is invalid",
                 )
             })?;
-        let path = WorkspaceRelativePath::parse(&request.path)?;
-
         let source_read_token = exchange_token_for(
             ctx.workspace.identity().as_str(),
             ctx.job_id.as_str(),
             "trash-source-read",
         );
-        let source_read = plan_read(
-            ctx.next_action_id("trash-source-read")?,
-            ctx.capability(),
-            to_core_path(&path)?,
-            &source_read_token,
-            ExpectedFingerprint::absent(),
-        )?;
         let marker_read_token = if matches!(
             request.command,
             TrashCommandKind::Restore { .. } | TrashCommandKind::PermanentDelete { .. }
@@ -241,23 +233,35 @@ impl JobDriver for TrashCommandDriver {
         } else {
             None
         };
-        let mut actions = vec![source_read];
-        if let Some(token) = marker_read_token.as_deref() {
-            let marker_path =
-                trash_record_relative_path(request.command.identity(), &request.path)?;
-            actions.push(plan_read(
+        let marker = trash_record_relative_path(request.command.identity(), &request.path)?;
+        let (phase, actions) = if let Some(token) = marker_read_token.as_deref() {
+            let marker_read = plan_read(
                 ctx.next_action_id("trash-marker-read")?,
                 ctx.capability(),
-                to_core_path(&marker_path)?,
+                to_core_path(&marker)?,
                 token,
                 ExpectedFingerprint::absent(),
-            )?);
-        }
+            )?;
+            (
+                TrashCommandPhase::Read,
+                vec![
+                    read_source(ctx, &request.path, &source_read_token)?,
+                    marker_read,
+                ],
+            )
+        } else {
+            let stat = PlatformAction::stat(
+                ctx.next_action_id("trash-marker-stat")?,
+                ctx.capability(),
+                to_core_path(&marker)?,
+            );
+            (TrashCommandPhase::ObserveMarker, vec![stat])
+        };
         let state = TrashCommandState {
             path: request.path,
             expected_fingerprint: request.expected_fingerprint,
             command: request.command,
-            phase: TrashCommandPhase::Read,
+            phase,
             source_read_token,
             marker_read_token,
             marker_write_token: None,
@@ -287,6 +291,29 @@ impl JobDriver for TrashCommandDriver {
     ) -> Result<DriverAdvance, LomoError> {
         let mut state = decode_state(state_json)?;
         match state.phase {
+            TrashCommandPhase::ObserveMarker => {
+                state.marker_evidence = match first_applied_output(batch, result, 0) {
+                    Ok(PlatformActionOutput::Stat { metadata })
+                        if super::shared::is_file_metadata(metadata) =>
+                    {
+                        Some(metadata.evidence().clone())
+                    }
+                    Err(error) if error.code() == "document_not_found" => None,
+                    Err(error) => return Err(error),
+                    Ok(_) => {
+                        return Err(conflict(
+                            "trash_marker_invalid",
+                            "expected an ordinary trash record or verified absence",
+                        ));
+                    }
+                };
+                state.phase = TrashCommandPhase::Read;
+                Ok(DriverAdvance::NeedsBatch {
+                    actions: vec![read_source(ctx, &state.path, &state.source_read_token)?],
+                    state_json: encode_state(&state)?,
+                    result_json: None,
+                })
+            }
             TrashCommandPhase::Read => advance_after_read(ctx, &mut state, batch, result),
             TrashCommandPhase::WriteMarker => advance_after_marker_write(&state, batch, result),
             TrashCommandPhase::WriteSource => {
@@ -295,6 +322,20 @@ impl JobDriver for TrashCommandDriver {
             TrashCommandPhase::DeleteMarker => advance_after_marker_delete(&state, batch, result),
         }
     }
+}
+
+fn read_source(
+    ctx: &mut JobDriverContext<'_>,
+    path: &str,
+    token: &str,
+) -> Result<PlatformAction, LomoError> {
+    plan_read(
+        ctx.next_action_id("trash-source-read")?,
+        ctx.capability(),
+        to_core_path(&WorkspaceRelativePath::parse(path)?)?,
+        token,
+        ExpectedFingerprint::absent(),
+    )
 }
 
 fn advance_after_read(
@@ -421,6 +462,10 @@ fn plan_soft_delete(
         ExchangeArtifact::new(&marker_write_token, length, Sha256Digest::parse(&digest)?)?;
     let marker_path = trash_record_relative_path(identity, &state.path)?;
     let directory = WorkspaceRelativePath::parse(TRASH_RECORD_DIRECTORY)?;
+    let (mode, expected) = state.marker_evidence.take().map_or_else(
+        || (WriteMode::Create, ExpectedFingerprint::absent()),
+        |evidence| (WriteMode::Replace, ExpectedFingerprint::matching(evidence)),
+    );
     state.phase = TrashCommandPhase::WriteMarker;
     state.marker_write_token = Some(marker_write_token);
     state.marker_write_length = Some(length);
@@ -441,8 +486,8 @@ fn plan_soft_delete(
                 ctx.capability(),
                 artifact,
                 to_core_path(&marker_path)?,
-                WriteMode::Replace,
-                ExpectedFingerprint::absent(),
+                mode,
+                expected,
             ),
         ],
         result_json: None,

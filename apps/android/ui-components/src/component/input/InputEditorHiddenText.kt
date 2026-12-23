@@ -2,27 +2,49 @@ package com.lomo.ui.component.input
 
 import androidx.compose.foundation.text.input.OutputTransformation
 import androidx.compose.foundation.text.input.TextFieldBuffer
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.State
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.TextFieldValue
 import kotlinx.collections.immutable.ImmutableList
 import kotlinx.collections.immutable.toImmutableList
 
-@Composable
-internal fun rememberInputEditorHiddenText(sourceText: String, ranges: List<TextRange>): InputEditorHiddenText {
-    val currentSource = rememberUpdatedState(sourceText)
-    val currentRanges = rememberUpdatedState(ranges)
-    // BasicTextField keys its transformed state and IME session on this object's identity.
-    // Observe changing projection inputs without replacing the active session on every keystroke.
-    return remember { InputEditorHiddenText(currentSource, currentRanges) }
+data class InputEditorLink(val range: TextRange, val label: TextRange) {
+    init {
+        require(!range.reversed && !label.reversed && label.start >= range.start && label.end <= range.end)
+    }
 }
 
-/** Output-only metadata removal; Compose owns cursor, selection and IME offset mapping. */
-class InputEditorHiddenText(private val sourceText: State<String>, private val ranges: State<List<TextRange>>) :
-    OutputTransformation {
+@Composable
+internal fun rememberInputEditorHiddenText(
+    sourceText: String,
+    ranges: List<TextRange>,
+    links: List<InputEditorLink>,
+): InputEditorHiddenText {
+    val currentSource = rememberUpdatedState(sourceText)
+    val currentRanges = rememberUpdatedState(ranges)
+    val currentLinks = rememberUpdatedState(links)
+    val colors = MaterialTheme.colorScheme
+    val address = rememberUpdatedState(SpanStyle(color = InputSheetTokens.linkAddressColor(colors)))
+    val alias = rememberUpdatedState(SpanStyle(color = colors.primary, fontWeight = FontWeight.Medium))
+    // BasicTextField keys its transformed state and IME session on this object's identity.
+    // Observe changing projection inputs without replacing the active session on every keystroke.
+    return remember { InputEditorHiddenText(currentSource, currentRanges, currentLinks, address, alias) }
+}
+
+/** Output-only annotations. Compose owns cursor, selection and IME offset mapping. */
+internal class InputEditorHiddenText(
+    private val sourceText: State<String>,
+    private val ranges: State<List<TextRange>>,
+    private val links: State<List<InputEditorLink>>,
+    private val address: State<SpanStyle>,
+    private val alias: State<SpanStyle>,
+) : OutputTransformation {
     override fun TextFieldBuffer.transformOutput() {
         // A newer input snapshot stays raw until its owner render projection arrives.
         val source = sourceText.value
@@ -30,6 +52,18 @@ class InputEditorHiddenText(private val sourceText: State<String>, private val r
         if (asCharSequence().toString() != source) return
         validateHiddenRanges(source, hiddenRanges)
         hiddenRanges.asReversed().forEach { replace(it.start, it.end, "") }
+        var removed = 0
+        var index = 0
+        for ((range, label) in links.value) {
+            while (index < hiddenRanges.size && hiddenRanges[index].end <= range.start) {
+                removed += hiddenRanges[index++].length
+            }
+            require(index == hiddenRanges.size || hiddenRanges[index].start >= range.end) {
+                "Links cannot overlap hidden metadata"
+            }
+            addStyle(address.value, range.start - removed, range.end - removed)
+            addStyle(alias.value, label.start - removed, label.end - removed)
+        }
     }
 }
 

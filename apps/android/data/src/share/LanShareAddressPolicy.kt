@@ -9,20 +9,6 @@ import java.net.InetAddress
 import java.net.NetworkInterface
 import java.util.Collections
 
-internal fun isLanSharePrivateHost(host: String): Boolean {
-    val normalizedHost =
-        host
-            .removePrefix("[")
-            .removeSuffix("]")
-            .substringBefore('%')
-            .trim()
-    if (normalizedHost.isBlank()) return false
-    if (normalizedHost == "localhost") return true
-    // behavior-contract: silent-result-ok: unresolvable host → false (not on LAN)
-    val address = runCatching { InetAddress.getByName(normalizedHost) }.getOrNull() ?: return false
-    return address.isLanSharePrivateAddress()
-}
-
 internal fun selectLanShareBindHostAddress(addresses: List<InetAddress>): String? =
     addresses.firstNotNullOfOrNull { address ->
         when {
@@ -60,22 +46,6 @@ internal data class LanShareInterfaceProbe(
     val isVirtual: Boolean,
     val isPointToPoint: Boolean,
 )
-
-internal fun resolveLanShareBindHost(connectivityManager: ConnectivityManager?): String? =
-    resolveLanShareActiveNetworkSnapshot(connectivityManager)?.bindHost
-
-internal fun resolveLanShareActiveNetworkSnapshot(
-    connectivityManager: ConnectivityManager?,
-    candidateNetworks: Set<Network> = emptySet(),
-): LanShareActiveNetworkSnapshot? =
-    resolveLanShareEligibleNetworkSnapshots(connectivityManager, candidateNetworks).firstOrNull()
-
-internal fun selectLanShareActiveNetworkSnapshot(probes: List<LanShareNetworkProbe>): LanShareActiveNetworkSnapshot? =
-    selectLanShareEligibleNetworkSnapshots(probes).firstOrNull()
-
-internal fun selectLanShareInterfaceFallbackSnapshot(
-    probes: List<LanShareInterfaceProbe>,
-): LanShareActiveNetworkSnapshot? = selectLanShareEligibleInterfaceFallbackSnapshots(probes).firstOrNull()
 
 internal fun ConnectivityManager.toLanShareNetworkProbes(candidateNetworks: Set<Network>): List<LanShareNetworkProbe> {
     val activeNetwork = activeNetwork

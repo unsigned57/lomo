@@ -1,7 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <!-- Sidebar and Navigation -->
-    <string name="sidebar_memo">MEMO</string>
     <string name="sidebar_tags">Tags</string>
     <string name="sidebar_trash">Trash</string>
     <string name="sidebar_daily_review">Random Walk</string>
@@ -15,13 +14,18 @@
     <string name="stat_day">Days</string>
 
     <!-- Content Descriptions -->
-    <string name="cd_consume_touches">Consume touches</string>
     <string name="cd_expand">Expand</string>
     <string name="cd_collapse">Collapse</string>
     <string name="cd_more_options">More options</string>
     <string name="cd_play_audio">Play audio</string>
     <string name="cd_pause_audio">Pause audio</string>
     <string name="cd_audio_playback_failed">Audio playback failed. Tap to retry.</string>
+    <string name="cd_audio_rewind_10">Rewind 10 seconds</string>
+    <string name="cd_audio_forward_10">Forward 10 seconds</string>
+    <string name="cd_audio_speed">Playback speed</string>
+    <string name="cd_audio_close">Close audio player</string>
+    <string name="audio_speed_label">%1$sx</string>
+    <string name="audio_mini_player_title">Voice memo</string>
     <string name="markdown_image_content_description">Image</string>
     <string name="markdown_image_load_failed">Image failed to load</string>
     <string name="calendar_heatmap_date_format">MMM d</string>
@@ -51,10 +55,8 @@
     <string name="info_created">Created</string>
     <string name="info_characters">Characters</string>
     <string name="clipboard_label_memo">memo</string>
-    <string name="loading_message">Loading…</string>
 
     <!-- Input Sheet -->
-    <string name="input_memo_title">Memo</string>
     <string name="input_discard_title">Discard draft?</string>
     <string name="input_discard_message">Your unsaved content will be lost.</string>
     <string name="input_discard_confirm">Discard</string>
@@ -72,11 +74,8 @@
     <string name="sync_conflict_title_standard">Resolve Sync Conflicts</string>
     <string name="sync_conflict_title_initial_preview">Review First Sync Differences</string>
     <string name="sync_conflict_title_inbox_review">Review Sync Inbox</string>
-    <string name="sync_conflict_choice_keep_all_local">Keep All Local</string>
-    <string name="sync_conflict_choice_keep_all_remote">Keep All Remote</string>
     <string name="sync_conflict_choice_accept_suggestions">Accept Suggestions</string>
     <string name="sync_conflict_choice_auto_resolve_safe">Auto-resolve Safe Conflicts</string>
-    <string name="sync_conflict_choice_skip_all">Skip All For Now</string>
     <string name="sync_conflict_choice_merge">Merge</string>
     <string name="sync_conflict_choice_skip">Skip</string>
     <string name="sync_conflict_binary_file">Binary File</string>
@@ -94,7 +93,6 @@
     <string name="sync_conflict_section_attention">Needs Attention</string>
     <string name="sync_conflict_merge_preview">Merge Preview</string>
     <string name="sync_conflict_review_message">Cannot import yet: %1$s</string>
-    <string name="sync_conflict_backup_warning">Overwritten files will be backed up before changes are applied.</string>
     <string name="sync_conflict_close">Close</string>
     <string name="sync_conflict_expand">Expand</string>
     <string name="sync_conflict_collapse">Collapse</string>
@@ -102,19 +100,6 @@
     <string name="seconds_wheel_picker_content_description">Seconds picker</string>
     <string name="seconds_wheel_picker_state_description">%1$s seconds selected</string>
     <!-- Relative Time -->
-    <string name="relative_time_just_now">Just now</string>
-    <plurals name="relative_time_minutes_ago">
-        <item quantity="one">%1$d minute ago</item>
-        <item quantity="other">%1$d minutes ago</item>
-    </plurals>
-    <plurals name="relative_time_hours_ago">
-        <item quantity="one">%1$d hour ago</item>
-        <item quantity="other">%1$d hours ago</item>
-    </plurals>
-    <plurals name="relative_time_days_ago">
-        <item quantity="one">%1$d day ago</item>
-        <item quantity="other">%1$d days ago</item>
-    </plurals>
     <string name="reminder_done">done</string>
     <string name="memo_card_pending">saving…</string>
     <!-- Page Indicator -->

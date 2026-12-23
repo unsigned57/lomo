@@ -6,10 +6,8 @@
 # Excludes: location provider accuracy, covered by Android's positioning service.
 appId: com.lomo.app
 ---
-- launchApp
 - runFlow: setup_workspace.yaml
-- tapOn:
-    id: "benchmark_main_create_fab"
+- runFlow: common/new_memo.yaml
 - tapOn:
     text: "Expand"
     below:

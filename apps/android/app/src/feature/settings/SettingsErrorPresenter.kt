@@ -2,74 +2,62 @@ package com.lomo.app.feature.settings
 
 import android.text.format.DateUtils
 import androidx.compose.runtime.Composable
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.res.stringResource
 import com.lomo.app.R
 import com.lomo.domain.model.GitSyncErrorCode
 import com.lomo.domain.model.S3SyncErrorCode
+import com.lomo.domain.model.SyncBackendType
 import com.lomo.domain.model.WebDavSyncErrorCode
 import java.util.Locale
 
 object SettingsErrorPresenter {
     @Composable
-    fun gitSyncErrorMessage(code: GitSyncErrorCode, detail: String?): String = when (code) {
-        GitSyncErrorCode.NOT_CONFIGURED ->
-            stringResource(R.string.settings_git_not_configured_message)
+    fun syncErrorMessage(provider: SyncBackendType, code: String?, detail: String?): String {
+        val resources = LocalResources.current
+        fun text(id: Int) = resources.getString(id)
+        fun message(fallback: Int = R.string.error_unknown): String = actionableSyncDetail(detail) ?: text(fallback)
 
-        GitSyncErrorCode.PAT_REQUIRED ->
-            stringResource(R.string.settings_git_pat_required_message)
+        return when (provider) {
+            SyncBackendType.GIT -> when (enumValueOrDefault(code, GitSyncErrorCode.UNKNOWN)) {
+                GitSyncErrorCode.NOT_CONFIGURED -> text(R.string.settings_git_not_configured_message)
 
-        GitSyncErrorCode.DIRECT_PATH_REQUIRED ->
-            stringResource(R.string.settings_git_sync_direct_path_required)
+                GitSyncErrorCode.PAT_REQUIRED -> text(R.string.settings_git_pat_required_message)
 
-        GitSyncErrorCode.REMOTE_URL_NOT_CONFIGURED ->
-            stringResource(R.string.settings_git_repository_url_not_configured)
+                GitSyncErrorCode.DIRECT_PATH_REQUIRED -> text(R.string.settings_git_sync_direct_path_required)
 
-        GitSyncErrorCode.MEMO_DIRECTORY_NOT_CONFIGURED ->
-            stringResource(R.string.settings_git_memo_directory_not_configured)
+                GitSyncErrorCode.REMOTE_URL_NOT_CONFIGURED -> text(R.string.settings_git_repository_url_not_configured)
 
-        GitSyncErrorCode.NOT_A_GIT_REPOSITORY ->
-            stringResource(R.string.settings_git_repository_not_initialized)
+                GitSyncErrorCode.MEMO_DIRECTORY_NOT_CONFIGURED ->
+                    text(R.string.settings_git_memo_directory_not_configured)
 
-        GitSyncErrorCode.CONFLICT ->
-            stringResource(R.string.settings_git_sync_conflict_summary)
+                GitSyncErrorCode.NOT_A_GIT_REPOSITORY -> text(R.string.settings_git_repository_not_initialized)
 
-        GitSyncErrorCode.CREDENTIAL_UNREADABLE,
-        GitSyncErrorCode.CREDENTIAL_UNAUTHORIZED,
-        GitSyncErrorCode.UNKNOWN,
-        ->
-            sanitizedDetail(detail) ?: stringResource(R.string.error_unknown)
-    }
+                GitSyncErrorCode.CONFLICT -> text(R.string.settings_git_sync_conflict_summary)
 
-    @Composable
-    fun webDavSyncErrorMessage(code: WebDavSyncErrorCode, detail: String?): String = when (code) {
-        WebDavSyncErrorCode.NOT_CONFIGURED ->
-            stringResource(R.string.settings_webdav_not_configured_message)
+                GitSyncErrorCode.CREDENTIAL_UNREADABLE,
+                GitSyncErrorCode.CREDENTIAL_UNAUTHORIZED,
+                GitSyncErrorCode.UNKNOWN,
+                -> message()
+            }
 
-        WebDavSyncErrorCode.CONNECTION_FAILED,
-        WebDavSyncErrorCode.UNKNOWN,
-        -> sanitizedDetail(detail) ?: stringResource(R.string.error_unknown)
-    }
+            SyncBackendType.WEBDAV -> when (enumValueOrDefault(code, WebDavSyncErrorCode.UNKNOWN)) {
+                WebDavSyncErrorCode.NOT_CONFIGURED -> text(R.string.settings_webdav_not_configured_message)
+                WebDavSyncErrorCode.CONNECTION_FAILED, WebDavSyncErrorCode.UNKNOWN -> message()
+            }
 
-    @Composable
-    fun s3SyncErrorMessage(code: S3SyncErrorCode, detail: String?): String = when (code) {
-        S3SyncErrorCode.NOT_CONFIGURED ->
-            stringResource(R.string.settings_s3_not_configured_message)
+            SyncBackendType.S3 -> when (enumValueOrDefault(code, S3SyncErrorCode.UNKNOWN)) {
+                S3SyncErrorCode.NOT_CONFIGURED -> text(R.string.settings_s3_not_configured_message)
+                S3SyncErrorCode.AUTH_FAILED -> message(R.string.settings_s3_auth_failed_message)
+                S3SyncErrorCode.BUCKET_ACCESS_FAILED -> message(R.string.settings_s3_bucket_access_failed_message)
+                S3SyncErrorCode.REMOTE_LAYOUT_VIOLATION -> text(R.string.settings_s3_remote_layout_violation_message)
+                S3SyncErrorCode.ENCRYPTION_FAILED -> message(R.string.settings_s3_encryption_failed_message)
+                S3SyncErrorCode.CONNECTION_FAILED, S3SyncErrorCode.UNKNOWN -> message()
+            }
 
-        S3SyncErrorCode.AUTH_FAILED ->
-            sanitizedDetail(detail) ?: stringResource(R.string.settings_s3_auth_failed_message)
-
-        S3SyncErrorCode.BUCKET_ACCESS_FAILED ->
-            sanitizedDetail(detail) ?: stringResource(R.string.settings_s3_bucket_access_failed_message)
-
-        S3SyncErrorCode.REMOTE_LAYOUT_VIOLATION ->
-            stringResource(R.string.settings_s3_remote_layout_violation_message)
-
-        S3SyncErrorCode.ENCRYPTION_FAILED ->
-            sanitizedDetail(detail) ?: stringResource(R.string.settings_s3_encryption_failed_message)
-
-        S3SyncErrorCode.CONNECTION_FAILED,
-        S3SyncErrorCode.UNKNOWN,
-        -> sanitizedDetail(detail) ?: stringResource(R.string.error_unknown)
+            SyncBackendType.INBOX, SyncBackendType.NONE, SyncBackendType.UNKNOWN ->
+                detail ?: text(R.string.error_unknown)
+        }
     }
 
     @Composable
@@ -86,26 +74,13 @@ object SettingsErrorPresenter {
     }
 }
 
-private fun sanitizedDetail(rawDetail: String?): String? {
-    val lines =
-        rawDetail
-            ?.run {
-                lineSequence()
-                    .map(String::trim)
-                    .filter(String::isNotBlank)
-                    .toList()
-            }
-            .orEmpty()
-    if (lines.isEmpty()) return null
-    return lines.firstOrNull(::isActionableErrorDetailLine)
-        ?: lines.firstOrNull { !it.isBareExceptionNoise() && !it.isGenericFailureWrapper() }
+internal fun actionableSyncDetail(detail: String?): String? = detail?.run {
+    lineSequence().map(String::trim).firstOrNull { line ->
+        line.isNotBlank() && !bareException.matches(line) && !line.isGenericFailureWrapper()
+    }
 }
 
-private fun isActionableErrorDetailLine(line: String): Boolean = line.isNotBlank() &&
-    !line.isBareExceptionNoise() &&
-    !line.isGenericFailureWrapper()
-
-private fun String.isBareExceptionNoise(): Boolean = matches(Regex("""[\w.$]+(?:Exception|Error)(?::)?"""))
+private val bareException = Regex("""[\w.$]+(?:Exception|Error):?""")
 
 private fun String.isGenericFailureWrapper(): Boolean {
     val normalized = lowercase(Locale.ROOT)

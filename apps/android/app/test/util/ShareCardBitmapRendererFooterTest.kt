@@ -1,21 +1,5 @@
 package com.lomo.app.util
 
-/*
- * Behavior Contract:
- * Capability: Kotest Migration
- * Scenarios: Given standard test execution, when tests run, then assertions hold.
- * Observable outcomes: Green tests
- * TDD proof: Compilation failure on Kotest transition
- * Excludes: none
- *
- * Test Change Justification:
- * Reason category: Migration
- * Old behavior/assertion being replaced: JUnit4 assertions
- * Why old assertion is no longer correct: Transitioning to Kotest
- * Coverage preserved by: Kotest functional matching
- * Why this is not fitting the test to the implementation: Syntax translation
- */
-
 import com.lomo.app.testing.AppFunSpec
 import com.lomo.domain.model.markdown.MarkdownRenderBlock
 import com.lomo.domain.model.markdown.MarkdownRenderDocument
@@ -27,20 +11,19 @@ import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 
-/*
- * Behavior Contract:
- * - Unit under test: ShareCardModels footer, timestamp, and centered-body layout policy helpers.
- * - Behavior focus: single-line footer composition, file-native timestamp preference with fallback
- *   formatting, and short-paragraph centering rules.
- * - Observable outcomes: ShareCardFooterContent rows, resolved timestamp string, and centered-body bit.
- * - TDD proof: Fails when created-at text ignores file-native strings or heading/code/image memos center-align.
- * - Test Change Justification: reason category = product contract changed; ShareCard moved from Canvas
- *   renderer to Compose MarkdownRenderer, adding resolveShareCardCreatedAtText and shouldUseCenteredShareCardBody
- *   alongside buildShareCardFooterContent (also consolidating separate init blocks per NoPerTestInitBlock).
- * - Excludes: Compose layout frames, Android Canvas rasterization, and Context resource lookup.
- */
 class ShareCardBitmapRendererFooterTest : AppFunSpec() {
     init {
+        test("the card shows at most six distinct tag labels after shortening them") {
+            val labels = formatShareCardTags(
+                listOf(
+                    "  #Android  ", "#Android", "", "   ", "#Compose",
+                    "VeryLongTagNameThatShouldBeTrimmed", "VeryLongTagNameThatAlsoGetsTrimmed",
+                    "#Sync", "#Git", "#Offline", "#Ignored",
+                ),
+            )
+            labels shouldBe listOf("Android", "Compose", "VeryLongTagNameTha", "Sync", "Git", "Offline")
+        }
+
         test("buildShareCardFooterContent keeps time and signature on a single footer row when both are enabled") {
             val result =
                 buildShareCardFooterContent(

@@ -4,8 +4,8 @@
 //! `WorkManager` inputs never hold plaintext secrets — only opaque lease identifiers.
 
 use std::collections::HashMap;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -101,12 +101,7 @@ impl EphemeralSecretVault {
     /// # Errors
     ///
     /// Resource limit when the vault already holds too many leases.
-    pub fn put(
-        &self,
-        material: SecretMaterial,
-        ttl: Duration,
-        _job_id: Option<&str>,
-    ) -> Result<SecretLeaseId, LomoError> {
+    pub fn put(&self, material: SecretMaterial, ttl: Duration) -> Result<SecretLeaseId, LomoError> {
         const MAX_LEASES: usize = 64;
         let id = {
             let mut entries = self.entries.lock().map_err(|_poison| {
@@ -173,20 +168,4 @@ impl EphemeralSecretVault {
             entries.remove(lease_id.as_str());
         }
     }
-
-    /// Drops all expired leases.
-    pub fn purge_expired(&self) {
-        if let Ok(mut entries) = self.entries.lock() {
-            let now = Instant::now();
-            entries.retain(|_id, entry| entry.expires_at > now);
-        }
-    }
-
-    #[must_use]
-    pub fn active_count(&self) -> usize {
-        self.entries.lock().map_or(0, |entries| entries.len())
-    }
 }
-
-/// Shared vault handle for engine and external workers.
-pub type SharedSecretVault = Arc<EphemeralSecretVault>;

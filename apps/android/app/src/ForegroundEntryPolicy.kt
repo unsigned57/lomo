@@ -11,6 +11,10 @@ internal object ForegroundEntryPolicy {
         State(entryId = 0L, ignoreNextResume = false)
     }
 
+    // An activity result arrives before the host resumes. Returning to this draft
+    // must not emit a new auto-input request, including when capture was cancelled.
+    fun cameraResult(state: State): State = state.copy(ignoreNextResume = true)
+
     fun applyLifecycleEvent(state: State, event: Lifecycle.Event): State = when (event) {
         Lifecycle.Event.ON_RESUME ->
             if (state.ignoreNextResume) {

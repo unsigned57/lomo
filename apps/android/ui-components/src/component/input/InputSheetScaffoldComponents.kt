@@ -43,6 +43,7 @@ private const val INPUT_SHEET_BACK_SCALE_REDUCTION = 0.04f
 @Composable
 internal fun InputSheetScaffold(
     isSheetVisible: Boolean,
+    searching: Boolean,
     expansion: InputSheetExpansionState,
     onRequestDismiss: () -> Unit,
     benchmarkRootTag: String?,
@@ -69,6 +70,7 @@ internal fun InputSheetScaffold(
             exit = inputSheetVisibilityExitTransition(motionScheme),
         ) {
             InputSheetSurface(
+                searching = searching,
                 expansion = expansion,
                 benchmarkRootTag = benchmarkRootTag,
                 content = content,
@@ -79,6 +81,7 @@ internal fun InputSheetScaffold(
 
 @Composable
 private fun InputSheetSurface(
+    searching: Boolean,
     expansion: InputSheetExpansionState,
     benchmarkRootTag: String?,
     content: @Composable () -> Unit,
@@ -88,15 +91,20 @@ private fun InputSheetSurface(
     val windowWidthPx = LocalWindowInfo.current.containerSize.width
     val statusBarTopPx = WindowInsets.statusBars.getTop(density)
     val geometry =
-        remember(windowWidthPx, statusBarTopPx, density) {
+        remember(windowWidthPx, statusBarTopPx, density, searching) {
             with(density) {
-                resolveInputSheetGeometry(
+                val forms = resolveInputSheetGeometry(
                     containerWidth = windowWidthPx.toDp(),
                     statusBarTop = statusBarTopPx.toDp(),
                 )
+                if (searching) forms.copy(compact = forms.expanded) else forms
             }
         }
-    val surfaceColor = LomoSheetTokens.containerColor(MaterialTheme.colorScheme)
+    val surfaceColor = if (searching) {
+        MaterialTheme.colorScheme.surface
+    } else {
+        LomoSheetTokens.containerColor(MaterialTheme.colorScheme)
+    }
     Box(
         modifier = Modifier.fillMaxSize(),
         contentAlignment = Alignment.BottomCenter,

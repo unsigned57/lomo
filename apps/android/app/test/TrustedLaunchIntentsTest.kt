@@ -1,24 +1,3 @@
-/*
- * Behavior Contract:
- * Capability: classify signed launcher Intents as accepted commands, ignored untrusted input, or
- * a typed trust-root failure; owning layer: app; priority: P0.
- * Scenarios:
- * - Given a signed widget create-memo payload and a working HMAC root, when extracted, then the
- *   command is Accepted with that action and source.
- * - Given the same signed payload and a Keystore import that fails, when extracted, then the result
- *   is TrustRootUnavailable rather than Ignored.
- * Observable outcomes: TrustedLaunchCommandExtraction variant and command identity.
- * TDD proof: RED `./kotlin test --include-module=app --include-classes='com.lomo.app.TrustedLaunchIntentsTest'`
- * expected TrustRootUnavailable but was Ignored. GREEN same command, 2 passed.
- * Excludes: Activity enqueue UI, live AndroidKeyStore, ShortcutManager publishing.
- * Test Change Justification:
- * - Reason category: product/domain contract changed.
- * - Old behavior/assertion being replaced: the parameterless stop-recording intent carried no capture identity.
- * - Why old assertion is no longer correct: the stop command now binds a DraftId capture payload and tampered payloads must be rejected.
- * - Coverage preserved by: signed payload round-trip and tampered-payload rejection cases.
- * - Why this is not fitting the test to the implementation: the capture-bound command contract is the audit-required behavior.
- */
-
 package com.lomo.app
 
 import android.content.Context

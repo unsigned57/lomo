@@ -16,10 +16,7 @@ mod sigv4;
 mod status_map;
 mod transport;
 
-pub use adapter::{
-    MapS3ConnectParams, MapS3ObjectSource, MultipartConfirmedPart, MultipartSession, S3Adapter,
-    S3ObjectSource, WorkspaceFileObjectSource, connect_map_s3_source, connect_workspace_s3,
-};
+pub use adapter::{MultipartConfirmedPart, MultipartSession, S3Adapter, connect_workspace_s3};
 pub use endpoint::{S3AddressingStyle, S3Credentials, S3Endpoint};
 pub use rclone_crypt::{
     RcloneCryptConfig, RcloneFilenameEncoding, RcloneFilenameEncryption, RcloneKeyMaterial,

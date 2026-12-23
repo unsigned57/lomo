@@ -13,18 +13,13 @@ fi
 # Product compilation and tests belong to explicit local gates and CI.
 
 staged_files=()
-format_sources=false
 while IFS= read -r -d '' file; do
-  staged_files+=("$file")
   case "$file" in
-    *.rs|*.kt|*.kts) format_sources=true ;;
+    *.rs|*.kt|*.kts) staged_files+=("$file") ;;
   esac
 done < <(git -C "$repo_root" diff --cached --name-only --diff-filter=ACMR -z)
 
-# Protect unstaged edits to staged files while formatting runs. `just fmt staged` runs
-# cargo fmt over the whole workspace and detekt over staged Kotlin only, so any staged
-# file may be rewritten; the index must end up with the formatted version and the
-# working tree must keep its unstaged edits.
+# Only the staged versions of these sources may be formatted and re-added.
 unstaged_diff="$(git -C "$repo_root" rev-parse --git-path "unstaged-git-hook-$$.diff")"
 unstaged_diff_reversed=0
 
@@ -33,7 +28,8 @@ cleanup() {
   trap - EXIT INT TERM
   if [ "$unstaged_diff_reversed" -eq 1 ] && [ -f "$unstaged_diff" ] && [ -s "$unstaged_diff" ]; then
     if ! git -C "$repo_root" apply --ignore-whitespace "$unstaged_diff" >/dev/null 2>&1; then
-      echo "pre-commit: WARNING unstaged changes could not be restored; kept at $unstaged_diff" >&2
+      echo "pre-commit: restore unstaged edits from $unstaged_diff" >&2
+      exit 1
     fi
   fi
   rm -f "$unstaged_diff"
@@ -42,7 +38,7 @@ cleanup() {
 
 trap cleanup EXIT INT TERM
 
-if [ "$format_sources" = true ]; then
+if [ "${#staged_files[@]}" -gt 0 ]; then
   git -C "$repo_root" diff --binary --color=never -- "${staged_files[@]}" >"$unstaged_diff"
   if [ -s "$unstaged_diff" ]; then
     git -C "$repo_root" apply -R "$unstaged_diff"

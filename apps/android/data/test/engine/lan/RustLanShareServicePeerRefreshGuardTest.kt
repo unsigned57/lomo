@@ -1,107 +1,51 @@
 package com.lomo.data.engine.lan
 
-/*
- * Behavior Contract:
- * - Unit under test: RustLanShareService passive peer projection.
- * - Owning layer: data LAN share boundary.
- * - Priority tier: P0.
- * - Capability: trusted peers are a projection of engine-durable state. Before any native
- *   adapter exists (cold start, engine not yet requested or still opening) the only honest
- *   projection is empty — a passive refresh must not demand the adapter. Command paths keep
- *   failing closed through withActiveEngineAdapter.
- *
- * Scenarios:
- * - Given a ManagedEngineSession whose engine was never started (no adapter), when the service
- *   is constructed and the runtime inbox emits its initial snapshot, then the collector
- *   completes without exception and trusted peers stay empty.
- * - Given an engine that can serve listLanPeers, when the same initial emission arrives, then
- *   trusted peers project the engine page (revoked entries filtered).
- *
- * Observable outcomes: trustedPeers/incomingBatches values; absence of an uncaught coroutine
- * exception (pre-fix the refresh threw IllegalStateException on the appScope collector,
- * taking the whole process down — the emulator launch crash behind the B-19b evidence gap).
- *
- * TDD proof:
- * - RED command: ./kotlin test --include-module=data
- *   --include-classes='com.lomo.data.engine.lan.RustLanShareServicePeerRefreshGuardTest'
- * - RED symptom: the first scenario dies inside the init collector with
- *   IllegalStateException("Managed engine session has no active adapter") — the same
- *   production crash logcat shows for com.lomo.app at startup.
- *
- * Excludes:
- * - NSD discovery, WorkManager, Keystore signing, chunk transmission and workspace readiness
- *   transitions; the runtime coordinator is exercised only through its initial StateFlow
- *   emission, exactly what production init does.
- * Test Change Justification:
- * Reason category: production API removal (racy adapter-presence probe).
- * Old behavior/assertion being replaced: the hosted-engine scenario stubbed
- *   ManagedEngineSession.hasActiveEngineAdapter() = true before listLanPeers().
- * Why old assertion is no longer correct: the probe-then-call pair raced adapter retirement;
- *   listLanPeers() now captures the installed adapter atomically and answers an empty page
- *   when none exists, so the probe is deleted.
- * Coverage preserved by: both scenarios keep their trustedPeers/incomingBatches assertions;
- *   ManagedEngineSessionTest pins the unhosted listLanPeers/stopLanService answers.
- * Why this is not fitting the test to the implementation: no expected product outcome changed;
- *   only a stub for a deleted method was removed.
- * Production scope: apps/android/data/src/engine/lan/RustLanShareService.kt
- * Production scope: apps/android/data/src/engine/ManagedEngineSession.kt
- * Production scope: apps/android/data/src/engine/ManagedEngineCapabilities.kt
- */
-
 import com.lomo.data.engine.CandidateOpenContext
 import com.lomo.data.engine.CapabilityRegistry
 import com.lomo.data.engine.ManagedEngineSession
-import com.lomo.data.engine.SessionDateFormatSource
 import com.lomo.data.local.datastore.LomoLanSharePreferencesStore
+import com.lomo.data.media.WorkspaceMediaResolver
 import com.lomo.data.repository.StoreInvalidationBus
 import com.lomo.data.share.LanShareDiscoveryCoordinator
 import com.lomo.data.testing.DataFunSpec
 import com.lomo.data.testing.fakes.FakeDirectorySettingsRepository
 import com.lomo.domain.model.DiscoveredDevice
+import com.lomo.domain.model.LanShareRuntimeState
+import com.lomo.domain.model.LanShareStartupFailure
 import com.lomo.domain.model.LanTrustedPeer
+import com.lomo.domain.model.MediaClass
+import com.lomo.domain.model.ShareTransferErrorPolicy
+import com.lomo.domain.model.ShareTransferState
 import com.lomo.domain.model.StorageFilenameFormats
-import com.lomo.domain.usecase.SingleDispatcherProvider
+import com.lomo.domain.model.WorkspaceMount
+import com.lomo.domain.model.markdown.MarkdownAttachment
+import com.lomo.domain.model.markdown.MarkdownRenderDocument
+import com.lomo.domain.usecase.DispatcherProvider
 import io.kotest.matchers.collections.shouldBeEmpty
 import io.kotest.matchers.shouldBe
 import io.mockk.every
 import io.mockk.mockk
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.launchIn
+import kotlinx.coroutines.flow.onEach
+import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 
 private class PeerGuardPreferences : LomoLanSharePreferencesStore {
     override val lanShareEnabled = MutableStateFlow(false)
     override val lanShareDeviceName = MutableStateFlow<String?>("test-device")
-    override val shareCardShowTime = MutableStateFlow(false)
-    override val shareCardShowBrand = MutableStateFlow(false)
-    override val shareCardSignatureText = MutableStateFlow("")
-    override val syncInboxEnabled = MutableStateFlow(false)
-
     override suspend fun updateLanShareEnabled(enabled: Boolean) {
         lanShareEnabled.value = enabled
     }
 
     override suspend fun updateLanShareDeviceName(name: String?) {
         lanShareDeviceName.value = name
-    }
-
-    override suspend fun updateShareCardShowTime(enabled: Boolean) {
-        shareCardShowTime.value = enabled
-    }
-
-    override suspend fun updateShareCardShowBrand(enabled: Boolean) {
-        shareCardShowBrand.value = enabled
-    }
-
-    override suspend fun updateShareCardSignatureText(text: String) {
-        shareCardSignatureText.value = text
-    }
-
-    override suspend fun updateSyncInboxEnabled(enabled: Boolean) {
-        syncInboxEnabled.value = enabled
     }
 }
 
@@ -113,8 +57,9 @@ private object PeerGuardDeviceKey : LanDeviceKey {
     override fun sign(challenge: LanSigningChallenge): ByteArray = byteArrayOf(7)
 }
 
-/** Engine facts never reach the coordinator in these scenarios: services stay stopped. */
 private object PeerGuardCoordinatorEngine : LanCoordinatorEngine {
+    override val installedGeneration = MutableStateFlow<Long?>(1L)
+
     override fun configureLanIdentity(identity: LanDeviceIdentity): LanLocalIdentity =
         LanLocalIdentity(deviceId = "self", displayName = identity.displayName)
 
@@ -124,7 +69,7 @@ private object PeerGuardCoordinatorEngine : LanCoordinatorEngine {
 
     override fun listLanDiscoveredPeers(): List<LanDiscoveredPeer> = emptyList()
 
-    override fun startLanService(): LanServiceState = LanServiceState(LanServicePhase.Stopped, null)
+    override fun startLanService(): LanServiceState = LanServiceState(LanServicePhase.Listening, "192.168.1.8:8000")
 
     override fun stopLanService(): LanServiceState = LanServiceState(LanServicePhase.Stopped, null)
 
@@ -135,8 +80,7 @@ private object PeerGuardCoordinatorEngine : LanCoordinatorEngine {
         approvalTtlMs = 1L,
     )
 
-    override suspend fun awaitLanInbox(lastGeneration: ULong, timeoutMs: ULong): LanInboxWait =
-        error("inbox polling is not started in these scenarios")
+    override suspend fun awaitLanInbox(lastGeneration: ULong, timeoutMs: ULong): LanInboxWait = awaitCancellation()
 
     override fun confirmLanSession(sessionId: String, signature: ByteArray, nowMs: Long) = Unit
 
@@ -145,21 +89,35 @@ private object PeerGuardCoordinatorEngine : LanCoordinatorEngine {
 
 private class PeerGuardDiscoveryCoordinator : LanShareDiscoveryCoordinator {
     override val discoveredDevices: StateFlow<List<DiscoveredDevice>> = MutableStateFlow(emptyList())
-    override val rejectedRecordCount: StateFlow<Int> = MutableStateFlow(0)
+    override val rejectedRecordCount = MutableStateFlow(0)
 
-    override fun registerService(port: Int, deviceName: String, deviceId: String, protocolVersion: UInt) = true
+    var visibleName: String? = null
+        private set
 
-    override fun unregisterService() = Unit
+    override fun registerService(port: Int, deviceName: String, deviceId: String, protocolVersion: UInt): Boolean {
+        visibleName = deviceName
+        return true
+    }
 
-    override fun startDiscovery(deviceId: String) = true
+    override fun unregisterService() {
+        visibleName = null
+    }
 
-    override fun stopDiscovery() = Unit
+    var scanning = false
+        private set
 
-    override fun mergeDiscoveredDevices(devices: List<DiscoveredDevice>) = Unit
+    override fun startDiscovery(deviceId: String): Boolean {
+        scanning = true
+        return true
+    }
+
+    override fun stopDiscovery() {
+        scanning = false
+    }
 }
 
 private object PeerGuardNetworkMonitor : LanRuntimeNetworkMonitor {
-    override fun snapshot() = LanPlatformNetworkSnapshot(permissionGranted = false, candidates = emptyList())
+    override fun snapshot() = LanPlatformNetworkSnapshot(true, listOf(LanBindCandidate("192.168.1.8", 0u)))
 
     override fun start(onChanged: (LanPlatformNetworkSnapshot) -> Unit) = Unit
 
@@ -178,22 +136,140 @@ private object PeerGuardMulticastLease : LanRuntimeMulticastLease {
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class RustLanShareServicePeerRefreshGuardTest : DataFunSpec() {
+    private val preferences = PeerGuardPreferences()
+    private val discovery = PeerGuardDiscoveryCoordinator()
+
+    private fun TestScope.service(session: ManagedEngineSession): RustLanShareService {
+        val lane = UnconfinedTestDispatcher(testScheduler)
+        val runtime = LanRuntimeCoordinator(
+            engine = PeerGuardCoordinatorEngine,
+            discovery = discovery,
+            deviceKey = PeerGuardDeviceKey,
+            scope = backgroundScope,
+            networkMonitor = PeerGuardNetworkMonitor,
+            multicastLease = PeerGuardMulticastLease,
+            clockMillis = { 0L },
+            dispatcher = lane,
+        )
+        return RustLanShareService(
+            context = mockk(),
+            preferences = preferences,
+            engine = session,
+            media = WorkspaceMediaResolver({ WorkspaceMount.Opening }, mockk(), DispatcherProvider(lane)),
+            runtime = runtime,
+            deviceKey = PeerGuardDeviceKey,
+            appScope = backgroundScope,
+            dispatcherProvider = DispatcherProvider(lane),
+        )
+    }
+
     init {
+        test("a paired send reports the missing photo before offering a partial memo") {
+            runTest {
+                val peer = DiscoveredDevice("desk-1", "Desk", "192.168.1.8", 8000)
+                val content = "photo ![](images/gone.png)"
+                val session = mockk<ManagedEngineSession>()
+                every { session.listLanPeers() } returns LanPeerPage(
+                    listOf(LanPeer(peer.deviceId, peer.name, ByteArray(65) { 3 }, 42L, false, null)),
+                    1u,
+                )
+                every { session.renderMarkdown(content) } returns MarkdownRenderDocument(
+                    sourceByteLength = content.encodeToByteArray().size.toULong(),
+                    plainText = "photo",
+                    tagNames = emptyList(),
+                    blocks = emptyList(),
+                    attachments = listOf(MarkdownAttachment("images/gone.png", MediaClass.IMAGE)),
+                )
+                val service = service(session)
+                service.setLanShareEnabled(true)
+                service.sendMemo(peer, content, 123L).isFailure shouldBe true
+                service.transferState.value shouldBe ShareTransferState.Error(
+                    ShareTransferErrorPolicy.missingAttachments(1),
+                )
+            }
+        }
+
+        test("a rename does not interrupt discovery or advertise a device with sharing turned off") {
+            runTest {
+                val engine = mockk<ManagedEngineSession>()
+                every { engine.listLanPeers() } returns LanPeerPage(emptyList(), 0u)
+                val service = service(engine)
+                service.setLanShareEnabled(true)
+                val viewer = service.discoveredDevices.launchIn(backgroundScope)
+                runCurrent()
+                service.setLanShareDeviceName("  Bookshelf  ")
+                runCurrent()
+                discovery.visibleName shouldBe "Bookshelf"
+                discovery.scanning shouldBe true
+                service.setLanShareEnabled(false)
+                service.setLanShareDeviceName("Private")
+                runCurrent()
+                discovery.visibleName shouldBe null
+                discovery.scanning shouldBe false
+                service.lanShareDeviceName.value shouldBe "Private"
+                viewer.cancel()
+            }
+        }
+
+        test("one malformed peer advertisement is not a startup failure for the local device") {
+            runTest {
+                val session = mockk<ManagedEngineSession>()
+                every { session.listLanPeers() } returns LanPeerPage(emptyList(), 0u)
+                val service = service(session)
+                val failures = mutableListOf<LanShareStartupFailure>()
+                service.lanShareStartupFailures.onEach { failures.add(it) }.launchIn(backgroundScope)
+                service.setLanShareEnabled(true)
+                service.discoveredDevices.launchIn(backgroundScope)
+                runCurrent()
+                discovery.rejectedRecordCount.value = 1
+                runCurrent()
+                discovery.scanning shouldBe true
+                service.lanShareRuntimeState.value shouldBe LanShareRuntimeState.Running
+                failures.shouldBeEmpty()
+            }
+        }
+
+        test("scanning is shared by active screens, stops when disabled and releases with the last screen") {
+            runTest {
+                val session = mockk<ManagedEngineSession>()
+                every { session.listLanPeers() } returns LanPeerPage(emptyList(), 0u)
+                val service = service(session)
+                fun watch() = service.discoveredDevices.launchIn(backgroundScope)
+                val share = watch()
+                runCurrent()
+                discovery.scanning shouldBe false
+                preferences.updateLanShareEnabled(true)
+                runCurrent()
+                discovery.scanning shouldBe true
+                val mirror = watch()
+                runCurrent()
+                share.cancel()
+                runCurrent()
+                discovery.scanning shouldBe true
+                preferences.updateLanShareEnabled(false)
+                runCurrent()
+                discovery.scanning shouldBe false
+                preferences.updateLanShareEnabled(true)
+                runCurrent()
+                discovery.scanning shouldBe true
+                mirror.cancel()
+                runCurrent()
+                discovery.scanning shouldBe false
+            }
+        }
 
         test("given no engine adapter when the service starts then passive refresh leaves trusted peers empty") {
             runTest {
                 val filesDir = kotlin.io.path.createTempDirectory("lan-share-no-adapter").toFile()
                 try {
-                    val lane = UnconfinedTestDispatcher(testScheduler)
                     val session =
                         ManagedEngineSession(
                             candidateOpen =
                             CandidateOpenContext(
                                 filesDir = filesDir,
                                 openAdapter = { error("engine must never open in this scenario") },
-                                isContentUri = { false },
                                 sessionDateFormat =
-                                SessionDateFormatSource {
+                                {
                                     StorageFilenameFormats.DEFAULT_PATTERN
                                 },
                             ),
@@ -202,27 +278,7 @@ class RustLanShareServicePeerRefreshGuardTest : DataFunSpec() {
                             appScope = backgroundScope,
                             invalidation = StoreInvalidationBus(),
                         )
-                    val runtime =
-                        LanRuntimeCoordinator(
-                            engine = PeerGuardCoordinatorEngine,
-                            discovery = PeerGuardDiscoveryCoordinator(),
-                            deviceKey = PeerGuardDeviceKey,
-                            scope = backgroundScope,
-                            networkMonitor = PeerGuardNetworkMonitor,
-                            multicastLease = PeerGuardMulticastLease,
-                            clockMillis = { 0L },
-                            dispatcher = lane,
-                        )
-                    val service =
-                        RustLanShareService(
-                            context = mockk(),
-                            preferences = PeerGuardPreferences(),
-                            engine = session,
-                            runtime = runtime,
-                            deviceKey = PeerGuardDeviceKey,
-                            appScope = backgroundScope,
-                            dispatcherProvider = SingleDispatcherProvider(lane),
-                        )
+                    val service = service(session)
 
                     advanceUntilIdle()
 
@@ -237,7 +293,6 @@ class RustLanShareServicePeerRefreshGuardTest : DataFunSpec() {
 
         test("given an active engine adapter when the service starts then trusted peers project the engine page") {
             runTest {
-                val lane = UnconfinedTestDispatcher(testScheduler)
                 val session = mockk<ManagedEngineSession>()
                 every { session.listLanPeers() } returns
                     LanPeerPage(
@@ -262,27 +317,7 @@ class RustLanShareServicePeerRefreshGuardTest : DataFunSpec() {
                         ),
                         total = 2u,
                     )
-                val runtime =
-                    LanRuntimeCoordinator(
-                        engine = PeerGuardCoordinatorEngine,
-                        discovery = PeerGuardDiscoveryCoordinator(),
-                        deviceKey = PeerGuardDeviceKey,
-                        scope = backgroundScope,
-                        networkMonitor = PeerGuardNetworkMonitor,
-                        multicastLease = PeerGuardMulticastLease,
-                        clockMillis = { 0L },
-                        dispatcher = lane,
-                    )
-                val service =
-                    RustLanShareService(
-                        context = mockk(),
-                        preferences = PeerGuardPreferences(),
-                        engine = session,
-                        runtime = runtime,
-                        deviceKey = PeerGuardDeviceKey,
-                        appScope = backgroundScope,
-                        dispatcherProvider = SingleDispatcherProvider(lane),
-                    )
+                val service = service(session)
 
                 advanceUntilIdle()
 

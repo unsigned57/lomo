@@ -23,17 +23,6 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 
-/*
- * Behavior Contract:
- * Capability: scrollbar position animation updates without recomposing its host; owner: ui-components; P1.
- * Scenarios:
- * - Given a restored position, when mounted, then the thumb starts at that position immediately.
- * - Given a mounted scrollbar, when scroll targets change repeatedly, then animation reaches the latest
- *   target without recomposing the host, and disposing cancels observation.
- * Observable outcomes: committed composition count and animated offset under a real Recomposer.
- * TDD proof: reports/manual/home-scroll/recomposition-red.log and recomposition-green.log.
- * Excludes: Android drawing, pointer dispatch and physical-device frame deadlines.
- */
 @OptIn(ExperimentalCoroutinesApi::class)
 class ScrollbarRecompositionTest : UiComponentsFunSpec() {
     init {
@@ -80,6 +69,69 @@ class ScrollbarRecompositionTest : UiComponentsFunSpec() {
                         target.floatValue = 400f
                         advanceFrames(8)
                         checkNotNull(offset).value shouldBe 240f
+                    } finally {
+                        composition.dispose()
+                        recomposer.close()
+                        runner.cancel()
+                    }
+                }
+            } finally {
+                unmockkStatic(Trace::class, Log::class)
+            }
+        }
+
+        test("snapToTarget tracks directly during scroll or drag and settles smoothly on release") {
+            mockkStatic(Trace::class, Log::class)
+            every { Trace.beginSection(any()) } just Runs
+            every { Trace.endSection() } just Runs
+            every { Log.e(any(), any()) } returns 0
+            try {
+                runTest {
+                    val frames = BroadcastFrameClock()
+                    val recomposer = Recomposer(coroutineContext + frames)
+                    val runner = backgroundScope.launch(frames) { recomposer.runRecomposeAndApplyChanges() }
+                    val composition = Composition(ScrollbarApplier(), recomposer)
+                    val target = mutableFloatStateOf(20f)
+                    val snap = androidx.compose.runtime.mutableStateOf(true)
+                    var offset: State<Float>? = null
+                    var compositions = 0
+                    var frame = 0L
+                    fun advanceFrames(count: Int) {
+                        repeat(count) {
+                            Snapshot.sendApplyNotifications()
+                            runCurrent()
+                            frame += 16_000_000L
+                            frames.sendFrame(frame)
+                            runCurrent()
+                        }
+                    }
+                    try {
+                        composition.setContent {
+                            offset =
+                                rememberScrollbarThumbOffset(
+                                    targetOffsetPx = { target.floatValue },
+                                    animationSpec = tween(64),
+                                    snapToTarget = { snap.value },
+                                )
+                            SideEffect { compositions += 1 }
+                        }
+                        advanceFrames(1)
+                        val initialCompositions = compositions
+                        target.floatValue = 180f
+                        advanceFrames(1)
+                        // With snapToTarget=true, the thumb reaches 180f immediately on the first tick.
+                        checkNotNull(offset).value shouldBe 180f
+
+                        // Releasing drag switches snapToTarget=false and glides to settled 140f without teleporting.
+                        snap.value = false
+                        target.floatValue = 140f
+                        advanceFrames(2)
+                        val midSettle = checkNotNull(offset).value
+                        (midSettle in 140f..180f && midSettle != 140f) shouldBe true
+
+                        advanceFrames(10)
+                        checkNotNull(offset).value shouldBe 140f
+                        compositions shouldBe initialCompositions
                     } finally {
                         composition.dispose()
                         recomposer.close()

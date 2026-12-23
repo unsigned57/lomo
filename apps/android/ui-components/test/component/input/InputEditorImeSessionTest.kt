@@ -23,18 +23,6 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 
-/*
- * Behavior Contract:
- * Capability: text and metadata updates preserve the editor transformation session; owner: ui-components; P1.
- * Scenarios:
- * - Given an active projection, when repeated deletion changes the source, then its session stays mounted.
- * - Given updated hidden ranges, when projecting the new buffer, then current metadata is hidden.
- * Observable outcomes: projection session starts/disposals and displayed text under a real Recomposer.
- * TDD proof: ./kotlin test --include-module=ui-components --include-classes=com.lomo.ui.component.input.InputEditorImeSessionTest;
- * RED: session starts becomes 2 after deletion; GREEN: one session across deletion and metadata changes.
- * Evidence: target/lomo/reports/manual/ime-upgrade/.
- * Excludes: Android input connection internals and physical keyboard behavior; device long-press is separate evidence.
- */
 @OptIn(ExperimentalCoroutinesApi::class)
 class InputEditorImeSessionTest : UiComponentsFunSpec() {
     init {
@@ -56,7 +44,7 @@ class InputEditorImeSessionTest : UiComponentsFunSpec() {
                     var disposals = 0
                     try {
                         composition.setContent {
-                            val current = rememberInputEditorHiddenText(source.value, ranges.value)
+                            val current = rememberInputEditorHiddenText(source.value, ranges.value, emptyList())
                             projection = current
                             DisposableEffect(current) {
                                 starts += 1

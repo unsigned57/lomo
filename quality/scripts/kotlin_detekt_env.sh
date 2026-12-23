@@ -23,6 +23,25 @@ lomo_detekt_repo_root() {
   git rev-parse --show-toplevel
 }
 
+# A second check can resolve the same plugin during a cold install. Publish only
+# complete, verified bytes and leave any other process's staging file alone.
+lomo_detekt_install() (
+  local target="$1" source="$2" expected="$3" staged actual
+  staged="$(mktemp "$target.partial.XXXXXXXX")" || return 1
+  trap 'rm -f -- "$staged"' EXIT
+  if [[ "$source" == https://* ]]; then
+    curl -fsSL -o "$staged" "$source" || return 1
+  else
+    cp -- "$source" "$staged" || return 1
+  fi
+  actual="$(sha1sum "$staged" | awk '{print $1}')" || return 1
+  if [[ "$actual" != "$expected" ]]; then
+    echo "kotlin-detekt: checksum mismatch for $target (expected $expected, got $actual)" >&2
+    return 1
+  fi
+  mv -f -- "$staged" "$target"
+)
+
 lomo_detekt_cli_jar() {
   local cache_root cache_dir jar_path url actual
   cache_root="${XDG_CACHE_HOME:-${HOME:?HOME must be set}/.cache}"
@@ -32,14 +51,7 @@ lomo_detekt_cli_jar() {
   if [ ! -f "$jar_path" ]; then
     url="https://repo1.maven.org/maven2/dev/detekt/detekt-cli/${DETEKT_VERSION}/detekt-cli-${DETEKT_VERSION}-all.jar"
     echo "kotlin-detekt: downloading detekt CLI ${DETEKT_VERSION}" >&2
-    curl -fsSL -o "$jar_path.partial" "$url"
-    actual="$(sha1sum "$jar_path.partial" | awk '{print $1}')"
-    if [ "$actual" != "$DETEKT_CLI_SHA1" ]; then
-      rm -f "$jar_path.partial"
-      echo "kotlin-detekt: checksum mismatch for detekt-cli-${DETEKT_VERSION}-all.jar (expected $DETEKT_CLI_SHA1, got $actual)" >&2
-      return 1
-    fi
-    mv "$jar_path.partial" "$jar_path"
+    lomo_detekt_install "$jar_path" "$url" "$DETEKT_CLI_SHA1" || return 1
   fi
   actual="$(sha1sum "$jar_path" | awk '{print $1}')"
   if [ "$actual" != "$DETEKT_CLI_SHA1" ]; then
@@ -109,11 +121,7 @@ lomo_detekt_ktlint_jar() {
   if [ ! -f "$jar_path" ]; then
     url="https://repo1.maven.org/maven2/dev/detekt/detekt-rules-ktlint-wrapper/${DETEKT_VERSION}/detekt-rules-ktlint-wrapper-${DETEKT_VERSION}.jar"
     echo "kotlin-detekt: downloading ktlint wrapper ${DETEKT_VERSION}" >&2
-    curl -fsSL -o "$jar_path.partial" "$url"
-    lomo_detekt_verify_plugin_jar "$jar_path.partial" "$DETEKT_KTLINT_SHA1" \
-      '^META-INF/services/dev\.detekt\.api\.RuleSetProvider$' \
-      '^com/pinterest/ktlint/rule/engine/core/api/Rule\.class$' || return 1
-    mv "$jar_path.partial" "$jar_path"
+    lomo_detekt_install "$jar_path" "$url" "$DETEKT_KTLINT_SHA1" || return 1
   fi
   lomo_detekt_verify_plugin_jar "$jar_path" "$DETEKT_KTLINT_SHA1" \
     '^META-INF/services/dev\.detekt\.api\.RuleSetProvider$' \
@@ -162,7 +170,7 @@ lomo_detekt_coroutines_jar() {
       [ -f "$candidate" ] || continue
       actual="$(sha1sum "$candidate" | awk '{print $1}')"
       if [ "$actual" = "$DETEKT_COROUTINES_SHA1" ]; then
-        cp "$candidate" "$jar_path"
+        lomo_detekt_install "$jar_path" "$candidate" "$DETEKT_COROUTINES_SHA1" || return 1
         break
       fi
     done < <(
@@ -175,14 +183,7 @@ lomo_detekt_coroutines_jar() {
   if [ ! -f "$jar_path" ]; then
     url="https://repo1.maven.org/maven2/dev/detekt/detekt-rules-coroutines/${DETEKT_VERSION}/detekt-rules-coroutines-${DETEKT_VERSION}.jar"
     echo "kotlin-detekt: downloading detekt coroutines ruleset ${DETEKT_VERSION}" >&2
-    curl -fsSL -o "$jar_path.partial" "$url"
-    actual="$(sha1sum "$jar_path.partial" | awk '{print $1}')"
-    if [ "$actual" != "$DETEKT_COROUTINES_SHA1" ]; then
-      rm -f "$jar_path.partial"
-      echo "kotlin-detekt: checksum mismatch for detekt-rules-coroutines-${DETEKT_VERSION}.jar (expected $DETEKT_COROUTINES_SHA1, got $actual)" >&2
-      return 1
-    fi
-    mv "$jar_path.partial" "$jar_path"
+    lomo_detekt_install "$jar_path" "$url" "$DETEKT_COROUTINES_SHA1" || return 1
   fi
   # Identity is re-proven on EVERY load — the cache path is a location, not a
   # trust channel; a planted or corrupted copy fails the pinned digest.

@@ -1,18 +1,5 @@
 package com.lomo.data.reminder
 
-/*
- * Behavior Contract:
- * Capability: reminder rebuild WorkManager work requests an engine session and does not crash
- * when the workspace is unmounted; owning layer: data; priority: P0.
- * Scenarios:
- * - Given Ready workspace, when doWork runs, then rebuildAll runs once and Result.success.
- * - Given no workspace authority, when doWork runs, then rebuildAll is not called and Result.success
- *   (deferred, not process crash, not infinite retry).
- * Observable outcomes: rebuildAll count and ListenableWorker.Result type.
- * TDD proof: ./kotlin test --include-module=data --include-classes='com.lomo.data.reminder.ReminderRebuildWorkerTest'
- * Excludes: AlarmManager binder, reminder identity, notification delivery.
- */
-
 import android.content.Context
 import androidx.work.ListenableWorker
 import androidx.work.WorkerParameters

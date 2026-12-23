@@ -8,6 +8,26 @@ use serde::Deserialize;
 use crate::error::TuiError;
 use crate::xdg::{RuntimePaths, initialized_workspace};
 
+/// Terminal ownership policy for video attachments.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum VideoPlayback {
+    #[default]
+    Auto,
+    External,
+    Terminal,
+}
+
+impl VideoPlayback {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::External => "external",
+            Self::Terminal => "terminal",
+        }
+    }
+}
+
 /// User-facing TUI configuration loaded from `<config base>/lomo/config.toml`
 /// (`$XDG_CONFIG_HOME`, `~/Library/Application Support`, or `%APPDATA%`).
 ///
@@ -24,6 +44,7 @@ pub struct AppConfig {
     pub date_format: DateFormat,
     /// Explicit editor argv; `None` falls back to `$VISUAL` then `$EDITOR`.
     pub editor: Option<Vec<String>>,
+    pub video_playback: VideoPlayback,
     pub player: Vec<String>,
 }
 
@@ -37,6 +58,7 @@ impl AppConfig {
             time_zone,
             date_format: DateFormat::default(),
             editor: None,
+            video_playback: VideoPlayback::Auto,
             player: default_player(),
         }
     }
@@ -55,6 +77,7 @@ pub enum SettingsField {
     DateFormat,
     Editor,
     Player,
+    VideoPlayback,
 }
 
 /// Settings fields in canonical TOML/display order.
@@ -65,6 +88,7 @@ pub const SETTINGS_FIELDS: &[SettingsField] = &[
     SettingsField::DateFormat,
     SettingsField::Editor,
     SettingsField::Player,
+    SettingsField::VideoPlayback,
 ];
 
 /// Whether a field applies to a live runtime or only to the next launch.
@@ -87,6 +111,7 @@ pub enum FieldValue {
     Editor(Option<Vec<String>>),
     /// Always resolved: clearing the field restores [`default_player`].
     Player(Vec<String>),
+    VideoPlayback(VideoPlayback),
 }
 
 impl SettingsField {
@@ -100,6 +125,7 @@ impl SettingsField {
             Self::DateFormat => "date_format",
             Self::Editor => "editor",
             Self::Player => "player",
+            Self::VideoPlayback => "video_playback",
         }
     }
 
@@ -112,7 +138,7 @@ impl SettingsField {
     #[must_use]
     pub const fn reload(self) -> ReloadMode {
         match self {
-            Self::Editor | Self::Player => ReloadMode::Hot,
+            Self::Editor | Self::Player | Self::VideoPlayback => ReloadMode::Hot,
             Self::Workspace | Self::MediaDir | Self::TimeZone | Self::DateFormat => {
                 ReloadMode::Restart
             }
@@ -129,6 +155,7 @@ impl SettingsField {
             Self::DateFormat => FieldValue::DateFormat(config.date_format),
             Self::Editor => FieldValue::Editor(config.editor.clone()),
             Self::Player => FieldValue::Player(config.player.clone()),
+            Self::VideoPlayback => FieldValue::VideoPlayback(config.video_playback),
         }
     }
 
@@ -143,6 +170,7 @@ impl SettingsField {
         match self.value(config) {
             FieldValue::Workspace(path) | FieldValue::MediaDir(path) => path.display().to_string(),
             FieldValue::TimeZone(zone) => zone,
+            FieldValue::VideoPlayback(mode) => mode.name().to_owned(),
             FieldValue::DateFormat(format) => format.pattern().to_owned(),
             FieldValue::Editor(Some(argv)) | FieldValue::Player(argv) => command_display(&argv),
             FieldValue::Editor(None) => String::new(),
@@ -160,6 +188,7 @@ impl SettingsField {
             FieldValue::Workspace(path) | FieldValue::MediaDir(path) => {
                 format!("{key} = {}", toml_string(&path.display().to_string()))
             }
+            FieldValue::VideoPlayback(mode) => format!("{key} = {}", toml_string(mode.name())),
             FieldValue::TimeZone(zone) => format!("{key} = {}", toml_string(&zone)),
             FieldValue::DateFormat(format) => {
                 format!("{key} = {}", toml_string(format.pattern()))
@@ -217,6 +246,11 @@ impl SettingsField {
                     trimmed,
                 )?)))
             }
+            Self::VideoPlayback => VideoPlayback::deserialize(serde::de::value::StrDeserializer::<
+                serde::de::value::Error,
+            >::new(trimmed))
+            .map(FieldValue::VideoPlayback)
+            .map_err(|error| TuiError::config(format!("video_playback: {error}"))),
             Self::Player => {
                 if trimmed.is_empty() {
                     return Ok(FieldValue::Player(default_player()));
@@ -236,6 +270,7 @@ impl SettingsField {
             (Self::TimeZone, FieldValue::TimeZone(v)) => config.time_zone = v,
             (Self::DateFormat, FieldValue::DateFormat(v)) => config.date_format = v,
             (Self::Editor, FieldValue::Editor(v)) => config.editor = v,
+            (Self::VideoPlayback, FieldValue::VideoPlayback(v)) => config.video_playback = v,
             (Self::Player, FieldValue::Player(v)) => config.player = v,
             (field, value) => unreachable!(
                 "FieldValue::{value:?} can never target {field:?}; parse_edit pins the pairing"
@@ -505,6 +540,7 @@ pub fn parse_config_toml(
         time_zone,
         date_format,
         editor,
+        video_playback: parsed.video_playback,
         player,
     })
 }
@@ -550,6 +586,8 @@ struct FileConfig {
     editor: Option<TomlCommandSpec>,
     #[serde(default)]
     player: Option<TomlCommandSpec>,
+    #[serde(default)]
+    video_playback: VideoPlayback,
 }
 
 /// `key = "prog --flag"` or `key = ["prog", "--flag"]` — a shell-like command

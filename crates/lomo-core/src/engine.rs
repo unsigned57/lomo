@@ -15,9 +15,8 @@ use sha2::{Digest, Sha256};
 use crate::{
     ActionId, ActionOutcome, BatchId, CapabilityToken, CoreRevision, DriverAdvance, EventSequence,
     ExchangeToken, InvalidationScope, JobDriverContext, JobDriverKind, JobDriverRegistry, JobId,
-    LomoError, NativeTaskCompletion, NativeTaskDispatch, NativeTaskOutcome, NativeTaskWorkerPool,
-    NativeWorkerAttach, PageSize, PendingEffect, PlatformAction, PlatformActionBatch,
-    PlatformBatchResult, RetryDisposition, SecretLeaseId, WorkspaceDescriptor, WorkspaceId,
+    LomoError, PageSize, PlatformAction, PlatformActionBatch, PlatformBatchResult,
+    RetryDisposition, SecretLeaseId, WorkspaceDescriptor, WorkspaceId,
 };
 
 const JOURNAL_MAGIC: &str = "LOMO_ENGINE";
@@ -46,11 +45,6 @@ pub struct EngineConfig {
     workspace: Option<WorkspaceDescriptor>,
     bootstrap_deadline: Duration,
     drivers: JobDriverRegistry,
-    /// Optional dark-build / host-test attachment of a bounded native worker pool.
-    ///
-    /// Production DI cutover remains deferred (P5-13). Absent attachment keeps the historical
-    /// host-submit path (`submit_native_task_result`) for unit contracts.
-    native_worker: Option<NativeWorkerAttach>,
 }
 
 impl PartialEq for EngineConfig {
@@ -88,7 +82,6 @@ impl EngineConfig {
             workspace,
             bootstrap_deadline: DEFAULT_BOOTSTRAP_DEADLINE,
             drivers: JobDriverRegistry::default(),
-            native_worker: None,
         })
     }
 
@@ -102,21 +95,6 @@ impl EngineConfig {
     #[must_use]
     pub const fn drivers(&self) -> &JobDriverRegistry {
         &self.drivers
-    }
-
-    /// Attaches a bounded native worker pool for dark-build / host contract tests.
-    ///
-    /// When set, `start_native_task_job` enqueues work on the pool and the actor drains completions
-    /// on its idle path. Without this attachment, hosts must call [`LomoEngine::submit_native_task_result`].
-    #[must_use]
-    pub fn with_native_worker(mut self, attach: NativeWorkerAttach) -> Self {
-        self.native_worker = Some(attach);
-        self
-    }
-
-    #[must_use]
-    pub const fn native_worker(&self) -> Option<&NativeWorkerAttach> {
-        self.native_worker.as_ref()
     }
 
     /// Replaces the explicit bootstrap deadline policy.
@@ -176,7 +154,7 @@ pub enum JobStep {
     NeedsPlatformBatch {
         batch: PlatformActionBatch,
     },
-    /// Actor-external native task is queued or running outside the writer (dispatch fence active).
+    /// A recovered journal can identify an earlier generation of host work.
     RunningNative {
         task_kind: String,
         attempt: u32,
@@ -354,21 +332,6 @@ impl LomoEngine {
         let (event_sender, event_receiver) = mpsc::sync_channel(EVENT_CAPACITY);
         spawn_event_dispatcher(event_receiver, Arc::clone(&listeners));
         let (commands, receiver) = mpsc::sync_channel(COMMAND_CAPACITY);
-        let (native_pool, native_completions) = match config.native_worker() {
-            Some(attach) => {
-                // Capacity bounds in-flight worker results so a slow actor cannot grow unbounded.
-                let (completion_tx, completion_rx) = mpsc::sync_channel(crate::MAX_NATIVE_QUEUE);
-                let pool = NativeTaskWorkerPool::start(
-                    attach.worker_count,
-                    attach.queue_capacity,
-                    Arc::clone(&attach.executor),
-                    Arc::clone(&attach.vault),
-                    completion_tx,
-                )?;
-                (Some(pool), Some(completion_rx))
-            }
-            None => (None, None),
-        };
         let runtime = ActorRuntime {
             journal_path: prepared.journal_path,
             journal: prepared.journal,
@@ -378,8 +341,6 @@ impl LomoEngine {
             exchange_root: config.exchange_root().to_path_buf(),
             workspace: config.workspace().cloned(),
             drivers: config.drivers().clone(),
-            native_pool,
-            native_completions,
             _workspace_lock: prepared.workspace_lock,
         };
         let actor = std::thread::Builder::new()
@@ -391,24 +352,14 @@ impl LomoEngine {
                     format!("single-writer thread could not start: {error}"),
                 )
             })?;
-        let engine = Arc::new(Self {
+        Ok(Arc::new(Self {
             config,
             state,
             commands,
             listeners,
             next_listener_id: AtomicU64::new(1),
             actor: Mutex::new(Some(actor)),
-        });
-        // When a pool is attached, re-enqueue QueuedNative (post-crash recovery) with a fresh
-        // non-zero dispatch_generation so work is fully replayable without a host submit.
-        // Without a pool, hosts call `redispatch_queued_native_jobs` or submit completions.
-        if engine.config.native_worker().is_some() {
-            // behavior-contract: silent-result-ok: open already recovered durable state; a failed
-            // redispatch leaves QueuedNative with gen=0 (stale completions still rejected) for host
-            // retry via redispatch_queued_native_jobs.
-            drop(engine.redispatch_queued_native_jobs());
-        }
-        Ok(engine)
+        }))
     }
 
     #[must_use]
@@ -526,67 +477,6 @@ impl LomoEngine {
             deadline,
             reply,
         })?;
-        receive_response(&response)
-    }
-
-    /// Starts a native (actor-external) task job with dispatch fence and optional secret lease id.
-    ///
-    /// The job enters `QueuedNative` then `RunningNative` when a completion is not yet known. Host
-    /// tests and dark-build workers call [`Self::submit_native_task_result`] with matching fences.
-    ///
-    /// # Errors
-    ///
-    /// Validation / resource-limit / not-ready / journal errors.
-    pub fn start_native_task_job(
-        &self,
-        task_kind: &str,
-        request_json: &str,
-        secret_lease_id: Option<SecretLeaseId>,
-        deadline: Duration,
-    ) -> Result<JobId, LomoError> {
-        let (reply, response) = mpsc::channel();
-        self.send(Command::StartNativeTask {
-            task_kind: task_kind.to_owned(),
-            request_json: request_json.to_owned(),
-            secret_lease_id,
-            deadline,
-            reply,
-        })?;
-        receive_response(&response)
-    }
-
-    /// Applies a native task completion. Stale attempt/`dispatch_generation` fences are ignored.
-    ///
-    /// # Errors
-    ///
-    /// Unknown-job or journal errors. Cancelled jobs return their durable cancelled step.
-    pub fn submit_native_task_result(
-        &self,
-        completion: &NativeTaskCompletion,
-    ) -> Result<JobStep, LomoError> {
-        let (reply, response) = mpsc::channel();
-        self.send(Command::SubmitNative {
-            completion: completion.clone(),
-            reply,
-        })?;
-        receive_response(&response)
-    }
-
-    /// Re-dispatches durable `QueuedNative` jobs that still need a non-zero dispatch fence.
-    ///
-    /// Crash recovery leaves recovered work as `QueuedNative` with `dispatch_generation = 0` so
-    /// stale pre-crash completions cannot win. Hosts with an attached pool (or this explicit API)
-    /// must re-enqueue with a fresh non-zero generation before work can complete.
-    ///
-    /// When a pool is attached, open already performs this re-dispatch once; this API is for
-    /// host-driven recovery and tests without relying on open timing.
-    ///
-    /// # Errors
-    ///
-    /// Not-ready / journal / resource-limit errors from fence allocation or pool enqueue.
-    pub fn redispatch_queued_native_jobs(&self) -> Result<u32, LomoError> {
-        let (reply, response) = mpsc::channel();
-        self.send(Command::RedispatchQueuedNative { reply })?;
         receive_response(&response)
     }
 
@@ -718,10 +608,6 @@ enum Command {
         result: PlatformBatchResult,
         reply: mpsc::Sender<Result<JobStep, LomoError>>,
     },
-    SubmitNative {
-        completion: NativeTaskCompletion,
-        reply: mpsc::Sender<Result<JobStep, LomoError>>,
-    },
     Cancel {
         job_id: JobId,
         reply: mpsc::Sender<Result<CancelOutcome, LomoError>>,
@@ -732,13 +618,6 @@ enum Command {
         deadline: Duration,
         reply: mpsc::Sender<Result<JobId, LomoError>>,
     },
-    StartNativeTask {
-        task_kind: String,
-        request_json: String,
-        secret_lease_id: Option<SecretLeaseId>,
-        deadline: Duration,
-        reply: mpsc::Sender<Result<JobId, LomoError>>,
-    },
     ReadJobResult {
         job_id: JobId,
         reply: mpsc::Sender<Result<Option<String>, LomoError>>,
@@ -746,9 +625,6 @@ enum Command {
     TakeJobResult {
         job_id: JobId,
         reply: mpsc::Sender<Result<Option<String>, LomoError>>,
-    },
-    RedispatchQueuedNative {
-        reply: mpsc::Sender<Result<u32, LomoError>>,
     },
     Shutdown {
         reply: mpsc::Sender<Result<ShutdownOutcome, LomoError>>,
@@ -773,9 +649,6 @@ struct ActorRuntime {
     exchange_root: PathBuf,
     workspace: Option<WorkspaceDescriptor>,
     drivers: JobDriverRegistry,
-    /// Present only when [`EngineConfig::with_native_worker`] was used (dark host path).
-    native_pool: Option<NativeTaskWorkerPool>,
-    native_completions: Option<Receiver<NativeTaskCompletion>>,
     _workspace_lock: Option<WorkspaceLock>,
 }
 
@@ -829,39 +702,31 @@ fn prepare_runtime(config: &EngineConfig) -> Result<PreparedRuntime, LomoError> 
 fn actor_loop(mut runtime: ActorRuntime, receiver: &Receiver<Command>) {
     reclaim_committed_exchange_artifacts(&mut runtime);
     loop {
-        // Drain worker completions before taking the next command so long network work never
-        // monopolizes the writer: completions only arrive after external workers finish.
-        drain_native_completions(&mut runtime);
-        match receiver.recv_timeout(Duration::from_millis(10)) {
-            Ok(command) => {
-                if !handle_command(&mut runtime, command) {
-                    break;
+        // A quiet workspace has no periodic work. A busy one must still meet its deadlines.
+        let next = runtime.monotonic_deadlines.values().copied().min();
+        let command = match next {
+            Some(deadline) => {
+                match receiver.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                    Ok(command) => Some(command),
+                    Err(mpsc::RecvTimeoutError::Timeout) => None,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 }
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => expire_monotonic_jobs(&mut runtime),
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
-        }
-    }
-    // Drop completion receiver first so workers can observe disconnect on shutdown.
-    runtime.native_completions.take();
-    if let Some(pool) = runtime.native_pool.take() {
-        pool.shutdown();
-    }
-}
-
-/// Applies any queued native completions without blocking the actor.
-fn drain_native_completions(runtime: &mut ActorRuntime) {
-    loop {
-        let Some(receiver) = runtime.native_completions.as_ref() else {
-            return;
+            None => match receiver.recv() {
+                Ok(command) => Some(command),
+                Err(_) => break,
+            },
         };
-        match receiver.try_recv() {
-            Ok(completion) => {
-                // behavior-contract: silent-result-ok: drain applies best-effort; durable fence
-                // rejection / cancel races are handled inside submit_native_completion.
-                drop(submit_native_completion(runtime, &completion));
-            }
-            Err(mpsc::TryRecvError::Empty | mpsc::TryRecvError::Disconnected) => return,
+        if next.is_some_and(|deadline| Instant::now() >= deadline)
+            && let Err(error) = expire_monotonic_jobs(&mut runtime)
+        {
+            publish_snapshot(&runtime.state, EngineState::ReadOnlyRecovery { error });
+            break;
+        }
+        if let Some(command) = command
+            && !handle_command(&mut runtime, command)
+        {
+            break;
         }
     }
 }
@@ -880,10 +745,6 @@ fn handle_command(runtime: &mut ActorRuntime, command: Command) -> bool {
             let response = submit_result(runtime, &job_id, &result);
             let _reply_result = reply.send(response);
         }
-        Command::SubmitNative { completion, reply } => {
-            let response = submit_native_completion(runtime, &completion);
-            let _reply_result = reply.send(response);
-        }
         Command::Cancel { job_id, reply } => {
             let response = cancel_job(runtime, &job_id);
             let _reply_result = reply.send(response);
@@ -897,22 +758,6 @@ fn handle_command(runtime: &mut ActorRuntime, command: Command) -> bool {
             let response = start_user_job(runtime, &driver_kind, &request_json, deadline);
             let _reply_result = reply.send(response);
         }
-        Command::StartNativeTask {
-            task_kind,
-            request_json,
-            secret_lease_id,
-            deadline,
-            reply,
-        } => {
-            let response = start_native_task_job(
-                runtime,
-                &task_kind,
-                &request_json,
-                secret_lease_id,
-                deadline,
-            );
-            let _reply_result = reply.send(response);
-        }
         Command::ReadJobResult { job_id, reply } => {
             reclaim_committed_exchange_artifacts(runtime);
             let response = read_job_result(runtime.journal.as_ref(), &job_id);
@@ -921,10 +766,6 @@ fn handle_command(runtime: &mut ActorRuntime, command: Command) -> bool {
         Command::TakeJobResult { job_id, reply } => {
             reclaim_committed_exchange_artifacts(runtime);
             let response = take_job_result(runtime, &job_id);
-            let _reply_result = reply.send(response);
-        }
-        Command::RedispatchQueuedNative { reply } => {
-            let response = redispatch_queued_native_jobs(runtime);
             let _reply_result = reply.send(response);
         }
         Command::Shutdown { reply } => {
@@ -1051,39 +892,36 @@ fn apply_platform_batch_outcome(
             "job disappeared while updating one journal generation",
         )
     };
+    let job = candidate.jobs.get_mut(job_index).ok_or_else(job_missing)?;
     if let Some(error) = result.action_results().iter().find_map(|action| {
         if let ActionOutcome::Failed(error) = action.outcome() {
-            Some(error.clone())
+            Some(error)
         } else {
             None
         }
     }) {
-        let job = candidate.jobs.get_mut(job_index).ok_or_else(job_missing)?;
-        job.status = PersistedJobStatus::Failed(error);
-        job.pending_effect = PendingEffect::Done;
+        // Only a driver's single-document observation can report absence as a fact.
+        // A missing root, failed write, or failed prefix remains terminal.
+        let observed_absence = job.driver_kind.is_some()
+            && matches!(
+                job.batch.actions(),
+                [PlatformAction::Stat {
+                    target: crate::WorkspaceTarget::Relative(_),
+                    ..
+                }]
+            )
+            && error.code() == "document_not_found";
+        if !observed_absence {
+            job.status = PersistedJobStatus::Failed(error.clone());
+            job.pending_effect = PendingEffect::Done;
+            return Ok(());
+        }
+    }
+    if let Some(remaining) = job.batch.remaining_after(prefix) {
+        job.batch = remaining;
         return Ok(());
     }
-    let remaining = candidate
-        .jobs
-        .get(job_index)
-        .ok_or_else(job_missing)?
-        .batch
-        .remaining_after(prefix);
-    if let Some(remaining) = remaining {
-        candidate
-            .jobs
-            .get_mut(job_index)
-            .ok_or_else(job_missing)?
-            .batch = remaining;
-        return Ok(());
-    }
-    let driver_kind = candidate
-        .jobs
-        .get(job_index)
-        .ok_or_else(job_missing)?
-        .driver_kind
-        .clone();
-    if let Some(driver_kind) = driver_kind {
+    if let Some(driver_kind) = job.driver_kind.clone() {
         if let Err(error) =
             apply_driver_advance(runtime, candidate, job_index, &driver_kind, result)
         {
@@ -1092,100 +930,10 @@ fn apply_platform_batch_outcome(
             job.pending_effect = PendingEffect::Done;
         }
     } else {
-        let job = candidate.jobs.get_mut(job_index).ok_or_else(job_missing)?;
         job.status = PersistedJobStatus::Completed;
         job.pending_effect = PendingEffect::Done;
     }
     Ok(())
-}
-
-/// Applies a native task completion with dispatch fence. Stale or post-cancel completions are rejected.
-fn submit_native_completion(
-    runtime: &mut ActorRuntime,
-    completion: &NativeTaskCompletion,
-) -> Result<JobStep, LomoError> {
-    let job_id = &completion.job_id;
-    let current = runtime
-        .journal
-        .as_ref()
-        .ok_or_else(|| unknown_job_error(job_id))?;
-    let record = current
-        .jobs
-        .iter()
-        .find(|job| &job.job_id == job_id)
-        .ok_or_else(|| unknown_job_error(job_id))?;
-
-    // Cancel/terminal already won: ignore late worker results (stale completion rejection).
-    if matches!(
-        record.status,
-        PersistedJobStatus::Completed
-            | PersistedJobStatus::Failed(_)
-            | PersistedJobStatus::BlockedByConflict
-            | PersistedJobStatus::WaitingPlatform
-    ) {
-        return Ok(record.step());
-    }
-
-    let expected = match &record.pending_effect {
-        PendingEffect::NativeTask {
-            attempt,
-            dispatch_generation,
-            ..
-        } => (*attempt, *dispatch_generation),
-        PendingEffect::PlatformBatch | PendingEffect::BlockedByConflict | PendingEffect::Done => {
-            return Ok(record.step());
-        }
-    };
-    if completion.attempt != expected.0 || completion.dispatch_generation != expected.1 {
-        // Stale fence: do not mutate durable state.
-        return Ok(record.step());
-    }
-    // Generation 0 is reserved for post-crash "not yet redispatched" state and is never a live fence.
-    if completion.dispatch_generation == 0 {
-        return Ok(record.step());
-    }
-    if !matches!(
-        record.status,
-        PersistedJobStatus::RunningNative | PersistedJobStatus::QueuedNative
-    ) {
-        return Ok(record.step());
-    }
-
-    let mut candidate = current.clone();
-    let job = candidate
-        .jobs
-        .iter_mut()
-        .find(|job| &job.job_id == job_id)
-        .ok_or_else(|| {
-            LomoError::corruption(
-                "job_generation_changed",
-                "job disappeared while applying native completion",
-            )
-        })?;
-
-    match &completion.outcome {
-        NativeTaskOutcome::Success { result_json } => {
-            job.result_json = Some(result_json.clone());
-            job.status = PersistedJobStatus::Completed;
-            job.pending_effect = PendingEffect::Done;
-            job.driver_state_json = None;
-        }
-        NativeTaskOutcome::Failed { error } => {
-            job.status = PersistedJobStatus::Failed(error.clone());
-            job.pending_effect = PendingEffect::Done;
-        }
-        NativeTaskOutcome::Cancelled => {
-            job.status = PersistedJobStatus::Failed(LomoError::cancelled(
-                "native_task_cancelled",
-                "native task was cancelled before completion",
-            ));
-            job.pending_effect = PendingEffect::Done;
-        }
-    }
-
-    commit_candidate(runtime, candidate, Some(job_id.clone()))?;
-    runtime.monotonic_deadlines.remove(job_id);
-    poll_job(runtime.journal.as_ref(), job_id)
 }
 
 fn apply_driver_advance(
@@ -1383,12 +1131,11 @@ fn start_user_job(
         terminal_cleanup_exchange_artifacts: Vec::new(),
     });
 
-    if !completed_immediately {
-        runtime
-            .monotonic_deadlines
-            .insert(job_id.clone(), Instant::now() + deadline);
-    }
+    let expires = Instant::now() + deadline;
     commit_candidate(runtime, candidate, Some(job_id.clone()))?;
+    if !completed_immediately {
+        runtime.monotonic_deadlines.insert(job_id.clone(), expires);
+    }
     Ok(job_id)
 }
 
@@ -1448,247 +1195,6 @@ fn recover_legacy_request_identities(
         ));
     }
     Ok(())
-}
-
-fn start_native_task_job(
-    runtime: &mut ActorRuntime,
-    task_kind: &str,
-    request_json: &str,
-    secret_lease_id: Option<SecretLeaseId>,
-    deadline: Duration,
-) -> Result<JobId, LomoError> {
-    let current = runtime.journal.as_ref().ok_or_else(|| {
-        LomoError::validation(
-            "workspace_not_selected",
-            "jobs are unavailable until a workspace is selected",
-        )
-    })?;
-    if !matches!(current.lifecycle, PersistedLifecycle::Ready) {
-        return Err(LomoError::validation(
-            "engine_not_ready",
-            "user jobs require a Ready engine",
-        ));
-    }
-    validate_native_task_request(task_kind, request_json, deadline, current)?;
-
-    let (mut candidate, job_id, operation_id) = allocate_user_job(current)?;
-    let deadline_epoch_millis = checked_deadline_epoch(deadline)?;
-    let dispatch_generation = candidate.next_id;
-    candidate.next_id = checked_next_identifier(dispatch_generation)?;
-    let batch_id = allocate_batch_id(&mut candidate)?;
-    let capability = runtime
-        .workspace
-        .as_ref()
-        .map(ctx_capability)
-        .ok_or_else(|| {
-            LomoError::validation(
-                "workspace_not_selected",
-                "jobs are unavailable until a workspace is selected",
-            )
-        })?;
-    // Sentinel batch so journal shape stays valid for schema-compatible tools.
-    let batch = PlatformActionBatch::new(
-        job_id.clone(),
-        batch_id,
-        1,
-        deadline_epoch_millis,
-        vec![PlatformAction::stat_root(
-            ActionId::parse(&format!("action-native-{}", job_id.as_str()))?,
-            capability,
-        )],
-    )?;
-
-    candidate.jobs.push(JobRecord {
-        job_id: job_id.clone(),
-        operation_id,
-        deadline_epoch_millis,
-        batch,
-        status: PersistedJobStatus::RunningNative,
-        driver_kind: Some("native-task".to_owned()),
-        request_identity: PersistedRequestIdentity::Unique,
-        driver_state_json: None,
-        result_json: None,
-        is_bootstrap: false,
-        pending_effect: PendingEffect::NativeTask {
-            task_kind: task_kind.to_owned(),
-            request_json: request_json.to_owned(),
-            attempt: 1,
-            dispatch_generation,
-            secret_lease_id: secret_lease_id.clone(),
-        },
-        terminal_cleanup_exchange_artifacts: Vec::new(),
-    });
-    runtime
-        .monotonic_deadlines
-        .insert(job_id.clone(), Instant::now() + deadline);
-    // Commit fence first so a worker completion after a failed enqueue cannot invent state.
-    commit_candidate(runtime, candidate, Some(job_id.clone()))?;
-    enqueue_native_if_attached(
-        runtime,
-        &job_id,
-        task_kind,
-        request_json,
-        1,
-        dispatch_generation,
-        secret_lease_id,
-    )?;
-    Ok(job_id)
-}
-
-fn validate_native_task_request(
-    task_kind: &str,
-    request_json: &str,
-    deadline: Duration,
-    current: &JournalState,
-) -> Result<(), LomoError> {
-    if task_kind.is_empty() || task_kind.len() > 128 {
-        return Err(LomoError::validation(
-            "invalid_native_task_kind",
-            "native task kind must be 1..=128 bytes",
-        ));
-    }
-    // Fail closed: request_json must not smuggle secrets into the journal.
-    if request_json.contains("\"password\"")
-        || request_json.contains("\"secret_value\"")
-        || request_json.contains("Bearer ")
-    {
-        return Err(LomoError::validation(
-            "native_request_contains_secret",
-            "native task request_json must not contain secret material; use secret lease ids only",
-        ));
-    }
-    let active_count = current.jobs.iter().filter(|job| job.is_active()).count();
-    if active_count >= MAX_ACTIVE_JOBS {
-        return Err(LomoError::resource_limit(
-            "active_job_limit_exceeded",
-            "engine supports at most 64 active jobs",
-        ));
-    }
-    if deadline < Duration::from_millis(1) || deadline > MAX_BOOTSTRAP_DEADLINE {
-        return Err(LomoError::validation(
-            "invalid_job_deadline",
-            "job deadline must be within 1 millisecond..=24 hours",
-        ));
-    }
-    Ok(())
-}
-
-/// Enqueues to the external pool when attached (dark host path). Without a pool the host must
-/// call [`LomoEngine::submit_native_task_result`] explicitly.
-fn enqueue_native_if_attached(
-    runtime: &mut ActorRuntime,
-    job_id: &JobId,
-    task_kind: &str,
-    request_json: &str,
-    attempt: u32,
-    dispatch_generation: u64,
-    secret_lease_id: Option<SecretLeaseId>,
-) -> Result<(), LomoError> {
-    let Some(pool) = runtime.native_pool.as_ref() else {
-        return Ok(());
-    };
-    if let Err(error) = pool.enqueue(NativeTaskDispatch {
-        job_id: job_id.clone(),
-        task_kind: task_kind.to_owned(),
-        request_json: request_json.to_owned(),
-        attempt,
-        dispatch_generation,
-        secret_lease_id,
-    }) {
-        // Durable job already committed: mark failed so it cannot hang RunningNative forever.
-        let fail_error = error.clone();
-        if let Some(journal) = runtime.journal.as_ref() {
-            let mut failed = journal.clone();
-            if let Some(job) = failed.jobs.iter_mut().find(|job| &job.job_id == job_id) {
-                job.status = PersistedJobStatus::Failed(error);
-                job.pending_effect = PendingEffect::Done;
-                // behavior-contract: silent-result-ok: secondary fail-commit after enqueue
-                // failure must not mask the original resource-limit/shutdown error.
-                drop(commit_candidate(runtime, failed, Some(job_id.clone())));
-            }
-        }
-        runtime.monotonic_deadlines.remove(job_id);
-        return Err(fail_error);
-    }
-    Ok(())
-}
-
-/// Assigns a fresh non-zero `dispatch_generation` to each recoverable `QueuedNative` job and
-/// enqueues when a pool is attached. Without a pool, only the durable fence is refreshed so a
-/// host may submit matching completions.
-fn redispatch_queued_native_jobs(runtime: &mut ActorRuntime) -> Result<u32, LomoError> {
-    let Some(current) = runtime.journal.as_ref() else {
-        return Ok(0);
-    };
-    if !matches!(current.lifecycle, PersistedLifecycle::Ready) {
-        return Err(LomoError::validation(
-            "engine_not_ready",
-            "native redispatch requires a Ready engine",
-        ));
-    }
-
-    let mut candidate = current.clone();
-    let mut to_enqueue: Vec<(JobId, String, String, u32, u64, Option<SecretLeaseId>)> = Vec::new();
-
-    for job in &mut candidate.jobs {
-        if !matches!(job.status, PersistedJobStatus::QueuedNative) {
-            continue;
-        }
-        let PendingEffect::NativeTask {
-            task_kind,
-            request_json,
-            attempt,
-            dispatch_generation,
-            secret_lease_id,
-        } = &mut job.pending_effect
-        else {
-            continue;
-        };
-        // Only jobs still waiting for a post-recovery fence (gen == 0). Fresh start_native uses
-        // RunningNative with a non-zero gen and must not be re-fenced here.
-        if *dispatch_generation != 0 {
-            continue;
-        }
-        let new_gen = candidate.next_id;
-        candidate.next_id = checked_next_identifier(new_gen)?;
-        *dispatch_generation = new_gen;
-        job.status = PersistedJobStatus::RunningNative;
-        to_enqueue.push((
-            job.job_id.clone(),
-            task_kind.clone(),
-            request_json.clone(),
-            *attempt,
-            new_gen,
-            secret_lease_id.clone(),
-        ));
-    }
-
-    if to_enqueue.is_empty() {
-        return Ok(0);
-    }
-
-    commit_candidate(
-        runtime,
-        candidate,
-        to_enqueue.first().map(|row| row.0.clone()),
-    )?;
-
-    let mut redispatched = 0_u32;
-    for (job_id, task_kind, request_json, attempt, dispatch_generation, secret_lease_id) in
-        to_enqueue
-    {
-        enqueue_native_if_attached(
-            runtime,
-            &job_id,
-            &task_kind,
-            &request_json,
-            attempt,
-            dispatch_generation,
-            secret_lease_id,
-        )?;
-        redispatched = redispatched.saturating_add(1);
-    }
-    Ok(redispatched)
 }
 
 fn allocate_user_job(
@@ -1882,7 +1388,7 @@ fn transition_to_shutdown(runtime: &mut ActorRuntime) -> Result<ShutdownOutcome,
     Ok(ShutdownOutcome::Completed)
 }
 
-fn expire_monotonic_jobs(runtime: &mut ActorRuntime) {
+fn expire_monotonic_jobs(runtime: &mut ActorRuntime) -> Result<(), LomoError> {
     let now = Instant::now();
     let expired = runtime
         .monotonic_deadlines
@@ -1898,11 +1404,12 @@ fn expire_monotonic_jobs(runtime: &mut ActorRuntime) {
             {
                 job.status = PersistedJobStatus::Failed(deadline_error());
                 job.pending_effect = PendingEffect::Done;
-                let _commit_result = commit_candidate(runtime, candidate, Some(job_id.clone()));
+                commit_candidate(runtime, candidate, Some(job_id.clone()))?;
             }
         }
         runtime.monotonic_deadlines.remove(&job_id);
     }
+    Ok(())
 }
 
 fn spawn_event_dispatcher(receiver: Receiver<CoreEvent>, listeners: ListenerRegistry) {
@@ -1964,6 +1471,30 @@ enum PersistedLifecycle {
     Ready,
     ReadOnlyRecovery,
     ShuttingDown,
+}
+
+/// Kind of pending durable effect for a job (journal-safe; no secrets).
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum PendingEffect {
+    /// Platform SAF/Direct batch (existing path).
+    #[default]
+    PlatformBatch,
+    /// Older journals retain the task identity and its stale dispatch fence across restart.
+    NativeTask {
+        task_kind: String,
+        /// Opaque request payload for the executor (must not contain secrets).
+        request_json: String,
+        attempt: u32,
+        dispatch_generation: u64,
+        /// Opaque lease id only — never secret bytes.
+        #[serde(default)]
+        secret_lease_id: Option<SecretLeaseId>,
+    },
+    /// Durable conflict wait (session authority outside the job journal).
+    BlockedByConflict,
+    /// Terminal success effect marker (`result_json` on the job record).
+    Done,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -2863,7 +2394,7 @@ fn read_journal(path: &Path, expected_workspace: &WorkspaceId) -> Result<Journal
         ));
     }
     let mut state = decode_journal_payload(envelope.schema, &envelope.payload)?;
-    // Crash recovery: RunningNative → QueuedNative for idempotent replay after process death.
+    // Preserve pre-existing task records while invalidating pre-crash completion fences.
     for job in &mut state.jobs {
         job.recover_native_on_open();
         // Schema v1 jobs default pending_effect via serde; ensure platform jobs stay consistent.

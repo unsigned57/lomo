@@ -4,12 +4,6 @@ import android.content.res.Configuration
 import com.lomo.domain.model.ThemeMode
 
 internal object ThemeResyncPolicy {
-    fun shouldResyncOnResume(themeMode: ThemeMode): Boolean = when (themeMode) {
-        ThemeMode.SYSTEM -> false
-        ThemeMode.LIGHT -> false
-        ThemeMode.DARK -> false
-    }
-
     fun shouldResyncOnConfigurationChange(themeMode: ThemeMode, previousUiMode: Int, currentUiMode: Int): Boolean {
         if (themeMode != ThemeMode.SYSTEM) return false
 

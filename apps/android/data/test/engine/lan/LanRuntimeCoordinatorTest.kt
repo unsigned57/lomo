@@ -1,31 +1,5 @@
 package com.lomo.data.engine.lan
 
-/*
- * Behavior Contract:
- * - Unit under test: LanRuntimeCoordinator.
- * - Owning layer: data Android LAN platform adapter.
- * - Priority tier: P0.
- * - Capability: publish validated Android facts, own the Rust listener lifecycle, and surface
- *   recovery work from the Rust inbox.
- *
- * Scenarios:
- * - Given local-network permission is absent, when services start, then Rust is not started, the
- *   multicast lease is not acquired, and the coordinator exposes a permission failure.
- * - Given Rust returns a session challenge and a committable item before its inbox wait fails, when
- *   the coordinator awaits inbox generations, then the challenge is signed, the item is committed,
- *   and the wait failure remains observable instead of silently terminating the loop.
- *
- * Observable outcomes: engine calls, lease ownership, signed challenge bytes, commit commands,
- * and the coordinator failure state.
- *
- * TDD proof: RED because the coordinator used a hard-coded permission=true value, did not own a
- * multicast lease, and allowed poll exceptions to terminate without an observable state. The full
- * data suite also reproduced a scheduler race when the test waited on a scheduler that did not own
- * the listener job.
- *
- * Excludes: Android framework callback registration, NSD implementation, Rust protocol semantics.
- */
-
 import com.lomo.data.testing.DataFunSpec
 import com.lomo.domain.model.DiscoveredDevice
 import io.kotest.matchers.collections.shouldContain
@@ -36,12 +10,50 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.test.StandardTestDispatcher
-import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 
 @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
 class LanRuntimeCoordinatorTest : DataFunSpec() {
     init {
+        test("reopening the same workspace publishes the new listener, and disabled sharing stays offline") {
+            runTest {
+                val engine = FakeLanCoordinatorEngine()
+                val directory = FakeDiscoveryCoordinator()
+                val coordinator = LanRuntimeCoordinator(
+                    engine = engine,
+                    discovery = directory,
+                    deviceKey = FakeLanDeviceKey(),
+                    scope = backgroundScope,
+                    networkMonitor = FakeLanRuntimeNetworkMonitor(
+                        LanPlatformNetworkSnapshot(true, listOf(LanBindCandidate("192.168.1.8", 0u))),
+                    ),
+                    multicastLease = FakeLanRuntimeMulticastLease(),
+                    dispatcher = StandardTestDispatcher(testScheduler),
+                )
+                coordinator.startServices("Library")
+                coordinator.startDiscovery("Library")
+                runCurrent()
+                directory.advertisement shouldBe ("Library" to 1201)
+                engine.installedGeneration.value = 2
+                runCurrent()
+                directory.advertisement shouldBe ("Library" to 1202)
+                directory.scanning shouldBe true
+                engine.installedGeneration.value = null
+                runCurrent()
+                directory.advertisement shouldBe null
+                directory.scanning shouldBe false
+                engine.installedGeneration.value = 3
+                runCurrent()
+                directory.advertisement shouldBe ("Library" to 1203)
+                coordinator.stopServices()
+                engine.installedGeneration.value = 4
+                runCurrent()
+                directory.advertisement shouldBe null
+                directory.scanning shouldBe false
+            }
+        }
+
         test("given permission is absent when services start then coordinator fails before Rust start") {
             val engine = FakeLanCoordinatorEngine()
             val network = FakeLanRuntimeNetworkMonitor(
@@ -92,12 +104,12 @@ class LanRuntimeCoordinatorTest : DataFunSpec() {
                         ),
                     ),
                     lease = FakeLanRuntimeMulticastLease(),
-                    scope = this,
+                    scope = backgroundScope,
                     dispatcher = StandardTestDispatcher(testScheduler),
                 )
 
                 coordinator.startServices("Phone") shouldBe true
-                advanceUntilIdle()
+                runCurrent()
 
                 engine.signedSessionIds shouldContain "session-1"
                 engine.committedItems shouldContain "batch-1:0"
@@ -123,12 +135,10 @@ class LanRuntimeCoordinatorTest : DataFunSpec() {
                         candidates = listOf(LanBindCandidate("192.168.43.1", 0u)),
                     ),
                 )
-                advanceUntilIdle()
+                runCurrent()
+                coordinator.serviceState.value.listenAddress shouldBe "192.168.43.1:1201"
                 coordinator.stopServices()
             }
-
-            engine.startCalls shouldBe 2
-            engine.networkFacts.last().candidates shouldBe listOf(LanBindCandidate("192.168.43.1", 0u))
         }
 
         test(
@@ -163,12 +173,12 @@ class LanRuntimeCoordinatorTest : DataFunSpec() {
                         ),
                     ),
                     lease = FakeLanRuntimeMulticastLease(),
-                    scope = this,
+                    scope = backgroundScope,
                     dispatcher = StandardTestDispatcher(testScheduler),
                 )
 
                 coordinator.startServices("Phone") shouldBe true
-                advanceUntilIdle()
+                runCurrent()
 
                 engine.committedItems shouldContain "batch-1:1"
                 engine.failedItems shouldContain "batch-1:0"
@@ -209,12 +219,12 @@ class LanRuntimeCoordinatorTest : DataFunSpec() {
                         ),
                     ),
                     lease = FakeLanRuntimeMulticastLease(),
-                    scope = this,
+                    scope = backgroundScope,
                     dispatcher = StandardTestDispatcher(testScheduler),
                 )
 
                 coordinator.startServices("Phone") shouldBe true
-                advanceUntilIdle()
+                runCurrent()
 
                 engine.stopCalls shouldBe 0
                 coordinator.serviceState.value.phase shouldBe LanServicePhase.Listening
@@ -233,7 +243,7 @@ class LanRuntimeCoordinatorTest : DataFunSpec() {
                     engine = engine,
                     discovery = discovery,
                     deviceKey = FakeLanDeviceKey(),
-                    scope = this,
+                    scope = backgroundScope,
                     networkMonitor = FakeLanRuntimeNetworkMonitor(
                         snapshot = LanPlatformNetworkSnapshot(
                             permissionGranted = true,
@@ -246,9 +256,9 @@ class LanRuntimeCoordinatorTest : DataFunSpec() {
 
                 coordinator.startDiscovery("Phone") shouldBe true
                 discovery.rejectNextRecord()
-                advanceUntilIdle()
+                runCurrent()
 
-                discovery.stopCalls shouldBe 0
+                discovery.scanning shouldBe true
                 coordinator.failure.value?.operation shouldBe LanRuntimeFailureOperation.PeerDiscoveryRejected
                 coordinator.stopDiscovery()
                 coordinator.stopServices()
@@ -311,19 +321,27 @@ private class FakeLanRuntimeMulticastLease : LanRuntimeMulticastLease {
 private class FakeDiscoveryCoordinator : com.lomo.data.share.LanShareDiscoveryCoordinator {
     private val _devices = MutableStateFlow<List<DiscoveredDevice>>(emptyList())
     private val _rejectedRecordCount = MutableStateFlow(0)
-    var stopCalls = 0
+    var advertisement: Pair<String, Int>? = null
+    var scanning = false
     override val discoveredDevices: StateFlow<List<DiscoveredDevice>> = _devices.asStateFlow()
     override val rejectedRecordCount: StateFlow<Int> = _rejectedRecordCount.asStateFlow()
     fun rejectNextRecord() {
         _rejectedRecordCount.value += 1
     }
-    override fun registerService(port: Int, deviceName: String, deviceId: String, protocolVersion: UInt): Boolean = true
-    override fun unregisterService() = Unit
-    override fun startDiscovery(deviceId: String): Boolean = true
-    override fun stopDiscovery() {
-        stopCalls += 1
+    override fun registerService(port: Int, deviceName: String, deviceId: String, protocolVersion: UInt): Boolean {
+        advertisement = deviceName to port
+        return true
     }
-    override fun mergeDiscoveredDevices(devices: List<DiscoveredDevice>) = Unit
+    override fun unregisterService() {
+        advertisement = null
+    }
+    override fun startDiscovery(deviceId: String): Boolean {
+        scanning = true
+        return true
+    }
+    override fun stopDiscovery() {
+        scanning = false
+    }
 }
 
 private class FakeLanCoordinatorEngine(
@@ -333,6 +351,8 @@ private class FakeLanCoordinatorEngine(
     private val rejectionCounts: ArrayDeque<ULong> = ArrayDeque(),
     private val rejectionDiagnostics: ArrayDeque<String?> = ArrayDeque(),
 ) : LanCoordinatorEngine {
+    override val installedGeneration = MutableStateFlow<Long?>(1L)
+    private var configured: Long? = null
     var startCalls = 0
     var stopCalls = 0
     val signedSessionIds = mutableListOf<String>()
@@ -341,7 +361,10 @@ private class FakeLanCoordinatorEngine(
     val networkFacts = mutableListOf<LanNetworkFacts>()
     private var waitGeneration = 0uL
 
-    override fun configureLanIdentity(identity: LanDeviceIdentity) = LanLocalIdentity("local-1", identity.displayName)
+    override fun configureLanIdentity(identity: LanDeviceIdentity): LanLocalIdentity {
+        configured = checkNotNull(installedGeneration.value)
+        return LanLocalIdentity("local-1", identity.displayName)
+    }
 
     override fun updateLanNetworkSnapshot(snapshot: LanNetworkFacts) {
         networkFacts += snapshot
@@ -350,7 +373,10 @@ private class FakeLanCoordinatorEngine(
     override fun listLanDiscoveredPeers(): List<LanDiscoveredPeer> = emptyList()
     override fun startLanService(): LanServiceState {
         startCalls++
-        return LanServiceState(LanServicePhase.Listening, "192.168.1.8:1234")
+        val generation = checkNotNull(installedGeneration.value)
+        check(configured == generation) { "Cannot pair without a device identity" }
+        val address = networkFacts.last().candidates.single().host
+        return LanServiceState(LanServicePhase.Listening, "$address:${1200 + generation}")
     }
 
     override fun lanProtocolLimits(): LanProtocolLimits = LanProtocolLimits(

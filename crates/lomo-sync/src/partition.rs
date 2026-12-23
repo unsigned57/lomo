@@ -123,11 +123,9 @@ fn partition_prefix(path: &str) -> Option<&str> {
 }
 
 fn is_partition_directory(path: &str) -> bool {
-    path == ".trash" || valid_year(path) || lomo_workspace::layout::is_media_month_partition(path)
-}
-
-fn valid_year(value: &str) -> bool {
-    value.len() == 4 && value != "0000" && value.bytes().all(|byte| byte.is_ascii_digit())
+    path == ".trash"
+        || lomo_workspace::layout::is_layout_year(path)
+        || lomo_workspace::layout::is_media_month_partition(path)
 }
 
 /// Bounded remote audit selection for a sharded workspace.

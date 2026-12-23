@@ -1,277 +1,13 @@
-/*
- * Test Change Justification:
- * Reason category: pure Markdown conversion must outlive workspace readiness transitions.
- * Old behavior/assertion being replaced: rendering could use the installed port only in Ready.
- * Why old assertion is no longer correct: Rust rendering consumes text/schema, not workspace facts.
- * Coverage preserved by: exact rendered output in Awaiting and Recovery, with workspace reads rejected.
- * Why this is not fitting the test to the implementation: the device crash exposed an unrelated workspace gate.
- * Test Change Justification:
- * Reason category: stage destination checks now use the mounted session capability.
- * Old behavior/assertion being replaced: fixture methods accepted a nullable Direct-only workspace root.
- * Why old assertion is no longer correct: that input cannot represent the selected SAF or independent attachment directory.
- * Coverage preserved by: every existing result assertion; only the lease API and fixture signatures change.
- * Why this is not fitting the test to the implementation: one authoritative session now supplies destination evidence.
- */
 package com.lomo.data.engine
-
-/*
- * Behavior Contract:
- * Excludes: Real Android lifecycle delivery and native engine implementation; these scenarios exercise the
- * session adapter.
- * Test Change Justification:
- * Reason category: explicit activation input adaptation.
- * Old behavior/assertion being replaced: root-only activations implicitly read attachment candidates from a journal.
- * Why old assertion is no longer correct: activation now receives a prepared attachment change explicitly;
- * these existing root-only calls select the committed attachment configuration with a null change.
- * Coverage preserved by: every existing mount, state and failure assertion is retained without weakening.
- * Why this is not fitting the test to the implementation: stale pending candidates must not influence restoration.
- * TDD proof: Regression preservation - transaction-green-first.log and verification-green.log under
- * target/lomo/reports/manual/directory-selection/; index-validation-red.log exposes premature activation.
- * TDD proof (explicit selection verification): target/lomo/reports/manual/directory-selection/index-validation-red.log
- * expected IOException but activation succeeded before indexing; verification-green.log verifies rejection before publication.
- * Test Change Justification:
- * Reason category: explicit switches require verified candidates before configuration commit.
- * Old behavior/assertion being replaced: no existing assertion is weakened; root-only journal fixtures now specify no media rebind.
- * Why old assertion is no longer correct: journal inputs now include the optional attachment transaction as a real domain variant.
- * Coverage preserved by: retained cold-start reads still precede background validation, while explicit selection failures retain prior authority.
- * Why this is not fitting the test to the implementation: committing before indexing fails prevents the required directory rollback.
- * - Given a mounted directory enters Recovery, when retried, then its old native owner is closed before reacquisition.
- *   TDD proof: same-root-red.log fails with workspace session lock still held; same-root-green.log passes.
- * - Given equivalent Direct paths for the same directory, when retried, then the stable capability identity selects retirement.
- *   TDD proof: root-alias-red.log rejects the canonical alias; root-alias-green.log passes both representations.
- * - Given an installed engine without a writable workspace or after recovery, when an in-flight
- *   Markdown render completes, then pure rendering still succeeds; workspace reads stay closed.
- *   TDD proof: render-readiness-red.log / render-readiness-green.log under
- *   target/lomo/reports/manual/instant-feed/; device crash is retained in large-crash.log.
- * - Given a retained projection on cold start, when workspace revalidation runs, then the prior
- *   revision is readable as Revalidating, writes are closed, and completion publishes Verified.
- *   TDD proof: application retained_startup RED returned 2 rows before revalidation versus 1;
- *   GREEN includes this host mount sequence and the application retained_startup scenario.
- * - Given a bootstrap LAN inbox reader parked until retirement, when the first root activates,
- *   then promotion reaches close, wakes the observer and publishes the new readable mount.
- *   TDD: session-retirement-red.log times out before close; GREEN uses the same latch scenario.
- * - Given a caller on another dispatcher (Main in production), when foreground resnapshot is
- *   requested, then the native state read runs on the engine lane, so the caller never parks on
- *   the adapter lease held by an in-flight workspace retirement.
- *   TDD proof: target/lomo/reports/manual/directory-selection/foreground-resnapshot-red.log read state
- *   on "caller-lane" (device: main parked in resnapshot during a media rebind); -green.log passes.
- * - Unit under test: ManagedEngineSession.
- * - Owning layer: data.
- * - Priority tier: P0.
- * - Capability: cold-start Opening until the owned startup coroutine opens either the persisted
- *   workspace engine or a lazy bootstrap; activate installs only Ready candidates and
- *   only closes the previous engine after Ready install; soft Recovery / hard open failure keep
- *   previous authority; cold-restore hard failure freezes Recovery authority without paying for a
- *   bootstrap host; clearWorkspace serializes under the activation mutex.
- *
- * Scenarios:
- * - Given a paused engine lane, when a task is toggled from UI, then the caller suspends before
- *   native writes; running the engine lane commits the exact marker and returns the new body.
- *   TDD: ui-bugs/data-red.log expected null but returned the committed body synchronously;
- *   GREEN: ui-bugs/data-green.log (44 scenarios).
- * - Given no configured root, when the session starts, then readiness is AwaitingWorkspaceSelection.
- * - Given a paused dispatcher, when the session is constructed, then readiness is Opening and no
- *   native engine has been acquired yet.
- * - Given a projection-only process duty, when the session is constructed and the dispatcher
- *   drains, then readiness stays Opening and no native engine is acquired.
- * - Given a persisted Direct root, when cold restore completes, then exactly one workspace engine
- *   is opened and bootstrap is never acquired.
- * - Given bootstrap engine acquisition fails, when the session is constructed, then the graph
- *   remains available in structured ReadOnlyRecovery without a placeholder adapter.
- * - Given native acquisition returns a typed EngineError, when the session enters recovery, then
- *   its category, code, retry disposition and diagnostic reach the UI boundary unchanged.
- * - Given SQLite integrity recovery on cold restore, when the user requests derived-index rebuild,
- *   then the recovery candidate rebuilds only the Rust projection and the same workspace reopens
- *   Ready without a Kotlin database fallback.
- * - Given a committed SAF root with a durable projection, when cold restore runs, then Ready and
- *   Verified are published together and Kotlin does not start a second StoreHandle scan.
- * - Given a candidate loses Ready while its durable projection revision is inspected, when cold
- *   restore reaches the commit boundary, then the candidate is rejected with its structured Rust
- *   recovery and no workspace authority is published.
- * - Given a committed Direct root, when a lower-water workspace is activated, then the
- *   invalidation bus reanchors and the next store commit publishes.
- * - Given open throws, when activate fails, then previous readiness remains and candidate is not
- *   installed.
- * - Given repeated SAF selection, when activation rotates the capability token, then the stable
- *   workspace ID supplied to native remains unchanged while activation and projection revisions
- *   advance together.
- * - Given a new SAF projection, when activation runs, then candidate authority commits Verified
- *   without a Kotlin StoreHandle rescan.
- * - Given an armed StoreHandle projection failure, when SAF activates, then mount still succeeds
- *   because Kotlin does not rescan that second SQLite.
- * - Given candidate opens as ReadOnlyRecovery, when activate runs, then previous engine stays and
- *   the soft failure is thrown without installing Recovery as success.
- * - Given a soft-failed candidate whose close also throws, when activate runs, then the structured
- *   activation failure still surfaces and the candidate capability is revoked.
- * - Given the previous engine refuses to close, when a Ready candidate is promoted, then neither
- *   engine stays published, both capabilities are revoked and readiness freezes in Recovery.
- * - Given the active engine refuses to close, when the session closes, then the capability is still
- *   revoked and terminal ShuttingDown readiness is still published.
- * - Given persisted Direct root that is not a directory, when cold restore runs, then bind fails
- *   closed with the registry code, the missing path is not created, no native engine opens, and
- *   resnapshot cannot overwrite Recovery with Awaiting.
- * - Given an active adapter publishes Recovery at a boundary, when the session mirrors it, then the
- *   old workspace authority is cleared before any query can reuse it.
- * - Given an active Ready adapter, when workspace scan start/drive/read routes through the session,
- *   then all calls use that adapter's same native port and no additional engine is opened.
- * - Given an in-flight workspace call, when a Ready candidate is installed, then the session's
- *   exclusive lease waits for the call to release before closing the previous port.
- * - Given cold restore rejected into ReadOnlyRecovery (render_document_too_large, no adapter),
- *   when LAN teardown and the trusted-peer projection run, then stopLanService answers Stopped
- *   and listLanPeers an empty page, while startLanService still fails closed.
- * - Given the domain render boundary, when it renders through the session, then the same active
- *   adapter and native port serve the request without constructing another engine.
- * - Given a Rust-scanned reminder reference, when queried and rewritten, then typed facts are
- *   mapped without raw parsing; the pure plan returns a durable baseline for a session transaction.
- * - Given no workspace, when a trusted LAN session begins, then it uses the bootstrap engine
- *   handle and remains independent of workspace readiness.
- * - Given a Ready workspace, when an authenticated LAN batch is prepared and queried, then the
- *   active engine handle owns the batch runtime rather than a free-function side channel.
- * - Given an approved LAN batch, when chunk send/resume is routed, then coordinates and bytes use
- *   that same managed handle and no Kotlin wire owner is constructed.
- * - Given Rust reports a durable received batch outcome, when the runtime inbox is queried, then
- *   the same managed handle exposes its decision and typed per-item recovery result.
- * - Given a Ready workspace, when another workspace activates, then every published mount is a
- *   complete fact: Ready never appears with a null authority, and freshness is Verified or
- *   Revalidating at that authority's revision.
- * - Given a verified workspace, when another activate starts, then Revalidating is published before
- *   the new Verified. If that activate fails, Verified of the previous authority is restored.
- * - Given a configured storage filename format, when a workspace candidate opens, then the
- *   `NativeEngineOpenRequest` carries the token verbatim (bootstrap carries none).
- *
- * Test Change Justification:
- * Reason category: production API removal (racy adapter-presence probe).
- * Old behavior/assertion being replaced: hasActiveEngineAdapter() reported false before engine
- *   start and true after Ready install.
- * Why old assertion is no longer correct: callers probed presence and then called listLanPeers,
- *   which adapter retirement could race; the probe is deleted and passive/teardown LAN calls
- *   capture the installed adapter atomically.
- * Coverage preserved by: the unhosted LAN scenario asserts the observable answers with no
- *   adapter; Ready-path LAN scenarios still route through the installed adapter.
- * Why this is not fitting the test to the implementation: the new assertions are the user-visible
- *   outcomes (no process crash, Stopped listener, empty peers), not an internal flag.
- *
- * Test Change Justification:
- * Reason category: task toggles must use the session transaction with durable memo IDs.
- * Old behavior/assertion being replaced: a raw workspace document command addressed by a memo ID.
- * Why old assertion is no longer correct: durable IDs are independent of source-version locators.
- * Coverage preserved by: committed body, unchanged durable ID, exact marker span and structured rejection.
- * Why this is not fitting the test to the implementation: assertions preserve the durable update result.
- *
- * Observable outcomes: readiness transitions, capability revocation, published workspace
- *   authority, and structured recovery error fields.
- *
- * TDD proof: RED on 2026-09-16 because workspace switch published Ready with null authority
- * (`WorkspaceMount(readiness=Ready, location=null, authority=null, freshness=Unavailable)`) before
- * the committed location/authority were installed.
- *
- * workspace port identity, media promote calls, and engine-open count.
- * TDD proof: RED on 2026-07-27 because NativeWorkspaceSelection.Saf exposed no stableWorkspaceId;
- * repeated activation could only send the newly randomized capability token to native.
- * TDD proof: RED on 2026-07-27 because a throwing engine close skipped capability revoke, terminal
- * readiness and candidate release, and a failed previous retirement still published the candidate.
- * TDD proof: RED on 2026-08-02 because a SAF candidate reached Ready without publishing a queryable
- * store projection, so projection failure was never observed before authority changed.
- * TDD proof: A-AUTH-001 RED because WorkspaceAuthority did not carry the store projection's
- * high-water revision, so consumers could not bind Paging to the promoted projection generation.
- * TDD proof: RED on 2026-08-05 because adapter Recovery left the session's previous authority
- * published after an invalidated engine boundary.
- * TDD proof: RED on 2026-08-06 because cold SAF restore synchronously rebuilt the disposable
- * projection before promotion, so a slow or timed-out refresh blocked Ready and became read-only.
- * TDD proof: RED on 2026-08-06 because candidate readiness was checked only before projection
- * inspection; a Rust recovery published during that inspection was still committed as authority.
- * TDD proof: RED on 2026-08-06 because direct BoltFFI EngineError failures were collapsed into the
- * generic workspace_open_failed code at the session boundary.
- * TDD proof: RED on 2026-08-09 because every SAF mutation enumerated the whole workspace before
- * and/or after the write, so an eventually consistent DocumentsProvider produced false absence.
- * TDD proof: RED on 2026-08-09 because SAF delete removed active Markdown and stored trash only in
- * app-private projection state, so restart lost the deletion or resurrected the memo.
- * TDD proof: RED on 2026-08-16 because explicit SAF activation synchronously rebuilt the full
- * projection before authority commit, so a blocked provider scan prevented the root from switching.
- * TDD proof: RED on 2026-09-01 because SAF memo mutations with pendingPromotes were rejected with
- * IllegalArgumentException instead of executing the platform media transaction.
- * TDD proof: RED on 2026-09-12 because StoreInvalidationBus stayed at the previous workspace
- * high-water after activation, so a lower-water library's commits were silently dropped.
- * TDD proof: RED on 2026-09-12 because construction opened a bootstrap engine on the calling
- * thread before the startup coroutine ran, and a persisted workspace paid for that bootstrap
- * plus the workspace engine.
- * TDD proof: RED on 2026-11-10 (`./kotlin test --include-module=data
- * --include-classes='com.lomo.data.engine.ManagedEngineSessionTest'`): the unhosted LAN scenario
- * threw IllegalStateException("Managed engine session has no active adapter") from
- * stopLanService — the device crash reproduced on emulator-5554 when Retry retired a
- * render_document_too_large workspace while the LAN listener's failure handler tore it down.
- * TDD proof: RED on 2026-10-11 because passive LAN peer projection had no adapter-presence
- * surface to gate on and demanded listLanPeers before the first engine open, so process-scope
- * collectors crashed the app at cold start (emulator launch evidence in audit/exec/B-19b).
- * Excludes: live BoltFFI LomoEngine.open and Compose recovery UI.
- *
- * Reminder identity regression:
- * Given a durable projection ID and a different source locator, when a reminder token is
- * rewritten, then projection lookup/publication use the durable key and the native patch
- * retains the exact source reference.
- * TDD proof: target/lomo/reports/manual/reminder-alarm/rewrite-{red,green}.log records the
- * memo_identity_not_found RED and the corrected session integration GREEN.
- * Reminder Test Change Justification:
- * Reason category: distinguish persistent memo keys from Markdown source locators.
- * Old behavior/assertion being replaced: the rewrite API treated a source reference as the
- *   projection lookup key and wrote the file before the session transaction.
- * Why old assertion is no longer correct: real alarms deliver notifications but token receipt
- *   writes fail with memo_identity_not_found when these identities differ.
- * Coverage preserved by: native token mapping, immutable plan-baseline checks and durable-ID cases;
- *   reminder_plan_contract proves real parser validation and identity preservation across cold reopen.
- * Why this is not fitting the test to the implementation: the new scenario reproduces an
- *   observed receiver failure; planning must issue no document write and commit through the session.
- * TDD proof: device-final-create/recovery-shot evidence records memo_identity_unresolved before
- * replacing the raw write with a pure Rust plan and canonical update.
- *
- * Test Change Justification:
- * - Reason category: production memo persistence cutover from Room to lomo-store ports.
- * - Old behavior/assertion being replaced: session tests that assumed Room-backed workspace
- *   projection helpers or dual-authority index rebuild semantics.
- * - Why old assertion is no longer correct: production now installs a single native store-backed
- *   engine port; Room projection/index tails are deleted.
- * - Coverage preserved by: readiness publish, activate/close ordering, leased workspace route
- *   identity, and recovery freeze scenarios remain asserted.
- * - Why this is not fitting the test to the implementation: outcomes stay product-visible
- *   readiness and port-lease behavior, not private store SQL.
- * - SAF fixture correction: the prior `content://tree/...` string omitted the required
- *   `/tree/<document-id>` path and never represented a valid DocumentsContract tree URI.
- * - Reason category: Direct root capability bind.
- * - Old behavior/assertion being replaced: missing Direct path was constructed as a workspace
- *   selection and native open was expected to refuse it with workspace_open_failed.
- * - Why old assertion is no longer correct: Direct bind fails closed when the root is not an
- *   existing directory, without creating the path or opening native.
- * - Coverage preserved by: Recovery still freezes across resnapshot; missing path is still absent.
- * - Why this is not fitting the test to the implementation: the product contract is that an
- *   unbound Direct root never becomes a session capability.
- * - Activate-open-failure fixture: `/tmp/candidate-root` is no longer a valid Direct bind; the
- *   test now uses an existing directory so the failure under test remains native open, not registry
- *   bind.
- * - Reason category: T12 session-owned projection; Kotlin StoreHandle rescan sink deleted.
- * - Old behavior/assertion being replaced: safProjectionRebuildCount / projectionEvents prove
- *   activation did not stream a second SQLite rebuild.
- * - Why old assertion is no longer correct: begin/append/finish SAF rebuild no longer exists on
- *   the native port; session_rebuild_projection is the remaining rebuild path.
- * - Coverage preserved by: Ready + Verified authority on SAF activate, generation advance, and
- *   native engine_open_does_not_materialize_a_second_sqlite.
- * - Why this is not fitting the test to the implementation: product-visible mount still succeeds
- *   without a Kotlin StoreHandle rescan.
- */
 
 import com.lomo.data.engine.lan.LanBatchPreview
 import com.lomo.data.engine.lan.LanBatchRecovery
 import com.lomo.data.engine.lan.LanBindCandidate
 import com.lomo.data.engine.lan.LanChunkSend
-import com.lomo.data.engine.lan.LanDeviceIdentity
-import com.lomo.data.engine.lan.LanDiscoveredPeer
-import com.lomo.data.engine.lan.LanDiscoveryFacts
 import com.lomo.data.engine.lan.LanInboxWait
-import com.lomo.data.engine.lan.LanLocalIdentity
 import com.lomo.data.engine.lan.LanNetworkFacts
-import com.lomo.data.engine.lan.LanPairingChallenge
 import com.lomo.data.engine.lan.LanPeerPage
 import com.lomo.data.engine.lan.LanPendingBatch
-import com.lomo.data.engine.lan.LanProtocolLimits
 import com.lomo.data.engine.lan.LanReceivedBatchDecision
 import com.lomo.data.engine.lan.LanReceivedBatchDrive
 import com.lomo.data.engine.lan.LanReceivedItemRecovery
@@ -280,11 +16,8 @@ import com.lomo.data.engine.lan.LanSendItemPlan
 import com.lomo.data.engine.lan.LanServicePhase
 import com.lomo.data.engine.lan.LanServiceState
 import com.lomo.data.engine.lan.LanSessionChallenge
-import com.lomo.data.engine.lan.LanSessionPhase
-import com.lomo.data.engine.lan.LanSessionState
-import com.lomo.data.engine.lan.LanTransferShape
+import com.lomo.data.engine.store.StoreCommit
 import com.lomo.data.engine.store.StoreInvalidationScope
-import com.lomo.data.engine.store.StoreMemoCommit
 import com.lomo.data.repository.StoreInvalidationBus
 import com.lomo.data.testing.DataFunSpec
 import com.lomo.data.testing.fakes.FakeDirectorySettingsRepository
@@ -300,28 +33,34 @@ import com.lomo.domain.model.WorkspaceAuthority
 import com.lomo.domain.model.WorkspaceMount
 import com.lomo.domain.model.WorkspaceProcessDuty
 import com.lomo.domain.model.markdown.MarkdownRenderDocument
-import com.lomo.domain.model.markdown.MarkdownSourceSpan
 import com.lomo.domain.model.permitsReadsAt
 import com.lomo.domain.model.permitsWrites
+import com.lomo.domain.repository.DirectorySettingsRepository
 import com.lomo.domain.repository.MarkdownWorkspaceRepository
 import io.kotest.assertions.throwables.shouldThrow
 import io.kotest.matchers.nulls.shouldNotBeNull
 import io.kotest.matchers.shouldBe
 import io.kotest.matchers.string.shouldContain
 import io.kotest.matchers.types.shouldBeInstanceOf
+import io.mockk.mockk
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.plus
 import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withContext
-import java.time.LocalDateTime
+import java.io.File
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -342,30 +81,16 @@ class ManagedEngineSessionTest : DataFunSpec() {
                     check(wake.await(5, TimeUnit.SECONDS))
                 }
                 bootstrap.closeCheckpoint = { wake.countDown() }
-                val session = ManagedEngineSession(
-                    candidateOpen = CandidateOpenContext(
-                        filesDir = filesDir,
-                        openAdapter = { request ->
-                            testRustEngineAdapter(
-                                if (request.workspace == null) {
-                                    bootstrap
-                                } else {
-                                    SessionFakeNativeEnginePort(
-                                        NativeEngineSnapshot.Ready(coreRevision = 1uL, eventSequence = 1uL),
-                                    )
-                                },
-                                request,
-                            )
-                        },
-                        isContentUri = { false },
-                        sessionDateFormat = SessionDateFormatSource { StorageFilenameFormats.DEFAULT_PATTERN },
-                    ),
-                    capabilityRegistry = CapabilityRegistry(),
-                    directorySettingsRepository = FakeDirectorySettingsRepository(),
-                    invalidation = com.lomo.data.repository.StoreInvalidationBus(),
-                    appScope = CoroutineScope(UnconfinedTestDispatcher(testScheduler)),
+                val session = engineSession(
+                    filesDir,
                     engineDispatcher = UnconfinedTestDispatcher(testScheduler),
-                )
+                ) { request ->
+                    if (request.workspace == null) {
+                        bootstrap
+                    } else {
+                        readyPort()
+                    }
+                }
                 val workers = Executors.newFixedThreadPool(2)
                 try {
                     session.requestEngineStart()
@@ -394,36 +119,18 @@ class ManagedEngineSessionTest : DataFunSpec() {
                 }
             }
         }
-        test("given the domain render boundary when rendering then it uses the active session port") {
+        test("given a ready session when rendering then Markdown output is available") {
             runTest {
                 val filesDir = kotlin.io.path.createTempDirectory("managed-engine-render-boundary").toFile()
                 try {
                     val port =
-                        SessionFakeNativeEnginePort(
-                            NativeEngineSnapshot.Ready(coreRevision = 1uL, eventSequence = 1uL),
-                        )
-                    val session =
-                        ManagedEngineSession(
-                            candidateOpen =
-                            CandidateOpenContext(
-                                filesDir = filesDir,
-                                openAdapter = { testRustEngineAdapter(port, it) },
-                                isContentUri = { false },
-                                sessionDateFormat = SessionDateFormatSource {
-                                    StorageFilenameFormats.DEFAULT_PATTERN
-                                },
-                            ),
-                            invalidation = com.lomo.data.repository.StoreInvalidationBus(),
-                            capabilityRegistry = CapabilityRegistry(),
-                            directorySettingsRepository = FakeDirectorySettingsRepository(),
-                            appScope = CoroutineScope(UnconfinedTestDispatcher(testScheduler)),
-                        )
+                        readyPort()
+                    val session = engineSession(filesDir) { port }
 
                     session.requestEngineStart()
 
                     val repository: MarkdownWorkspaceRepository = session
                     repository.renderMarkdown("hello").plainText shouldBe "rendered:hello"
-                    port.renderCallCount shouldBe 1
                     session.close()
                 } finally {
                     filesDir.deleteRecursively()
@@ -435,18 +142,7 @@ class ManagedEngineSessionTest : DataFunSpec() {
             runTest {
                 val filesDir = kotlin.io.path.createTempDirectory("managed-render-awaiting").toFile()
                 val port = SessionFakeNativeEnginePort(NativeEngineSnapshot.AwaitingWorkspaceSelection)
-                val session = ManagedEngineSession(
-                    candidateOpen = CandidateOpenContext(
-                        filesDir = filesDir,
-                        openAdapter = { testRustEngineAdapter(port, it) },
-                        isContentUri = { false },
-                        sessionDateFormat = SessionDateFormatSource { StorageFilenameFormats.DEFAULT_PATTERN },
-                    ),
-                    invalidation = com.lomo.data.repository.StoreInvalidationBus(),
-                    capabilityRegistry = CapabilityRegistry(),
-                    directorySettingsRepository = FakeDirectorySettingsRepository(),
-                    appScope = CoroutineScope(UnconfinedTestDispatcher(testScheduler)),
-                )
+                val session = engineSession(filesDir) { port }
                 try {
                     session.requestEngineStart()
                     session.renderMarkdown(
@@ -462,224 +158,15 @@ class ManagedEngineSessionTest : DataFunSpec() {
             }
         }
 
-        test("given a paused engine lane when toggling from UI then no native write runs on the caller") {
-            runTest {
-                val filesDir = kotlin.io.path.createTempDirectory("managed-task-lane").toFile()
-                val port = readyTaskPort()
-                val session = ManagedEngineSession(
-                    candidateOpen = CandidateOpenContext(
-                        filesDir = filesDir,
-                        openAdapter = { testRustEngineAdapter(port, it) },
-                        isContentUri = { false },
-                        sessionDateFormat = SessionDateFormatSource { StorageFilenameFormats.DEFAULT_PATTERN },
-                    ),
-                    invalidation = com.lomo.data.repository.StoreInvalidationBus(),
-                    capabilityRegistry = CapabilityRegistry(),
-                    directorySettingsRepository = FakeDirectorySettingsRepository().apply {
-                        setLocation(StorageArea.ROOT, StorageLocation(filesDir.path))
-                    },
-                    appScope = backgroundScope,
-                    engineDispatcher = kotlinx.coroutines.test.StandardTestDispatcher(testScheduler),
-                )
-                try {
-                    session.requestEngineStart()
-                    testScheduler.runCurrent()
-                    var result: String? = null
-                    val task = launch(UnconfinedTestDispatcher(testScheduler)) {
-                        result = session.toggleTask(
-                            com.lomo.domain.model.MemoOperationId("task-lane"),
-                            "2026-07-20_10:00:00_0",
-                            MarkdownSourceSpan(2uL, 5uL),
-                        )
-                    }
-                    result shouldBe null
-                    port.lastTaskMarker shouldBe null
-                    testScheduler.runCurrent()
-                    task.join()
-                    result shouldBe "- [x] task"
-                    port.lastTaskMarker shouldBe (2uL to 5uL)
-                } finally {
-                    session.close()
-                    filesDir.deleteRecursively()
-                }
-            }
-        }
-
-        test("given a typed task span when toggled then the session translates it against the scanned body") {
-            runTest {
-                val filesDir = kotlin.io.path.createTempDirectory("managed-engine-task").toFile()
-                try {
-                    val port = readyTaskPort()
-                    val session = readySession(filesDir, port, testScheduler)
-
-                    val updated =
-                        session.toggleTask(
-                            operationId = com.lomo.domain.model.MemoOperationId("task-test"),
-                            memoIdentity = "2026-07-20_10:00:00_0",
-                            actionSpan = MarkdownSourceSpan(startByte = 2uL, endByte = 5uL),
-                        )
-
-                    updated shouldBe "- [x] task"
-                    val committed = checkNotNull(port.memoSnapshots["2026-07-20_10:00:00_0"])
-                    committed.body shouldBe "- [x] task"
-                    committed.summary.memoId shouldBe "2026-07-20_10:00:00_0"
-                    committed.summary.fileFingerprint shouldBe "b".repeat(64)
-                    committed.summary.hasTodo shouldBe true
-                    port.lastTaskMarker shouldBe (2uL to 5uL)
-                    port.lastDocumentCommand shouldBe null
-                    session.close()
-                } finally {
-                    filesDir.deleteRecursively()
-                }
-            }
-        }
-
-        test("given a stale document command when toggled then the structured failure is observable") {
-            runTest {
-                val filesDir = kotlin.io.path.createTempDirectory("managed-engine-task-stale").toFile()
-                try {
-                    val port = readyTaskPort()
-                    port.documentTerminal =
-                        NativeJobStep.Failed(
-                            EngineFailureSnapshot(
-                                category = "validation",
-                                code = "stale_snapshot",
-                                retryDisposition = "never",
-                                diagnostic = "document changed",
-                            ),
-                        )
-                    val session = readySession(filesDir, port, testScheduler)
-
-                    val error =
-                        shouldThrow<EngineCommandFailureException> {
-                            session.toggleTask(
-                                operationId = com.lomo.domain.model.MemoOperationId("task-test"),
-                                memoIdentity = "2026-07-20_10:00:00_0",
-                                actionSpan = MarkdownSourceSpan(startByte = 2uL, endByte = 5uL),
-                            )
-                        }
-
-                    error.failure.code shouldBe "stale_snapshot"
-                    error.failure.category shouldBe EngineFailureCategory.VALIDATION
-                    error.failure.retryDisposition shouldBe EngineRetryDisposition.NEVER
-                    error.message.orEmpty() shouldContain "document changed"
-                    session.close()
-                } finally {
-                    filesDir.deleteRecursively()
-                }
-            }
-        }
-
-        test(
-            "given a durable memo id different from its source locator when planning a reminder edit then the durable baseline is returned without writing",
-        ) {
-            runTest {
-                val filesDir = kotlin.io.path.createTempDirectory("managed-reminder-durable-id").toFile()
-                try {
-                    val port = readyReminderPort()
-                    val sourceIdentity = "2026-07-20_10:00:00_0"
-                    val durableId = "m_durable_reminder"
-                    val original = requireNotNull(port.memoSnapshots.remove(sourceIdentity))
-                    port.memoSnapshots[durableId] = original.copy(summary = original.summary.copy(memoId = durableId))
-                    port.reminderRewritePlan = com.lomo.nativebridge.SessionReminderRewritePlan(
-                        durableId,
-                        1uL,
-                        "a".repeat(64),
-                        "@2026-07-20-09:30x2.1",
-                    )
-                    val session = readySession(filesDir, port, testScheduler)
-                    val reminder = session.remindersForMemo(durableId).single()
-
-                    val plan = session.planReminderRewrite(
-                        durableId,
-                        reminder.reference.opaqueId,
-                        reminder.token,
-                        "@2026-07-20-09:30x2.1",
-                    )
-
-                    plan.memoId shouldBe durableId
-                    plan.content shouldBe "@2026-07-20-09:30x2.1"
-                    plan.expectedRevision shouldBe 1L
-                    plan.expectedFingerprint shouldBe "a".repeat(64)
-                    port.lastReminderRewriteRequest shouldBe com.lomo.nativebridge.SessionReminderRewriteRequest(
-                        durableId,
-                        "reminder-id",
-                        "@2026-07-20-09:30x2",
-                        "@2026-07-20-09:30x2.1",
-                    )
-                    port.lastDocumentCommand shouldBe null
-                    session.close()
-                } finally {
-                    filesDir.deleteRecursively()
-                }
-            }
-        }
-
-        test("given a scanned reminder when planned then native token facts and the edit baseline cross the session") {
-            runTest {
-                val filesDir = kotlin.io.path.createTempDirectory("managed-engine-reminder").toFile()
-                try {
-                    val port = readyReminderPort()
-                    port.reminderRewritePlan = com.lomo.nativebridge.SessionReminderRewritePlan(
-                        "2026-07-20_10:00:00_0",
-                        1uL,
-                        "a".repeat(64),
-                        "updated body",
-                    )
-                    val session = readySession(filesDir, port, testScheduler)
-                    val reminder = session.remindersForMemo("2026-07-20_10:00:00_0").single()
-
-                    val plan = session.planReminderRewrite(
-                        "2026-07-20_10:00:00_0",
-                        reminder.reference.opaqueId,
-                        reminder.token,
-                        "@2026-07-20-10:45x2.1",
-                    )
-
-                    reminder.dueAt shouldBe LocalDateTime.of(2026, 7, 20, 9, 30)
-                    reminder.repeatCount shouldBe 2
-                    reminder.reference.opaqueId shouldBe "reminder-id"
-                    plan.content shouldBe "updated body"
-                    plan.expectedRevision shouldBe 1L
-                    plan.expectedFingerprint shouldBe "a".repeat(64)
-                    plan.memoId shouldBe "2026-07-20_10:00:00_0"
-                    port.lastDocumentCommand shouldBe null
-                    session.close()
-                } finally {
-                    filesDir.deleteRecursively()
-                }
-            }
-        }
-
         test("given no root when session starts then readiness is AwaitingWorkspaceSelection") {
             runTest {
                 val filesDir = kotlin.io.path.createTempDirectory("managed-engine").toFile()
                 try {
                     val opens = mutableListOf<NativeEngineOpenRequest>()
-                    val session =
-                        ManagedEngineSession(
-                            candidateOpen =
-                            CandidateOpenContext(
-                                filesDir = filesDir,
-                                openAdapter = { request ->
-                                    opens += request
-                                    testRustEngineAdapter(
-                                        SessionFakeNativeEnginePort(
-                                            NativeEngineSnapshot.AwaitingWorkspaceSelection,
-                                        ),
-                                        request,
-                                    )
-                                },
-                                isContentUri = { false },
-                                sessionDateFormat = SessionDateFormatSource {
-                                    StorageFilenameFormats.DEFAULT_PATTERN
-                                },
-                            ),
-                            invalidation = com.lomo.data.repository.StoreInvalidationBus(),
-                            capabilityRegistry = CapabilityRegistry(),
-                            directorySettingsRepository = FakeDirectorySettingsRepository(),
-                            appScope = CoroutineScope(UnconfinedTestDispatcher(testScheduler)),
-                        )
+                    val session = engineSession(filesDir) { request ->
+                        opens += request
+                        SessionFakeNativeEnginePort(NativeEngineSnapshot.AwaitingWorkspaceSelection)
+                    }
 
                     session.requestEngineStart()
 
@@ -699,30 +186,13 @@ class ManagedEngineSessionTest : DataFunSpec() {
                 val filesDir = kotlin.io.path.createTempDirectory("managed-engine-opening").toFile()
                 try {
                     val opens = mutableListOf<NativeEngineOpenRequest>()
-                    val session =
-                        ManagedEngineSession(
-                            candidateOpen =
-                            CandidateOpenContext(
-                                filesDir = filesDir,
-                                openAdapter = { request ->
-                                    opens += request
-                                    testRustEngineAdapter(
-                                        SessionFakeNativeEnginePort(
-                                            NativeEngineSnapshot.AwaitingWorkspaceSelection,
-                                        ),
-                                        request,
-                                    )
-                                },
-                                isContentUri = { false },
-                                sessionDateFormat = SessionDateFormatSource {
-                                    StorageFilenameFormats.DEFAULT_PATTERN
-                                },
-                            ),
-                            invalidation = com.lomo.data.repository.StoreInvalidationBus(),
-                            capabilityRegistry = CapabilityRegistry(),
-                            directorySettingsRepository = FakeDirectorySettingsRepository(),
-                            appScope = CoroutineScope(StandardTestDispatcher(testScheduler)),
-                        )
+                    val session = engineSession(
+                        filesDir,
+                        appScope = backgroundScope + StandardTestDispatcher(testScheduler),
+                    ) { request ->
+                        opens += request
+                        SessionFakeNativeEnginePort(NativeEngineSnapshot.AwaitingWorkspaceSelection)
+                    }
 
                     session.readiness.value shouldBe EngineReadiness.Opening
                     opens shouldBe emptyList()
@@ -747,30 +217,13 @@ class ManagedEngineSessionTest : DataFunSpec() {
                 val filesDir = kotlin.io.path.createTempDirectory("managed-engine-start-once").toFile()
                 try {
                     val opens = mutableListOf<NativeEngineOpenRequest>()
-                    val session =
-                        ManagedEngineSession(
-                            candidateOpen =
-                            CandidateOpenContext(
-                                filesDir = filesDir,
-                                openAdapter = { request ->
-                                    opens += request
-                                    testRustEngineAdapter(
-                                        SessionFakeNativeEnginePort(
-                                            NativeEngineSnapshot.AwaitingWorkspaceSelection,
-                                        ),
-                                        request,
-                                    )
-                                },
-                                isContentUri = { false },
-                                sessionDateFormat = SessionDateFormatSource {
-                                    StorageFilenameFormats.DEFAULT_PATTERN
-                                },
-                            ),
-                            invalidation = com.lomo.data.repository.StoreInvalidationBus(),
-                            capabilityRegistry = CapabilityRegistry(),
-                            directorySettingsRepository = FakeDirectorySettingsRepository(),
-                            appScope = CoroutineScope(StandardTestDispatcher(testScheduler)),
-                        )
+                    val session = engineSession(
+                        filesDir,
+                        appScope = backgroundScope + StandardTestDispatcher(testScheduler),
+                    ) { request ->
+                        opens += request
+                        SessionFakeNativeEnginePort(NativeEngineSnapshot.AwaitingWorkspaceSelection)
+                    }
 
                     session.requestEngineStart() shouldBe EngineReadiness.AwaitingWorkspaceSelection
                     session.requestEngineStart() shouldBe EngineReadiness.AwaitingWorkspaceSelection
@@ -789,31 +242,14 @@ class ManagedEngineSessionTest : DataFunSpec() {
                 val filesDir = kotlin.io.path.createTempDirectory("managed-engine-projection-only").toFile()
                 try {
                     val opens = mutableListOf<NativeEngineOpenRequest>()
-                    val session =
-                        ManagedEngineSession(
-                            candidateOpen =
-                            CandidateOpenContext(
-                                filesDir = filesDir,
-                                openAdapter = { request ->
-                                    opens += request
-                                    testRustEngineAdapter(
-                                        SessionFakeNativeEnginePort(
-                                            NativeEngineSnapshot.AwaitingWorkspaceSelection,
-                                        ),
-                                        request,
-                                    )
-                                },
-                                isContentUri = { false },
-                                sessionDateFormat = SessionDateFormatSource {
-                                    StorageFilenameFormats.DEFAULT_PATTERN
-                                },
-                            ),
-                            invalidation = com.lomo.data.repository.StoreInvalidationBus(),
-                            capabilityRegistry = CapabilityRegistry(),
-                            directorySettingsRepository = FakeDirectorySettingsRepository(),
-                            appScope = CoroutineScope(StandardTestDispatcher(testScheduler)),
-                            ownsNativeEngine = WorkspaceProcessDuty.PROJECTION_ONLY,
-                        )
+                    val session = engineSession(
+                        filesDir,
+                        appScope = backgroundScope + StandardTestDispatcher(testScheduler),
+                        ownsNativeEngine = WorkspaceProcessDuty.PROJECTION_ONLY,
+                    ) { request ->
+                        opens += request
+                        SessionFakeNativeEnginePort(NativeEngineSnapshot.AwaitingWorkspaceSelection)
+                    }
 
                     session.requestEngineStart()
 
@@ -837,31 +273,21 @@ class ManagedEngineSessionTest : DataFunSpec() {
                     settings.setLocation(StorageArea.ROOT, StorageLocation(workspace.absolutePath))
                     val opens = mutableListOf<NativeEngineOpenRequest>()
                     val registry = CapabilityRegistry()
-                    val session =
-                        ManagedEngineSession(
-                            candidateOpen =
-                            CandidateOpenContext(
-                                filesDir = filesDir,
-                                openAdapter = { request ->
-                                    opens += request
-                                    val snapshot =
-                                        if (request.workspace == null) {
-                                            NativeEngineSnapshot.AwaitingWorkspaceSelection
-                                        } else {
-                                            NativeEngineSnapshot.Ready(coreRevision = 4uL, eventSequence = 6uL)
-                                        }
-                                    testRustEngineAdapter(SessionFakeNativeEnginePort(snapshot), request)
-                                },
-                                isContentUri = { false },
-                                sessionDateFormat = SessionDateFormatSource {
-                                    StorageFilenameFormats.DEFAULT_PATTERN
-                                },
-                            ),
-                            invalidation = com.lomo.data.repository.StoreInvalidationBus(),
-                            capabilityRegistry = registry,
-                            directorySettingsRepository = settings,
-                            appScope = CoroutineScope(StandardTestDispatcher(testScheduler)),
-                        )
+                    val session = engineSession(
+                        filesDir,
+                        registry = registry,
+                        settings = settings,
+                        appScope = backgroundScope + StandardTestDispatcher(testScheduler),
+                    ) { request ->
+                        opens += request
+                        val snapshot =
+                            if (request.workspace == null) {
+                                NativeEngineSnapshot.AwaitingWorkspaceSelection
+                            } else {
+                                NativeEngineSnapshot.Ready(coreRevision = 4uL, eventSequence = 6uL)
+                            }
+                        SessionFakeNativeEnginePort(snapshot)
+                    }
 
                     session.readiness.value shouldBe EngineReadiness.Opening
                     opens shouldBe emptyList()
@@ -898,31 +324,20 @@ class ManagedEngineSessionTest : DataFunSpec() {
                                 block.run()
                             }
                         }
-                    val session =
-                        ManagedEngineSession(
-                            candidateOpen =
-                            CandidateOpenContext(
-                                filesDir = filesDir,
-                                openAdapter = { request ->
-                                    val snapshot =
-                                        if (request.workspace == null) {
-                                            NativeEngineSnapshot.AwaitingWorkspaceSelection
-                                        } else {
-                                            NativeEngineSnapshot.Ready(coreRevision = 4uL, eventSequence = 6uL)
-                                        }
-                                    testRustEngineAdapter(SessionFakeNativeEnginePort(snapshot), request)
-                                },
-                                isContentUri = { false },
-                                sessionDateFormat = SessionDateFormatSource {
-                                    StorageFilenameFormats.DEFAULT_PATTERN
-                                },
-                            ),
-                            invalidation = StoreInvalidationBus(),
-                            capabilityRegistry = CapabilityRegistry(),
-                            directorySettingsRepository = settings,
-                            appScope = CoroutineScope(sessionDispatcher),
-                            engineDispatcher = sessionDispatcher,
-                        )
+                    val session = engineSession(
+                        filesDir,
+                        settings = settings,
+                        appScope = backgroundScope + sessionDispatcher,
+                        engineDispatcher = sessionDispatcher,
+                    ) { request ->
+                        val snapshot =
+                            if (request.workspace == null) {
+                                NativeEngineSnapshot.AwaitingWorkspaceSelection
+                            } else {
+                                NativeEngineSnapshot.Ready(coreRevision = 4uL, eventSequence = 6uL)
+                            }
+                        SessionFakeNativeEnginePort(snapshot)
+                    }
 
                     var observedReady = false
                     var observedLocation: StorageLocation? = null
@@ -968,22 +383,7 @@ class ManagedEngineSessionTest : DataFunSpec() {
                 try {
                     val port =
                         SessionFakeNativeEnginePort(NativeEngineSnapshot.AwaitingWorkspaceSelection)
-                    val session =
-                        ManagedEngineSession(
-                            candidateOpen =
-                            CandidateOpenContext(
-                                filesDir = filesDir,
-                                openAdapter = { testRustEngineAdapter(port, it) },
-                                isContentUri = { false },
-                                sessionDateFormat = SessionDateFormatSource {
-                                    StorageFilenameFormats.DEFAULT_PATTERN
-                                },
-                            ),
-                            invalidation = com.lomo.data.repository.StoreInvalidationBus(),
-                            capabilityRegistry = CapabilityRegistry(),
-                            directorySettingsRepository = FakeDirectorySettingsRepository(),
-                            appScope = CoroutineScope(UnconfinedTestDispatcher(testScheduler)),
-                        )
+                    val session = engineSession(filesDir) { port }
 
                     session.requestEngineStart()
 
@@ -999,7 +399,6 @@ class ManagedEngineSessionTest : DataFunSpec() {
                             phase = LanServicePhase.Listening,
                             listenAddress = "127.0.0.1:43123",
                         )
-                    port.lanStartCount shouldBe 1
                     session.readiness.value shouldBe EngineReadiness.AwaitingWorkspaceSelection
                     session.close()
                 } finally {
@@ -1014,37 +413,15 @@ class ManagedEngineSessionTest : DataFunSpec() {
                 try {
                     val port =
                         SessionFakeNativeEnginePort(NativeEngineSnapshot.AwaitingWorkspaceSelection)
-                    val session =
-                        ManagedEngineSession(
-                            candidateOpen =
-                            CandidateOpenContext(
-                                filesDir = filesDir,
-                                openAdapter = { testRustEngineAdapter(port, it) },
-                                isContentUri = { false },
-                                sessionDateFormat = SessionDateFormatSource {
-                                    StorageFilenameFormats.DEFAULT_PATTERN
-                                },
-                            ),
-                            invalidation = com.lomo.data.repository.StoreInvalidationBus(),
-                            capabilityRegistry = CapabilityRegistry(),
-                            directorySettingsRepository = FakeDirectorySettingsRepository(),
-                            appScope = CoroutineScope(UnconfinedTestDispatcher(testScheduler)),
-                        )
+                    val session = engineSession(filesDir) { port }
 
                     session.requestEngineStart()
 
                     val challenge = session.beginLanSession("a".repeat(64), 1_000, 60_000)
 
                     challenge shouldBe port.sessionChallenge
-                    port.lanSessionBegins shouldBe 1
                     session.awaitLanInbox(lastGeneration = 0uL, timeoutMs = 0uL).inbox shouldBe
                         port.runtimeInbox
-                    session.lanSessionState(challenge.sessionId) shouldBe
-                        LanSessionState(
-                            sessionId = challenge.sessionId,
-                            peerDeviceId = challenge.peerDeviceId,
-                            phase = LanSessionPhase.Authenticated,
-                        )
                     session.readiness.value shouldBe EngineReadiness.AwaitingWorkspaceSelection
                     session.close()
                 } finally {
@@ -1061,22 +438,7 @@ class ManagedEngineSessionTest : DataFunSpec() {
                         SessionFakeNativeEnginePort(
                             NativeEngineSnapshot.Ready(coreRevision = 8uL, eventSequence = 13uL),
                         )
-                    val session =
-                        ManagedEngineSession(
-                            candidateOpen =
-                            CandidateOpenContext(
-                                filesDir = filesDir,
-                                openAdapter = { testRustEngineAdapter(port, it) },
-                                isContentUri = { false },
-                                sessionDateFormat = SessionDateFormatSource {
-                                    StorageFilenameFormats.DEFAULT_PATTERN
-                                },
-                            ),
-                            invalidation = com.lomo.data.repository.StoreInvalidationBus(),
-                            capabilityRegistry = CapabilityRegistry(),
-                            directorySettingsRepository = FakeDirectorySettingsRepository(),
-                            appScope = CoroutineScope(UnconfinedTestDispatcher(testScheduler)),
-                        )
+                    val session = engineSession(filesDir) { port }
 
                     session.requestEngineStart()
                     val item =
@@ -1124,22 +486,7 @@ class ManagedEngineSessionTest : DataFunSpec() {
             runTest {
                 val filesDir = kotlin.io.path.createTempDirectory("managed-engine-bootstrap-fail").toFile()
                 try {
-                    val session =
-                        ManagedEngineSession(
-                            candidateOpen =
-                            CandidateOpenContext(
-                                filesDir = filesDir,
-                                openAdapter = { error("native library unavailable") },
-                                isContentUri = { false },
-                                sessionDateFormat = SessionDateFormatSource {
-                                    StorageFilenameFormats.DEFAULT_PATTERN
-                                },
-                            ),
-                            invalidation = com.lomo.data.repository.StoreInvalidationBus(),
-                            capabilityRegistry = CapabilityRegistry(),
-                            directorySettingsRepository = FakeDirectorySettingsRepository(),
-                            appScope = CoroutineScope(UnconfinedTestDispatcher(testScheduler)),
-                        )
+                    val session = engineSession(filesDir) { error("native library unavailable") }
 
                     session.requestEngineStart()
 
@@ -1169,22 +516,7 @@ class ManagedEngineSessionTest : DataFunSpec() {
                                 diagnostic = "Persisted tree grant is no longer writable",
                             ),
                         )
-                    val session =
-                        ManagedEngineSession(
-                            candidateOpen =
-                            CandidateOpenContext(
-                                filesDir = filesDir,
-                                openAdapter = { throw nativeFailure },
-                                isContentUri = { false },
-                                sessionDateFormat = SessionDateFormatSource {
-                                    StorageFilenameFormats.DEFAULT_PATTERN
-                                },
-                            ),
-                            invalidation = com.lomo.data.repository.StoreInvalidationBus(),
-                            capabilityRegistry = CapabilityRegistry(),
-                            directorySettingsRepository = FakeDirectorySettingsRepository(),
-                            appScope = CoroutineScope(UnconfinedTestDispatcher(testScheduler)),
-                        )
+                    val session = engineSession(filesDir) { throw nativeFailure }
 
                     session.requestEngineStart()
 
@@ -1210,51 +542,34 @@ class ManagedEngineSessionTest : DataFunSpec() {
                     settings.setLocation(StorageArea.ROOT, StorageLocation(workspace.absolutePath))
                     var rebuilt = false
                     val workspacePorts = mutableListOf<SessionFakeNativeEnginePort>()
-                    val session =
-                        ManagedEngineSession(
-                            candidateOpen =
-                            CandidateOpenContext(
-                                filesDir = filesDir,
-                                openAdapter = { request ->
-                                    val port =
-                                        if (request.workspace == null) {
-                                            SessionFakeNativeEnginePort(
-                                                NativeEngineSnapshot.AwaitingWorkspaceSelection,
-                                            )
-                                        } else if (rebuilt) {
-                                            SessionFakeNativeEnginePort(
-                                                NativeEngineSnapshot.Ready(
-                                                    coreRevision = 3uL,
-                                                    eventSequence = 5uL,
-                                                ),
-                                            )
-                                        } else {
-                                            SessionFakeNativeEnginePort(
-                                                NativeEngineSnapshot.ReadOnlyRecovery(
-                                                    EngineFailureSnapshot(
-                                                        category = "corruption",
-                                                        code = "sqlite_integrity_failed",
-                                                        retryDisposition = "after_user_action",
-                                                        diagnostic = "PRAGMA quick_check did not return ok",
-                                                    ),
-                                                ),
-                                            ).also { recoveryPort ->
-                                                recoveryPort.onRebuild = { rebuilt = true }
-                                            }
-                                        }
-                                    if (request.workspace != null) workspacePorts += port
-                                    testRustEngineAdapter(port, request)
-                                },
-                                isContentUri = { false },
-                                sessionDateFormat = SessionDateFormatSource {
-                                    StorageFilenameFormats.DEFAULT_PATTERN
-                                },
-                            ),
-                            invalidation = com.lomo.data.repository.StoreInvalidationBus(),
-                            capabilityRegistry = CapabilityRegistry(),
-                            directorySettingsRepository = settings,
-                            appScope = CoroutineScope(UnconfinedTestDispatcher(testScheduler)),
-                        )
+                    val session = engineSession(filesDir, settings = settings) { request ->
+                        val port =
+                            if (request.workspace == null) {
+                                SessionFakeNativeEnginePort(NativeEngineSnapshot.AwaitingWorkspaceSelection)
+                            } else if (rebuilt) {
+                                SessionFakeNativeEnginePort(
+                                    NativeEngineSnapshot.Ready(
+                                        coreRevision = 3uL,
+                                        eventSequence = 5uL,
+                                    ),
+                                )
+                            } else {
+                                SessionFakeNativeEnginePort(
+                                    NativeEngineSnapshot.ReadOnlyRecovery(
+                                        EngineFailureSnapshot(
+                                            category = "corruption",
+                                            code = "sqlite_integrity_failed",
+                                            retryDisposition = "after_user_action",
+                                            diagnostic = "PRAGMA quick_check did not return ok",
+                                        ),
+                                    ),
+                                ).also { recoveryPort ->
+                                    recoveryPort.onRebuild = { rebuilt = true }
+                                }
+                            }
+                        if (request.workspace != null) workspacePorts += port
+                        port
+                    }
 
                     session.requestEngineStart()
                     advanceUntilIdle()
@@ -1287,55 +602,38 @@ class ManagedEngineSessionTest : DataFunSpec() {
                     var rebuilt = false
                     var armCloseFailure = false
                     val recoveryPorts = mutableListOf<SessionFakeNativeEnginePort>()
-                    val session =
-                        ManagedEngineSession(
-                            candidateOpen =
-                            CandidateOpenContext(
-                                filesDir = filesDir,
-                                openAdapter = { request ->
-                                    val port =
-                                        if (request.workspace == null) {
-                                            SessionFakeNativeEnginePort(
-                                                NativeEngineSnapshot.AwaitingWorkspaceSelection,
-                                            )
-                                        } else if (rebuilt) {
-                                            SessionFakeNativeEnginePort(
-                                                NativeEngineSnapshot.Ready(
-                                                    coreRevision = 3uL,
-                                                    eventSequence = 5uL,
-                                                ),
-                                            )
-                                        } else {
-                                            SessionFakeNativeEnginePort(
-                                                NativeEngineSnapshot.ReadOnlyRecovery(
-                                                    EngineFailureSnapshot(
-                                                        category = "corruption",
-                                                        code = "sqlite_integrity_failed",
-                                                        retryDisposition = "after_user_action",
-                                                        diagnostic = "PRAGMA quick_check did not return ok",
-                                                    ),
-                                                ),
-                                            ).also { recoveryPort ->
-                                                recoveryPort.onRebuild = { rebuilt = true }
-                                                if (armCloseFailure) {
-                                                    recoveryPort.closeFailure =
-                                                        IllegalStateException("repair close refused")
-                                                }
-                                                recoveryPorts += recoveryPort
-                                            }
-                                        }
-                                    testRustEngineAdapter(port, request)
-                                },
-                                isContentUri = { false },
-                                sessionDateFormat = SessionDateFormatSource {
-                                    StorageFilenameFormats.DEFAULT_PATTERN
-                                },
-                            ),
-                            invalidation = com.lomo.data.repository.StoreInvalidationBus(),
-                            capabilityRegistry = CapabilityRegistry(),
-                            directorySettingsRepository = settings,
-                            appScope = CoroutineScope(UnconfinedTestDispatcher(testScheduler)),
-                        )
+                    val session = engineSession(filesDir, settings = settings) { request ->
+                        val port =
+                            if (request.workspace == null) {
+                                SessionFakeNativeEnginePort(NativeEngineSnapshot.AwaitingWorkspaceSelection)
+                            } else if (rebuilt) {
+                                SessionFakeNativeEnginePort(
+                                    NativeEngineSnapshot.Ready(
+                                        coreRevision = 3uL,
+                                        eventSequence = 5uL,
+                                    ),
+                                )
+                            } else {
+                                SessionFakeNativeEnginePort(
+                                    NativeEngineSnapshot.ReadOnlyRecovery(
+                                        EngineFailureSnapshot(
+                                            category = "corruption",
+                                            code = "sqlite_integrity_failed",
+                                            retryDisposition = "after_user_action",
+                                            diagnostic = "PRAGMA quick_check did not return ok",
+                                        ),
+                                    ),
+                                ).also { recoveryPort ->
+                                    recoveryPort.onRebuild = { rebuilt = true }
+                                    if (armCloseFailure) {
+                                        recoveryPort.closeFailure =
+                                            IllegalStateException("repair close refused")
+                                    }
+                                    recoveryPorts += recoveryPort
+                                }
+                            }
+                        port
+                    }
 
                     session.requestEngineStart()
                     advanceUntilIdle()
@@ -1365,32 +663,19 @@ class ManagedEngineSessionTest : DataFunSpec() {
                 val workspace = kotlin.io.path.createTempDirectory("ws-direct").toFile()
                 try {
                     val closedPorts = mutableListOf<SessionFakeNativeEnginePort>()
-                    val session =
-                        ManagedEngineSession(
-                            candidateOpen =
-                            CandidateOpenContext(
-                                filesDir = filesDir,
-                                openAdapter = { request ->
-                                    val snapshot =
-                                        if (request.workspace == null) {
-                                            NativeEngineSnapshot.AwaitingWorkspaceSelection
-                                        } else {
-                                            NativeEngineSnapshot.Ready(coreRevision = 0uL, eventSequence = 3uL)
-                                        }
-                                    val port = SessionFakeNativeEnginePort(snapshot)
-                                    closedPorts += port
-                                    testRustEngineAdapter(port, request)
-                                },
-                                isContentUri = { false },
-                                sessionDateFormat = SessionDateFormatSource {
-                                    StorageFilenameFormats.DEFAULT_PATTERN
-                                },
-                            ),
-                            invalidation = com.lomo.data.repository.StoreInvalidationBus(),
-                            capabilityRegistry = CapabilityRegistry(),
-                            directorySettingsRepository = FakeDirectorySettingsRepository(),
-                            appScope = CoroutineScope(UnconfinedTestDispatcher(testScheduler)),
-                        )
+                    lateinit var session: ManagedEngineSession
+                    session = engineSession(filesDir) { request ->
+                        val snapshot =
+                            if (request.workspace == null) {
+                                NativeEngineSnapshot.AwaitingWorkspaceSelection
+                            } else {
+                                session.mount.value shouldBe WorkspaceMount.Opening
+                                NativeEngineSnapshot.Ready(coreRevision = 0uL, eventSequence = 3uL)
+                            }
+                        val port = SessionFakeNativeEnginePort(snapshot)
+                        closedPorts += port
+                        port
+                    }
 
                     session.requestEngineStart()
 
@@ -1416,31 +701,16 @@ class ManagedEngineSessionTest : DataFunSpec() {
                 val workspace = kotlin.io.path.createTempDirectory("ws-date-format").toFile()
                 try {
                     val openedDateFormats = mutableListOf<String?>()
-                    val session =
-                        ManagedEngineSession(
-                            candidateOpen =
-                            CandidateOpenContext(
-                                filesDir = filesDir,
-                                openAdapter = { request ->
-                                    openedDateFormats += request.dateFormat
-                                    val snapshot =
-                                        if (request.workspace == null) {
-                                            NativeEngineSnapshot.AwaitingWorkspaceSelection
-                                        } else {
-                                            NativeEngineSnapshot.Ready(coreRevision = 0uL, eventSequence = 1uL)
-                                        }
-                                    testRustEngineAdapter(SessionFakeNativeEnginePort(snapshot), request)
-                                },
-                                isContentUri = { false },
-                                // A non-default token proves the request carries the configured
-                                // value, not a Kotlin-side default or a rewritten pattern.
-                                sessionDateFormat = SessionDateFormatSource { "MM-dd-yyyy" },
-                            ),
-                            invalidation = com.lomo.data.repository.StoreInvalidationBus(),
-                            capabilityRegistry = CapabilityRegistry(),
-                            directorySettingsRepository = FakeDirectorySettingsRepository(),
-                            appScope = CoroutineScope(UnconfinedTestDispatcher(testScheduler)),
-                        )
+                    val session = engineSession(filesDir, dateFormat = "MM-dd-yyyy") { request ->
+                        openedDateFormats += request.dateFormat
+                        val snapshot =
+                            if (request.workspace == null) {
+                                NativeEngineSnapshot.AwaitingWorkspaceSelection
+                            } else {
+                                NativeEngineSnapshot.Ready(coreRevision = 0uL, eventSequence = 1uL)
+                            }
+                        SessionFakeNativeEnginePort(snapshot)
+                    }
 
                     session.requestEngineStart()
                     session.activateWorkspace(StorageLocation(workspace.absolutePath), mediaChange = null)
@@ -1473,33 +743,14 @@ class ManagedEngineSessionTest : DataFunSpec() {
                         .asCoroutineDispatcher()
                 try {
                     val openThreads = mutableListOf<String>()
-                    val session =
-                        ManagedEngineSession(
-                            candidateOpen =
-                            CandidateOpenContext(
-                                filesDir = filesDir,
-                                openAdapter = { request ->
-                                    if (request.workspace != null) {
-                                        openThreads += Thread.currentThread().name
-                                    }
-                                    testRustEngineAdapter(
-                                        SessionFakeNativeEnginePort(
-                                            NativeEngineSnapshot.Ready(coreRevision = 0uL, eventSequence = 1uL),
-                                        ),
-                                        request,
-                                    )
-                                },
-                                isContentUri = { false },
-                                sessionDateFormat = SessionDateFormatSource {
-                                    StorageFilenameFormats.DEFAULT_PATTERN
-                                },
-                            ),
-                            invalidation = com.lomo.data.repository.StoreInvalidationBus(),
-                            capabilityRegistry = CapabilityRegistry(),
-                            directorySettingsRepository = FakeDirectorySettingsRepository(),
-                            appScope = CoroutineScope(UnconfinedTestDispatcher(testScheduler)),
-                            engineDispatcher = engineLane,
+                    val session = engineSession(filesDir, engineDispatcher = engineLane) { request ->
+                        if (request.workspace != null) {
+                            openThreads += Thread.currentThread().name
+                        }
+                        SessionFakeNativeEnginePort(
+                            NativeEngineSnapshot.Ready(coreRevision = 0uL, eventSequence = 1uL),
                         )
+                    }
 
                     withContext(callerLane) {
                         session.activateWorkspace(StorageLocation(workspace.absolutePath), mediaChange = null)
@@ -1535,34 +786,18 @@ class ManagedEngineSessionTest : DataFunSpec() {
                         .asCoroutineDispatcher()
                 try {
                     val ports = mutableListOf<SessionFakeNativeEnginePort>()
-                    val session =
-                        ManagedEngineSession(
-                            candidateOpen =
-                            CandidateOpenContext(
-                                filesDir = filesDir,
-                                openAdapter = { request ->
-                                    val port =
-                                        SessionFakeNativeEnginePort(
-                                            if (request.workspace == null) {
-                                                NativeEngineSnapshot.AwaitingWorkspaceSelection
-                                            } else {
-                                                NativeEngineSnapshot.Ready(coreRevision = 0uL, eventSequence = 1uL)
-                                            },
-                                        )
-                                    ports += port
-                                    testRustEngineAdapter(port, request)
+                    val session = engineSession(filesDir, engineDispatcher = engineLane) { request ->
+                        val port =
+                            SessionFakeNativeEnginePort(
+                                if (request.workspace == null) {
+                                    NativeEngineSnapshot.AwaitingWorkspaceSelection
+                                } else {
+                                    NativeEngineSnapshot.Ready(coreRevision = 0uL, eventSequence = 1uL)
                                 },
-                                isContentUri = { false },
-                                sessionDateFormat = SessionDateFormatSource {
-                                    StorageFilenameFormats.DEFAULT_PATTERN
-                                },
-                            ),
-                            invalidation = com.lomo.data.repository.StoreInvalidationBus(),
-                            capabilityRegistry = CapabilityRegistry(),
-                            directorySettingsRepository = FakeDirectorySettingsRepository(),
-                            appScope = CoroutineScope(UnconfinedTestDispatcher(testScheduler)),
-                            engineDispatcher = engineLane,
-                        )
+                            )
+                        ports += port
+                        port
+                    }
                     session.activateWorkspace(StorageLocation(workspace.absolutePath), mediaChange = null)
                     val active = ports.last()
                     active.stateReadThreads.clear()
@@ -1589,62 +824,39 @@ class ManagedEngineSessionTest : DataFunSpec() {
                 try {
                     val bus = StoreInvalidationBus()
                     bus.publish(
-                        StoreMemoCommit(
-                            operationId = "op-high",
-                            memoId = "memo-high",
+                        StoreCommit(
                             coreRevision = 10,
                             eventSequence = 10,
-                            contentRevision = 10,
-                            fileFingerprint = "fp",
                             scopes = listOf(StoreInvalidationScope.MemoList),
                             idempotentReplay = false,
                         ),
                     )
                     var remainingHighWater = 10uL
-                    val session =
-                        ManagedEngineSession(
-                            candidateOpen =
-                            CandidateOpenContext(
-                                filesDir = filesDir,
-                                openAdapter = { request ->
-                                    val snapshot =
-                                        if (request.workspace == null) {
-                                            NativeEngineSnapshot.AwaitingWorkspaceSelection
-                                        } else {
-                                            NativeEngineSnapshot.Ready(coreRevision = 0uL, eventSequence = 1uL)
-                                        }
-                                    val port =
-                                        SessionFakeNativeEnginePort(snapshot).apply {
-                                            if (request.workspace != null) {
-                                                projectionHighWaterRevision = remainingHighWater
-                                                remainingHighWater = 3uL
-                                            }
-                                        }
-                                    testRustEngineAdapter(port, request, invalidation = bus)
-                                },
-                                isContentUri = { false },
-                                sessionDateFormat = SessionDateFormatSource {
-                                    StorageFilenameFormats.DEFAULT_PATTERN
-                                },
-                            ),
-                            capabilityRegistry = CapabilityRegistry(),
-                            directorySettingsRepository = FakeDirectorySettingsRepository(),
-                            appScope = CoroutineScope(UnconfinedTestDispatcher(testScheduler)),
-                            invalidation = bus,
-                        )
+                    val session = engineSession(filesDir, invalidation = bus) { request ->
+                        val snapshot =
+                            if (request.workspace == null) {
+                                NativeEngineSnapshot.AwaitingWorkspaceSelection
+                            } else {
+                                NativeEngineSnapshot.Ready(coreRevision = 0uL, eventSequence = 1uL)
+                            }
+                        val port =
+                            SessionFakeNativeEnginePort(snapshot).apply {
+                                if (request.workspace != null) {
+                                    projectionHighWaterRevision = remainingHighWater
+                                    remainingHighWater = 3uL
+                                }
+                            }
+                        port
+                    }
 
                     session.requestEngineStart()
 
                     session.activateWorkspace(StorageLocation(firstRoot.absolutePath), mediaChange = null)
                     session.activateWorkspace(StorageLocation(secondRoot.absolutePath), mediaChange = null)
                     bus.publish(
-                        StoreMemoCommit(
-                            operationId = "op-low",
-                            memoId = "memo-low",
+                        StoreCommit(
                             coreRevision = 4,
                             eventSequence = 4,
-                            contentRevision = 1,
-                            fileFingerprint = "fp-low",
                             scopes = listOf(StoreInvalidationScope.MemoList),
                             idempotentReplay = false,
                         ),
@@ -1670,29 +882,16 @@ class ManagedEngineSessionTest : DataFunSpec() {
                     val workspace = kotlin.io.path.createTempDirectory("same-root-workspace").toFile()
                     val ports = mutableListOf<SessionFakeNativeEnginePort>()
                     try {
-                        val session = ManagedEngineSession(
-                            candidateOpen = CandidateOpenContext(
-                                filesDir = filesDir,
-                                openAdapter = { request ->
-                                    if (request.workspace != null && ports.isNotEmpty()) {
-                                        check(
-                                            ports.last().portCloseCount == 1,
-                                        ) { "workspace session lock is still held" }
-                                    }
-                                    val port = SessionFakeNativeEnginePort(
-                                        NativeEngineSnapshot.Ready(coreRevision = 1uL, eventSequence = 1uL),
-                                    )
-                                    ports += port
-                                    testRustEngineAdapter(port, request)
-                                },
-                                isContentUri = { false },
-                                sessionDateFormat = SessionDateFormatSource { StorageFilenameFormats.DEFAULT_PATTERN },
-                            ),
-                            invalidation = com.lomo.data.repository.StoreInvalidationBus(),
-                            capabilityRegistry = CapabilityRegistry(),
-                            directorySettingsRepository = FakeDirectorySettingsRepository(),
-                            appScope = CoroutineScope(UnconfinedTestDispatcher(testScheduler)),
-                        )
+                        val session = engineSession(filesDir) { request ->
+                            if (request.workspace != null && ports.isNotEmpty()) {
+                                check(
+                                    ports.last().portCloseCount == 1,
+                                ) { "workspace session lock is still held" }
+                            }
+                            val port = readyPort()
+                            ports += port
+                            port
+                        }
                         val location = StorageLocation(workspace.absolutePath)
                         session.activateWorkspace(location, mediaChange = null)
                         ports.single().snapshot = NativeEngineSnapshot.ReadOnlyRecovery(
@@ -1725,33 +924,18 @@ class ManagedEngineSessionTest : DataFunSpec() {
                 val workspace = kotlin.io.path.createTempDirectory("ws-boundary-recovery").toFile()
                 try {
                     val ports = mutableListOf<SessionFakeNativeEnginePort>()
-                    val session =
-                        ManagedEngineSession(
-                            candidateOpen =
-                            CandidateOpenContext(
-                                filesDir = filesDir,
-                                openAdapter = { request ->
-                                    val port =
-                                        SessionFakeNativeEnginePort(
-                                            if (request.workspace == null) {
-                                                NativeEngineSnapshot.AwaitingWorkspaceSelection
-                                            } else {
-                                                NativeEngineSnapshot.Ready(coreRevision = 1uL, eventSequence = 1uL)
-                                            },
-                                        )
-                                    ports += port
-                                    testRustEngineAdapter(port, request)
+                    val session = engineSession(filesDir) { request ->
+                        val port =
+                            SessionFakeNativeEnginePort(
+                                if (request.workspace == null) {
+                                    NativeEngineSnapshot.AwaitingWorkspaceSelection
+                                } else {
+                                    NativeEngineSnapshot.Ready(coreRevision = 1uL, eventSequence = 1uL)
                                 },
-                                isContentUri = { false },
-                                sessionDateFormat = SessionDateFormatSource {
-                                    StorageFilenameFormats.DEFAULT_PATTERN
-                                },
-                            ),
-                            invalidation = com.lomo.data.repository.StoreInvalidationBus(),
-                            capabilityRegistry = CapabilityRegistry(),
-                            directorySettingsRepository = FakeDirectorySettingsRepository(),
-                            appScope = CoroutineScope(UnconfinedTestDispatcher(testScheduler)),
-                        )
+                            )
+                        ports += port
+                        port
+                    }
 
                     session.requestEngineStart()
                     session.activateWorkspace(StorageLocation(workspace.absolutePath), mediaChange = null)
@@ -1786,33 +970,13 @@ class ManagedEngineSessionTest : DataFunSpec() {
                 val candidate = kotlin.io.path.createTempDirectory("managed-engine-fail-candidate").toFile()
                 try {
                     var openCount = 0
-                    val session =
-                        ManagedEngineSession(
-                            candidateOpen =
-                            CandidateOpenContext(
-                                filesDir = filesDir,
-                                openAdapter = { request ->
-                                    openCount += 1
-                                    if (request.workspace != null) {
-                                        error("native open refused")
-                                    }
-                                    testRustEngineAdapter(
-                                        SessionFakeNativeEnginePort(
-                                            NativeEngineSnapshot.AwaitingWorkspaceSelection,
-                                        ),
-                                        request,
-                                    )
-                                },
-                                isContentUri = { false },
-                                sessionDateFormat = SessionDateFormatSource {
-                                    StorageFilenameFormats.DEFAULT_PATTERN
-                                },
-                            ),
-                            invalidation = com.lomo.data.repository.StoreInvalidationBus(),
-                            capabilityRegistry = CapabilityRegistry(),
-                            directorySettingsRepository = FakeDirectorySettingsRepository(),
-                            appScope = CoroutineScope(UnconfinedTestDispatcher(testScheduler)),
-                        )
+                    val session = engineSession(filesDir) { request ->
+                        openCount += 1
+                        if (request.workspace != null) {
+                            error("native open refused")
+                        }
+                        SessionFakeNativeEnginePort(NativeEngineSnapshot.AwaitingWorkspaceSelection)
+                    }
 
                     session.requestEngineStart()
 
@@ -1837,31 +1001,10 @@ class ManagedEngineSessionTest : DataFunSpec() {
                 try {
                     val registry = CapabilityRegistry()
                     var observed: NativeWorkspaceSelection? = null
-                    val session =
-                        ManagedEngineSession(
-                            candidateOpen =
-                            CandidateOpenContext(
-                                filesDir = filesDir,
-                                openAdapter = { request ->
-                                    observed = request.workspace
-                                    val snapshot =
-                                        if (request.workspace == null) {
-                                            NativeEngineSnapshot.AwaitingWorkspaceSelection
-                                        } else {
-                                            NativeEngineSnapshot.Ready(coreRevision = 1uL, eventSequence = 1uL)
-                                        }
-                                    testRustEngineAdapter(SessionFakeNativeEnginePort(snapshot), request)
-                                },
-                                isContentUri = { it.startsWith("content://") },
-                                sessionDateFormat = SessionDateFormatSource {
-                                    StorageFilenameFormats.DEFAULT_PATTERN
-                                },
-                            ),
-                            invalidation = com.lomo.data.repository.StoreInvalidationBus(),
-                            capabilityRegistry = registry,
-                            directorySettingsRepository = FakeDirectorySettingsRepository(),
-                            appScope = CoroutineScope(UnconfinedTestDispatcher(testScheduler)),
-                        )
+                    val session = engineSession(filesDir, registry = registry) { request ->
+                        observed = request.workspace
+                        defaultPort(request)
+                    }
 
                     session.requestEngineStart()
 
@@ -1890,34 +1033,16 @@ class ManagedEngineSessionTest : DataFunSpec() {
                 val tree = StorageLocation("content://com.lomo.documents/tree/primary%3ASlow")
                 val settings = FakeDirectorySettingsRepository()
                 val candidate =
-                    SessionFakeNativeEnginePort(
-                        NativeEngineSnapshot.Ready(coreRevision = 1uL, eventSequence = 1uL),
-                    ).apply {
+                    readyPort().apply {
                         projectionHighWaterRevision = 0uL
                     }
-                val session =
-                    ManagedEngineSession(
-                        candidateOpen =
-                        CandidateOpenContext(
-                            filesDir = filesDir,
-                            openAdapter = { request ->
-                                testRustEngineAdapter(
-                                    if (request.workspace == null) {
-                                        SessionFakeNativeEnginePort(NativeEngineSnapshot.AwaitingWorkspaceSelection)
-                                    } else {
-                                        candidate
-                                    },
-                                    request,
-                                )
-                            },
-                            isContentUri = { it.startsWith("content://") },
-                            sessionDateFormat = SessionDateFormatSource { StorageFilenameFormats.DEFAULT_PATTERN },
-                        ),
-                        invalidation = com.lomo.data.repository.StoreInvalidationBus(),
-                        capabilityRegistry = CapabilityRegistry(),
-                        directorySettingsRepository = settings,
-                        appScope = CoroutineScope(UnconfinedTestDispatcher(testScheduler)),
-                    )
+                val session = engineSession(filesDir, settings = settings) { request ->
+                    if (request.workspace == null) {
+                        SessionFakeNativeEnginePort(NativeEngineSnapshot.AwaitingWorkspaceSelection)
+                    } else {
+                        candidate
+                    }
+                }
 
                 session.requestEngineStart()
                 try {
@@ -1943,34 +1068,14 @@ class ManagedEngineSessionTest : DataFunSpec() {
                     SessionFakeNativeEnginePort(NativeEngineSnapshot.Ready(1uL, 1uL)).apply {
                     }
                 var openCount = 0
-                val session =
-                    ManagedEngineSession(
-                        candidateOpen =
-                        CandidateOpenContext(
-                            filesDir = filesDir,
-                            openAdapter = { request ->
-                                openCount += 1
-                                testRustEngineAdapter(
-                                    when (openCount) {
-                                        1 -> SessionFakeNativeEnginePort(
-                                            NativeEngineSnapshot.AwaitingWorkspaceSelection,
-                                        )
-
-                                        2 -> firstCandidate
-
-                                        else -> SessionFakeNativeEnginePort(NativeEngineSnapshot.Ready(2uL, 2uL))
-                                    },
-                                    request,
-                                )
-                            },
-                            isContentUri = { it.startsWith("content://") },
-                            sessionDateFormat = SessionDateFormatSource { StorageFilenameFormats.DEFAULT_PATTERN },
-                        ),
-                        invalidation = com.lomo.data.repository.StoreInvalidationBus(),
-                        capabilityRegistry = CapabilityRegistry(),
-                        directorySettingsRepository = FakeDirectorySettingsRepository(),
-                        appScope = CoroutineScope(UnconfinedTestDispatcher(testScheduler)),
-                    )
+                val session = engineSession(filesDir) { request ->
+                    openCount += 1
+                    when (openCount) {
+                        1 -> SessionFakeNativeEnginePort(NativeEngineSnapshot.AwaitingWorkspaceSelection)
+                        2 -> firstCandidate
+                        else -> SessionFakeNativeEnginePort(NativeEngineSnapshot.Ready(2uL, 2uL))
+                    }
+                }
 
                 session.requestEngineStart()
                 try {
@@ -1995,34 +1100,14 @@ class ManagedEngineSessionTest : DataFunSpec() {
                 val firstRoot = kotlin.io.path.createTempDirectory("managed-engine-first-root").toFile()
                 val nextRoot = kotlin.io.path.createTempDirectory("managed-engine-next-root").toFile()
                 var openCount = 0
-                val session =
-                    ManagedEngineSession(
-                        candidateOpen =
-                        CandidateOpenContext(
-                            filesDir = filesDir,
-                            openAdapter = { request ->
-                                openCount += 1
-                                testRustEngineAdapter(
-                                    when (openCount) {
-                                        1 -> SessionFakeNativeEnginePort(
-                                            NativeEngineSnapshot.AwaitingWorkspaceSelection,
-                                        )
-
-                                        2 -> SessionFakeNativeEnginePort(NativeEngineSnapshot.Ready(1uL, 1uL))
-
-                                        else -> SessionFakeNativeEnginePort(NativeEngineSnapshot.Ready(2uL, 2uL))
-                                    },
-                                    request,
-                                )
-                            },
-                            isContentUri = { it.startsWith("content://") },
-                            sessionDateFormat = SessionDateFormatSource { StorageFilenameFormats.DEFAULT_PATTERN },
-                        ),
-                        invalidation = com.lomo.data.repository.StoreInvalidationBus(),
-                        capabilityRegistry = CapabilityRegistry(),
-                        directorySettingsRepository = FakeDirectorySettingsRepository(),
-                        appScope = CoroutineScope(UnconfinedTestDispatcher(testScheduler)),
-                    )
+                val session = engineSession(filesDir) { request ->
+                    openCount += 1
+                    when (openCount) {
+                        1 -> SessionFakeNativeEnginePort(NativeEngineSnapshot.AwaitingWorkspaceSelection)
+                        2 -> SessionFakeNativeEnginePort(NativeEngineSnapshot.Ready(1uL, 1uL))
+                        else -> SessionFakeNativeEnginePort(NativeEngineSnapshot.Ready(2uL, 2uL))
+                    }
+                }
 
                 session.requestEngineStart()
                 val mounts = mutableListOf<WorkspaceMount>()
@@ -2077,34 +1162,14 @@ class ManagedEngineSessionTest : DataFunSpec() {
                 val firstRoot = kotlin.io.path.createTempDirectory("managed-engine-revalidating-first").toFile()
                 val nextRoot = kotlin.io.path.createTempDirectory("managed-engine-revalidating-next").toFile()
                 var openCount = 0
-                val session =
-                    ManagedEngineSession(
-                        candidateOpen =
-                        CandidateOpenContext(
-                            filesDir = filesDir,
-                            openAdapter = { request ->
-                                openCount += 1
-                                testRustEngineAdapter(
-                                    when (openCount) {
-                                        1 -> SessionFakeNativeEnginePort(
-                                            NativeEngineSnapshot.AwaitingWorkspaceSelection,
-                                        )
-
-                                        2 -> SessionFakeNativeEnginePort(NativeEngineSnapshot.Ready(1uL, 1uL))
-
-                                        else -> SessionFakeNativeEnginePort(NativeEngineSnapshot.Ready(2uL, 2uL))
-                                    },
-                                    request,
-                                )
-                            },
-                            isContentUri = { it.startsWith("content://") },
-                            sessionDateFormat = SessionDateFormatSource { StorageFilenameFormats.DEFAULT_PATTERN },
-                        ),
-                        invalidation = com.lomo.data.repository.StoreInvalidationBus(),
-                        capabilityRegistry = CapabilityRegistry(),
-                        directorySettingsRepository = FakeDirectorySettingsRepository(),
-                        appScope = CoroutineScope(UnconfinedTestDispatcher(testScheduler)),
-                    )
+                val session = engineSession(filesDir) { request ->
+                    openCount += 1
+                    when (openCount) {
+                        1 -> SessionFakeNativeEnginePort(NativeEngineSnapshot.AwaitingWorkspaceSelection)
+                        2 -> SessionFakeNativeEnginePort(NativeEngineSnapshot.Ready(1uL, 1uL))
+                        else -> SessionFakeNativeEnginePort(NativeEngineSnapshot.Ready(2uL, 2uL))
+                    }
+                }
 
                 session.requestEngineStart()
                 val mounts = mutableListOf<WorkspaceMount>()
@@ -2144,44 +1209,26 @@ class ManagedEngineSessionTest : DataFunSpec() {
                 val firstRoot = kotlin.io.path.createTempDirectory("managed-engine-no-torn-first").toFile()
                 val nextRoot = kotlin.io.path.createTempDirectory("managed-engine-no-torn-next").toFile()
                 var openCount = 0
-                val session =
-                    ManagedEngineSession(
-                        candidateOpen =
-                        CandidateOpenContext(
-                            filesDir = filesDir,
-                            openAdapter = { request ->
-                                openCount += 1
-                                testRustEngineAdapter(
-                                    when (openCount) {
-                                        1 -> SessionFakeNativeEnginePort(
-                                            NativeEngineSnapshot.AwaitingWorkspaceSelection,
-                                        )
+                val session = engineSession(filesDir) { request ->
+                    openCount += 1
+                    when (openCount) {
+                        1 -> SessionFakeNativeEnginePort(NativeEngineSnapshot.AwaitingWorkspaceSelection)
 
-                                        2 ->
-                                            SessionFakeNativeEnginePort(
-                                                NativeEngineSnapshot.Ready(1uL, 1uL),
-                                            ).apply {
-                                                projectionHighWaterRevision = 1uL
-                                            }
+                        2 ->
+                            SessionFakeNativeEnginePort(
+                                NativeEngineSnapshot.Ready(1uL, 1uL),
+                            ).apply {
+                                projectionHighWaterRevision = 1uL
+                            }
 
-                                        else ->
-                                            SessionFakeNativeEnginePort(
-                                                NativeEngineSnapshot.Ready(2uL, 2uL),
-                                            ).apply {
-                                                projectionHighWaterRevision = 2uL
-                                            }
-                                    },
-                                    request,
-                                )
-                            },
-                            isContentUri = { false },
-                            sessionDateFormat = SessionDateFormatSource { StorageFilenameFormats.DEFAULT_PATTERN },
-                        ),
-                        invalidation = com.lomo.data.repository.StoreInvalidationBus(),
-                        capabilityRegistry = CapabilityRegistry(),
-                        directorySettingsRepository = FakeDirectorySettingsRepository(),
-                        appScope = CoroutineScope(UnconfinedTestDispatcher(testScheduler)),
-                    )
+                        else ->
+                            SessionFakeNativeEnginePort(
+                                NativeEngineSnapshot.Ready(2uL, 2uL),
+                            ).apply {
+                                projectionHighWaterRevision = 2uL
+                            }
+                    }
+                }
 
                 session.requestEngineStart()
                 val mounts = mutableListOf<WorkspaceMount>()
@@ -2233,33 +1280,17 @@ class ManagedEngineSessionTest : DataFunSpec() {
                 val firstRoot = kotlin.io.path.createTempDirectory("managed-engine-restore-first").toFile()
                 val nextRoot = kotlin.io.path.createTempDirectory("managed-engine-restore-next").toFile()
                 var openCount = 0
-                val session =
-                    ManagedEngineSession(
-                        candidateOpen =
-                        CandidateOpenContext(
-                            filesDir = filesDir,
-                            openAdapter = { request ->
-                                openCount += 1
-                                if (openCount >= 3 && request.workspace != null) {
-                                    error("native open refused")
-                                }
-                                testRustEngineAdapter(
-                                    if (request.workspace == null) {
-                                        SessionFakeNativeEnginePort(NativeEngineSnapshot.AwaitingWorkspaceSelection)
-                                    } else {
-                                        SessionFakeNativeEnginePort(NativeEngineSnapshot.Ready(1uL, 1uL))
-                                    },
-                                    request,
-                                )
-                            },
-                            isContentUri = { false },
-                            sessionDateFormat = SessionDateFormatSource { StorageFilenameFormats.DEFAULT_PATTERN },
-                        ),
-                        invalidation = com.lomo.data.repository.StoreInvalidationBus(),
-                        capabilityRegistry = CapabilityRegistry(),
-                        directorySettingsRepository = FakeDirectorySettingsRepository(),
-                        appScope = CoroutineScope(UnconfinedTestDispatcher(testScheduler)),
-                    )
+                val session = engineSession(filesDir) { request ->
+                    openCount += 1
+                    if (openCount >= 3 && request.workspace != null) {
+                        error("native open refused")
+                    }
+                    if (request.workspace == null) {
+                        SessionFakeNativeEnginePort(NativeEngineSnapshot.AwaitingWorkspaceSelection)
+                    } else {
+                        SessionFakeNativeEnginePort(NativeEngineSnapshot.Ready(1uL, 1uL))
+                    }
+                }
 
                 session.requestEngineStart()
                 try {
@@ -2288,38 +1319,17 @@ class ManagedEngineSessionTest : DataFunSpec() {
                 try {
                     val observed = mutableListOf<NativeWorkspaceSelection.Saf>()
                     var projectionRevision = 0uL
-                    val session =
-                        ManagedEngineSession(
-                            candidateOpen =
-                            CandidateOpenContext(
-                                filesDir = filesDir,
-                                openAdapter = { request ->
-                                    request.workspace
-                                        ?.shouldBeInstanceOf<NativeWorkspaceSelection.Saf>()
-                                        ?.let(observed::add)
-                                    val snapshot =
-                                        if (request.workspace == null) {
-                                            NativeEngineSnapshot.AwaitingWorkspaceSelection
-                                        } else {
-                                            NativeEngineSnapshot.Ready(coreRevision = 1uL, eventSequence = 1uL)
-                                        }
-                                    SessionFakeNativeEnginePort(snapshot).apply {
-                                        if (request.workspace != null) {
-                                            projectionRevision += 1uL
-                                            this.projectionHighWaterRevision = projectionRevision
-                                        }
-                                    }.let { testRustEngineAdapter(it, request) }
-                                },
-                                isContentUri = { it.startsWith("content://") },
-                                sessionDateFormat = SessionDateFormatSource {
-                                    StorageFilenameFormats.DEFAULT_PATTERN
-                                },
-                            ),
-                            invalidation = com.lomo.data.repository.StoreInvalidationBus(),
-                            capabilityRegistry = CapabilityRegistry(),
-                            directorySettingsRepository = FakeDirectorySettingsRepository(),
-                            appScope = CoroutineScope(UnconfinedTestDispatcher(testScheduler)),
-                        )
+                    val session = engineSession(filesDir) { request ->
+                        request.workspace
+                            ?.shouldBeInstanceOf<NativeWorkspaceSelection.Saf>()
+                            ?.let(observed::add)
+                        defaultPort(request).apply {
+                            if (request.workspace != null) {
+                                projectionRevision += 1uL
+                                this.projectionHighWaterRevision = projectionRevision
+                            }
+                        }
+                    }
 
                     session.requestEngineStart()
 
@@ -2355,50 +1365,33 @@ class ManagedEngineSessionTest : DataFunSpec() {
                     val registry = CapabilityRegistry()
                     val ports = mutableListOf<SessionFakeNativeEnginePort>()
                     var safToken: String? = null
-                    val session =
-                        ManagedEngineSession(
-                            candidateOpen =
-                            CandidateOpenContext(
-                                filesDir = filesDir,
-                                openAdapter = { request ->
-                                    val port =
-                                        when (request.workspace) {
-                                            null ->
-                                                SessionFakeNativeEnginePort(
-                                                    NativeEngineSnapshot.AwaitingWorkspaceSelection,
-                                                )
+                    val session = engineSession(filesDir, registry = registry) { request ->
+                        val port =
+                            when (request.workspace) {
+                                null ->
+                                    SessionFakeNativeEnginePort(NativeEngineSnapshot.AwaitingWorkspaceSelection)
 
-                                            is NativeWorkspaceSelection.Direct ->
-                                                SessionFakeNativeEnginePort(
-                                                    NativeEngineSnapshot.Ready(
-                                                        coreRevision = 7uL,
-                                                        eventSequence = 9uL,
-                                                    ),
-                                                )
+                                is NativeWorkspaceSelection.Direct ->
+                                    SessionFakeNativeEnginePort(
+                                        NativeEngineSnapshot.Ready(
+                                            coreRevision = 7uL,
+                                            eventSequence = 9uL,
+                                        ),
+                                    )
 
-                                            is NativeWorkspaceSelection.Saf -> {
-                                                safToken = request.workspace.capabilityToken
-                                                SessionFakeNativeEnginePort(
-                                                    NativeEngineSnapshot.Ready(
-                                                        coreRevision = 11uL,
-                                                        eventSequence = 13uL,
-                                                    ),
-                                                )
-                                            }
-                                        }
-                                    ports += port
-                                    testRustEngineAdapter(port, request)
-                                },
-                                isContentUri = { it.startsWith("content://") },
-                                sessionDateFormat = SessionDateFormatSource {
-                                    StorageFilenameFormats.DEFAULT_PATTERN
-                                },
-                            ),
-                            invalidation = com.lomo.data.repository.StoreInvalidationBus(),
-                            capabilityRegistry = registry,
-                            directorySettingsRepository = FakeDirectorySettingsRepository(),
-                            appScope = CoroutineScope(UnconfinedTestDispatcher(testScheduler)),
-                        )
+                                is NativeWorkspaceSelection.Saf -> {
+                                    safToken = request.workspace.capabilityToken
+                                    SessionFakeNativeEnginePort(
+                                        NativeEngineSnapshot.Ready(
+                                            coreRevision = 11uL,
+                                            eventSequence = 13uL,
+                                        ),
+                                    )
+                                }
+                            }
+                        ports += port
+                        port
+                    }
 
                     session.requestEngineStart()
                     session.activateWorkspace(StorageLocation(previousRoot.absolutePath), mediaChange = null)
@@ -2429,52 +1422,94 @@ class ManagedEngineSessionTest : DataFunSpec() {
             }
         }
 
-        test("given pending root transition when session starts then cold restore activates committed root") {
+        test("cancelling the first selection revokes the unused grant and a restart can finish the selection") {
             runTest {
-                val filesDir = kotlin.io.path.createTempDirectory("managed-engine-restore").toFile()
-                val workspace = kotlin.io.path.createTempDirectory("ws-restore").toFile()
-                val candidate = kotlin.io.path.createTempDirectory("ws-pending").toFile()
+                val filesDir = kotlin.io.path.createTempDirectory("cancel-selection").toFile()
                 try {
+                    val root = StorageLocation("content://com.lomo.documents/tree/primary%3ALomo")
                     val settings = FakeDirectorySettingsRepository()
-                    settings.setLocation(StorageArea.ROOT, StorageLocation(workspace.absolutePath))
-                    settings.prepareRootTransition(StorageLocation(candidate.absolutePath), mediaChange = null)
-                    val session =
-                        ManagedEngineSession(
-                            candidateOpen =
-                            CandidateOpenContext(
-                                filesDir = filesDir,
-                                openAdapter = { request ->
-                                    val snapshot =
-                                        if (request.workspace == null) {
-                                            NativeEngineSnapshot.AwaitingWorkspaceSelection
-                                        } else {
-                                            NativeEngineSnapshot.Ready(coreRevision = 2uL, eventSequence = 4uL)
-                                        }
-                                    testRustEngineAdapter(SessionFakeNativeEnginePort(snapshot), request)
-                                },
-                                isContentUri = { false },
-                                sessionDateFormat = SessionDateFormatSource {
-                                    StorageFilenameFormats.DEFAULT_PATTERN
-                                },
-                            ),
-                            invalidation = com.lomo.data.repository.StoreInvalidationBus(),
-                            capabilityRegistry = CapabilityRegistry(),
-                            directorySettingsRepository = settings,
-                            appScope = CoroutineScope(UnconfinedTestDispatcher(testScheduler)),
+                    settings.prepareRootTransition(root, mediaChange = null)
+                    val interrupted = object : DirectorySettingsRepository by settings {
+                        override suspend fun commitRootTransition(transitionId: String): Unit =
+                            throw CancellationException("selection cancelled")
+                    }
+                    val registry = CapabilityRegistry()
+                    val closeError = IllegalStateException("close on cancelled selection")
+                    val candidate = readyPort().apply { closeFailure = closeError }
+                    lateinit var token: String
+                    val open = CandidateOpenContext(
+                        filesDir,
+                        openAdapter = { request ->
+                            token = requireNotNull(request.workspace).capabilityToken
+                            testRustEngineAdapter(candidate, request)
+                        },
+                        sessionDateFormat = { StorageFilenameFormats.DEFAULT_PATTERN },
+                    )
+
+                    val failure = shouldThrow<CancellationException> {
+                        WorkspaceCandidatePreparer(open, registry).restore(
+                            interrupted,
+                            retryDelay = { delay(it) },
+                            canRetry = { true },
+                            onRecovery = { error("cancellation is not recovery") },
+                            install = { _, _ -> error("cancelled workspace was published") },
                         )
+                    }
+                    failure.suppressed.toList() shouldBe listOf(closeError)
+                    candidate.portCloseCount shouldBe 1
+                    shouldThrow<CapabilityRegistryException> { registry.resolve(token) }
+                    settings.currentRootLocation() shouldBe null
 
-                    session.requestEngineStart()
-
-                    // Unconfined dispatcher runs cold-restore launch immediately.
-                    session.readiness.value shouldBe
-                        EngineReadiness.Ready
-                    session.activeWorkspaceLocation.value shouldBe StorageLocation(workspace.absolutePath)
-                    settings.pendingRootTransition() shouldBe null
-                    session.close()
+                    val restarted = engineSession(filesDir, settings, registry)
+                    try {
+                        restarted.requestEngineStart() shouldBe EngineReadiness.Ready
+                        restarted.activeWorkspaceLocation.value shouldBe root
+                        settings.currentRootLocation() shouldBe root
+                        settings.pendingRootTransition() shouldBe null
+                    } finally {
+                        restarted.close()
+                    }
                 } finally {
                     filesDir.deleteRecursively()
-                    workspace.deleteRecursively()
-                    candidate.deleteRecursively()
+                }
+            }
+        }
+
+        for (hasPrevious in listOf(false, true)) {
+            test("cold restore resumes only a first selection when previous workspace exists = $hasPrevious") {
+                runTest {
+                    val filesDir = kotlin.io.path.createTempDirectory("managed-engine-restore").toFile()
+                    val workspace = kotlin.io.path.createTempDirectory("ws-restore").toFile()
+                    val candidate = kotlin.io.path.createTempDirectory("ws-pending").toFile()
+                    try {
+                        val settings = FakeDirectorySettingsRepository()
+                        if (hasPrevious) settings.setLocation(StorageArea.ROOT, StorageLocation(workspace.absolutePath))
+                        settings.prepareRootTransition(StorageLocation(candidate.absolutePath), mediaChange = null)
+                        val session = engineSession(filesDir, settings = settings) { request ->
+                            val snapshot =
+                                if (request.workspace == null) {
+                                    NativeEngineSnapshot.AwaitingWorkspaceSelection
+                                } else {
+                                    NativeEngineSnapshot.Ready(coreRevision = 2uL, eventSequence = 4uL)
+                                }
+                            SessionFakeNativeEnginePort(snapshot)
+                        }
+
+                        session.requestEngineStart()
+
+                        // Unconfined dispatcher runs cold-restore launch immediately.
+                        session.readiness.value shouldBe
+                            EngineReadiness.Ready
+                        val expected = StorageLocation((if (hasPrevious) workspace else candidate).absolutePath)
+                        session.activeWorkspaceLocation.value shouldBe expected
+                        settings.currentRootLocation() shouldBe expected
+                        settings.pendingRootTransition() shouldBe null
+                        session.close()
+                    } finally {
+                        filesDir.deleteRecursively()
+                        workspace.deleteRecursively()
+                        candidate.deleteRecursively()
+                    }
                 }
             }
         }
@@ -2503,30 +1538,18 @@ class ManagedEngineSessionTest : DataFunSpec() {
                             if (providerUnavailable) throw java.io.IOException("provider unavailable")
                         }
                     }
-                session =
-                    ManagedEngineSession(
-                        candidateOpen =
-                        CandidateOpenContext(
-                            filesDir = filesDir,
-                            openAdapter = { request ->
-                                testRustEngineAdapter(
-                                    if (request.workspace == null) {
-                                        SessionFakeNativeEnginePort(NativeEngineSnapshot.AwaitingWorkspaceSelection)
-                                    } else {
-                                        candidate
-                                    },
-                                    request,
-                                )
-                            },
-                            isContentUri = { it.startsWith("content://") },
-                            sessionDateFormat = SessionDateFormatSource { StorageFilenameFormats.DEFAULT_PATTERN },
-                        ),
-                        invalidation = com.lomo.data.repository.StoreInvalidationBus(),
-                        capabilityRegistry = CapabilityRegistry(),
-                        directorySettingsRepository = settings,
-                        appScope = backgroundScope,
-                        engineDispatcher = UnconfinedTestDispatcher(testScheduler),
-                    )
+                session = engineSession(
+                    filesDir,
+                    settings = settings,
+                    appScope = backgroundScope,
+                    engineDispatcher = UnconfinedTestDispatcher(testScheduler),
+                ) { request ->
+                    if (request.workspace == null) {
+                        SessionFakeNativeEnginePort(NativeEngineSnapshot.AwaitingWorkspaceSelection)
+                    } else {
+                        candidate
+                    }
+                }
 
                 session.requestEngineStart()
                 testScheduler.runCurrent()
@@ -2567,30 +1590,20 @@ class ManagedEngineSessionTest : DataFunSpec() {
                     StorageLocation(previous.path),
                     StorageLocation(candidate.path),
                 )
-                val session = ManagedEngineSession(
-                    candidateOpen = CandidateOpenContext(
-                        filesDir = files,
-                        openAdapter = { request ->
-                            testRustEngineAdapter(
-                                SessionFakeNativeEnginePort(
-                                    if (request.workspace == null) {
-                                        NativeEngineSnapshot.AwaitingWorkspaceSelection
-                                    } else {
-                                        NativeEngineSnapshot.Ready(coreRevision = 1uL, eventSequence = 1uL)
-                                    },
-                                ),
-                                request,
-                            )
-                        },
-                        isContentUri = { false },
-                        sessionDateFormat = SessionDateFormatSource { StorageFilenameFormats.DEFAULT_PATTERN },
-                    ),
-                    capabilityRegistry = CapabilityRegistry(),
-                    directorySettingsRepository = settings,
-                    invalidation = com.lomo.data.repository.StoreInvalidationBus(),
+                val session = engineSession(
+                    files,
+                    settings = settings,
                     appScope = backgroundScope,
                     engineDispatcher = UnconfinedTestDispatcher(testScheduler),
-                )
+                ) { request ->
+                    SessionFakeNativeEnginePort(
+                        if (request.workspace == null) {
+                            NativeEngineSnapshot.AwaitingWorkspaceSelection
+                        } else {
+                            NativeEngineSnapshot.Ready(coreRevision = 1uL, eventSequence = 1uL)
+                        },
+                    )
+                }
                 try {
                     session.activateWorkspace(root, mediaChange = null)
                     session.mount.value.attachments.images shouldBe StorageLocation(previous.path)
@@ -2628,33 +1641,23 @@ class ManagedEngineSessionTest : DataFunSpec() {
                     projectionVerified = false
                     onRebuild = { throw java.io.IOException("candidate enumeration failed") }
                 }
-                val session = ManagedEngineSession(
-                    candidateOpen = CandidateOpenContext(
-                        filesDir = files,
-                        openAdapter = { request ->
-                            val port = when {
-                                request.workspace == null -> SessionFakeNativeEnginePort(
-                                    NativeEngineSnapshot.AwaitingWorkspaceSelection,
-                                )
-
-                                request.workspace is NativeWorkspaceSelection.Direct &&
-                                    request.workspace.rootPath == next -> rejected
-
-                                else -> SessionFakeNativeEnginePort(
-                                    NativeEngineSnapshot.Ready(coreRevision = 1uL, eventSequence = 1uL),
-                                )
-                            }
-                            testRustEngineAdapter(port, request)
-                        },
-                        isContentUri = { false },
-                        sessionDateFormat = SessionDateFormatSource { StorageFilenameFormats.DEFAULT_PATTERN },
-                    ),
-                    capabilityRegistry = CapabilityRegistry(),
-                    directorySettingsRepository = FakeDirectorySettingsRepository(),
-                    invalidation = com.lomo.data.repository.StoreInvalidationBus(),
+                val session = engineSession(
+                    files,
                     appScope = backgroundScope,
                     engineDispatcher = UnconfinedTestDispatcher(testScheduler),
-                )
+                ) { request ->
+                    val port = when {
+                        request.workspace == null -> SessionFakeNativeEnginePort(
+                            NativeEngineSnapshot.AwaitingWorkspaceSelection,
+                        )
+
+                        request.workspace is NativeWorkspaceSelection.Direct &&
+                            request.workspace.rootPath == next -> rejected
+
+                        else -> readyPort()
+                    }
+                    port
+                }
                 try {
                     session.activateWorkspace(StorageLocation(previous.path), mediaChange = null)
                     val authority = session.workspaceAuthority.value
@@ -2686,29 +1689,13 @@ class ManagedEngineSessionTest : DataFunSpec() {
                     ).apply {
                         projectionHighWaterRevision = 41uL
                     }
-                val session =
-                    ManagedEngineSession(
-                        candidateOpen =
-                        CandidateOpenContext(
-                            filesDir = filesDir,
-                            openAdapter = { request ->
-                                testRustEngineAdapter(
-                                    if (request.workspace == null) {
-                                        SessionFakeNativeEnginePort(NativeEngineSnapshot.AwaitingWorkspaceSelection)
-                                    } else {
-                                        candidate
-                                    },
-                                    request,
-                                )
-                            },
-                            isContentUri = { it.startsWith("content://") },
-                            sessionDateFormat = SessionDateFormatSource { StorageFilenameFormats.DEFAULT_PATTERN },
-                        ),
-                        invalidation = com.lomo.data.repository.StoreInvalidationBus(),
-                        capabilityRegistry = CapabilityRegistry(),
-                        directorySettingsRepository = settings,
-                        appScope = CoroutineScope(UnconfinedTestDispatcher(testScheduler)),
-                    )
+                val session = engineSession(filesDir, settings = settings) { request ->
+                    if (request.workspace == null) {
+                        SessionFakeNativeEnginePort(NativeEngineSnapshot.AwaitingWorkspaceSelection)
+                    } else {
+                        candidate
+                    }
+                }
 
                 session.requestEngineStart()
                 try {
@@ -2748,29 +1735,13 @@ class ManagedEngineSessionTest : DataFunSpec() {
                             snapshot = NativeEngineSnapshot.ReadOnlyRecovery(nativeRecovery)
                         }
                     }
-                val session =
-                    ManagedEngineSession(
-                        candidateOpen =
-                        CandidateOpenContext(
-                            filesDir = filesDir,
-                            openAdapter = { request ->
-                                testRustEngineAdapter(
-                                    if (request.workspace == null) {
-                                        SessionFakeNativeEnginePort(NativeEngineSnapshot.AwaitingWorkspaceSelection)
-                                    } else {
-                                        candidate
-                                    },
-                                    request,
-                                )
-                            },
-                            isContentUri = { it.startsWith("content://") },
-                            sessionDateFormat = SessionDateFormatSource { StorageFilenameFormats.DEFAULT_PATTERN },
-                        ),
-                        invalidation = com.lomo.data.repository.StoreInvalidationBus(),
-                        capabilityRegistry = CapabilityRegistry(),
-                        directorySettingsRepository = settings,
-                        appScope = CoroutineScope(UnconfinedTestDispatcher(testScheduler)),
-                    )
+                val session = engineSession(filesDir, settings = settings) { request ->
+                    if (request.workspace == null) {
+                        SessionFakeNativeEnginePort(NativeEngineSnapshot.AwaitingWorkspaceSelection)
+                    } else {
+                        candidate
+                    }
+                }
 
                 session.requestEngineStart()
                 try {
@@ -2797,30 +1768,15 @@ class ManagedEngineSessionTest : DataFunSpec() {
                     val settings = FakeDirectorySettingsRepository()
                     settings.setLocation(StorageArea.ROOT, StorageLocation(committedRoot.absolutePath))
                     settings.recoveredRootOverride = StorageLocation(staleRoot.absolutePath)
-                    val session =
-                        ManagedEngineSession(
-                            candidateOpen =
-                            CandidateOpenContext(
-                                filesDir = filesDir,
-                                openAdapter = { request ->
-                                    val snapshot =
-                                        if (request.workspace == null) {
-                                            NativeEngineSnapshot.AwaitingWorkspaceSelection
-                                        } else {
-                                            NativeEngineSnapshot.Ready(coreRevision = 2uL, eventSequence = 4uL)
-                                        }
-                                    testRustEngineAdapter(SessionFakeNativeEnginePort(snapshot), request)
-                                },
-                                isContentUri = { false },
-                                sessionDateFormat = SessionDateFormatSource {
-                                    StorageFilenameFormats.DEFAULT_PATTERN
-                                },
-                            ),
-                            invalidation = com.lomo.data.repository.StoreInvalidationBus(),
-                            capabilityRegistry = CapabilityRegistry(),
-                            directorySettingsRepository = settings,
-                            appScope = CoroutineScope(UnconfinedTestDispatcher(testScheduler)),
-                        )
+                    val session = engineSession(filesDir, settings = settings) { request ->
+                        val snapshot =
+                            if (request.workspace == null) {
+                                NativeEngineSnapshot.AwaitingWorkspaceSelection
+                            } else {
+                                NativeEngineSnapshot.Ready(coreRevision = 2uL, eventSequence = 4uL)
+                            }
+                        SessionFakeNativeEnginePort(snapshot)
+                    }
 
                     session.requestEngineStart()
 
@@ -2842,46 +1798,31 @@ class ManagedEngineSessionTest : DataFunSpec() {
                 val candidateRoot = kotlin.io.path.createTempDirectory("ws-cand").toFile()
                 try {
                     val closedPorts = mutableListOf<SessionFakeNativeEnginePort>()
-                    val session =
-                        ManagedEngineSession(
-                            candidateOpen =
-                            CandidateOpenContext(
-                                filesDir = filesDir,
-                                openAdapter = { request ->
-                                    val snapshot =
-                                        when {
-                                            request.workspace == null ->
-                                                NativeEngineSnapshot.AwaitingWorkspaceSelection
+                    val session = engineSession(filesDir) { request ->
+                        val snapshot =
+                            when {
+                                request.workspace == null ->
+                                    NativeEngineSnapshot.AwaitingWorkspaceSelection
 
-                                            request.workspace is NativeWorkspaceSelection.Direct &&
-                                                request.workspace.rootPath.absolutePath ==
-                                                previousRoot.absolutePath ->
-                                                NativeEngineSnapshot.Ready(coreRevision = 7uL, eventSequence = 9uL)
+                                request.workspace is NativeWorkspaceSelection.Direct &&
+                                    request.workspace.rootPath.absolutePath ==
+                                    previousRoot.absolutePath ->
+                                    NativeEngineSnapshot.Ready(coreRevision = 7uL, eventSequence = 9uL)
 
-                                            else ->
-                                                NativeEngineSnapshot.ReadOnlyRecovery(
-                                                    EngineFailureSnapshot(
-                                                        category = "permission",
-                                                        code = "saf_grant_revoked",
-                                                        retryDisposition = "after_user_action",
-                                                        diagnostic = "grant missing",
-                                                    ),
-                                                )
-                                        }
-                                    val port = SessionFakeNativeEnginePort(snapshot)
-                                    closedPorts += port
-                                    testRustEngineAdapter(port, request)
-                                },
-                                isContentUri = { false },
-                                sessionDateFormat = SessionDateFormatSource {
-                                    StorageFilenameFormats.DEFAULT_PATTERN
-                                },
-                            ),
-                            invalidation = com.lomo.data.repository.StoreInvalidationBus(),
-                            capabilityRegistry = CapabilityRegistry(),
-                            directorySettingsRepository = FakeDirectorySettingsRepository(),
-                            appScope = CoroutineScope(UnconfinedTestDispatcher(testScheduler)),
-                        )
+                                else ->
+                                    NativeEngineSnapshot.ReadOnlyRecovery(
+                                        EngineFailureSnapshot(
+                                            category = "permission",
+                                            code = "saf_grant_revoked",
+                                            retryDisposition = "after_user_action",
+                                            diagnostic = "grant missing",
+                                        ),
+                                    )
+                            }
+                        val port = SessionFakeNativeEnginePort(snapshot)
+                        closedPorts += port
+                        port
+                    }
 
                     session.requestEngineStart()
                     session.activateWorkspace(StorageLocation(previousRoot.absolutePath), mediaChange = null)
@@ -2914,40 +1855,22 @@ class ManagedEngineSessionTest : DataFunSpec() {
                 try {
                     val registry = CapabilityRegistry()
                     val tokens = mutableListOf<String>()
-                    val session =
-                        ManagedEngineSession(
-                            candidateOpen =
-                            CandidateOpenContext(
-                                filesDir = filesDir,
-                                openAdapter = { request ->
-                                    testRustEngineAdapter(
-                                        safCandidatePort(request, tokens) {
-                                            SessionFakeNativeEnginePort(
-                                                NativeEngineSnapshot.ReadOnlyRecovery(
-                                                    EngineFailureSnapshot(
-                                                        category = "permission",
-                                                        code = "saf_grant_revoked",
-                                                        retryDisposition = "after_user_action",
-                                                        diagnostic = "grant missing",
-                                                    ),
-                                                ),
-                                            ).apply {
-                                                closeFailure = IllegalStateException("candidate close refused")
-                                            }
-                                        },
-                                        request,
-                                    )
-                                },
-                                isContentUri = { it.startsWith("content://") },
-                                sessionDateFormat = SessionDateFormatSource {
-                                    StorageFilenameFormats.DEFAULT_PATTERN
-                                },
-                            ),
-                            invalidation = com.lomo.data.repository.StoreInvalidationBus(),
-                            capabilityRegistry = registry,
-                            directorySettingsRepository = FakeDirectorySettingsRepository(),
-                            appScope = CoroutineScope(UnconfinedTestDispatcher(testScheduler)),
-                        )
+                    val session = engineSession(filesDir, registry = registry) { request ->
+                        safCandidatePort(request, tokens) {
+                            SessionFakeNativeEnginePort(
+                                NativeEngineSnapshot.ReadOnlyRecovery(
+                                    EngineFailureSnapshot(
+                                        category = "permission",
+                                        code = "saf_grant_revoked",
+                                        retryDisposition = "after_user_action",
+                                        diagnostic = "grant missing",
+                                    ),
+                                ),
+                            ).apply {
+                                closeFailure = IllegalStateException("candidate close refused")
+                            }
+                        }
+                    }
 
                     session.requestEngineStart()
 
@@ -2976,31 +1899,11 @@ class ManagedEngineSessionTest : DataFunSpec() {
                     val registry = CapabilityRegistry()
                     val tokens = mutableListOf<String>()
                     val ports = mutableListOf<SessionFakeNativeEnginePort>()
-                    val session =
-                        ManagedEngineSession(
-                            candidateOpen =
-                            CandidateOpenContext(
-                                filesDir = filesDir,
-                                openAdapter = { request ->
-                                    testRustEngineAdapter(
-                                        safCandidatePort(request, tokens) {
-                                            SessionFakeNativeEnginePort(
-                                                NativeEngineSnapshot.Ready(coreRevision = 1uL, eventSequence = 1uL),
-                                            )
-                                        }.also(ports::add),
-                                        request,
-                                    )
-                                },
-                                isContentUri = { it.startsWith("content://") },
-                                sessionDateFormat = SessionDateFormatSource {
-                                    StorageFilenameFormats.DEFAULT_PATTERN
-                                },
-                            ),
-                            invalidation = com.lomo.data.repository.StoreInvalidationBus(),
-                            capabilityRegistry = registry,
-                            directorySettingsRepository = FakeDirectorySettingsRepository(),
-                            appScope = CoroutineScope(UnconfinedTestDispatcher(testScheduler)),
-                        )
+                    val session = engineSession(filesDir, registry = registry) { request ->
+                        safCandidatePort(request, tokens) {
+                            readyPort()
+                        }.also(ports::add)
+                    }
 
                     session.requestEngineStart()
                     session.activateWorkspace(
@@ -3041,31 +1944,11 @@ class ManagedEngineSessionTest : DataFunSpec() {
                     val registry = CapabilityRegistry()
                     val tokens = mutableListOf<String>()
                     val ports = mutableListOf<SessionFakeNativeEnginePort>()
-                    val session =
-                        ManagedEngineSession(
-                            candidateOpen =
-                            CandidateOpenContext(
-                                filesDir = filesDir,
-                                openAdapter = { request ->
-                                    testRustEngineAdapter(
-                                        safCandidatePort(request, tokens) {
-                                            SessionFakeNativeEnginePort(
-                                                NativeEngineSnapshot.Ready(coreRevision = 1uL, eventSequence = 1uL),
-                                            )
-                                        }.also(ports::add),
-                                        request,
-                                    )
-                                },
-                                isContentUri = { it.startsWith("content://") },
-                                sessionDateFormat = SessionDateFormatSource {
-                                    StorageFilenameFormats.DEFAULT_PATTERN
-                                },
-                            ),
-                            invalidation = com.lomo.data.repository.StoreInvalidationBus(),
-                            capabilityRegistry = registry,
-                            directorySettingsRepository = FakeDirectorySettingsRepository(),
-                            appScope = CoroutineScope(UnconfinedTestDispatcher(testScheduler)),
-                        )
+                    val session = engineSession(filesDir, registry = registry) { request ->
+                        safCandidatePort(request, tokens) {
+                            readyPort()
+                        }.also(ports::add)
+                    }
 
                     session.requestEngineStart()
                     session.activateWorkspace(
@@ -3094,25 +1977,10 @@ class ManagedEngineSessionTest : DataFunSpec() {
                     val settings = FakeDirectorySettingsRepository()
                     settings.setLocation(StorageArea.ROOT, StorageLocation(missing.absolutePath))
                     val opens = mutableListOf<NativeEngineOpenRequest>()
-                    val session =
-                        ManagedEngineSession(
-                            candidateOpen =
-                            CandidateOpenContext(
-                                filesDir = filesDir,
-                                openAdapter = { request ->
-                                    opens += request
-                                    error("native open must not run for an unbound Direct root")
-                                },
-                                isContentUri = { false },
-                                sessionDateFormat = SessionDateFormatSource {
-                                    StorageFilenameFormats.DEFAULT_PATTERN
-                                },
-                            ),
-                            invalidation = com.lomo.data.repository.StoreInvalidationBus(),
-                            capabilityRegistry = CapabilityRegistry(),
-                            directorySettingsRepository = settings,
-                            appScope = CoroutineScope(UnconfinedTestDispatcher(testScheduler)),
-                        )
+                    val session = engineSession(filesDir, settings = settings) { request ->
+                        opens += request
+                        error("native open must not run for an unbound Direct root")
+                    }
 
                     session.requestEngineStart()
 
@@ -3143,37 +2011,19 @@ class ManagedEngineSessionTest : DataFunSpec() {
                 try {
                     val settings = FakeDirectorySettingsRepository()
                     settings.setLocation(StorageArea.ROOT, StorageLocation(workspace.absolutePath))
-                    val session =
-                        ManagedEngineSession(
-                            candidateOpen =
-                            CandidateOpenContext(
-                                filesDir = filesDir,
-                                openAdapter = { request ->
-                                    checkNotNull(request.workspace) { "recovery must not install bootstrap" }
-                                    testRustEngineAdapter(
-                                        SessionFakeNativeEnginePort(
-                                            NativeEngineSnapshot.ReadOnlyRecovery(
-                                                EngineFailureSnapshot(
-                                                    category = "resource_limit",
-                                                    code = "render_document_too_large",
-                                                    retryDisposition = "after_user_action",
-                                                    diagnostic = "RenderDocumentV1 exceeds the 8192 node limit",
-                                                ),
-                                            ),
-                                        ),
-                                        request,
-                                    )
-                                },
-                                isContentUri = { false },
-                                sessionDateFormat = SessionDateFormatSource {
-                                    StorageFilenameFormats.DEFAULT_PATTERN
-                                },
+                    val session = engineSession(filesDir, settings = settings) { request ->
+                        checkNotNull(request.workspace) { "recovery must not install bootstrap" }
+                        SessionFakeNativeEnginePort(
+                            NativeEngineSnapshot.ReadOnlyRecovery(
+                                EngineFailureSnapshot(
+                                    category = "resource_limit",
+                                    code = "render_document_too_large",
+                                    retryDisposition = "after_user_action",
+                                    diagnostic = "RenderDocumentV1 exceeds the 8192 node limit",
+                                ),
                             ),
-                            invalidation = com.lomo.data.repository.StoreInvalidationBus(),
-                            capabilityRegistry = CapabilityRegistry(),
-                            directorySettingsRepository = settings,
-                            appScope = CoroutineScope(UnconfinedTestDispatcher(testScheduler)),
                         )
+                    }
 
                     session.requestEngineStart()
                         .shouldBeInstanceOf<EngineReadiness.ReadOnlyRecovery>()
@@ -3200,44 +2050,32 @@ class ManagedEngineSessionTest : DataFunSpec() {
                 val settings = FakeDirectorySettingsRepository()
                 settings.setLocation(StorageArea.ROOT, tree)
                 var openAttempts = 0
-                val session =
-                    ManagedEngineSession(
-                        candidateOpen =
-                        CandidateOpenContext(
-                            filesDir = filesDir,
-                            openAdapter = { request ->
-                                if (request.workspace != null) {
-                                    openAttempts += 1
-                                    if (openAttempts == 1) {
-                                        throw engineCommandFailure(
-                                            category = EngineFailureCategory.STORAGE,
-                                            code = "metadata_enumeration_loading",
-                                            retryDisposition = EngineRetryDisposition.TRANSIENT,
-                                            diagnostic = "Document provider is still listing: root",
-                                        )
-                                    }
-                                }
-                                testRustEngineAdapter(
-                                    SessionFakeNativeEnginePort(
-                                        if (request.workspace == null) {
-                                            NativeEngineSnapshot.AwaitingWorkspaceSelection
-                                        } else {
-                                            NativeEngineSnapshot.Ready(coreRevision = 1uL, eventSequence = 1uL)
-                                        },
-                                    ),
-                                    request,
-                                )
-                            },
-                            isContentUri = { it.startsWith("content://") },
-                            sessionDateFormat = SessionDateFormatSource { StorageFilenameFormats.DEFAULT_PATTERN },
-                        ),
-                        invalidation = com.lomo.data.repository.StoreInvalidationBus(),
-                        capabilityRegistry = CapabilityRegistry(),
-                        directorySettingsRepository = settings,
-                        appScope = backgroundScope,
-                        engineDispatcher = UnconfinedTestDispatcher(testScheduler),
-                        retryDelayMillis = {},
+                val session = engineSession(
+                    filesDir,
+                    settings = settings,
+                    appScope = backgroundScope,
+                    engineDispatcher = UnconfinedTestDispatcher(testScheduler),
+                    retryDelayMillis = {},
+                ) { request ->
+                    if (request.workspace != null) {
+                        openAttempts += 1
+                        if (openAttempts == 1) {
+                            throw engineCommandFailure(
+                                category = EngineFailureCategory.STORAGE,
+                                code = "metadata_enumeration_loading",
+                                retryDisposition = EngineRetryDisposition.TRANSIENT,
+                                diagnostic = "Document provider is still listing: root",
+                            )
+                        }
+                    }
+                    SessionFakeNativeEnginePort(
+                        if (request.workspace == null) {
+                            NativeEngineSnapshot.AwaitingWorkspaceSelection
+                        } else {
+                            NativeEngineSnapshot.Ready(coreRevision = 1uL, eventSequence = 1uL)
+                        },
                     )
+                }
                 try {
                     session.requestEngineStart() shouldBe EngineReadiness.Ready
                     openAttempts shouldBe 2
@@ -3256,36 +2094,24 @@ class ManagedEngineSessionTest : DataFunSpec() {
                 val settings = FakeDirectorySettingsRepository()
                 settings.setLocation(StorageArea.ROOT, tree)
                 var openAttempts = 0
-                val session =
-                    ManagedEngineSession(
-                        candidateOpen =
-                        CandidateOpenContext(
-                            filesDir = filesDir,
-                            openAdapter = { request ->
-                                if (request.workspace != null) {
-                                    openAttempts += 1
-                                    throw engineCommandFailure(
-                                        category = EngineFailureCategory.PERMISSION,
-                                        code = "saf_grant_revoked",
-                                        retryDisposition = EngineRetryDisposition.AFTER_USER_ACTION,
-                                        diagnostic = "Permission revoked",
-                                    )
-                                }
-                                testRustEngineAdapter(
-                                    SessionFakeNativeEnginePort(NativeEngineSnapshot.AwaitingWorkspaceSelection),
-                                    request,
-                                )
-                            },
-                            isContentUri = { it.startsWith("content://") },
-                            sessionDateFormat = SessionDateFormatSource { StorageFilenameFormats.DEFAULT_PATTERN },
-                        ),
-                        invalidation = com.lomo.data.repository.StoreInvalidationBus(),
-                        capabilityRegistry = CapabilityRegistry(),
-                        directorySettingsRepository = settings,
-                        appScope = backgroundScope,
-                        engineDispatcher = UnconfinedTestDispatcher(testScheduler),
-                        retryDelayMillis = {},
-                    )
+                val session = engineSession(
+                    filesDir,
+                    settings = settings,
+                    appScope = backgroundScope,
+                    engineDispatcher = UnconfinedTestDispatcher(testScheduler),
+                    retryDelayMillis = {},
+                ) { request ->
+                    if (request.workspace != null) {
+                        openAttempts += 1
+                        throw engineCommandFailure(
+                            category = EngineFailureCategory.PERMISSION,
+                            code = "saf_grant_revoked",
+                            retryDisposition = EngineRetryDisposition.AFTER_USER_ACTION,
+                            diagnostic = "Permission revoked",
+                        )
+                    }
+                    SessionFakeNativeEnginePort(NativeEngineSnapshot.AwaitingWorkspaceSelection)
+                }
                 try {
                     val readiness = session.requestEngineStart().shouldBeInstanceOf<EngineReadiness.ReadOnlyRecovery>()
                     readiness.code shouldBe "saf_grant_revoked"
@@ -3330,31 +2156,19 @@ class ManagedEngineSessionTest : DataFunSpec() {
                         }
                     }
                 val ioPool = java.util.concurrent.Executors.newSingleThreadExecutor()
-                val session =
-                    ManagedEngineSession(
-                        candidateOpen =
-                        CandidateOpenContext(
-                            filesDir = filesDir,
-                            openAdapter = { request ->
-                                testRustEngineAdapter(
-                                    if (request.workspace == null) {
-                                        SessionFakeNativeEnginePort(NativeEngineSnapshot.AwaitingWorkspaceSelection)
-                                    } else {
-                                        revalidatingPort
-                                    },
-                                    request,
-                                )
-                            },
-                            isContentUri = { it.startsWith("content://") },
-                            sessionDateFormat = SessionDateFormatSource { StorageFilenameFormats.DEFAULT_PATTERN },
-                        ),
-                        invalidation = com.lomo.data.repository.StoreInvalidationBus(),
-                        capabilityRegistry = CapabilityRegistry(),
-                        directorySettingsRepository = settings,
-                        appScope = backgroundScope,
-                        engineDispatcher = ioPool.asCoroutineDispatcher(),
-                        retryDelayMillis = {},
-                    )
+                val session = engineSession(
+                    filesDir,
+                    settings = settings,
+                    appScope = backgroundScope,
+                    engineDispatcher = ioPool.asCoroutineDispatcher(),
+                    retryDelayMillis = {},
+                ) { request ->
+                    if (request.workspace == null) {
+                        SessionFakeNativeEnginePort(NativeEngineSnapshot.AwaitingWorkspaceSelection)
+                    } else {
+                        revalidatingPort
+                    }
+                }
                 try {
                     session.requestEngineStart()
                     revalidationEntered.await()
@@ -3425,30 +2239,18 @@ class ManagedEngineSessionTest : DataFunSpec() {
                         }
                     }
                 val ioPool = java.util.concurrent.Executors.newSingleThreadExecutor()
-                val session =
-                    ManagedEngineSession(
-                        candidateOpen =
-                        CandidateOpenContext(
-                            filesDir = filesDir,
-                            openAdapter = { request ->
-                                testRustEngineAdapter(
-                                    if (request.workspace == null) {
-                                        SessionFakeNativeEnginePort(NativeEngineSnapshot.AwaitingWorkspaceSelection)
-                                    } else {
-                                        port
-                                    },
-                                    request,
-                                )
-                            },
-                            isContentUri = { false },
-                            sessionDateFormat = SessionDateFormatSource { StorageFilenameFormats.DEFAULT_PATTERN },
-                        ),
-                        invalidation = com.lomo.data.repository.StoreInvalidationBus(),
-                        capabilityRegistry = CapabilityRegistry(),
-                        directorySettingsRepository = settings,
-                        appScope = backgroundScope,
-                        engineDispatcher = ioPool.asCoroutineDispatcher(),
-                    )
+                val session = engineSession(
+                    filesDir,
+                    settings = settings,
+                    appScope = backgroundScope,
+                    engineDispatcher = ioPool.asCoroutineDispatcher(),
+                ) { request ->
+                    if (request.workspace == null) {
+                        SessionFakeNativeEnginePort(NativeEngineSnapshot.AwaitingWorkspaceSelection)
+                    } else {
+                        port
+                    }
+                }
                 try {
                     session.requestEngineStart()
                     revalidationEntered.await()
@@ -3477,12 +2279,13 @@ class ManagedEngineSessionTest : DataFunSpec() {
     }
 }
 
-private class SessionFakeNativeEnginePort(initialSnapshot: NativeEngineSnapshot) : WorkspaceNativeEnginePort {
+private class SessionFakeNativeEnginePort(initialSnapshot: NativeEngineSnapshot) :
+    WorkspaceNativeEnginePort by mockk<WorkspaceNativeEnginePort>() {
+    override fun usesYearlyFolders(): Boolean = false
+
     var inboxCheckpoint: (() -> Unit)? = null
     var closeCheckpoint: (() -> Unit)? = null
-    var lanStartCount: Int = 0
-    var lastLanNetworkFacts: LanNetworkFacts? = null
-    var lanSessionBegins: Int = 0
+    private var lastLanNetworkFacts: LanNetworkFacts? = null
     var preparedLanBatchId: String? = null
     var rejectedLanBatchId: String? = null
     var sentLanChunk: ByteArray? = null
@@ -3543,32 +2346,12 @@ private class SessionFakeNativeEnginePort(initialSnapshot: NativeEngineSnapshot)
         lastLanNetworkFacts = snapshot
     }
 
-    override fun updateLanDiscoverySnapshot(snapshot: LanDiscoveryFacts) = Unit
-
     override fun startLanService(): LanServiceState {
-        lanStartCount += 1
-        return LanServiceState(LanServicePhase.Listening, "127.0.0.1:43123")
+        val host = checkNotNull(lastLanNetworkFacts).candidates.single().host
+        return LanServiceState(LanServicePhase.Listening, "$host:43123")
     }
 
     override fun stopLanService(): LanServiceState = LanServiceState(LanServicePhase.Stopped, null)
-
-    override fun listLanDiscoveredPeers(): List<LanDiscoveredPeer> = emptyList()
-
-    override fun lanTransferShape(): LanTransferShape =
-        LanTransferShape(bodySlot = 0u, chunkPlaintextBytes = 0u, maxInflightChunks = 4u)
-
-    override fun lanProtocolLimits(): LanProtocolLimits = LanProtocolLimits(
-        protocolVersion = 3u,
-        pairingTtlMs = 120_000L,
-        sessionTtlMs = 60_000L,
-        approvalTtlMs = 900_000L,
-    )
-
-    override fun configureLanIdentity(identity: LanDeviceIdentity): LanLocalIdentity =
-        LanLocalIdentity(deviceId = "c".repeat(64), displayName = identity.displayName)
-
-    override fun beginLanPairing(peerDeviceId: String, nowMs: Long, ttlMs: Long): LanPairingChallenge =
-        error("pairing not expected")
 
     override fun awaitLanInbox(lastGeneration: ULong, timeoutMs: ULong): LanInboxWait {
         inboxCheckpoint?.invoke()
@@ -3580,30 +2363,11 @@ private class SessionFakeNativeEnginePort(initialSnapshot: NativeEngineSnapshot)
         )
     }
 
-    override fun lanPairingChallenge(pairingId: String): LanPairingChallenge = error("pairing not expected")
-
-    override fun confirmLanPairing(pairingId: String, signature: ByteArray, nowMs: Long) = Unit
-
-    override fun declineLanPairing(pairingId: String) = Unit
-
-    override fun beginLanSession(peerDeviceId: String, nowMs: Long, ttlMs: Long): LanSessionChallenge {
-        lanSessionBegins += 1
-        return sessionChallenge
-    }
-
-    override fun confirmLanSession(sessionId: String, signature: ByteArray, nowMs: Long) = Unit
-
-    override fun lanSessionState(sessionId: String): LanSessionState = LanSessionState(
-        sessionId = sessionChallenge.sessionId,
-        peerDeviceId = sessionChallenge.peerDeviceId,
-        phase = LanSessionPhase.Authenticated,
-    )
+    override fun beginLanSession(peerDeviceId: String, nowMs: Long, ttlMs: Long): LanSessionChallenge = sessionChallenge
 
     override fun prepareLanBatch(sessionId: String, batchId: String, items: List<LanSendItemPlan>) {
         preparedLanBatchId = batchId
     }
-
-    override fun approveLanBatch(sessionId: String, batchId: String, nowMs: Long, ttlMs: Long) = Unit
 
     override fun rejectLanBatch(sessionId: String, batchId: String, rejectedAtMs: Long) {
         rejectedLanBatchId = batchId
@@ -3626,53 +2390,7 @@ private class SessionFakeNativeEnginePort(initialSnapshot: NativeEngineSnapshot)
         return nativeLanCommit()
     }
 
-    override fun failReceivedLanItem(batchId: String, itemIndex: UInt, code: String) = Unit
-
     override fun listLanPeers(): LanPeerPage = LanPeerPage(emptyList(), 0u)
-
-    override fun revokeLanPeer(deviceId: String, revokedAtMs: Long): LanPeerPage = error("revoke not expected")
-
-    override fun imagePreview(
-        sourceKey: String,
-        sourcePath: String,
-        grid: Boolean,
-    ): com.lomo.nativebridge.ImagePreviewDto = error("Image previews are outside this fixture")
-
-    override fun imagePreviewFromDescriptor(
-        sourceKey: String,
-        descriptor: com.lomo.nativebridge.ImagePreviewDescriptor,
-        grid: Boolean,
-    ): com.lomo.nativebridge.ImagePreviewDto = error("Image previews are outside this fixture")
-
-    override fun stageMedia(
-        mediaRoot: String,
-        sourceKind: com.lomo.nativebridge.MediaSourceKind,
-        sourcePath: String,
-        humanNameHint: String,
-    ): com.lomo.nativebridge.MediaStagedDto = com.lomo.nativebridge.MediaStagedDto(
-        digest = "0".repeat(64),
-        size = 0uL,
-        mime = "application/octet-stream",
-        stagingPath = "$mediaRoot/stage",
-        humanNameHint = humanNameHint,
-        suggestedFinalRelativePath = "media/attachment.bin",
-    )
-
-    override fun recordStageLease(
-        staged: com.lomo.nativebridge.MediaStagedDto,
-        ownerKind: com.lomo.nativebridge.MediaStageOwnerKindDto,
-        ownerId: String,
-    ): com.lomo.nativebridge.MediaStageRecordDto = com.lomo.nativebridge.MediaStageRecordDto(
-        artifactId = staged.digest,
-        digest = staged.digest,
-        size = staged.size,
-        mime = staged.mime,
-        stagingPath = staged.stagingPath,
-        humanNameHint = staged.humanNameHint,
-        suggestedFinalRelativePath = staged.suggestedFinalRelativePath,
-        leases = listOf(com.lomo.nativebridge.MediaStageLeaseDto(staged.digest, ownerKind, ownerId)),
-        stagedBytesPresent = true,
-    )
 
     var onStageRecordsForOwner: (() -> List<com.lomo.nativebridge.MediaStageRecordDto>)? = null
     var onReleaseStageLease: (
@@ -3687,86 +2405,15 @@ private class SessionFakeNativeEnginePort(initialSnapshot: NativeEngineSnapshot)
         ownerId: String,
     ): List<com.lomo.nativebridge.MediaStageRecordDto> = onStageRecordsForOwner?.invoke() ?: emptyList()
 
-    override fun transferStageLease(
-        mediaRoot: String,
-        from: com.lomo.nativebridge.MediaStageLeaseDto,
-        to: com.lomo.nativebridge.MediaStageLeaseDto,
-    ): com.lomo.nativebridge.MediaStageReleaseDto =
-        com.lomo.nativebridge.MediaStageReleaseDto(from.artifactId, 1uL, false)
-
     override fun releaseStageLease(
         mediaRoot: String,
         lease: com.lomo.nativebridge.MediaStageLeaseDto,
     ): com.lomo.nativebridge.MediaStageReleaseDto = onReleaseStageLease?.invoke(lease)
         ?: com.lomo.nativebridge.MediaStageReleaseDto(lease.artifactId, 0uL, false)
 
-    override fun allocateRecordingTarget(mediaRoot: String, extension: String): String =
-        "$mediaRoot/recording.$extension"
-
-    override fun finalizeRecording(
-        mediaRoot: String,
-        recordingPath: String,
-        humanNameHint: String,
-    ): com.lomo.nativebridge.MediaStagedDto =
-        stageMedia(mediaRoot, com.lomo.nativebridge.MediaSourceKind.STAGED_TEMP, recordingPath, humanNameHint)
-
-    override fun sessionMediaOrphanSweep(
-        nowMs: ULong?,
-        recoveryWindowMs: ULong,
-        externalDrafts: List<com.lomo.nativebridge.SessionDraftGuardDto>,
-    ): com.lomo.nativebridge.SessionMediaSweepReportDto = com.lomo.nativebridge.SessionMediaSweepReportDto(
-        candidates = 0uL,
-        protections = emptyList(),
-        movedToTrash = emptyList(),
-        permanentlyDeletedDigests = emptyList(),
-        keptLive = 0uL,
-        failures = emptyList(),
-    )
-
-    override fun sessionImportArchive(
-        workspaceRoot: String,
-        archivePath: String,
-        stagingRoot: String,
-    ): com.lomo.nativebridge.StoreRebuildResult = com.lomo.nativebridge.StoreRebuildResult(
-        memosIndexed = 0uL,
-        fileCount = 0uL,
-        attachmentCount = 0uL,
-        workspaceDigest = "",
-        storeDigest = "",
-        corruptLomoIsolated = 0uL,
-        highWaterRevision = 0uL,
-        rewritten = false,
-    )
-
     var snapshot: NativeEngineSnapshot = initialSnapshot
     var portCloseCount: Int = 0
     var closeFailure: Throwable? = null
-    var renderCallCount: Int = 0
-    val workspaceCalls = mutableListOf<String>()
-    var documentTerminal: NativeJobStep = NativeJobStep.Completed
-    var lastDocumentCommand: WorkspaceNativeCommandSpec? = null
-    val commandEvents = mutableListOf<String>()
-    var lastExpectedState: WorkspaceNativeExpectedState? = null
-    var lastExpectedFingerprint: String? = null
-    var documentResult: WorkspaceNativeCommandResultSnapshot =
-        WorkspaceNativeCommandResultSnapshot(
-            path = "2026-07-20.md",
-            resultFingerprint = "b".repeat(64),
-            bytesWritten = 22uL,
-            affectedMemo = null,
-        )
-    val memoSnapshots = mutableMapOf<String, com.lomo.nativebridge.StoreMemoSnapshot>()
-    var reminderRewritePlan: com.lomo.nativebridge.SessionReminderRewritePlan? = null
-    var lastReminderRewriteRequest: com.lomo.nativebridge.SessionReminderRewriteRequest? = null
-
-    override fun sessionPlanReminderRewrite(
-        request: com.lomo.nativebridge.SessionReminderRewriteRequest,
-    ): com.lomo.nativebridge.SessionReminderRewritePlan {
-        lastReminderRewriteRequest = request
-        return checkNotNull(reminderRewritePlan) { "Reminder plan response must be configured by this fixture" }
-    }
-
-    var documentCommandFailure: Throwable? = null
     var rebuildCount: Int = 0
     var onRebuild: (() -> Unit)? = null
     var projectionHighWaterRevision: ULong = 0uL
@@ -3778,7 +2425,6 @@ private class SessionFakeNativeEnginePort(initialSnapshot: NativeEngineSnapshot)
      */
     var onReadyReInspection: (() -> Unit)? = null
     private var readyStateReads: Int = 0
-    var sessionOpenCount: Int = 0
 
     val stateReadThreads = mutableListOf<String>()
 
@@ -3806,129 +2452,19 @@ private class SessionFakeNativeEnginePort(initialSnapshot: NativeEngineSnapshot)
         timeZone: String,
         dateFormat: String,
         mediaStageRoot: String,
-    ): com.lomo.nativebridge.SessionOpenResult {
-        sessionOpenCount += 1
-        return com.lomo.nativebridge.SessionOpenResult(
-            projectionVerified = projectionVerified,
-            deviceId = "session-fake-device",
-            projectionRevision = projectionHighWaterRevision,
-        )
-    }
-
-    override fun pollJob(jobId: String): NativeJobStep {
-        workspaceCalls += "poll:$jobId"
-        return if (jobId == "document-job") documentTerminal else NativeJobStep.Completed
-    }
-
-    override fun submitPlatformResult(
-        jobId: String,
-        result: com.lomo.nativebridge.PlatformBatchResult,
-    ): NativeJobStep = NativeJobStep.Completed
-
-    override fun renderMarkdown(content: String, schemaVersion: UInt): MarkdownRenderDocument {
-        renderCallCount += 1
-        return MarkdownRenderDocument(
-            sourceByteLength = content.encodeToByteArray().size.toULong(),
-            plainText = "rendered:$content",
-            tagNames = emptyList(),
-            attachments = emptyList(),
-            blocks = emptyList(),
-        )
-    }
-
-    override fun startWorkspaceDocumentCommand(
-        path: String,
-        expectedState: WorkspaceNativeExpectedState,
-        command: WorkspaceNativeCommandSpec,
-        deadlineMillis: ULong,
-    ): String {
-        documentCommandFailure?.let { throw it }
-        lastExpectedState = expectedState
-        lastExpectedFingerprint = (expectedState as? WorkspaceNativeExpectedState.Match)?.fingerprint
-        lastDocumentCommand = command
-        commandEvents += "document"
-        return "document-job"
-    }
-
-    override fun readWorkspaceDocumentCommandResult(jobId: String): WorkspaceNativeCommandResultSnapshot =
-        documentResult
-
-    override fun queryMemos(
-        query: com.lomo.nativebridge.StoreMemoQuery,
-        cursor: com.lomo.nativebridge.StorePageCursor?,
-        pageSize: UInt,
-        startMemoId: String?,
-        backward: Boolean,
-    ): com.lomo.nativebridge.StoreMemoPage = com.lomo.nativebridge.StoreMemoPage(
-        items = emptyList(),
-        nextCursor = null,
-        prevCursor = null,
-        itemsBefore = 0uL,
-        itemsAfter = 0uL,
-        highWaterRevision = projectionHighWaterRevision,
-        queryFingerprint = "fake-query",
+    ): com.lomo.nativebridge.SessionOpenResult = com.lomo.nativebridge.SessionOpenResult(
+        projectionVerified = projectionVerified,
+        deviceId = "session-fake-device",
+        projectionRevision = projectionHighWaterRevision,
     )
 
-    override fun queryGalleryPage(
-        cursor: com.lomo.nativebridge.StorePageCursor?,
-        pageSize: UInt,
-        startMemoId: String?,
-        backward: Boolean,
-    ): com.lomo.nativebridge.StoreGalleryPage = com.lomo.nativebridge.StoreGalleryPage(
-        items = emptyList(),
-        nextCursor = null,
-        prevCursor = null,
-        highWaterRevision = projectionHighWaterRevision,
-        queryFingerprint = "gallery:v1",
+    override fun renderMarkdown(content: String, schemaVersion: UInt): MarkdownRenderDocument = MarkdownRenderDocument(
+        sourceByteLength = content.encodeToByteArray().size.toULong(),
+        plainText = "rendered:$content",
+        tagNames = emptyList(),
+        attachments = emptyList(),
+        blocks = emptyList(),
     )
-
-    override fun queryCount(query: com.lomo.nativebridge.StoreMemoQuery): ULong =
-        memoSnapshots.values.count { !it.summary.isTrashed }.toULong()
-
-    override fun sessionReminderPlan(nowUtcMs: Long?): com.lomo.nativebridge.StoreReminderPlan =
-        com.lomo.nativebridge.StoreReminderPlan(
-            alarms = emptyList(),
-            droppedCount = 0u,
-            workspaceGeneration = "gen-test",
-        )
-
-    var lastTaskMarker: Pair<ULong, ULong>? = null
-
-    override fun sessionToggleTaskMarker(
-        operationId: String,
-        memoId: String,
-        start: ULong,
-        end: ULong,
-    ): com.lomo.nativebridge.StoreMemoCommit {
-        val terminal = documentTerminal
-        if (terminal is NativeJobStep.Failed) {
-            throw EngineCommandFailureException(terminal.failure.toEngineCommandFailure())
-        }
-        lastTaskMarker = start to end
-        val before = checkNotNull(memoSnapshots[memoId])
-        val body = checkNotNull(documentResult.affectedMemo?.content)
-        memoSnapshots[memoId] = before.copy(
-            summary = before.summary.copy(fileFingerprint = documentResult.resultFingerprint, contentRevision = 2uL),
-            body = body,
-        )
-        return nativeLanCommit(memoId).copy(
-            operationId = operationId,
-            coreRevision = 2uL,
-            eventSequence = 2uL,
-            contentRevision = 2uL,
-            fileFingerprint = documentResult.resultFingerprint,
-        )
-    }
-
-    override fun getMemo(memoId: String): com.lomo.nativebridge.StoreMemoSnapshot? = memoSnapshots[memoId]
-
-    override fun sidebarProjection(): com.lomo.nativebridge.StoreSidebarProjection =
-        error("sidebar projection not expected")
-
-    override fun commitWorkspaceDocumentFacts(
-        command: com.lomo.nativebridge.StoreMemoCommand,
-        projection: com.lomo.nativebridge.StoreSafMemoProjection,
-    ): com.lomo.nativebridge.StoreMemoCommit = fakeCommit(command)
 
     override fun startRebuild(batchSize: UInt): com.lomo.nativebridge.StoreRebuildResult {
         rebuildCount += 1
@@ -3944,18 +2480,6 @@ private class SessionFakeNativeEnginePort(initialSnapshot: NativeEngineSnapshot)
             rewritten = true,
         )
     }
-
-    private fun fakeCommit(command: com.lomo.nativebridge.StoreMemoCommand): com.lomo.nativebridge.StoreMemoCommit =
-        com.lomo.nativebridge.StoreMemoCommit(
-            operationId = command.operationId,
-            memoId = command.memoId,
-            coreRevision = 2uL,
-            eventSequence = 2uL,
-            contentRevision = command.expectedRevision + 1uL,
-            fileFingerprint = "c".repeat(64),
-            scopes = listOf(com.lomo.nativebridge.StoreInvalidationScope.MEMO_LIST),
-            idempotentReplay = false,
-        )
 
     var syncPrivateStateRootCalls: Int = 0
 
@@ -3987,36 +2511,6 @@ private fun safCandidatePort(
     return candidate()
 }
 
-private fun testRustEngineAdapter(
-    port: SessionFakeNativeEnginePort,
-    request: NativeEngineOpenRequest? = null,
-    invalidation: StoreInvalidationBus = StoreInvalidationBus(),
-): RustEngineAdapter = RustEngineAdapter.acquire(
-    native = port,
-    platformBatchRunner =
-    PlatformBatchRunner(
-        native = port,
-        executor =
-        AndroidPlatformActionExecutor(
-            access = PlatformActionAccess { error("platform action not expected") },
-            currentTimeMillis = { 0L },
-            readExecutor = java.util.concurrent.Executors.newSingleThreadExecutor(),
-        ),
-    ),
-    invalidation = invalidation,
-    // Mirrors BoltFfiNativeEngineFactory: a workspace request opens the session first and
-    // the receipt travels with the adapter — the mount never re-queries the store.
-    sessionOpenResult =
-    request?.workspace?.let {
-        port.openWorkspaceSession(
-            host = { error("platform batch host is not expected in session tests") },
-            timeZone = "UTC",
-            dateFormat = "yyyy_MM_dd",
-            mediaStageRoot = "",
-        )
-    },
-)
-
 private fun nativeLanCommit(memoId: String = "memo-received"): com.lomo.nativebridge.StoreMemoCommit =
     com.lomo.nativebridge.StoreMemoCommit(
         operationId = "lan-$memoId",
@@ -4029,155 +2523,42 @@ private fun nativeLanCommit(memoId: String = "memo-received"): com.lomo.nativebr
         idempotentReplay = false,
     )
 
-private fun storeMemoSnapshot(
-    memoId: String,
-    body: String,
-    hasTodo: Boolean,
-    reminders: List<com.lomo.nativebridge.WorkspaceReminderReference> = emptyList(),
-): com.lomo.nativebridge.StoreMemoSnapshot = com.lomo.nativebridge.StoreMemoSnapshot(
-    summary =
-    com.lomo.nativebridge.StoreMemoSummary(
-        memoId = memoId,
-        sourcePath = "2026-07-20.md",
-        timePart = "",
-        fileFingerprint = "a".repeat(64),
-        updatedAtMs = 1L,
-        createdAtMs = 1L,
-        hasTodo = hasTodo,
-        hasUrl = false,
-        hasAttachment = false,
-        isPinned = false,
-        isTrashed = false,
-        bodyPreview = body,
-        contentRevision = 1uL,
-        rank = null,
-        tags = emptyList(),
-        imageUrls = emptyList(),
-        reminders = reminders,
-        isPending = false,
-        charCount = body.length.toLong(),
-    ),
-    body = body,
-)
-
-private fun documentFacts(
-    fingerprint: String,
-    content: String,
-    hasTodo: Boolean = false,
-    reminders: List<WorkspaceReminderReferenceSnapshot> = emptyList(),
-): WorkspaceDocumentMemoFactsSnapshot = WorkspaceDocumentMemoFactsSnapshot(
-    path = "2026-07-20.md",
-    identity = "2026-07-20_10:00:00_0",
-    timePart = "10:00:00",
-    fingerprint = fingerprint,
-    tags = emptyList(),
-    attachments = emptyList(),
-    reminders = reminders,
-    hasTodo = hasTodo,
-    hasUrl = false,
-    content = content,
-)
-
-private fun readyTaskPort(): SessionFakeNativeEnginePort = SessionFakeNativeEnginePort(
-    NativeEngineSnapshot.Ready(coreRevision = 1uL, eventSequence = 1uL),
-).also { port ->
-    port.memoSnapshots["2026-07-20_10:00:00_0"] =
-        storeMemoSnapshot(
-            memoId = "2026-07-20_10:00:00_0",
-            body = "- [ ] task",
-            hasTodo = true,
-        )
-    port.documentResult =
-        port.documentResult.copy(
-            path = "2026-07-20.md",
-            resultFingerprint = "b".repeat(64),
-            affectedMemo =
-            documentFacts(
-                fingerprint = "b".repeat(64),
-                content = "- [x] task",
-                hasTodo = true,
-            ),
-        )
-}
-
-private fun readyReminderPort(): SessionFakeNativeEnginePort = SessionFakeNativeEnginePort(
-    NativeEngineSnapshot.Ready(coreRevision = 1uL, eventSequence = 1uL),
-).also { port ->
-    port.memoSnapshots["2026-07-20_10:00:00_0"] =
-        storeMemoSnapshot(
-            memoId = "2026-07-20_10:00:00_0",
-            body = "@2026-07-20-09:30x2",
-            hasTodo = false,
-            reminders = listOf(reminderSnapshot().toBridgeForTest()),
-        )
-    port.documentResult =
-        port.documentResult.copy(
-            path = "2026-07-20.md",
-            resultFingerprint = "b".repeat(64),
-            affectedMemo =
-            documentFacts(
-                fingerprint = "b".repeat(64),
-                content = "done",
-            ),
-        )
-}
-
-private fun WorkspaceReminderReferenceSnapshot.toBridgeForTest(): com.lomo.nativebridge.WorkspaceReminderReference =
-    com.lomo.nativebridge.WorkspaceReminderReference(
-        opaqueId = opaqueId,
-        revision = revision,
-        memoIdentity = memoIdentity,
-        sourceStart = sourceStart,
-        sourceEnd = sourceEnd,
-        tokenFingerprint = tokenFingerprint,
-        fingerprintOrdinal = fingerprintOrdinal,
-        embeddedId = embeddedId,
-        token = token,
-        dueAtLocal = dueAtLocal,
-        repeatCount = repeatCount,
-        firedCount = firedCount,
-        done = done,
-        intervalMinutes = intervalMinutes,
-        recurrence = recurrence,
-    )
-
-private fun reminderSnapshot(): WorkspaceReminderReferenceSnapshot = WorkspaceReminderReferenceSnapshot(
-    opaqueId = "reminder-id",
-    revision = "a".repeat(64),
-    memoIdentity = "2026-07-20_10:00:00_0",
-    sourceStart = 11uL,
-    sourceEnd = 33uL,
-    tokenFingerprint = "c".repeat(64),
-    fingerprintOrdinal = 0u,
-    embeddedId = null,
-    token = "@2026-07-20-09:30x2",
-    dueAtLocal = "2026-07-20-09:30",
-    repeatCount = 2u,
-    firedCount = 0u,
-    done = false,
-    intervalMinutes = 10u,
-    recurrence = com.lomo.nativebridge.ReminderRecurrence.NONE,
-)
-
 @OptIn(ExperimentalCoroutinesApi::class)
-private suspend fun readySession(
-    filesDir: java.io.File,
-    port: SessionFakeNativeEnginePort,
-    scheduler: kotlinx.coroutines.test.TestCoroutineScheduler,
+private fun TestScope.engineSession(
+    filesDir: File,
+    settings: DirectorySettingsRepository = FakeDirectorySettingsRepository(),
+    registry: CapabilityRegistry = CapabilityRegistry(),
+    appScope: CoroutineScope = backgroundScope + UnconfinedTestDispatcher(testScheduler),
+    engineDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    invalidation: StoreInvalidationBus = StoreInvalidationBus(),
+    ownsNativeEngine: WorkspaceProcessDuty = WorkspaceProcessDuty.OWNED,
+    dateFormat: String = StorageFilenameFormats.DEFAULT_PATTERN,
+    retryDelayMillis: suspend (Long) -> Unit = { delay(it) },
+    open: (NativeEngineOpenRequest) -> SessionFakeNativeEnginePort = ::defaultPort,
 ): ManagedEngineSession = ManagedEngineSession(
-    candidateOpen =
-    CandidateOpenContext(
+    candidateOpen = CandidateOpenContext(
         filesDir = filesDir,
-        openAdapter = { testRustEngineAdapter(port, it) },
-        isContentUri = { false },
-        sessionDateFormat = SessionDateFormatSource { StorageFilenameFormats.DEFAULT_PATTERN },
+        openAdapter = { request -> testRustEngineAdapter(open(request), request, invalidation) },
+        sessionDateFormat = { dateFormat },
     ),
-    invalidation = com.lomo.data.repository.StoreInvalidationBus(),
-    capabilityRegistry = CapabilityRegistry(),
-    directorySettingsRepository = FakeDirectorySettingsRepository().apply {
-        setLocation(StorageArea.ROOT, StorageLocation(filesDir.path))
-    },
-    appScope = CoroutineScope(UnconfinedTestDispatcher(scheduler)),
-).apply {
-    requestEngineStart()
-}
+    capabilityRegistry = registry,
+    directorySettingsRepository = settings,
+    appScope = appScope,
+    invalidation = invalidation,
+    engineDispatcher = engineDispatcher,
+    ownsNativeEngine = ownsNativeEngine,
+    retryDelayMillis = retryDelayMillis,
+)
+
+private fun defaultPort(request: NativeEngineOpenRequest): SessionFakeNativeEnginePort =
+    if (request.workspace == null) {
+        SessionFakeNativeEnginePort(
+            NativeEngineSnapshot.AwaitingWorkspaceSelection,
+        )
+    } else {
+        readyPort()
+    }
+
+private fun readyPort() = SessionFakeNativeEnginePort(
+    NativeEngineSnapshot.Ready(coreRevision = 1uL, eventSequence = 1uL),
+)

@@ -7,36 +7,12 @@ import com.lomo.domain.model.StorageLocation
 import com.lomo.domain.testing.fakes.FakeDirectorySettingsRepository
 import com.lomo.domain.testing.fakes.FakeEngineReadinessRepository
 import com.lomo.domain.testing.fakes.FakeWorkspaceMutationLease
-import com.lomo.domain.testing.fakes.FakeWorkspaceStateResolver
 import io.kotest.assertions.throwables.shouldThrow
 import io.kotest.core.spec.style.FunSpec
 import io.kotest.matchers.shouldBe
 import io.kotest.matchers.types.shouldBeInstanceOf
 import kotlinx.coroutines.test.runTest
 
-/*
- * Behavior Contract:
- * Test Change Justification:
- * Reason category: explicit activation input adaptation.
- * Old behavior/assertion being replaced: root-only activations implicitly read attachment candidates from a journal.
- * Why old assertion is no longer correct: activation now receives a prepared attachment change explicitly;
- * these existing root-only calls select the committed attachment configuration with a null change.
- * Coverage preserved by: every existing mount, state and failure assertion is retained without weakening.
- * Why this is not fitting the test to the implementation: stale pending candidates must not influence restoration.
- * TDD proof: Regression preservation - transaction-green-first.log and verification-green.log under
- * target/lomo/reports/manual/directory-selection/; index-validation-red.log exposes premature activation.
- * Capability: media selection respects exclusive native workspace ownership; owner: domain; priority: P0.
- * Scenarios:
- * - Given a mounted workspace with a sole-owner open constraint, when images or voice change,
- *   then the old engine retires before reactivation and the new directory remains selected.
- * - Given the new mount fails, when selection rolls back, then the previous directory and a Ready
- *   workspace are restored before writes resume, and the original failure is returned.
- * - Given restoration also fails, then a structured authority failure retains the original error and writes stay blocked.
- * Observable outcomes: directory selection, mounted location/readiness, write admission and failure message.
- * TDD proof: target/lomo/reports/manual/media-directory-update/ownership-red.log;
- * RED: workspace_busy is thrown by the same-location ownership guard; GREEN: the same spec passes.
- * Excludes: SAF grant implementation and Rust's internal lock mechanics; device evidence covers real JNI.
- */
 class MediaDirectoryOwnershipTest :
     FunSpec({
         test("given sole workspace ownership when either media directory changes then new selection mounts Ready") {
@@ -50,7 +26,7 @@ class MediaDirectoryOwnershipTest :
                         check(engine.activeWorkspaceLocation.value == null) { "workspace_busy" }
                     }
                     val lease = FakeWorkspaceMutationLease(engine)
-                    val useCase = SwitchRootStorageUseCase(directories, FakeWorkspaceStateResolver(), lease, engine)
+                    val useCase = SwitchRootStorageUseCase(directories, lease, engine)
                     val selected = StorageLocation("/selected-${area.name}")
 
                     useCase.updateMediaLocation(StorageAreaUpdate(area, selected))
@@ -81,7 +57,7 @@ class MediaDirectoryOwnershipTest :
                     check(engine.activeWorkspaceLocation.value == null) { "workspace_busy" }
                     lease.isWritable() shouldBe false
                 }
-                val useCase = SwitchRootStorageUseCase(directories, FakeWorkspaceStateResolver(), lease, engine)
+                val useCase = SwitchRootStorageUseCase(directories, lease, engine)
 
                 val error = shouldThrow<IllegalStateException> {
                     useCase.updateMediaLocation(StorageAreaUpdate(StorageArea.IMAGE, StorageLocation("/new-images")))
@@ -108,7 +84,7 @@ class MediaDirectoryOwnershipTest :
                 engine.remainingActivateFailures = 2
                 engine.activateCheckpoint = { kotlinx.coroutines.yield() }
                 val lease = FakeWorkspaceMutationLease(engine)
-                val useCase = SwitchRootStorageUseCase(directories, FakeWorkspaceStateResolver(), lease, engine)
+                val useCase = SwitchRootStorageUseCase(directories, lease, engine)
 
                 val error = shouldThrow<WorkspaceAuthorityRestoreException> {
                     useCase.updateMediaLocation(StorageAreaUpdate(StorageArea.VOICE, StorageLocation("/new-voice")))

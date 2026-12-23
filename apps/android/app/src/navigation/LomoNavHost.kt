@@ -6,6 +6,7 @@ import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.navigation.NavGraphBuilder
@@ -40,8 +41,9 @@ import com.lomo.app.feature.trash.TrashScreen
 import com.lomo.app.util.activityKoinViewModel
 import kotlinx.collections.immutable.persistentListOf
 import kotlinx.collections.immutable.toImmutableList
+import kotlinx.coroutines.launch
+import org.koin.compose.koinInject
 import java.net.URLDecoder
-import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
 
 private const val MAIN_ROUTE_NAME = NavRouteSerialNames.MAIN
@@ -86,23 +88,26 @@ internal fun resolveLaunchNavigationStep(target: LaunchNavigationTarget, current
 @Composable
 internal fun LomoNavHost(
     navController: NavHostController,
+    lanShareEnabled: Boolean,
     foregroundEntryId: Long = 0L,
     suppressForegroundAutoInput: Boolean = false,
     pendingLaunchNavigation: PendingLaunchNavigationRequest? = null,
     onConsumeLaunchNavigation: (Long) -> Unit = {},
 ) {
-    val lanShareAvailabilityViewModel: LanShareAvailabilityViewModel = activityKoinViewModel()
-    val lanShareEnabled by lanShareAvailabilityViewModel.lanShareEnabled.collectAsStateWithLifecycle()
     var mainForegroundEntryId by remember { mutableLongStateOf(0L) }
     val currentBackStackEntry by navController.currentBackStackEntryAsState()
     val currentRoute = currentBackStackEntry?.run { destination.route }
     val popBackStackSafely = rememberBackNavigationAction(navController = navController)
+    val viewers = koinInject<ViewerRoutes>()
     val navigateToShare =
         rememberShareNavigationAction(
+            shares = koinInject(),
             navController = navController,
             lanShareEnabled = lanShareEnabled,
         )
-    val navigateToImage = rememberImageNavigationAction(navController = navController)
+    val navigateToImage: (ImageViewerRequest) -> Unit = remember(viewers, navController) {
+        { request -> navController.navigate(viewers.openImage(request)) }
+    }
 
     ForegroundMainEntryObserver(
         currentRoute = currentRoute,
@@ -191,41 +196,25 @@ private class MainRouteHoistedState(
 
 @Composable
 private fun rememberShareNavigationAction(
+    shares: ShareRoutePayloadStore,
     navController: NavHostController,
     lanShareEnabled: Boolean,
-): (String, Long) -> Unit = remember(navController, lanShareEnabled) {
-    { content, timestamp ->
-        if (lanShareEnabled) {
-            val payloadKey = ShareRoutePayloadStore.putMemoContent(content)
-            navController.navigate(
-                NavRoute.Share(
-                    payloadKey = payloadKey,
-                    memoTimestamp = timestamp,
-                ),
-            )
+): (String, Long) -> Unit {
+    val scope = rememberCoroutineScope()
+    return remember(navController, lanShareEnabled, shares, scope) {
+        { content, timestamp ->
+            if (lanShareEnabled) {
+                val source = navController.currentBackStackEntry
+                scope.launch {
+                    val key = shares.putMemoContent(content)
+                    if (source == navController.currentBackStackEntry) {
+                        navController.navigate(NavRoute.Share(payloadKey = key, memoTimestamp = timestamp))
+                    }
+                }
+            }
         }
     }
 }
-
-@Composable
-private fun rememberImageNavigationAction(navController: NavHostController): (ImageViewerRequest) -> Unit =
-    remember(navController) {
-        { request ->
-            val encodedFallbackUrl = URLEncoder.encode(
-                request.imageUrls[request.initialIndex],
-                StandardCharsets.UTF_8.toString(),
-            )
-            val payloadKey = ImageViewerRoutePayloadStore.put(request)
-            navController.navigate(
-                NavRoute.ImageViewer(
-                    url = encodedFallbackUrl,
-                    payloadKey = payloadKey,
-                    initialIndex = request.initialIndex,
-                    memoId = request.memoId,
-                ),
-            )
-        }
-    }
 
 @Composable
 private fun LomoNavigationGraph(
@@ -272,36 +261,54 @@ private fun LomoNavigationGraph(
                 expandCoordinator = mainExpandCoordinator,
             )
         }
-    NavHost(
-        navController = navController,
-        startDestination = NavRoute.Main,
-        enterTransition = transitions.standardEnter,
-        exitTransition = transitions.standardExit,
-        popEnterTransition = transitions.standardPopEnter,
-        popExitTransition = transitions.standardPopExit,
-        predictivePopEnterTransition = { transitions.standardPopEnter(this) },
-        predictivePopExitTransition = { transitions.standardPopExit(this) },
+    fun showMain() {
+        if (navController.currentDestination?.route != NavRouteSerialNames.MAIN &&
+            !navController.popBackStack<NavRoute.Main>(inclusive = false)
+        ) {
+            navController.navigate(NavRoute.Main) { launchSingleTop = true }
+        }
+    }
+    com.lomo.app.feature.memo.MemoReferenceHost(
+        onQuote = { quote ->
+            mainViewModel.requestQuoteMemo(quote)
+            showMain()
+        },
+        onJump = { id ->
+            mainViewModel.requestFocusMemoInDefaultMainList(id)
+            showMain()
+        },
     ) {
-        addSharedTransitionDestinations(
-            navContext = navContext,
-            mainForegroundEntryId = mainForegroundEntryId,
-            mainRouteState = mainRouteState,
-        )
-        addNonSharedDestinations(
-            transitions = transitions,
-            navigateToImage = navigateToImage,
+        NavHost(
             navController = navController,
-            popBackStackSafely = popBackStackSafely,
-            navigateToShare = navigateToShare,
-            lanShareEnabled = lanShareEnabled,
-        )
-        addGalleryReelDestination(
-            transitions = transitions,
-            navController = navController,
-            popBackStackSafely = popBackStackSafely,
-            navigateToShare = navigateToShare,
-            lanShareEnabled = lanShareEnabled,
-        )
+            startDestination = NavRoute.Main,
+            enterTransition = transitions.standardEnter,
+            exitTransition = transitions.standardExit,
+            popEnterTransition = transitions.standardPopEnter,
+            popExitTransition = transitions.standardPopExit,
+            predictivePopEnterTransition = { transitions.standardPopEnter(this) },
+            predictivePopExitTransition = { transitions.standardPopExit(this) },
+        ) {
+            addSharedTransitionDestinations(
+                navContext = navContext,
+                mainForegroundEntryId = mainForegroundEntryId,
+                mainRouteState = mainRouteState,
+            )
+            addNonSharedDestinations(
+                transitions = transitions,
+                navigateToImage = navigateToImage,
+                navController = navController,
+                popBackStackSafely = popBackStackSafely,
+                navigateToShare = navigateToShare,
+                lanShareEnabled = lanShareEnabled,
+            )
+            addGalleryReelDestination(
+                transitions = transitions,
+                navController = navController,
+                popBackStackSafely = popBackStackSafely,
+                navigateToShare = navigateToShare,
+                lanShareEnabled = lanShareEnabled,
+            )
+        }
     }
 }
 
@@ -327,13 +334,11 @@ private fun NavGraphBuilder.addSharedTransitionDestinations(
         )
     }
 
-    composable<NavRoute.Tag> { backStackEntry ->
+    composable<NavRoute.Tag> {
         // No SharedTransitionLayout — TagFilterScreen shows the same MemoCardList feed as Main, so its
         // LookaheadScope would crash the feed during fast fling (see NavRoute.Main).
         val mainViewModel: MainViewModel = activityKoinViewModel()
-        val tag = backStackEntry.toRoute<NavRoute.Tag>()
         TagFilterScreen(
-            tagName = tag.tagName,
             onBackClick = navContext.popBackStackSafely,
             onNavigateToImage = navContext.navigateToImage,
             onNavigateToShare = navContext.navigateToShare,
@@ -367,20 +372,14 @@ private fun NavGraphBuilder.addSharedTransitionDestinations(
     composable<NavRoute.Gallery> {
         val animatedVisibilityScope = this
         androidx.compose.animation.SharedTransitionLayout {
-            val mainViewModel: MainViewModel = activityKoinViewModel()
-            val galleryItems = mainViewModel.galleryPagedUiItems.collectAsLazyPagingItems()
-            val navigateToGalleryReel =
-                rememberGalleryReelNavigationAction(
-                    navController = navContext.navController,
-                    galleryItems = galleryItems.itemSnapshotList.items,
-                )
+            val viewers = koinInject<ViewerRoutes>()
             ProvideSharedAnimationLocals(
                 sharedTransitionScope = this,
                 animatedVisibilityScope = animatedVisibilityScope,
             ) {
                 GalleryScreen(
                     onBackClick = navContext.popBackStackSafely,
-                    onNavigateToReel = navigateToGalleryReel,
+                    onNavigateToReel = { navContext.navController.navigate(viewers.openGallery(it)) },
                     onNavigateToShare = navContext.navigateToShare,
                     onNavigateToMain = { navContext.navController.popBackStackOrNavigateMain() },
                     lanShareEnabled = navContext.lanShareEnabled,
@@ -508,9 +507,8 @@ private fun NavGraphBuilder.addImageViewerDestination(
             }
             val liveMemo by liveMemoFlow.collectAsStateWithLifecycle(initialValue = null)
             val decodedUrl = URLDecoder.decode(route.url, StandardCharsets.UTF_8.toString())
-            val imagePayload = androidx.compose.runtime.remember(route.payloadKey) {
-                ImageViewerRoutePayloadStore.get(route.payloadKey)
-            }
+            val viewers = koinInject<ViewerRoutes>()
+            val imagePayload = remember(viewers, route) { viewers.image(route) }
             val imageUrls =
                 androidx.compose.runtime.remember(imagePayload, decodedUrl) {
                     imagePayload?.imageUrls

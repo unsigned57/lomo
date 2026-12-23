@@ -1,36 +1,3 @@
-/*
- * Behavior Contract:
- * - Unit under test: MarkdownRenderDocument presentation-safe type law.
- * - Owning layer: domain DTO contract; Markdown semantics remain owned by lomo-workspace.
- * - Priority tier: P0.
- * - Capability: represent the Rust-owned nested render IR without transport fields or invalid spans.
- *
- * Scenarios:
- * - Given nested blocks and inlines with valid byte spans, when a document is constructed, then the
- *   hierarchy, typed link/image/task facts, and computed node count are preserved.
- * - Given a child span outside its parent or a task action span outside its list item, when a
- *   document is constructed, then the type boundary fails closed.
- *
- * Observable outcomes:
- * - Typed node fields, computed node count, and MarkdownRenderContractException code.
- *
- * TDD proof:
- * - RED before the fix: MarkdownRenderDocument, MarkdownRenderBlock, and MarkdownRenderInline do
- *   not exist in domain; the only Kotlin render DTO is data-internal and flat.
- *
- * Excludes:
- * - Markdown parsing, generated BoltFFI transport types, Compose layout, and production DI.
- * Test Change Justification:
- * - Reason category: production DTO field migration — attachmentDestinations: List<String>
- *   replaced by attachments: List<MarkdownAttachment> carrying MediaClass.
- * - Old behavior/assertion being replaced: assertions on flat attachment destination strings.
- * - Why old assertion is no longer correct: the render IR now exposes typed attachment facts
- *   (destination plus media class); the plain string list no longer exists on the DTO.
- * - Coverage preserved by: the same scenarios now assert MarkdownAttachment values and the new
- *   mediaClass field on image inlines; empty-attachment cases are unchanged.
- * - Why this is not fitting the test to the implementation: the update mirrors a public field
- *   migration; expected hierarchy and span outcomes are unchanged.
-*/
 package com.lomo.domain.model.markdown
 
 import com.lomo.domain.model.MediaClass

@@ -5,12 +5,8 @@ import com.lomo.domain.model.Memo
 import com.lomo.domain.model.MemoRevision
 import com.lomo.domain.model.MemoRevisionCursor
 import com.lomo.domain.model.MemoRevisionLifecycleState
-import com.lomo.domain.model.MemoRevisionOrigin
 import com.lomo.domain.model.MemoRevisionPage
-import com.lomo.domain.repository.MemoMutationRepository
 import com.lomo.domain.repository.MemoVersionRepository
-import com.lomo.domain.usecase.LoadMemoRevisionHistoryUseCase
-import com.lomo.domain.usecase.RestoreMemoRevisionUseCase
 import io.kotest.matchers.shouldBe
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -18,205 +14,105 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 
-/*
- * Behavior Contract:
- * - Unit under test: MainVersionHistoryCoordinator.
- * - Owning layer: app/main version history orchestration.
- * - Priority tier: P1.
- * - Capability: load paged version history from the version repository while routing restore commands through
- *   the mutation lifecycle boundary.
- *
- * Scenarios:
- * - Given multiple history pages, when loadMore is requested, then loaded state appends pages until exhausted.
- * - Given a restore is already running, when restore is requested again, then only one mutation restore command runs.
- * - Given the current revision is selected, when restore is requested, then no mutation restore command runs.
- *
- * Observable outcomes:
- * - loaded version rows, has-more/loading-more/restoring flags, hidden-on-success state, requested cursors,
- *   and recorded mutation restore calls.
- *
- * TDD proof:
- * - RED: app test compilation fails until RestoreMemoRevisionUseCase is wired to MemoMutationRepository
- *   instead of the query-only MemoVersionRepository.
- *
- * Excludes:
- * - Compose rendering, ViewModel wiring, repository persistence internals, and data-layer restore execution.
- *
- * Test Change Justification:
- * - Reason category: domain contract return type extension.
- * - Old behavior/assertion being replaced: fake MemoMutationRepository.saveMemo returned Unit.
- * - Why old assertion is no longer correct: saveMemo now returns the saved Memo so callers can deep link to it.
- * - Coverage preserved by: version history restore scenarios and mutation recording remain unchanged.
- * - Why this is not fitting the test to the implementation: the fake now satisfies the domain contract while preserving observable version-history behavior.
- */
 @OptIn(ExperimentalCoroutinesApi::class)
 class MainVersionHistoryCoordinatorTest : AppFunSpec() {
+    private val note = testMemo(id = "memo")
+    private val earlier = testRevision("old", "previous")
+    private val current = testRevision("new", "current", isCurrent = true)
+    private val history = MemoVersionRepository { _, _, _ ->
+        MemoRevisionPage(listOf(current, earlier), null)
+    }
+
     init {
-        test("load and loadMore append pages until history is exhausted") {
-            runTest {
-                val memo = testMemo(id = "memo-page")
-                val repository =
-                    FakeMemoVersionRepository(
-                        pagesByCursor =
-                        linkedMapOf(
-                            null to
-                                MemoRevisionPage(
-                                    items = listOf(
-                                        testRevision(id = "r3", content = "v3"),
-                                        testRevision(id = "r2", content = "v2"),
-                                    ),
-                                    nextCursor = MemoRevisionCursor(createdAt = 2L, revisionId = "r2"),
-                                ),
-                            MemoRevisionCursor(createdAt = 2L, revisionId = "r2") to
-                                MemoRevisionPage(
-                                    items = listOf(testRevision(id = "r1", content = "v1")),
-                                    nextCursor = null,
-                                ),
-                        ),
-                    )
-                val mutationRepository = FakeMemoMutationRepository()
-                val coordinator =
-                    MainVersionHistoryCoordinator(
-                        loadMemoRevisionHistoryUseCase = LoadMemoRevisionHistoryUseCase(repository),
-                        restoreMemoRevisionUseCase = RestoreMemoRevisionUseCase(mutationRepository),
-                    )
-
-                coordinator.load(memo)
-                val loadedAfterFirstPage = coordinator.state.value as MainVersionHistoryState.Loaded
-                coordinator.loadMore()
-                val loadedAfterSecondPage = coordinator.state.value as MainVersionHistoryState.Loaded
-
-                (loadedAfterFirstPage.versions.map(MemoRevision::memoContent)) shouldBe (listOf("v3", "v2"))
-                ((loadedAfterFirstPage.hasMore)) shouldBe true
-                ((loadedAfterFirstPage.isLoadingMore)) shouldBe false
-
-                (loadedAfterSecondPage.versions.map(MemoRevision::memoContent)) shouldBe (listOf("v3", "v2", "v1"))
-                ((loadedAfterSecondPage.hasMore)) shouldBe false
-                ((loadedAfterSecondPage.isLoadingMore)) shouldBe false
-                (repository.requestedCursors) shouldBe (
-                    listOf(
-                        null,
-                        MemoRevisionCursor(createdAt = 2L, revisionId = "r2"),
-                    )
-                    )
-            }
+        test("a reader can load older versions until the history ends") {
+            val more = MemoRevisionCursor("older-page")
+            val pages = mapOf(
+                null to MemoRevisionPage(listOf(current), more),
+                more to MemoRevisionPage(listOf(earlier), null),
+            )
+            val sheet = MainVersionHistoryCoordinator(
+                MemoVersionRepository { _, cursor, _ -> pages.getValue(cursor) },
+            ) { _, _, _ -> error("unexpected restore") }
+            sheet.load(note)
+            sheet.loaded.versions.map(MemoRevision::memoContent) shouldBe listOf("current")
+            sheet.loaded.hasMore shouldBe true
+            sheet.loadMore()
+            sheet.loaded.versions.map(MemoRevision::memoContent) shouldBe listOf("current", "previous")
+            sheet.loaded.hasMore shouldBe false
         }
 
-        test("restore ignores duplicate requests while a restore is already running") {
+        test("two taps during a restore produce one durable edit") {
             runTest {
-                val memo = testMemo(id = "memo-restore")
-                val revision = testRevision(id = "restore-target", content = "historical")
                 val gate = CompletableDeferred<Unit>()
-                val repository =
-                    FakeMemoVersionRepository(
-                        pagesByCursor =
-                        linkedMapOf(
-                            null to MemoRevisionPage(items = listOf(revision), nextCursor = null),
-                        ),
-                    )
-                val mutationRepository = FakeMemoMutationRepository(restoreGate = gate)
-                val coordinator =
-                    MainVersionHistoryCoordinator(
-                        loadMemoRevisionHistoryUseCase = LoadMemoRevisionHistoryUseCase(repository),
-                        restoreMemoRevisionUseCase = RestoreMemoRevisionUseCase(mutationRepository),
-                    )
-                coordinator.load(memo)
-
-                val firstRestore = async { coordinator.restore(memo, revision) }
+                val writes = mutableListOf<String>()
+                val sheet = MainVersionHistoryCoordinator(history) { _, revision, _ ->
+                    gate.await()
+                    writes += revision.memoContent
+                }
+                sheet.load(note)
+                val first = async { sheet.restore(note, earlier) }
                 runCurrent()
-                val restoringState = coordinator.state.value as MainVersionHistoryState.Loaded
-
-                val secondRestore = async { coordinator.restore(memo, revision) }
+                sheet.loaded.restoringRevisionId shouldBe earlier.revisionId
+                val second = async { sheet.restore(note, earlier) }
                 runCurrent()
-
-                ((restoringState.isRestoring)) shouldBe true
-                (restoringState.restoringRevisionId) shouldBe ("restore-target")
-                (mutationRepository.restoreCalls) shouldBe (1)
-
                 gate.complete(Unit)
-                firstRestore.await()
-                secondRestore.await()
-
-                (coordinator.state.value) shouldBe (MainVersionHistoryState.Hidden)
+                first.await()
+                second.await()
+                writes shouldBe listOf("previous")
+                sheet.state.value shouldBe MainVersionHistoryState.Hidden
             }
         }
 
-        test("restore ignores the current revision") {
+        test("current or unrelated versions cannot overwrite this note") {
+            val sheet = MainVersionHistoryCoordinator(history) { _, _, _ -> error("unexpected restore") }
+            sheet.load(note)
+            sheet.restore(note, current)
+            sheet.restore(testMemo("other"), earlier)
+            sheet.restore(note, testRevision("unknown", "another note"))
+            sheet.loaded.versions shouldBe listOf(current, earlier)
+        }
+
+        test("a late page cannot reopen a dismissed sheet or replace another note") {
             runTest {
-                val memo = testMemo(id = "memo-current")
-                val currentRevision = testRevision(id = "current", content = "latest", isCurrent = true)
-                val repository =
-                    FakeMemoVersionRepository(
-                        pagesByCursor =
-                        linkedMapOf(
-                            null to MemoRevisionPage(items = listOf(currentRevision), nextCursor = null),
-                        ),
-                    )
-                val mutationRepository = FakeMemoMutationRepository()
-                val coordinator =
-                    MainVersionHistoryCoordinator(
-                        loadMemoRevisionHistoryUseCase = LoadMemoRevisionHistoryUseCase(repository),
-                        restoreMemoRevisionUseCase = RestoreMemoRevisionUseCase(mutationRepository),
-                    )
-
-                coordinator.load(memo)
-                val loadedState = coordinator.state.value
-
-                coordinator.restore(memo, currentRevision)
-
-                (mutationRepository.restoreCalls) shouldBe (0)
-                (coordinator.state.value) shouldBe (loadedState)
+                val pending = CompletableDeferred<MemoRevisionPage>()
+                val sheet = MainVersionHistoryCoordinator(
+                    MemoVersionRepository { memo, _, _ ->
+                        if (memo.id == note.id) pending.await() else MemoRevisionPage(listOf(current), null)
+                    },
+                ) { _, _, _ -> error("unexpected restore") }
+                val initial = async { sheet.load(note) }
+                runCurrent()
+                sheet.hide()
+                val next = testMemo("next")
+                sheet.load(next)
+                pending.complete(MemoRevisionPage(listOf(earlier), null))
+                initial.await()
+                sheet.loaded.memo shouldBe next
+                sheet.loaded.versions shouldBe listOf(current)
             }
         }
-    }
-}
 
-private class FakeMemoVersionRepository(private val pagesByCursor: Map<MemoRevisionCursor?, MemoRevisionPage>) :
-    MemoVersionRepository {
-    val requestedCursors = mutableListOf<MemoRevisionCursor?>()
-
-    override suspend fun listMemoRevisions(memo: Memo, cursor: MemoRevisionCursor?, limit: Int): MemoRevisionPage {
-        requestedCursors += cursor
-        return requireNotNull(pagesByCursor[cursor]) { "Missing page for cursor=$cursor" }
-    }
-}
-
-private class FakeMemoMutationRepository(private val restoreGate: CompletableDeferred<Unit>? = null) :
-    MemoMutationRepository {
-    var restoreCalls: Int = 0
-        private set
-
-    override suspend fun refreshMemos() = Unit
-
-    override suspend fun saveMemo(
-        attempt: com.lomo.domain.model.MemoCreateAttempt,
-        onAccepted: (String) -> Unit,
-    ): Memo = Memo(
-        id = attempt.timestampMillis.toString(),
-        timestamp = attempt.timestampMillis,
-        content = attempt.content,
-        rawContent = attempt.content,
-        dateKey = "test",
-    )
-
-    override suspend fun updateMemo(attempt: com.lomo.domain.model.MemoUpdateAttempt) = Unit
-
-    override suspend fun deleteMemo(memo: Memo, operationId: com.lomo.domain.model.MemoOperationId) = Unit
-
-    override suspend fun restoreMemoRevision(
-        currentMemo: Memo,
-        revision: MemoRevision,
-        operationId: com.lomo.domain.model.MemoOperationId,
-    ) {
-        restoreCalls += 1
-        restoreGate?.await()
+        test("deep history keeps only the last hundred visible revisions") {
+            val historyPages = (0 until 6).associate { page ->
+                val items = (0 until 20).map { index ->
+                    val id = page * 20 + index
+                    testRevision("rev-$id", "body-$id")
+                }
+                val from = if (page == 0) null else MemoRevisionCursor("page-$page")
+                val next = if (page == 5) null else MemoRevisionCursor("page-${page + 1}")
+                from to MemoRevisionPage(items, next)
+            }
+            val sheet = MainVersionHistoryCoordinator(
+                MemoVersionRepository { _, cursor, _ -> historyPages.getValue(cursor) },
+            ) { _, _, _ -> error("unexpected restore") }
+            sheet.load(note)
+            repeat(5) { sheet.loadMore() }
+            sheet.loaded.versions.map { it.memoContent } shouldBe (20..119).map { "body-$it" }
+        }
     }
 
-    override suspend fun setMemoPinned(
-        memoId: String,
-        pinned: Boolean,
-        operationId: com.lomo.domain.model.MemoOperationId,
-    ) = Unit
+    private val MainVersionHistoryCoordinator.loaded: MainVersionHistoryState.Loaded
+        get() = state.value as MainVersionHistoryState.Loaded
 }
 
 private fun testMemo(id: String): Memo = Memo(
@@ -230,13 +126,8 @@ private fun testMemo(id: String): Memo = Memo(
 
 private fun testRevision(id: String, content: String, isCurrent: Boolean = false): MemoRevision = MemoRevision(
     revisionId = id,
-    parentRevisionId = null,
     memoId = "memo",
-    commitId = "commit-$id",
-    batchId = null,
     createdAt = id.removePrefix("r").toLongOrNull() ?: 1L,
-    origin = MemoRevisionOrigin.LOCAL_EDIT,
-    summary = "Edited memo",
     lifecycleState = MemoRevisionLifecycleState.ACTIVE,
     memoContent = content,
     isCurrent = isCurrent,

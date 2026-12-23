@@ -9,7 +9,7 @@
 use std::{
     fs,
     io::{Read, Write},
-    path::{Path, PathBuf},
+    path::Path,
     sync::{Arc, Mutex},
     thread,
     time::{Duration, Instant},
@@ -51,14 +51,11 @@ pub struct TuiUitestOptions {
 #[derive(Debug)]
 enum Step {
     /// Wait until the screen grid contains the substring (default 15s deadline).
-    Expect {
-        text: String,
-        timeout_ms: Option<u64>,
-    },
+    Expect(String),
     /// Write literal text to the PTY.
     Send(String),
     /// Write a named key's escape bytes (`enter`, `esc`, arrows, `f5`, `ctrl+<ch>`).
-    Key(String),
+    Key { name: String, bytes: Vec<u8> },
     /// Fixed settle delay — last resort only; `expect` is the real synchronizer.
     Sleep(u64),
     /// Write the current screen text to `<flow>/<name>.txt`.
@@ -67,12 +64,33 @@ enum Step {
     ExpectExit { timeout_ms: Option<u64> },
 }
 
-/// Resolves committed TUI flow selectors; mirrors `uitest_flow_files`.
+/// A selected journey with all commands validated before the build or PTY starts.
+#[derive(Debug)]
+pub struct TuiFlow {
+    pub name: String,
+    steps: Vec<Step>,
+}
+
+/// Resolves selectors and parses every selected flow.
 ///
 /// # Errors
-/// Missing flow directory, empty suite or unknown selector all fail closed.
-pub fn tui_flow_files(root: &Path, selectors: &[String]) -> Result<Vec<PathBuf>> {
-    resolve_flow_files(root, TUI_UITEST_FLOW_DIR, selectors)
+/// Rejects missing, unreadable or malformed flows and empty selections.
+pub fn tui_flows(root: &Path, selectors: &[String]) -> Result<Vec<TuiFlow>> {
+    resolve_flow_files(root, TUI_UITEST_FLOW_DIR, selectors)?
+        .into_iter()
+        .map(|path| {
+            let name = path
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .context("flow file name must be UTF-8")?
+                .to_owned();
+            let text =
+                fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
+            let steps =
+                parse_flow(&text).with_context(|| format!("invalid flow {}", path.display()))?;
+            Ok(TuiFlow { name, steps })
+        })
+        .collect()
 }
 
 /// Runs the committed TUI interaction flows against the real `lomo` binary.
@@ -87,7 +105,7 @@ pub fn tui_flow_files(root: &Path, selectors: &[String]) -> Result<Vec<PathBuf>>
 /// Missing binary/flow files, an `expect` timeout, or any failed step propagate;
 /// a partially executed suite is reported but never claimed as passed.
 pub fn tui_uitest(workspace: &Workspace, options: &TuiUitestOptions) -> Result<Value> {
-    let flows = tui_flow_files(&workspace.root, &options.flows)?;
+    let flows = tui_flows(&workspace.root, &options.flows)?;
     let report_dir = workspace.reports_dir().join(TUI_UITEST_REPORT_DIR);
     if report_dir.exists() {
         fs::remove_dir_all(&report_dir)
@@ -151,18 +169,16 @@ pub fn tui_uitest(workspace: &Workspace, options: &TuiUitestOptions) -> Result<V
 /// Executes one flow file: spawn → drive steps → capture snapshots and transcript.
 /// A step failure fails that flow (with the screen dumped into the error evidence)
 /// while the suite continues.
-fn run_tui_flow(binary: &Path, flow: &Path, report_dir: &Path, temp_root: &Path) -> Result<Value> {
-    let stem = flow
-        .file_stem()
-        .and_then(|stem| stem.to_str())
-        .context("flow file name must be UTF-8")?;
+fn run_tui_flow(
+    binary: &Path,
+    flow: &TuiFlow,
+    report_dir: &Path,
+    temp_root: &Path,
+) -> Result<Value> {
+    let TuiFlow { name: stem, steps } = flow;
     let flow_dir = report_dir.join(stem);
     fs::create_dir_all(&flow_dir)
         .with_context(|| format!("failed to create {}", flow_dir.display()))?;
-    let steps = parse_flow(
-        &fs::read_to_string(flow).with_context(|| format!("failed to read {}", flow.display()))?,
-    )?;
-
     let mut session = PtySession::spawn(binary, &temp_root.join(stem))?;
     let mut log_lines = vec![format!("flow {stem}: {} steps", steps.len())];
     let mut step_error = None;
@@ -314,9 +330,8 @@ impl PtySession {
 
     fn drive(&mut self, step: &Step, flow_dir: &Path) -> Result<String> {
         let note = match step {
-            Step::Expect { text, timeout_ms } => {
-                let deadline =
-                    Instant::now() + timeout_ms.map_or(EXPECT_TIMEOUT, Duration::from_millis);
+            Step::Expect(text) => {
+                let deadline = Instant::now() + EXPECT_TIMEOUT;
                 loop {
                     if self.screen_text().contains(text.as_str()) {
                         break format!("screen contains {text:?}");
@@ -339,10 +354,8 @@ impl PtySession {
                 write_pty(&self.writer, text.as_bytes())?;
                 format!("sent {text:?}")
             }
-            Step::Key(name) => {
-                let bytes =
-                    key_bytes(name).with_context(|| format!("unknown key name {name:?}"))?;
-                write_pty(&self.writer, &bytes)?;
+            Step::Key { name, bytes } => {
+                write_pty(&self.writer, bytes)?;
                 format!("key {name}")
             }
             Step::Sleep(ms) => {
@@ -504,19 +517,13 @@ fn parse_flow(text: &str) -> Result<Vec<Step>> {
             .as_str()
             .with_context(|| format!("step {} key must be a string", index + 1))?;
         let step = match key {
-            "expect" => Step::Expect {
-                text: step_string(value, "expect", index)?,
-                timeout_ms: None,
-            },
+            "expect" => Step::Expect(step_string(value, "expect", index)?),
             "send" => Step::Send(step_string(value, "send", index)?),
             "key" => {
                 let name = step_string(value, "key", index)?;
-                ensure!(
-                    key_bytes(&name).is_some(),
-                    "step {} names an unknown key {name:?}",
-                    index + 1
-                );
-                Step::Key(name)
+                let bytes = key_bytes(&name)
+                    .with_context(|| format!("step {} names an unknown key {name:?}", index + 1))?;
+                Step::Key { name, bytes }
             }
             "sleep_ms" => Step::Sleep(step_millis(value, "sleep_ms", index)?),
             "snap" => Step::Snap(step_string(value, "snap", index)?),

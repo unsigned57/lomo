@@ -14,42 +14,6 @@ import java.nio.file.Files
 import kotlin.io.path.createDirectories
 import kotlin.io.path.writeText
 
-/*
- * Behavior Contract:
- * - Unit under test: NoLoopBoundaryIoRule, NoNestedCollectionScanRule, NoFullRebuildInLocalMutationRule
- * - Owning layer: quality (performance and anti-pattern guardrails)
- * - Priority tier: P0
- *
- * Capability:
- * - NoLoopBoundaryIoRule: flags calls to I/O, database, FFI, or repository boundaries inside loops (N+1 query amplification).
- * - NoNestedCollectionScanRule: flags linear collection searches inside outer iterations (O(N^2) Cartesian complexity).
- * - NoFullRebuildInLocalMutationRule: flags global database rebuild calls inside local single-item mutation functions.
- *
- * Scenarios:
- * - Given a loop that calls I/O or a repository, when linted, then N+1 amplification is reported.
- * - Given a nested linear collection scan, when linted, then quadratic cost is reported.
- * - Given a local mutation that triggers a full rebuild, when linted, then the rebuild is reported.
- *
- * Observable outcomes:
- * - Registered rule presence and finding counts for compiled fixtures.
- *
- * TDD proof:
- * - Fails before the rules exist because N+1 loops, nested scans, and full rebuilds compile without findings.
- *
- * Excludes:
- * - Measured hot-path benchmarks and approved indexed lookups.
- *
- * Test Change Justification:
- * Reason category: Mechanical formatting and import alignment for PerformanceGuardRules.
- * Old behavior/assertion being replaced: None; existing scenario bodies and expected results are retained.
- * Why old assertion is no longer correct: Existing assertions remain correct. Layout, imports, and equivalent
- * fixture declaration syntax do not change their behavior.
- * Coverage preserved by: The existing scenarios, including registers NoLoopBoundaryIo,
- * NoNestedCollectionScan, and NoFullRebuildInLocalMutation in rule set; NoLoopBoundaryIo: flags calling
- * port.getMemo inside for loop.
- * Why this is not fitting the test to the implementation: No expected result is relaxed or replaced; the
- * original behavior locks remain executable.
- */
 class PerformanceGuardRulesTest :
     FunSpec({
         test("registers NoLoopBoundaryIo, NoNestedCollectionScan, and NoFullRebuildInLocalMutation in rule set") {
@@ -80,17 +44,17 @@ class PerformanceGuardRulesTest :
             findings.single().message shouldContain "Loop-boundary I/O anti-pattern"
         }
 
-        test("NoLoopBoundaryIo: flags calling repository.commit inside forEach iteration") {
+        test("NoLoopBoundaryIo: rejects a separate save per item even when the receiver has a different name") {
             val findings =
                 rule("NoLoopBoundaryIo").findingsForSource(
                     "app/src/feature/memo/SampleController.kt",
                     """
                 package com.lomo.app.feature.memo
 
-                class SampleController(private val memoRepository: Any) {
+                class SampleController(private val writer: Any) {
                     fun saveMany(mutations: List<Any>) {
                         mutations.forEach { mutation ->
-                            memoRepository.commitDocumentMutation(mutation)
+                            writer.updateMemo(mutation)
                         }
                     }
                 }
@@ -293,8 +257,8 @@ class PerformanceGuardRulesTest :
                 package com.lomo.data.repository
 
                 class SampleRepository(private val port: Any) {
-                    fun updateMemoContent(memoId: String, text: String) {
-                        port.applyMemoCommand(memoId, text)
+                    fun updateMemoContent(operationId: String, version: Any, text: String) {
+                        port.updateMemo(operationId, version, text)
                     }
                 }
                 """,

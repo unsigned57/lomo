@@ -21,49 +21,6 @@ import kotlinx.coroutines.test.runTest
 import java.io.File
 import java.nio.file.Files
 
-/*
- * Adversarial seam under test: the corruption handler quarantines the file and rebuilds on
- * `emptyPreferences()`. The rebuilt store is indistinguishable from a fresh install unless the
- * reader also consults the corruption witness — absent `APP_LOCK_ENABLED` after a witnessed
- * corruption must read as `Unreadable` (a storage failure), never as the user's opt-out.
- *
- * Behavior Contract:
- * - Unit under test: DataStoreAppLockPreferenceSource and DataStoreSecuritySessionPolicy under
- *   witnessed corruption.
- * - Owning layer: data.
- * - Priority tier: P0.
- * - Capability: a corrupted preferences file is a storage failure: it denies credential reads as
- *   PreferenceUnreadable and never masquerades as the user turning the lock off.
- *
- * Scenarios:
- * - Given a corrupted preferences file, when the lock preference is read, then it surfaces
- *   Unreadable instead of Disabled.
- * - Given a corrupted preferences file, when a credential read is authorized, then it is denied
- *   as PreferenceUnreadable.
- * - Given a post-corruption explicit Disabled write, when read again, then the real choice is
- *   honored over the witness.
- * - Given a healthy file with the lock enabled, when a credential read is authorized before
- *   authentication, then it is denied as locked.
- *
- * Observable outcomes: AppLockPreference reads, CredentialReadAuthorization decisions.
- *
- * TDD proof:
- * - The Unreadable scenarios fail RED when the rebuilt store reads absent APP_LOCK_ENABLED as
- *   Disabled without consulting the corruption witness.
- *
- * Excludes:
- * - BiometricPrompt presentation, Keystore binding and the corruption notice UI.
- *
- * Test Change Justification:
- * Reason category: Mechanical formatting and import alignment for SecuritySessionCorruptionContract.
- * Old behavior/assertion being replaced: None; existing scenario bodies and expected results are retained.
- * Why old assertion is no longer correct: Existing assertions remain correct. Layout, imports, and equivalent
- * fixture declaration syntax do not change their behavior.
- * Coverage preserved by: The existing scenarios, including corrupted preferences file surfaces as Unreadable,
- * not the user's opt-out; corrupted preferences file must deny credential reads as a storage failure.
- * Why this is not fitting the test to the implementation: No expected result is relaxed or replaced; the
- * original behavior locks remain executable.
- */
 class SecuritySessionCorruptionContractTest : DataFunSpec() {
     init {
         test("corrupted preferences file surfaces as Unreadable, not the user's opt-out") {

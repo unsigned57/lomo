@@ -7,7 +7,6 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
-import com.lomo.domain.model.MediaClass
 import com.lomo.domain.model.markdown.MarkdownRenderBlock
 import com.lomo.domain.model.markdown.MarkdownRenderInline
 import com.lomo.domain.model.markdown.MarkdownRenderListItem
@@ -37,6 +36,9 @@ sealed interface MarkdownIrBlockDisplay {
 
     data class BlockQuote(val blocks: List<MarkdownIrBlockDisplay>) : MarkdownIrBlockDisplay
 
+    data class MemoQuote(val blocks: List<MarkdownIrBlockDisplay>, val source: MarkdownMemoQuoteSource) :
+        MarkdownIrBlockDisplay
+
     data class ListBlock(val items: List<MarkdownIrListItemDisplay>, val ordered: Boolean = false) :
         MarkdownIrBlockDisplay
 
@@ -53,7 +55,7 @@ sealed interface MarkdownIrBlockDisplay {
     data class HtmlBlock(val literal: String) : MarkdownIrBlockDisplay
 }
 
-/** Text is rendered separately; adjacent pictures share a pager, audio retains its own player. */
+/** Text is rendered separately; adjacent pictures share a pager, each recording or video retains its own player. */
 private fun groupParagraphMedia(
     images: List<MarkdownPresentationImage>,
 ): List<ImmutableList<MarkdownPresentationImage>> = buildList {
@@ -65,7 +67,7 @@ private fun groupParagraphMedia(
         }
     }
     images.forEach { image ->
-        if (image.mediaClass == MediaClass.AUDIO) {
+        if (image.mediaClass in playbackClasses) {
             flush()
             add(listOf(image).toImmutableList())
         } else {
@@ -101,12 +103,7 @@ internal fun buildMarkdownIrBlockDisplay(
             text = block.inlines.toAnnotatedText().withTaskCompletion(completedTask),
         )
 
-    is MarkdownRenderBlock.BlockQuote ->
-        MarkdownIrBlockDisplay.BlockQuote(
-            blocks = block.blocks.flatMap(::splitAudioParagraph).map {
-                buildMarkdownIrBlockDisplay(it, completedTask, listDepth)
-            },
-        )
+    is MarkdownRenderBlock.BlockQuote -> buildBlockQuoteDisplay(block, completedTask, listDepth)
 
     is MarkdownRenderBlock.ListBlock ->
         MarkdownIrBlockDisplay.ListBlock(
@@ -157,7 +154,7 @@ private fun buildMarkdownIrListItemDisplay(
     actionSpan = item.actionSpan,
     checked = item.checked,
     marker = marker,
-    blocks = item.blocks.flatMap(::splitAudioParagraph).map {
+    blocks = item.blocks.flatMap(::splitPlaybackParagraph).map {
         buildMarkdownIrBlockDisplay(
             block = it,
             completedTask = item.checked == true,
@@ -259,8 +256,14 @@ private fun AnnotatedString.Builder.appendInline(inline: MarkdownRenderInline) {
 
         is MarkdownRenderInline.WikiReference -> {
             pushStringAnnotation(MARKDOWN_INLINE_ROLE_TAG, INLINE_ROLE_WIKI)
-            pushStyle(SpanStyle(fontWeight = FontWeight.Medium))
-            if (inline.inlines.isEmpty()) append(inline.target) else inline.inlines.forEach(::appendInline)
+            pushLink(LinkAnnotation.Clickable(inline.target, linkInteractionListener = null))
+            if (inline.inlines.toPlainText().isBlank()) {
+                append(
+                    inline.target,
+                )
+            } else {
+                inline.inlines.forEach(::appendInline)
+            }
             pop()
             pop()
         }

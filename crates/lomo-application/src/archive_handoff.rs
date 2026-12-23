@@ -126,6 +126,7 @@ impl WorkspaceSession {
         let mut config = self.config.clone();
         config.capability = capability.clone();
         let digest = WorkspaceIo::physical(&config, &self.executor).visit_workspace_files(
+            lomo_core::ListingView::Workspace,
             ProjectionDigest::default(),
             |path| lomo_archive::includes_directory(path) && active(path),
             |mut digest, entries| {

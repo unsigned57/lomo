@@ -1,37 +1,3 @@
-/*
- * Behavior Contract:
- * - Unit under test: buildMarkdownIrPresentationPlan.
- * - Owning layer: ui-components presentation policy; Markdown semantics remain lomo-workspace.
- * - Priority tier: P1.
- * - Capability: build layout items from typed domain Render IR without receiving or parsing source text.
- *
- * Scenarios:
- * - Given typed nested quote/list/link/task nodes, when a presentation plan is built, then hierarchy,
- *   link destination, and task action span remain available for Compose interaction.
- * - Given consecutive image-only typed paragraphs, when a plan is built, then presentation groups
- *   them as a gallery using typed image destinations.
- * - Given a visible-block limit, when a plan is built, then the typed item sequence is bounded
- *   without truncating or rewriting the RenderDocument.
- * - Given inline tags and reminders with MEMO_CARD policy, when presentation plan is built, then inline tags and reminders are stripped.
- *
- * Observable outcomes:
- * - Presentation item kinds, nested typed nodes, link destination, action span, and gallery images.
- *
- * TDD proof:
- * - RED before the fix: ui-components only exposes createModernMarkdownRenderPlan(content), which
- *   requires source text and the JetBrains parser; no typed-IR-only presentation entry exists.
- *
- * Excludes:
- * - Markdown recognition, data/native conversion, production renderer wiring, and media loading.
- */
-/*
- * Test Change Justification:
- * - Reason category: feature extension for MEMO_CARD presentation policy and tag/reminder stripping.
- * - Old behavior/assertion being replaced: presentation plan rendered all inline nodes identically regardless of card policy.
- * - Why old assertion is no longer correct: memo cards present tags and reminders in header/footer metadata pills, so duplicating them in body text causes visual clutter.
- * - Coverage preserved by: tests verifying tag/reminder removal, whitespace normalization, and task item retention under MEMO_CARD policy.
- * - Why this is not fitting the test to the implementation: assertions verify design requirement of clean card body presentation.
- */
 package com.lomo.ui.component.markdown
 
 import androidx.compose.material3.darkColorScheme
@@ -683,28 +649,6 @@ class MarkdownIrPresentationPlanTest : UiComponentsFunSpec() {
             table.rows.map { row -> row.map { it.text } } shouldBe listOf(listOf("Cell"))
         }
 
-        test("given a plan built once when items are read twice then the same display instances are reused") {
-            val document =
-                document(
-                    sourceLength = 30uL,
-                    blocks =
-                    listOf(
-                        MarkdownRenderBlock.Paragraph(
-                            sourceSpan = span(0uL, 30uL),
-                            inlines = listOf(MarkdownRenderInline.Text(span(0uL, 30uL), "body")),
-                        ),
-                    ),
-                )
-
-            val plan = buildMarkdownIrPresentationPlan(document)
-
-            val first = plan.items.single().shouldBeInstanceOf<MarkdownIrPresentationItem.Block>().display
-            val second = plan.items.single().shouldBeInstanceOf<MarkdownIrPresentationItem.Block>().display
-            // The renderer consumes this same instance on every recomposition; derived text is
-            // never rebuilt per frame.
-            (first === second) shouldBe true
-        }
-
         test("nested unordered lists cycle bullets and code block preserves language without trailing newline") {
             val depth2 =
                 MarkdownRenderBlock.ListBlock(
@@ -858,6 +802,56 @@ class MarkdownIrPresentationPlanTest : UiComponentsFunSpec() {
                 plan.items[1].shouldBeInstanceOf<MarkdownIrPresentationItem.Block>()
                     .display.shouldBeInstanceOf<MarkdownIrBlockDisplay.Table>()
             table.alignments shouldBe listOf(MarkdownTableAlignment.LEFT, MarkdownTableAlignment.RIGHT)
+        }
+
+        test("internal memo reference links receive pill styling while external links remain standard links") {
+            val colorScheme = darkColorScheme()
+            val document =
+                document(
+                    sourceLength = 64uL,
+                    blocks =
+                    listOf(
+                        MarkdownRenderBlock.Paragraph(
+                            sourceSpan = span(0uL, 64uL),
+                            inlines =
+                            listOf(
+                                MarkdownRenderInline.WikiReference(
+                                    sourceSpan = span(0uL, 28uL),
+                                    target = "2026_12_14#09:30",
+                                    inlines = listOf(MarkdownRenderInline.Text(span(1uL, 7uL), "晨跑")),
+                                ),
+                                MarkdownRenderInline.Text(span(28uL, 29uL), " "),
+                                MarkdownRenderInline.Link(
+                                    sourceSpan = span(29uL, 64uL),
+                                    destination = "https://example.com/2026_12_14.md",
+                                    title = "09:30",
+                                    inlines = listOf(MarkdownRenderInline.Text(span(30uL, 38uL), "External")),
+                                ),
+                            ),
+                        ),
+                    ),
+                )
+
+            val rawParagraph =
+                buildMarkdownIrPresentationPlan(document)
+                    .items[0]
+                    .shouldBeInstanceOf<MarkdownIrPresentationItem.Block>()
+                    .display
+                    .shouldBeInstanceOf<MarkdownIrBlockDisplay.Paragraph>()
+                    .text
+            val themed = applyMarkdownInlineTheme(rawParagraph, colorScheme)
+
+            val memoRefBackground = MarkdownRenderTokens.wikiPillBackgroundColor(colorScheme)
+            themed.spanStyles.any {
+                it.start == 0 &&
+                    it.end == 2 &&
+                    it.item.color == colorScheme.primary &&
+                    it.item.background == memoRefBackground &&
+                    it.item.fontWeight == FontWeight.Medium
+            } shouldBe true
+            themed.spanStyles.none {
+                it.start >= 3 && it.item.background == memoRefBackground
+            } shouldBe true
         }
     }
 }

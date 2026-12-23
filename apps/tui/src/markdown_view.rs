@@ -291,7 +291,7 @@ fn push_inlines(inlines: &[RenderInline], style: Style, tags: TagDisplay, out: &
             RenderInline::Image { destination, .. } => out.push(Seg::Image {
                 destination: destination.clone(),
                 placeholder: Span::styled(
-                    crate::media::image_placeholder(destination.raw()),
+                    crate::media::attachment_placeholder(destination.raw()),
                     style.fg(Color::DarkGray),
                 ),
             }),

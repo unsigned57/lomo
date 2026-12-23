@@ -3,6 +3,7 @@ package com.lomo.data.repository
 import androidx.datastore.preferences.core.Preferences
 import com.lomo.data.local.datastore.LomoDataStoreKeys
 import com.lomo.data.local.datastore.LomoOrdinarySettingsRestoreTransaction
+import com.lomo.data.local.datastore.StoredSetting
 import com.lomo.domain.model.SettingDescriptor
 import com.lomo.domain.model.SettingValue
 
@@ -127,43 +128,28 @@ private fun Map<String, String>.catalogAppPreferenceValues(): Map<SettingDescrip
         }
     }.toMap()
 
-private fun Map<String, String>.booleanPreferenceValues(): Map<Preferences.Key<Boolean>, Boolean> = buildMap {
-    MigrationOrdinarySettings.booleans.forEach { setting ->
-        this@booleanPreferenceValues[setting.wireKey]?.let { value ->
-            put(
-                setting.dataStoreKey,
-                requireNotNull(value.toBooleanStrictOrNull()) {
-                    "Migration setting ${setting.wireKey} must be a boolean"
-                },
-            )
-        }
-    }
-}
+private fun Map<String, String>.booleanPreferenceValues(): Map<Preferences.Key<Boolean>, Boolean> =
+    typedValues(MigrationOrdinarySettings.booleans, "a boolean", String::toBooleanStrictOrNull)
 
-private fun Map<String, String>.intPreferenceValues(): Map<Preferences.Key<Int>, Int> = buildMap {
-    MigrationOrdinarySettings.ints.forEach { setting ->
-        this@intPreferenceValues[setting.wireKey]?.let { value ->
-            put(
-                setting.dataStoreKey,
-                requireNotNull(value.toIntOrNull()) {
-                    "Migration setting ${setting.wireKey} must be an integer"
-                },
-            )
-        }
+private fun Map<String, String>.intPreferenceValues(): Map<Preferences.Key<Int>, Int> =
+    typedValues(MigrationOrdinarySettings.ints, "an integer", String::toIntOrNull)
+
+private fun <T : Any> Map<String, String>.typedValues(
+    settings: Map<String, StoredSetting<T>>,
+    expected: String,
+    parse: (String) -> T?,
+): Map<Preferences.Key<T>, T> = buildMap {
+    for ((name, setting) in settings) {
+        val stored = this@typedValues[name] ?: continue
+        put(setting.key, requireNotNull(parse(stored)) { "Migration setting $name must be $expected" })
     }
 }
 
 private fun Map<String, String>.requiredStringPreferenceValues(): Map<Preferences.Key<String>, String> = buildMap {
-    MigrationOrdinarySettings.strings
-        .filterNot { setting -> setting.nullable }
-        .forEach { setting ->
-            this@requiredStringPreferenceValues[setting.wireKey]?.let { value ->
-                put(setting.dataStoreKey, value)
-            }
-        }
+    for ((name, setting) in MigrationOrdinarySettings.strings) {
+        this@requiredStringPreferenceValues[name]?.let { put(setting.key, it) }
+    }
 }
 
 private fun Map<String, String>.nullableStringPreferenceValues(): Map<Preferences.Key<String>, String?> =
-    MigrationOrdinarySettings.strings
-        .filter { setting -> setting.nullable }
-        .associate { setting -> setting.dataStoreKey to this[setting.wireKey] }
+    MigrationOrdinarySettings.optionalStrings.entries.associate { (name, key) -> key to this[name] }

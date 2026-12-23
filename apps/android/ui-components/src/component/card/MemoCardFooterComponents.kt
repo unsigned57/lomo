@@ -132,3 +132,38 @@ internal fun MemoCardReminderPills(
         }
     }
 }
+
+@Composable
+internal fun MemoCardSupplementaryPills(
+    pills: ImmutableList<MemoCardMetadataPill>,
+    haptic: com.lomo.ui.util.AppHapticFeedback,
+) {
+    pills.forEach { pill ->
+        val colors = memoSupplementaryPillColors(isError = pill.isError, colorScheme = MaterialTheme.colorScheme)
+        MemoMetadataPillCell(
+            onClick = {
+                haptic.medium()
+                pill.onClick()
+            },
+            enabled = true,
+            colors = colors,
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(MemoCardTokens.PinnedBadgeSpacing),
+            ) {
+                LomoIcon(
+                    icon = pill.icon,
+                    contentDescription = null,
+                    tint = colors.contentColor,
+                    modifier = Modifier.size(MemoCardTokens.PinnedIconSize),
+                )
+                Text(
+                    text = pill.label,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = colors.contentColor,
+                )
+            }
+        }
+    }
+}

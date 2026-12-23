@@ -32,20 +32,6 @@ if [ "${#modules[@]}" -eq 0 ]; then
   exit 1
 fi
 
-mode="${LOMO_DETEKT_MODE:-light}"
-case "$mode" in
-  light) bash "$script_dir/test/detekt_activation_contract_test.sh" ;;
-  full)
-    bash "$script_dir/test/kotlin_analysis_input_contract_test.sh"
-    # Semantic canary: full mode must prove type-resolved rules actually fire
-    # (NoInferredMutableFlowExposure / ForbiddenMethodCall appear in full but not
-    # light). Without this, a "full" run whose type resolution silently degraded
-    # would still report success.
-    LOMO_DETEKT_CANARY_MODULES="$modules_csv" bash "$script_dir/test/detekt_full_analysis_contract_test.sh"
-    ;;
-  *) echo "kotlin-detekt-check: unknown analysis mode $mode" >&2; exit 1 ;;
-esac
-
 declare -A module_config=(
   [app]="quality/detekt/config/app.yml"
   [domain]="quality/detekt/config/domain.yml"
@@ -53,7 +39,6 @@ declare -A module_config=(
   [ui-components]="quality/detekt/config/ui-components.yml"
 )
 
-failed=0
 for module in "${modules[@]}"; do
   if [ -z "$module" ]; then
     echo "kotlin-detekt-check: empty module name in LOMO_DETEKT_MODULES" >&2
@@ -63,6 +48,26 @@ for module in "${modules[@]}"; do
     echo "kotlin-detekt-check: unknown module $module" >&2
     exit 1
   fi
+done
+
+mode="${LOMO_DETEKT_MODE:-light}"
+case "$mode" in
+  light) bash "$script_dir/test/detekt_activation_contract_test.sh" ;;
+  full)
+    mkdir -p "$report_root/symbols"
+    stage="$(mktemp -d "$report_root/symbols/analysis.XXXXXX")"
+    trap 'rm -r -- "$stage"' EXIT
+    # Semantic canary: full mode must prove type-resolved rules actually fire
+    # (NoInferredMutableFlowExposure / ForbiddenMethodCall appear in full but not
+    # light). Without this, a "full" run whose type resolution silently degraded
+    # would still report success.
+    LOMO_DETEKT_CANARY_MODULES="$modules_csv" bash "$script_dir/test/detekt_full_analysis_contract_test.sh" "$report_root"
+    ;;
+  *) echo "kotlin-detekt-check: unknown analysis mode $mode" >&2; exit 1 ;;
+esac
+
+failed=0
+for module in "${modules[@]}"; do
   input="apps/android/$module/src"
   if [ ! -d "$input" ]; then
     echo "kotlin-detekt-check: missing input directory $input" >&2
@@ -88,12 +93,11 @@ for module in "${modules[@]}"; do
   )
   if [ "$mode" = full ]; then
     analysis_args="$report_root/${module}-analysis-args"
-    python3 "$script_dir/kotlin_analysis_input.py" detekt-args "$module" > "$analysis_args"
+    # Analyze with the exact compiler arguments that passed the semantic fixture.
     mapfile -d '' -t compiler_args < "$analysis_args"
     args+=("${compiler_args[@]}")
-    mkdir -p "$report_root/symbols"
-    export LOMO_SYMBOL_FACTS_DIR
-    LOMO_SYMBOL_FACTS_DIR="$(mktemp -d "$report_root/symbols/${module}.XXXXXX")"
+    export LOMO_SYMBOL_FACTS_DIR="$stage/$module"
+    mkdir "$LOMO_SYMBOL_FACTS_DIR"
     export LOMO_BINDINGS_SOURCE="$repo_root/apps/android/native-bindings/src/LomoNativeBridge.kt"
   else
     args+=(--analysis-mode light)
@@ -101,22 +105,27 @@ for module in "${modules[@]}"; do
   if ! lomo_detekt_run "${args[@]}"; then
     echo "kotlin-detekt-check: $module failed" >&2
     failed=1
-  fi
-  if [ "$mode" = full ]; then
-    python3 - "$report_root/symbols/index-$module.json" "$LOMO_SYMBOL_FACTS_DIR" <<'PY'
+  elif [ "$mode" = full ]; then
+    # One complete file per module. Other builds can prune scratch or read the
+    # previous snapshot while this invocation is still resolving Kotlin calls.
+    python3 - "$input" "$report_root/symbols/index-$module.json" <<'PY'
 import json
+import os
 from pathlib import Path
 import sys
-target = Path(sys.argv[1])
-temporary = target.with_suffix('.partial')
-temporary.write_text(json.dumps({'schema_version': 1, 'directory': sys.argv[2]}))
+
+source, target = map(Path, sys.argv[1:])
+directory = Path(os.environ["LOMO_SYMBOL_FACTS_DIR"])
+expected = set(source.resolve().rglob("*.kt"))
+expected.add(Path(os.environ["LOMO_BINDINGS_SOURCE"]))
+records = [json.loads(file.read_bytes()) for file in sorted(directory.glob("*.json"))]
+observed = {Path(record["path"]) for record in records}
+if observed != expected or len(records) != len(expected):
+    raise SystemExit(f"{source}: incomplete or duplicate Kotlin analysis results: {expected ^ observed}")
+temporary = directory / "snapshot"
+temporary.write_text(json.dumps(records, separators=(",", ":")), encoding="utf-8")
 temporary.replace(target)
 PY
-    for old_dir in "$report_root/symbols/${module}."*; do
-      [ -d "$old_dir" ] || continue
-      [ "$old_dir" = "$LOMO_SYMBOL_FACTS_DIR" ] && continue
-      rm -rf -- "$old_dir"
-    done
   fi
 done
 

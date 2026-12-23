@@ -5,15 +5,6 @@ import io.kotest.core.spec.style.FunSpec
 import io.kotest.matchers.shouldBe
 import io.kotest.matchers.shouldNotBe
 
-/*
- * Behavior Contract:
- * Capability: caller-owned frozen retry identities for measured writes; data tooling owner; P0.
- * Scenarios: same logical write index reuses a token; different invocations/indices stay distinct;
- * a negative command index is rejected before reaching native.
- * Observable outcomes: valid MemoOperationId wire tokens and explicit rejection.
- * TDD proof: the history_seed device probe plus targeted host spec in performance continuation evidence.
- * Excludes: durable owner replay arbitration, covered by Rust operation_witness_contract.
- */
 class ProbeWriteInvocationTest :
     FunSpec({
         test("given an invocation when retrying the same write then preserve its command identity") {

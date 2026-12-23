@@ -6,9 +6,8 @@
 //! - pruned revisions receive permanent tombstones
 //! - active conflict/session pins are respected via an explicit pin set (hook)
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::hash::BuildHasher;
-use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -683,59 +682,4 @@ fn reject_unsafe_memo_id(memo_id: &str) -> Result<(), lomo_core::LomoError> {
         ));
     }
     Ok(())
-}
-
-/// Groups v1 history bodies by memo for migration (caller supplies decoded v1 rows).
-#[must_use]
-pub fn order_v1_history_for_migration(
-    rows: &[(String, u64, String, String)],
-) -> BTreeMap<String, Vec<(u64, String, String)>> {
-    // (memo_id, revision, content, fingerprint) → per-memo sorted by revision ascending.
-    let mut map: BTreeMap<String, Vec<(u64, String, String)>> = BTreeMap::new();
-    for (memo_id, revision, content, fingerprint) in rows {
-        map.entry(memo_id.clone()).or_default().push((
-            *revision,
-            content.clone(),
-            fingerprint.clone(),
-        ));
-    }
-    for list in map.values_mut() {
-        list.sort_by_key(|(rev, _, _)| *rev);
-    }
-    map
-}
-
-/// Converts ordered v1 history rows for one memo into a v2 linear chain.
-///
-/// # Errors
-///
-/// Validation on empty content digest issues (none expected for fingerprint).
-pub fn migrate_memo_history_chain(
-    memo_id: &str,
-    ordered: &[(u64, String, String)],
-    created_at_ms: i64,
-) -> Result<Vec<HistoryRevisionV2>, lomo_core::LomoError> {
-    let mut out = Vec::with_capacity(ordered.len());
-    let mut parent: Option<HistoryRevisionV2> = None;
-    for (revision, content, fingerprint) in ordered {
-        let parents = parent.as_ref().map_or_else(Vec::new, |p| vec![p.clone()]);
-        let metadata = format!("v1_revision={revision}");
-        let rev = HistoryRevisionV2::create(
-            memo_id,
-            &parents,
-            content.clone(),
-            fingerprint,
-            &metadata,
-            created_at_ms,
-        )?;
-        parent = Some(rev.clone());
-        out.push(rev);
-    }
-    Ok(out)
-}
-
-/// Ensures `workspace_root` is usable as a path argument without further use (doc helper).
-#[must_use]
-pub fn workspace_history_root(workspace_root: &Path) -> WorkspaceLayout {
-    WorkspaceLayout::for_workspace_with_layout(workspace_root, LomoLayoutVersion::V2)
 }

@@ -122,39 +122,72 @@ pub struct StatisticsBucket {
     pub char_count: u64,
 }
 
+const HOUR_MS: i64 = 3_600_000;
+
 pub fn visit_statistics_buckets(
     conn: &Connection,
     zone: &TimeZone,
+    exact_time_range: Option<(i64, i64)>,
     mut visit: impl FnMut(StatisticsBucket) -> Result<(), LomoError>,
 ) -> Result<(), LomoError> {
     let mut buckets = conn
         .prepare(
+            "SELECT hour_start_ms, memo_count, word_count, char_count
+             FROM daily_stats ORDER BY hour_start_ms",
+        )
+        .map_err(|error| from_sqlite(&error))?;
+    // The review index also covers created_at_ms but cannot seek an hour before review_hash.
+    let mut bounds = conn
+        .prepare(
             "SELECT
-            (SELECT created_at_ms FROM memo m
-             WHERE is_trashed = 0 AND created_at_ms >= hour_start_ms
-                AND created_at_ms < hour_start_ms + 3600000 ORDER BY created_at_ms LIMIT 1),
-            (SELECT created_at_ms FROM memo m
-             WHERE is_trashed = 0 AND created_at_ms >= hour_start_ms
-                AND created_at_ms < hour_start_ms + 3600000 ORDER BY created_at_ms DESC LIMIT 1),
-            memo_count, word_count, char_count, hour_start_ms
-         FROM daily_stats ORDER BY hour_start_ms",
+                (SELECT created_at_ms FROM memo INDEXED BY idx_memo_created
+                 WHERE is_trashed = 0 AND created_at_ms >= ?1
+                    AND created_at_ms < ?1 + 3600000 ORDER BY created_at_ms LIMIT 1),
+                (SELECT created_at_ms FROM memo INDEXED BY idx_memo_created
+                 WHERE is_trashed = 0 AND created_at_ms >= ?1
+                    AND created_at_ms < ?1 + 3600000 ORDER BY created_at_ms DESC LIMIT 1)",
         )
         .map_err(|error| from_sqlite(&error))?;
     let mut split = conn
         .prepare(
-            "SELECT created_at_ms, created_at_ms, 1, word_count, char_count FROM memo
-         WHERE is_trashed = 0 AND created_at_ms >= ?1 AND created_at_ms < ?1 + 3600000",
+            "SELECT created_at_ms, created_at_ms, 1, word_count, char_count FROM memo INDEXED BY idx_memo_created
+             WHERE is_trashed = 0 AND created_at_ms >= ?1 AND created_at_ms < ?1 + 3600000",
         )
         .map_err(|error| from_sqlite(&error))?;
     let mut rows = buckets.query([]).map_err(|error| from_sqlite(&error))?;
     while let Some(row) = rows.next().map_err(|error| from_sqlite(&error))? {
-        let bucket = read_bucket(row)?;
-        if local_hour_is_constant(&bucket, zone)? {
+        let hour_start_ms: i64 = row.get(0).map_err(|error| from_sqlite(&error))?;
+        let memo_count = read_count(row, 1)?;
+        let word_count = read_count(row, 2)?;
+        let char_count = read_count(row, 3)?;
+        let hour_end_ms = hour_start_ms.saturating_add(HOUR_MS - 1);
+        let needs_exact_times = exact_time_range
+            .is_none_or(|(start_ms, end_ms)| hour_end_ms >= start_ms && hour_start_ms <= end_ms);
+        if !needs_exact_times && local_hour_is_constant_span(hour_start_ms, hour_end_ms, zone)? {
+            visit(StatisticsBucket {
+                first_ms: hour_start_ms,
+                last_ms: hour_end_ms,
+                memo_count,
+                word_count,
+                char_count,
+            })?;
+            continue;
+        }
+        let (first_ms, last_ms): (i64, i64) = bounds
+            .query_row(params![hour_start_ms], |r| Ok((r.get(0)?, r.get(1)?)))
+            .map_err(|error| from_sqlite(&error))?;
+        let bucket = StatisticsBucket {
+            first_ms,
+            last_ms,
+            memo_count,
+            word_count,
+            char_count,
+        };
+        if local_hour_is_constant_span(bucket.first_ms, bucket.last_ms, zone)? {
             visit(bucket)?;
         } else {
-            let start = row.get::<_, i64>(5).map_err(|error| from_sqlite(&error))?;
             let mut split_rows = split
-                .query(params![start])
+                .query(params![hour_start_ms])
                 .map_err(|error| from_sqlite(&error))?;
             while let Some(memo) = split_rows.next().map_err(|error| from_sqlite(&error))? {
                 visit(read_bucket(memo)?)?;
@@ -164,30 +197,34 @@ pub fn visit_statistics_buckets(
     Ok(())
 }
 
+fn read_count(row: &Row<'_>, index: usize) -> Result<u64, LomoError> {
+    let value = row
+        .get::<_, i64>(index)
+        .map_err(|error| from_sqlite(&error))?;
+    u64::try_from(value).map_err(|error| validation("invalid_statistics_count", &error.to_string()))
+}
+
 fn read_bucket(row: &Row<'_>) -> Result<StatisticsBucket, LomoError> {
-    let read_count = |index| {
-        let value = row
-            .get::<_, i64>(index)
-            .map_err(|error| from_sqlite(&error))?;
-        u64::try_from(value)
-            .map_err(|error| validation("invalid_statistics_count", &error.to_string()))
-    };
     Ok(StatisticsBucket {
         first_ms: row.get(0).map_err(|error| from_sqlite(&error))?,
         last_ms: row.get(1).map_err(|error| from_sqlite(&error))?,
-        memo_count: read_count(2)?,
-        word_count: read_count(3)?,
-        char_count: read_count(4)?,
+        memo_count: read_count(row, 2)?,
+        word_count: read_count(row, 3)?,
+        char_count: read_count(row, 4)?,
     })
 }
 
-fn local_hour_is_constant(bucket: &StatisticsBucket, zone: &TimeZone) -> Result<bool, LomoError> {
+fn local_hour_is_constant_span(
+    first_ms: i64,
+    last_ms: i64,
+    zone: &TimeZone,
+) -> Result<bool, LomoError> {
     let parse = |ms| {
         Timestamp::from_millisecond(ms)
             .map_err(|error| validation("invalid_statistics_timestamp", &error.to_string()))
     };
-    let first = parse(bucket.first_ms)?;
-    let last = parse(bucket.last_ms)?;
+    let first = parse(first_ms)?;
+    let last = parse(last_ms)?;
     let first_local = zone.to_datetime(first);
     let last_local = zone.to_datetime(last);
     Ok(first_local.date() == last_local.date()

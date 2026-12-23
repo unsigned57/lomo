@@ -15,17 +15,12 @@ import java.nio.file.Path
 internal abstract class LomoBaseRule(config: Config, description: String) : Rule(config, description) {
     protected fun KtFile.path(): String = getViewProvider().getVirtualFile().getPath().replace('\\', '/')
 
-    protected fun KtFile.isProductionSource(): Boolean {
-        val normalizedPath = path()
-        return normalizedPath.contains("/src/") &&
-            !normalizedPath.contains("/test/") &&
-            !normalizedPath.contains("/test@android/")
-    }
+    // A checkout can itself live under src/ or test/. The nearest source root wins.
+    private fun String.testRootIndex(): Int = maxOf(lastIndexOf("/test/"), lastIndexOf("/test@android/"))
 
-    protected fun KtFile.isTestFile(): Boolean {
-        val normalizedPath = path()
-        return normalizedPath.contains("/test/") || normalizedPath.contains("/test@android/")
-    }
+    protected fun KtFile.isProductionSource(): Boolean = path().run { lastIndexOf("/src/") > testRootIndex() }
+
+    protected fun KtFile.isTestFile(): Boolean = path().run { testRootIndex() > lastIndexOf("/src/") }
 
     protected fun KtFile.bodyText(): String = text
         .lineSequence()
@@ -44,7 +39,7 @@ internal abstract class LomoBaseRule(config: Config, description: String) : Rule
         forbiddenCodeReference(prefixes)
 
     protected fun KtFile.moduleRoot(): String? =
-        path().substringBefore("/src/", missingDelimiterValue = "").ifBlank { null }
+        path().substringBeforeLast("/src/", missingDelimiterValue = "").ifBlank { null }
 
     protected fun KtFile.productionSourcePaths(): Set<String> {
         val moduleRoot = moduleRoot() ?: return setOf(path())

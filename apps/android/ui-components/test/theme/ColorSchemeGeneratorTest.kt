@@ -8,35 +8,6 @@ import com.lomo.ui.testing.UiComponentsFunSpec
 import io.kotest.matchers.shouldBe
 import io.kotest.matchers.shouldNotBe
 
-/*
- * Behavior Contract:
- * - Unit under test: colorSchemeFromSeed + ColorSource.resolvePresetSeedArgb (pure functions).
- * - Owning layer: ui-components
- * - Priority tier: P1
- * - Capability: derive a full Material 3 ColorScheme from any ARGB seed using the same HCT algorithm
- *   the platform uses for Material You. Replaces the legacy hardcoded LightColorScheme/DarkColorScheme.
- *
- * Scenarios:
- * - Given the same seed and dark flag, when invoked twice, then it returns the same primary/onPrimary
- *   (purity / determinism).
- * - Given the same seed but different dark flags, when invoked, then the primary swaps to a darker/lighter
- *   tone (light vs dark schemes differ in lightness).
- * - Given any preset seed, when used to derive a scheme, then primary is opaque (alpha = 0xFF) — a
- *   subtle but common bug class when porting from older Material color libraries.
- * - Given DynamicWallpaper, when resolvePresetSeedArgb is called, then it falls back to the Indigo seed
- *   (matches the on-Android < S fallback path in Theme.kt).
- *
- * Observable outcomes:
- * - ColorScheme equality of primary, surface, and other key slots across calls.
- * - Alpha channel of all derived colours is fully opaque.
- *
- * TDD proof:
- * - Fails before the fix because colorSchemeFromSeed / ColorSource don't exist; static seed-derived
- *   colours regress to the old hand-picked Indigo brand palette.
- *
- * Excludes:
- * - Compose runtime state, animations, status bar updates.
- */
 class ColorSchemeGeneratorTest : UiComponentsFunSpec() {
     init {
         test("same seed and theme produce identical schemes") {

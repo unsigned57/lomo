@@ -1,92 +1,66 @@
 package com.lomo.domain.testing.fakes
 
-import com.lomo.domain.model.GitSyncResult
-import com.lomo.domain.model.GitSyncStatus
 import com.lomo.domain.model.S3EncryptionMode
 import com.lomo.domain.model.S3PathStyle
 import com.lomo.domain.model.S3RcloneFilenameEncoding
 import com.lomo.domain.model.S3RcloneFilenameEncryption
-import com.lomo.domain.model.S3SyncResult
-import com.lomo.domain.model.S3SyncState
-import com.lomo.domain.model.S3SyncStatus
-import com.lomo.domain.model.StoredCredentialStatus
+import com.lomo.domain.model.UnifiedSyncOperation
+import com.lomo.domain.model.UnifiedSyncResult
 import com.lomo.domain.model.UnifiedSyncState
 import com.lomo.domain.model.WebDavProvider
-import com.lomo.domain.model.WebDavSyncResult
-import com.lomo.domain.model.WebDavSyncState
-import com.lomo.domain.model.WebDavSyncStatus
 import com.lomo.domain.repository.GitSyncRepository
+import com.lomo.domain.repository.RemoteSyncProvider
 import com.lomo.domain.repository.S3SyncRepository
 import com.lomo.domain.repository.WebDavSyncRepository
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
-class FakeGitSyncRepository : GitSyncRepository {
+abstract class FakeRemoteSettings : RemoteSyncProvider {
+    private val automatic = MutableStateFlow(false)
+    private val interval = MutableStateFlow("30m")
+    private val onRefresh = MutableStateFlow(false)
+    private val lastSync = MutableStateFlow<Long?>(null)
+    private val status = MutableStateFlow<UnifiedSyncState>(UnifiedSyncState.Idle)
+
+    fun setLastSyncTimeMillis(value: Long?) {
+        lastSync.value = value
+    }
+
+    fun setSyncState(value: UnifiedSyncState) {
+        status.value = value
+    }
+
+    override fun getAutoSyncEnabled(): Flow<Boolean> = automatic
+    override fun getAutoSyncInterval(): Flow<String> = interval
+    override fun getSyncOnRefreshEnabled(): Flow<Boolean> = onRefresh
+    override fun observeLastSyncTimeMillis(): Flow<Long?> = lastSync
+    override fun syncState(): Flow<UnifiedSyncState> = status
+
+    override suspend fun setAutoSyncEnabled(enabled: Boolean) {
+        automatic.value = enabled
+    }
+
+    override suspend fun setAutoSyncInterval(interval: String) {
+        this.interval.value = interval
+    }
+
+    override suspend fun setSyncOnRefreshEnabled(enabled: Boolean) {
+        onRefresh.value = enabled
+    }
+
+    override suspend fun sync(operation: UnifiedSyncOperation) = UnifiedSyncResult.Accepted(backendType, "enqueued")
+    override suspend fun testConnection() = UnifiedSyncResult.Success(backendType, "connected")
+}
+
+class FakeGitSyncRepository :
+    FakeRemoteSettings(),
+    GitSyncRepository {
     private val enabled = MutableStateFlow(false)
     private val remoteUrl = MutableStateFlow<String?>(null)
     private val branch = MutableStateFlow("main")
     private val authorName = MutableStateFlow("")
     private val authorEmail = MutableStateFlow("")
-    private val autoSyncEnabled = MutableStateFlow(false)
-    private val autoSyncInterval = MutableStateFlow("30m")
-    private val syncOnRefreshEnabled = MutableStateFlow(false)
-    private val lastSyncTimeMillis = MutableStateFlow<Long?>(null)
-    private val syncState = MutableStateFlow<UnifiedSyncState>(UnifiedSyncState.Idle)
-
-    val remoteUrlWrites = mutableListOf<String>()
-    val branchWrites = mutableListOf<String>()
-    val tokenWrites = mutableListOf<String>()
-    val authorInfoWrites = mutableListOf<Pair<String, String>>()
-    val autoSyncEnabledWrites = mutableListOf<Boolean>()
-    val autoSyncIntervalWrites = mutableListOf<String>()
-    val syncOnRefreshEnabledWrites = mutableListOf<Boolean>()
-
-    var token: String? = null
-    var syncCallCount = 0
-        private set
-    var nextSyncResult: GitSyncResult = GitSyncResult.Success("synced")
-    var syncFailure: Exception? = null
-
-    fun setEnabled(value: Boolean) {
-        enabled.value = value
-    }
-
-    fun setRemoteUrlValue(value: String?) {
-        remoteUrl.value = value
-    }
-
-    fun setBranchValue(value: String) {
-        branch.value = value
-    }
-
-    fun setAuthorNameValue(value: String) {
-        authorName.value = value
-    }
-
-    fun setAuthorEmailValue(value: String) {
-        authorEmail.value = value
-    }
-
-    fun setAutoSyncEnabledValue(value: Boolean) {
-        autoSyncEnabled.value = value
-    }
-
-    fun setAutoSyncIntervalValue(value: String) {
-        autoSyncInterval.value = value
-    }
-
-    fun setSyncOnRefreshEnabledValue(value: Boolean) {
-        syncOnRefreshEnabled.value = value
-    }
-
-    fun setLastSyncTimeMillis(value: Long?) {
-        lastSyncTimeMillis.value = value
-    }
-
-    fun setSyncState(value: UnifiedSyncState) {
-        syncState.value = value
-    }
 
     override fun isGitSyncEnabled(): Flow<Boolean> = enabled.asStateFlow()
 
@@ -94,37 +68,15 @@ class FakeGitSyncRepository : GitSyncRepository {
 
     override fun getBranch(): Flow<String> = branch.asStateFlow()
 
-    override fun getAutoSyncEnabled(): Flow<Boolean> = autoSyncEnabled.asStateFlow()
-
-    override fun getAutoSyncInterval(): Flow<String> = autoSyncInterval.asStateFlow()
-
-    override fun observeLastSyncTimeMillis(): Flow<Long?> = lastSyncTimeMillis.asStateFlow()
-
-    override fun getSyncOnRefreshEnabled(): Flow<Boolean> = syncOnRefreshEnabled.asStateFlow()
-
     override suspend fun setRemoteUrl(url: String) {
-        remoteUrlWrites += url
         remoteUrl.value = url
     }
 
     override suspend fun setBranch(branch: String) {
-        branchWrites += branch
         this.branch.value = branch
     }
 
-    override suspend fun setToken(token: String) {
-        tokenWrites += token
-        this.token = token
-    }
-
-    override suspend fun getTokenStatus(): StoredCredentialStatus = if (token.isNullOrBlank()) {
-        StoredCredentialStatus.Missing
-    } else {
-        StoredCredentialStatus.Present
-    }
-
     override suspend fun setAuthorInfo(name: String, email: String) {
-        authorInfoWrites += name to email
         authorName.value = name
         authorEmail.value = email
     }
@@ -133,88 +85,17 @@ class FakeGitSyncRepository : GitSyncRepository {
 
     override fun getAuthorEmail(): Flow<String> = authorEmail.asStateFlow()
 
-    override suspend fun setAutoSyncEnabled(enabled: Boolean) {
-        autoSyncEnabledWrites += enabled
-        autoSyncEnabled.value = enabled
-    }
-
-    override suspend fun setAutoSyncInterval(interval: String) {
-        autoSyncIntervalWrites += interval
-        autoSyncInterval.value = interval
-    }
-
-    override suspend fun setSyncOnRefreshEnabled(enabled: Boolean) {
-        syncOnRefreshEnabledWrites += enabled
-        syncOnRefreshEnabled.value = enabled
-    }
-
-    override suspend fun initOrClone(): GitSyncResult = GitSyncResult.Success("initialized")
-
-    override suspend fun sync(): GitSyncResult {
-        syncCallCount += 1
-        syncFailure?.let { throw it }
-        return nextSyncResult
-    }
-
-    override suspend fun getStatus(): GitSyncStatus =
-        GitSyncStatus(hasLocalChanges = false, aheadCount = 0, behindCount = 0, lastSyncTime = null)
-
-    override suspend fun testConnection(): GitSyncResult = GitSyncResult.Success("connected")
-
-    override suspend fun resetRepository(): GitSyncResult = GitSyncResult.Success("reset")
-
-    override fun syncState(): Flow<UnifiedSyncState> = syncState.asStateFlow()
+    override suspend fun resetRepository() = UnifiedSyncResult.Success(backendType, "reset")
 }
 
-class FakeWebDavSyncRepository : WebDavSyncRepository {
+class FakeWebDavSyncRepository :
+    FakeRemoteSettings(),
+    WebDavSyncRepository {
     private val enabled = MutableStateFlow(false)
     private val provider = MutableStateFlow(WebDavProvider.CUSTOM)
     private val baseUrl = MutableStateFlow<String?>(null)
     private val endpointUrl = MutableStateFlow<String?>(null)
     private val username = MutableStateFlow<String?>(null)
-    private val autoSyncEnabled = MutableStateFlow(false)
-    private val autoSyncInterval = MutableStateFlow("30m")
-    private val syncOnRefreshEnabled = MutableStateFlow(false)
-    private val lastSyncTimeMillis = MutableStateFlow<Long?>(null)
-    private val syncState = MutableStateFlow<WebDavSyncState>(WebDavSyncState.Idle)
-
-    val providerWrites = mutableListOf<WebDavProvider>()
-    val baseUrlWrites = mutableListOf<String>()
-    val endpointUrlWrites = mutableListOf<String>()
-    val usernameWrites = mutableListOf<String>()
-    val passwordWrites = mutableListOf<String>()
-    val autoSyncEnabledWrites = mutableListOf<Boolean>()
-    val autoSyncIntervalWrites = mutableListOf<String>()
-    val syncOnRefreshEnabledWrites = mutableListOf<Boolean>()
-
-    var passwordConfigured = false
-    var syncCallCount = 0
-        private set
-    var nextSyncResult: WebDavSyncResult = WebDavSyncResult.Success("synced")
-
-    fun setEnabled(value: Boolean) {
-        enabled.value = value
-    }
-
-    fun setAutoSyncEnabledValue(value: Boolean) {
-        autoSyncEnabled.value = value
-    }
-
-    fun setAutoSyncIntervalValue(value: String) {
-        autoSyncInterval.value = value
-    }
-
-    fun setSyncOnRefreshEnabledValue(value: Boolean) {
-        syncOnRefreshEnabled.value = value
-    }
-
-    fun setLastSyncTimeMillis(value: Long?) {
-        lastSyncTimeMillis.value = value
-    }
-
-    fun setSyncState(value: WebDavSyncState) {
-        syncState.value = value
-    }
 
     override fun isWebDavSyncEnabled(): Flow<Boolean> = enabled.asStateFlow()
 
@@ -226,70 +107,26 @@ class FakeWebDavSyncRepository : WebDavSyncRepository {
 
     override fun getUsername(): Flow<String?> = username.asStateFlow()
 
-    override fun getAutoSyncEnabled(): Flow<Boolean> = autoSyncEnabled.asStateFlow()
-
-    override fun getAutoSyncInterval(): Flow<String> = autoSyncInterval.asStateFlow()
-
-    override fun getSyncOnRefreshEnabled(): Flow<Boolean> = syncOnRefreshEnabled.asStateFlow()
-
-    override fun observeLastSyncTimeMillis(): Flow<Long?> = lastSyncTimeMillis.asStateFlow()
-
     override suspend fun setProvider(provider: WebDavProvider) {
-        providerWrites += provider
         this.provider.value = provider
     }
 
     override suspend fun setBaseUrl(url: String) {
-        baseUrlWrites += url
         baseUrl.value = url
     }
 
     override suspend fun setEndpointUrl(url: String) {
-        endpointUrlWrites += url
         endpointUrl.value = url
     }
 
     override suspend fun setUsername(username: String) {
-        usernameWrites += username
         this.username.value = username
     }
-
-    override suspend fun setPassword(password: String) {
-        passwordWrites += password
-        passwordConfigured = true
-    }
-
-    override suspend fun isPasswordConfigured(): Boolean = passwordConfigured
-
-    override suspend fun setAutoSyncEnabled(enabled: Boolean) {
-        autoSyncEnabledWrites += enabled
-        autoSyncEnabled.value = enabled
-    }
-
-    override suspend fun setAutoSyncInterval(interval: String) {
-        autoSyncIntervalWrites += interval
-        autoSyncInterval.value = interval
-    }
-
-    override suspend fun setSyncOnRefreshEnabled(enabled: Boolean) {
-        syncOnRefreshEnabledWrites += enabled
-        syncOnRefreshEnabled.value = enabled
-    }
-
-    override suspend fun sync(): WebDavSyncResult {
-        syncCallCount += 1
-        return nextSyncResult
-    }
-
-    override suspend fun getStatus(): WebDavSyncStatus =
-        WebDavSyncStatus(remoteFileCount = 0, localFileCount = 0, pendingChanges = 0, lastSyncTime = null)
-
-    override suspend fun testConnection(): WebDavSyncResult = WebDavSyncResult.Success("connected")
-
-    override fun syncState(): Flow<WebDavSyncState> = syncState.asStateFlow()
 }
 
-class FakeS3SyncRepository : S3SyncRepository {
+class FakeS3SyncRepository :
+    FakeRemoteSettings(),
+    S3SyncRepository {
     private val enabled = MutableStateFlow(false)
     private val endpointUrl = MutableStateFlow<String?>(null)
     private val region = MutableStateFlow<String?>(null)
@@ -303,69 +140,8 @@ class FakeS3SyncRepository : S3SyncRepository {
     private val directoryNameEncryption = MutableStateFlow(true)
     private val dataEncryptionEnabled = MutableStateFlow(true)
     private val encryptedSuffix = MutableStateFlow(".bin")
-    private val autoSyncEnabled = MutableStateFlow(false)
-    private val autoSyncInterval = MutableStateFlow("30m")
-    private val syncOnRefreshEnabled = MutableStateFlow(false)
-    private val lastSyncTimeMillis = MutableStateFlow<Long?>(null)
-    private val syncState = MutableStateFlow<S3SyncState>(S3SyncState.Idle)
-
-    val endpointUrlWrites = mutableListOf<String>()
-    val regionWrites = mutableListOf<String>()
-    val bucketWrites = mutableListOf<String>()
-    val prefixWrites = mutableListOf<String>()
-    val localSyncDirectoryWrites = mutableListOf<String>()
-    val pathStyleWrites = mutableListOf<S3PathStyle>()
-    val accessKeyWrites = mutableListOf<String>()
-    val secretAccessKeyWrites = mutableListOf<String>()
-    val sessionTokenWrites = mutableListOf<String>()
-    val encryptionPasswordWrites = mutableListOf<String>()
-    val encryptionPassword2Writes = mutableListOf<String>()
-    val encryptionModeWrites = mutableListOf<S3EncryptionMode>()
-    val filenameEncryptionWrites = mutableListOf<S3RcloneFilenameEncryption>()
-    val filenameEncodingWrites = mutableListOf<S3RcloneFilenameEncoding>()
-    val directoryNameEncryptionWrites = mutableListOf<Boolean>()
-    val dataEncryptionEnabledWrites = mutableListOf<Boolean>()
-    val encryptedSuffixWrites = mutableListOf<String>()
-    val autoSyncEnabledWrites = mutableListOf<Boolean>()
-    val autoSyncIntervalWrites = mutableListOf<String>()
-    val syncOnRefreshEnabledWrites = mutableListOf<Boolean>()
-
-    var clearLocalSyncDirectoryCallCount = 0
+    var configuredIdentity: String? = null
         private set
-    var syncCallCount = 0
-        private set
-    var syncForRefreshCallCount = 0
-        private set
-    var accessKeyConfigured = false
-    var secretAccessKeyConfigured = false
-    var sessionTokenConfigured = false
-    var encryptionPasswordConfigured = false
-    var encryptionPassword2Configured = false
-    var nextSyncResult: S3SyncResult = S3SyncResult.Success("synced")
-
-    fun setEnabled(value: Boolean) {
-        enabled.value = value
-    }
-
-    fun setAutoSyncEnabledValue(value: Boolean) {
-        autoSyncEnabled.value = value
-    }
-
-    fun setAutoSyncIntervalValue(value: String) {
-        autoSyncInterval.value = value
-    }
-
-    fun setSyncOnRefreshEnabledValue(value: Boolean) {
-        syncOnRefreshEnabled.value = value
-    }
-
-    fun setLastSyncTimeMillis(value: Long?) {
-        lastSyncTimeMillis.value = value
-    }
-
-    fun setSyncState(value: S3SyncState) {
-        syncState.value = value
-    }
 
     override fun isS3SyncEnabled(): Flow<Boolean> = enabled.asStateFlow()
 
@@ -393,143 +169,59 @@ class FakeS3SyncRepository : S3SyncRepository {
 
     override fun getRcloneEncryptedSuffix(): Flow<String> = encryptedSuffix.asStateFlow()
 
-    override fun getAutoSyncEnabled(): Flow<Boolean> = autoSyncEnabled.asStateFlow()
-
-    override fun getAutoSyncInterval(): Flow<String> = autoSyncInterval.asStateFlow()
-
-    override fun getSyncOnRefreshEnabled(): Flow<Boolean> = syncOnRefreshEnabled.asStateFlow()
-
-    override fun observeLastSyncTimeMillis(): Flow<Long?> = lastSyncTimeMillis.asStateFlow()
-
     override suspend fun setEndpointUrl(url: String) {
-        endpointUrlWrites += url
         endpointUrl.value = url
     }
 
     override suspend fun setRegion(region: String) {
-        regionWrites += region
         this.region.value = region
     }
 
     override suspend fun setBucket(bucket: String) {
-        bucketWrites += bucket
         this.bucket.value = bucket
     }
 
     override suspend fun setPrefix(prefix: String) {
-        prefixWrites += prefix
         this.prefix.value = prefix
     }
 
     override suspend fun setLocalSyncDirectory(pathOrUri: String) {
-        localSyncDirectoryWrites += pathOrUri
         localSyncDirectory.value = pathOrUri
     }
 
     override suspend fun clearLocalSyncDirectory() {
-        clearLocalSyncDirectoryCallCount += 1
         localSyncDirectory.value = null
     }
 
     override suspend fun setPathStyle(pathStyle: S3PathStyle) {
-        pathStyleWrites += pathStyle
         this.pathStyle.value = pathStyle
     }
 
     override suspend fun setAccessKeyId(accessKeyId: String) {
-        accessKeyWrites += accessKeyId
-        accessKeyConfigured = accessKeyId.isNotEmpty()
+        configuredIdentity = accessKeyId
     }
-
-    override suspend fun setSecretAccessKey(secretAccessKey: String) {
-        secretAccessKeyWrites += secretAccessKey
-        secretAccessKeyConfigured = secretAccessKey.isNotEmpty()
-    }
-
-    override suspend fun setSessionToken(sessionToken: String) {
-        sessionTokenWrites += sessionToken
-        sessionTokenConfigured = sessionToken.isNotEmpty()
-    }
-
-    override suspend fun setEncryptionPassword(password: String) {
-        encryptionPasswordWrites += password
-        encryptionPasswordConfigured = password.isNotEmpty()
-    }
-
-    override suspend fun setEncryptionPassword2(password: String) {
-        encryptionPassword2Writes += password
-        encryptionPassword2Configured = password.isNotEmpty()
-    }
-
-    override suspend fun isAccessKeyConfigured(): Boolean = accessKeyConfigured
-
-    override suspend fun isSecretAccessKeyConfigured(): Boolean = secretAccessKeyConfigured
-
-    override suspend fun isSessionTokenConfigured(): Boolean = sessionTokenConfigured
-
-    override suspend fun isEncryptionPasswordConfigured(): Boolean = encryptionPasswordConfigured
-
-    override suspend fun isEncryptionPassword2Configured(): Boolean = encryptionPassword2Configured
 
     override suspend fun setEncryptionMode(mode: S3EncryptionMode) {
-        encryptionModeWrites += mode
         encryptionMode.value = mode
     }
 
     override suspend fun setRcloneFilenameEncryption(mode: S3RcloneFilenameEncryption) {
-        filenameEncryptionWrites += mode
         filenameEncryption.value = mode
     }
 
     override suspend fun setRcloneFilenameEncoding(encoding: S3RcloneFilenameEncoding) {
-        filenameEncodingWrites += encoding
         filenameEncoding.value = encoding
     }
 
     override suspend fun setRcloneDirectoryNameEncryption(enabled: Boolean) {
-        directoryNameEncryptionWrites += enabled
         directoryNameEncryption.value = enabled
     }
 
     override suspend fun setRcloneDataEncryptionEnabled(enabled: Boolean) {
-        dataEncryptionEnabledWrites += enabled
         dataEncryptionEnabled.value = enabled
     }
 
     override suspend fun setRcloneEncryptedSuffix(suffix: String) {
-        encryptedSuffixWrites += suffix
         encryptedSuffix.value = suffix
     }
-
-    override suspend fun setAutoSyncEnabled(enabled: Boolean) {
-        autoSyncEnabledWrites += enabled
-        autoSyncEnabled.value = enabled
-    }
-
-    override suspend fun setAutoSyncInterval(interval: String) {
-        autoSyncIntervalWrites += interval
-        autoSyncInterval.value = interval
-    }
-
-    override suspend fun setSyncOnRefreshEnabled(enabled: Boolean) {
-        syncOnRefreshEnabledWrites += enabled
-        syncOnRefreshEnabled.value = enabled
-    }
-
-    override suspend fun sync(): S3SyncResult {
-        syncCallCount += 1
-        return nextSyncResult
-    }
-
-    override suspend fun syncForRefresh(): S3SyncResult {
-        syncForRefreshCallCount += 1
-        return nextSyncResult
-    }
-
-    override suspend fun getStatus(): S3SyncStatus =
-        S3SyncStatus(remoteFileCount = 0, localFileCount = 0, pendingChanges = 0, lastSyncTime = null)
-
-    override suspend fun testConnection(): S3SyncResult = S3SyncResult.Success("connected")
-
-    override fun syncState(): Flow<S3SyncState> = syncState.asStateFlow()
 }

@@ -8,10 +8,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import com.lomo.domain.model.SyncBackendType
 
-data class FormState(val initialValue: String = "", val value: String, val secretVisible: Boolean = false) {
-    val isDirty: Boolean
-        get() = value != initialValue
-}
+data class FormState(val value: String, val secretVisible: Boolean = false)
 
 sealed interface SettingsDialogRoute {
     data class RemoteProviderText(val field: RemoteProviderTextField) : SettingsDialogRoute {
@@ -48,16 +45,6 @@ enum class RemoteProviderTextField {
     S3EncryptionPassword,
     S3EncryptionPassword2,
     S3RcloneEncryptedSuffix,
-}
-
-enum class RemoteProviderCredentialField {
-    GitPat,
-    WebDavPassword,
-    S3AccessKeyId,
-    S3SecretAccessKey,
-    S3SessionToken,
-    S3EncryptionPassword,
-    S3EncryptionPassword2,
 }
 
 enum class RemoteProviderSelectionField {
@@ -101,7 +88,7 @@ class SettingsDialogState {
 
     fun openProviderTextDialog(field: RemoteProviderTextField, initialValue: String) {
         activeProviderDialogRoute = SettingsDialogRoute.RemoteProviderText(field)
-        providerTextFormState = FormState(initialValue = initialValue, value = initialValue)
+        providerTextFormState = FormState(value = initialValue)
     }
 
     fun openProviderSelectionDialog(field: RemoteProviderSelectionField) {

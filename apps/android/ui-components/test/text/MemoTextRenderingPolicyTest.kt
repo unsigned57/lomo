@@ -6,49 +6,6 @@ import io.kotest.matchers.collections.shouldContainAll
 import io.kotest.matchers.shouldBe
 import io.kotest.matchers.shouldNotBe
 
-/*
- * Behavior Contract:
- * - Unit under test: MemoTextRenderingPolicy in the ui-components text layer.
- * - Owning layer: ui-components.
- * - Priority tier: P2.
- * - Capability: choose the platform Text renderer only for static plain paragraphs and route
- *   custom memo text capabilities through the custom canvas/layout engine with an explicit
- *   layout-cache boundary.
- *
- * Scenarios:
- * - Given static plain paragraph text, when rendering policy is resolved, then platform Text is selected.
- * - Given selection, tap handling, links, inline styles, or search highlights, when rendering policy
- *   is resolved, then the custom canvas text engine is selected with the triggering capability.
- * - Given custom engine rendering, when layout caching is planned, then the cache key is built
- *   from the production custom layout input and excludes interaction-only runtime state.
- * - Given custom layout input fields change, when a production cache key is built, then every
- *   layout-affecting field participates in the key.
- *
- * Observable outcomes:
- * - MemoTextRenderer choice, custom-engine capability reasons, layout cache field set, and
- *   production MemoTextLayoutInput-to-MemoTextLayoutCacheKey equality/inequality.
- *
- * TDD proof:
- * - Fails before the 4K follow-up because cache key assertions manually construct a data class
- *   instead of calling the production custom layout cache-key builder.
- *
- * Excludes:
- * - Canvas pixel output, Compose semantics tree inspection, Android TextView measurement, and
- *   markdown block traversal.
- *
- * Test Change Justification:
- * - Reason category: production cache-contract extension.
- * - Old behavior/assertion being replaced: MemoTextLayoutInput constructed without fontSizePx and
- *   the cache-field assertion omitted FontSizePx, although font size changes line breaking and
- *   justification so layouts must not be shared across font sizes.
- * - Why old assertion is no longer correct: the layout input gained fontSizePx as a required
- *   field, and the production cache-key builder now folds font size into the key; asserting the
- *   old field set would silently allow cross-font-size cache reuse.
- * - Coverage preserved by: the FontSizePx assertion in the cache-field set plus a cache-key
- *   inequality case for fontSizePx = 20f against the 16f baseline.
- * - Why this is not fitting the test to the implementation: the stronger assertion is derived
- *   from the layout invariant (font size changes line breaking), not from the implementation.
- */
 class MemoTextRenderingPolicyTest : UiComponentsFunSpec() {
     init {
         test("given static plain text when policy resolves then platform text is selected") {

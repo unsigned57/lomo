@@ -24,10 +24,7 @@ use crate::pipeline::{
     PublishReceipt, RemoteDigestFact, RemotePathEntry, RemotePublishContract, RemoteSnapshot,
     SnapshotCompleteness, SyncPath, VerifiedRemoteState, VerifyExpectation, VerifyStatus,
 };
-use crate::ports::{
-    FakeLocalPort, FakeRemotePort, LocalSnapshot, LocalSyncPort, RemoteResolvedObject,
-    RemoteSyncPort, StoreLocalSnapshotPort,
-};
+use crate::ports::{LocalSnapshot, LocalSyncPort, RemoteResolvedObject, RemoteSyncPort};
 use crate::recovery::{RecoverDeleteRequest, recover_pending_delete_intent};
 use lomo_core::LomoError;
 
@@ -132,12 +129,6 @@ pub struct StreamingPlanOutcome {
 }
 
 impl StreamingPlanOutcome {
-    /// Total intents across all pages (sum of page lengths).
-    #[must_use]
-    pub const fn total_intent_count(&self) -> usize {
-        self.intent_pages.counts.total
-    }
-
     /// Total `EnsureAbsent` intents across all pages.
     #[must_use]
     pub const fn ensure_absent_count(&self) -> usize {
@@ -2130,39 +2121,7 @@ pub fn apply_with_verify(
     )
 }
 
-/// Inspects one dark host plan/readiness cycle from durable `.lomo/sync/v1` only.
-///
-/// Loads session + baseline, runs a **plan-only** owner cycle against empty hermetic local/remote
-/// ports (no publish, no baseline advance, no user-file mutation), then reports intent counts and a
-/// disposition. Open conflict paths come from the durable conflict session when present.
-///
-/// This is the sole coarse cycle entry intended for `BoltFFI` conversion — Kotlin must not re-plan.
-/// Host residual deepen (real local/remote snapshots under fakes) uses
-/// [`inspect_sync_cycle_plan_with_ports`].
-///
-/// # Errors
-///
-/// Validation when the durable session is missing; storage/corruption for unreadable durable state;
-/// planner / page-limit errors from the owner cycle.
-pub fn inspect_sync_cycle_plan(paths: &SyncPaths) -> Result<SyncCyclePlanSummary, LomoError> {
-    // Empty hermetic ports: conversion/readiness only — not provider apply.
-    let local = FakeLocalPort {
-        entries: Vec::new(),
-    };
-    let remote = FakeRemotePort::new(
-        RemoteSnapshot::new(SnapshotCompleteness::Complete, Vec::new())?,
-        PublishReceipt {
-            path_results: Vec::new(),
-        },
-        VerifiedRemoteState {
-            results: Vec::new(),
-        },
-    );
-    inspect_sync_cycle_plan_with_ports(paths, &local, &remote, false, None)
-}
-
-/// Host residual cycle entry: plan (and optionally apply) against real local/remote ports under
-/// hermetic fakes. Conversion-only `BoltFFI` stays on [`inspect_sync_cycle_plan`] (empty ports).
+/// Plans a cycle using the supplied workspace and backend, applying changes only when requested.
 ///
 /// Disposition is derived from owner outcomes:
 /// - open conflict (plan or durable) → `after_user_action`
@@ -2263,7 +2222,7 @@ fn summarize_streaming_scope(
 /// `begin_sync_cycle` repairs a stale `Running` record (writer death → `Failed(interrupted)`)
 /// and persists `Running` before any port construction work, so connect failures also land in
 /// the durable record. The terminal write lands on success, owner error, or the apply loop's
-/// own `sync_cycle_cancelled` write. Conversion-only inspect ([`inspect_sync_cycle_plan`])
+/// own `sync_cycle_cancelled` write. Conversion-only inspect ([`inspect_sync_cycle_plan_with_ports`])
 /// stays side-effect-free — it is not a cycle.
 ///
 /// # Errors
@@ -2297,26 +2256,19 @@ fn run_cycle_with_record(
 /// Backend kind for production composition (conversion-friendly string wire).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SyncBackendKind {
-    /// Hermetic in-memory remote (host tests / composition proof without network).
-    HermeticFake,
     /// `WebDAV` protocol adapter (`RemoteSyncPort`).
     WebDav,
     /// Path-style S3 protocol adapter (`RemoteSyncPort`).
     S3,
-    /// Git remote adapter (`lomo-git` via `RemoteSyncPort`).
-    ///
-    /// `run_composed_sync_cycle` does **not** construct this adapter (avoids `lomo-sync` → `lomo-git`
-    /// cycles). Production/native composition builds the port and calls
-    /// [`run_composed_sync_cycle_with_remote_port`].
+    /// Git adapters are supplied by the native composition root.
     Git,
 }
 
 impl SyncBackendKind {
-    /// Stable wire name (`hermetic_fake` | `webdav` | `s3` | `git`).
+    /// Stable wire name (`webdav` | `s3` | `git`).
     #[must_use]
     pub const fn wire_name(self) -> &'static str {
         match self {
-            Self::HermeticFake => "hermetic_fake",
             Self::WebDav => "webdav",
             Self::S3 => "s3",
             Self::Git => "git",
@@ -2332,11 +2284,6 @@ impl SyncBackendKind {
 /// (`lomo-git`); this config still carries Git non-secret identity for the durable session fence.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum SyncBackendConfig {
-    /// Hermetic fake backend (no network; host composition proof).
-    HermeticFake {
-        /// Opaque remote dataset id for the durable identity fence.
-        remote_dataset_id: String,
-    },
     /// `WebDAV` endpoint + non-secret username.
     WebDav {
         /// Endpoint base URL.
@@ -2381,19 +2328,10 @@ pub enum SyncBackendConfig {
 }
 
 impl SyncBackendConfig {
-    /// Builds a hermetic fake backend config (no network; host composition proof).
-    #[must_use]
-    pub fn hermetic_fake(remote_dataset_id: impl Into<String>) -> Self {
-        Self::HermeticFake {
-            remote_dataset_id: remote_dataset_id.into(),
-        }
-    }
-
     /// Backend discriminant for diagnostics and canonical identity.
     #[must_use]
     pub const fn kind(&self) -> SyncBackendKind {
         match self {
-            Self::HermeticFake { .. } => SyncBackendKind::HermeticFake,
             Self::WebDav { .. } => SyncBackendKind::WebDav,
             Self::S3 { .. } => SyncBackendKind::S3,
             Self::Git { .. } => SyncBackendKind::Git,
@@ -2416,8 +2354,7 @@ impl SyncBackendConfig {
     #[must_use]
     pub fn remote_dataset_id(&self) -> &str {
         match self {
-            Self::HermeticFake { remote_dataset_id }
-            | Self::WebDav {
+            Self::WebDav {
                 remote_dataset_id, ..
             }
             | Self::S3 {
@@ -2436,9 +2373,6 @@ impl SyncBackendConfig {
     #[must_use]
     pub fn canonical_identity(&self) -> String {
         match self {
-            Self::HermeticFake { remote_dataset_id } => {
-                format!("kind=HermeticFake\ndataset={remote_dataset_id}\n")
-            }
             Self::WebDav {
                 endpoint_url,
                 username,
@@ -2471,126 +2405,6 @@ impl SyncBackendConfig {
     }
 }
 
-/// Runs one **production-shaped** owner cycle with real local (store snapshot) + remote ports.
-///
-/// Composition only: opens `lomo-store` for a generation-fenced local snapshot, ensures a durable
-/// session (first-takeover when missing), builds the remote port from [`SyncBackendConfig`] + optional secret
-/// material, then calls [`inspect_sync_cycle_plan_with_ports`] so disposition remains owner-owned.
-///
-/// `apply_remote` is product-true for `WebDAV`/S3/Git; hermetic fake defaults to plan-only unless the
-/// caller sets `apply_remote` (host proof can set false while still using non-empty local ports).
-///
-/// Git: this function does **not** construct `lomo-git` (avoids crate cycles). Callers that own the
-/// Git adapter (native composition / host contracts) must build the port and call
-/// [`run_composed_sync_cycle_with_remote_port`].
-///
-/// # Errors
-///
-/// Validation when workspace/config/secret are incomplete; store open / planner / adapter errors.
-pub fn run_composed_sync_cycle(
-    workspace_root: &std::path::Path,
-    config: &SyncBackendConfig,
-    secret_material: Option<&[u8]>,
-    apply_remote: bool,
-) -> Result<SyncCyclePlanSummary, LomoError> {
-    if workspace_root.as_os_str().is_empty() {
-        return Err(validation(
-            "sync_workspace_root_invalid",
-            "workspace root must be non-empty for composed cycle",
-        ));
-    }
-    if config.remote_dataset_id().is_empty() || config.remote_dataset_id().len() > 128 {
-        return Err(validation(
-            "sync_remote_dataset_id_invalid",
-            "remote_dataset_id must be 1..=128 bytes",
-        ));
-    }
-
-    if matches!(config, SyncBackendConfig::Git { .. }) {
-        return Err(validation(
-            "sync_git_compose_via_remote_port",
-            "git composition builds lomo-git at the native edge; use run_composed_sync_cycle_with_remote_port",
-        ));
-    }
-
-    // Real local port: store coarse snapshot (path/digest/generation only). Read-only: the
-    // projection handle is used because a session-migrated V2 workspace refuses v1 writers.
-    let store = lomo_store::Store::open_projection(workspace_root)?;
-    let snap = store.snapshot_sync_view()?;
-    if snap.workspace_generation.is_empty() {
-        return Err(validation(
-            "local_snapshot_generation_empty",
-            "store local snapshot requires a workspace generation fence",
-        ));
-    }
-    let local = StoreLocalSnapshotPort::from_store_snapshot(
-        &snap.workspace_generation,
-        snap.entries
-            .iter()
-            .map(|entry| (entry.path.clone(), entry.digest.clone())),
-    )?;
-
-    run_composed_sync_cycle_with_local_port(
-        &SyncPaths::for_control_root(workspace_root),
-        config,
-        &local,
-        secret_material,
-        apply_remote,
-    )
-}
-
-/// Runs one production-shaped owner cycle with a **caller-provided** remote port.
-///
-/// Used by native Git composition (`lomo-git` constructed outside `lomo-sync`) and hermetic host
-/// contracts that already hold a `RemoteSyncPort`. Opens the store local snapshot, ensures the
-/// durable session fence from [`SyncBackendConfig`] identity, then runs the owner cycle.
-///
-/// # Errors
-///
-/// Validation when workspace/config are incomplete; store open / planner / port errors.
-pub fn run_composed_sync_cycle_with_remote_port(
-    workspace_root: &std::path::Path,
-    config: &SyncBackendConfig,
-    remote: &dyn RemoteSyncPort,
-    apply_remote: bool,
-) -> Result<SyncCyclePlanSummary, LomoError> {
-    if workspace_root.as_os_str().is_empty() {
-        return Err(validation(
-            "sync_workspace_root_invalid",
-            "workspace root must be non-empty for composed cycle",
-        ));
-    }
-    if config.remote_dataset_id().is_empty() || config.remote_dataset_id().len() > 128 {
-        return Err(validation(
-            "sync_remote_dataset_id_invalid",
-            "remote_dataset_id must be 1..=128 bytes",
-        ));
-    }
-
-    // Read-only local snapshot: same projection-open rule as above (V2 refuses v1 writers).
-    let store = lomo_store::Store::open_projection(workspace_root)?;
-    let snap = store.snapshot_sync_view()?;
-    if snap.workspace_generation.is_empty() {
-        return Err(validation(
-            "local_snapshot_generation_empty",
-            "store local snapshot requires a workspace generation fence",
-        ));
-    }
-    let local = StoreLocalSnapshotPort::from_store_snapshot(
-        &snap.workspace_generation,
-        snap.entries
-            .iter()
-            .map(|entry| (entry.path.clone(), entry.digest.clone())),
-    )?;
-    run_composed_sync_cycle_with_ports(
-        &SyncPaths::for_control_root(workspace_root),
-        config,
-        &local,
-        remote,
-        apply_remote,
-    )
-}
-
 /// Runs the provider cycle from a snapshot issued by the active workspace owner.
 ///
 /// No store is opened under the document root: hosts with a private projection supply their
@@ -2606,7 +2420,7 @@ pub fn run_composed_sync_cycle_with_ports(
     apply_remote: bool,
 ) -> Result<SyncCyclePlanSummary, LomoError> {
     compose_with_local(paths, config, local, apply_remote, |paths| {
-        inspect_sync_cycle_plan_with_ports(paths, local, remote, apply_remote, None)
+        inspect_composed_cycle(paths, config.kind(), local, remote, apply_remote)
     })
 }
 
@@ -2624,7 +2438,7 @@ pub fn run_composed_sync_cycle_with_local_port(
     compose_with_local(paths, config, local, apply_remote, |paths| {
         let remote =
             connect_sync_remote_port(&paths.workspace_root, paths, config, secret_material)?;
-        inspect_sync_cycle_plan_with_ports(paths, local, remote.as_ref(), apply_remote, None)
+        inspect_composed_cycle(paths, config.kind(), local, remote.as_ref(), apply_remote)
     })
 }
 
@@ -2733,33 +2547,31 @@ pub fn run_composed_partitioned_sync_cycle(
     })
 }
 
-/// Runs a complete flat-workspace cloud audit through disk-backed keyset pages.
-/// # Errors
-/// Invalid backend, local fence, durable evidence or verified remote operation.
-pub fn run_composed_flat_sync_cycle(
+// The entry point (injected or connected port) must not change the memory bound.
+// Git publishes one ref and cannot be split into independent per-path CAS windows.
+fn inspect_composed_cycle(
     paths: &SyncPaths,
-    config: &SyncBackendConfig,
+    kind: SyncBackendKind,
     local: &dyn LocalSyncPort,
     remote: &dyn RemoteSyncPort,
     apply_remote: bool,
 ) -> Result<SyncCyclePlanSummary, LomoError> {
-    if !matches!(config.kind(), SyncBackendKind::WebDav | SyncBackendKind::S3) {
-        return Err(validation(
-            "invalid_flat_sync_backend",
-            "indexed flat cycles require WebDAV or S3",
-        ));
+    match kind {
+        SyncBackendKind::WebDav | SyncBackendKind::S3 => {
+            let state = lomo_store::SyncStateStore::open(&paths.root)?;
+            let (mut summary, _) = IndexedSyncCycle::open(paths, local, remote)?.inspect_scope(
+                &state,
+                None,
+                apply_remote,
+                0,
+            )?;
+            summary.baseline_entry_count = count_u32(state.count_baseline()?)?;
+            Ok(summary)
+        }
+        SyncBackendKind::Git => {
+            inspect_sync_cycle_plan_with_ports(paths, local, remote, apply_remote, None)
+        }
     }
-    compose_with_local(paths, config, local, apply_remote, |paths| {
-        let state = lomo_store::SyncStateStore::open(&paths.root)?;
-        let (mut summary, _) = IndexedSyncCycle::open(paths, local, remote)?.inspect_scope(
-            &state,
-            None,
-            apply_remote,
-            0,
-        )?;
-        summary.baseline_entry_count = count_u32(state.count_baseline()?)?;
-        Ok(summary)
-    })
 }
 
 struct IndexedSyncCycle<'a> {
@@ -2979,7 +2791,7 @@ impl<'a> IndexedSyncCycle<'a> {
             }
             remote.paths.insert(row.path);
         }
-        let local = StoreLocalSnapshotPort::from_store_snapshot(
+        let local = LocalSnapshot::from_store_snapshot(
             &self.session.fence.workspace_generation,
             local_facts,
         )?;
@@ -3130,19 +2942,6 @@ pub fn connect_sync_remote_port(
     secret_material: Option<&[u8]>,
 ) -> Result<Box<dyn RemoteSyncPort>, LomoError> {
     match config {
-        SyncBackendConfig::HermeticFake { .. } => {
-            // Non-empty ports: local is real store; remote is hermetic empty complete listing.
-            // This is the host proof that production composition is not empty-port inspect.
-            Ok(Box::new(FakeRemotePort::new(
-                RemoteSnapshot::new(SnapshotCompleteness::Complete, Vec::new())?,
-                PublishReceipt {
-                    path_results: Vec::new(),
-                },
-                VerifiedRemoteState {
-                    results: Vec::new(),
-                },
-            )))
-        }
         SyncBackendConfig::WebDav {
             endpoint_url,
             username,
@@ -3162,8 +2961,7 @@ pub fn connect_sync_remote_port(
                     &format!("failed to create webdav temp dir: {err}"),
                 )
             })?;
-            let objects =
-                crate::webdav::WorkspaceFileObjectSource::new(workspace_root.to_path_buf());
+            let objects = crate::WorkspaceFileObjectSource::new(workspace_root.to_path_buf());
             let remote = crate::webdav::connect_workspace_webdav(
                 endpoint_url,
                 username,
@@ -3200,7 +2998,7 @@ pub fn connect_sync_remote_port(
                     &format!("failed to create s3 temp dir: {err}"),
                 )
             })?;
-            let objects = crate::s3::WorkspaceFileObjectSource::new(workspace_root.to_path_buf());
+            let objects = crate::WorkspaceFileObjectSource::new(workspace_root.to_path_buf());
             // Durable multipart sessions bind to the canonical sync identity fence ensured
             // by composition; a stale-generation record aborts + clears instead of resuming.
             let generation = lomo_workspace::load_workspace_generation(&paths.control_root)?;
@@ -3221,7 +3019,7 @@ pub fn connect_sync_remote_port(
         }
         SyncBackendConfig::Git { .. } => Err(validation(
             "sync_git_compose_via_remote_port",
-            "git composition builds lomo-git at the native edge; use run_composed_sync_cycle_with_remote_port",
+            "git composition builds lomo-git at the native edge; use run_composed_sync_cycle_with_ports",
         )),
     }
 }

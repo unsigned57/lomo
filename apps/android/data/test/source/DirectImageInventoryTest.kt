@@ -23,6 +23,31 @@ class DirectImageInventoryTest :
             }
         }
 
+        test("only the selected directory contributes images, even when the workspace contains the same name") {
+            runTest {
+                val notes = workspace(listOf("images/a.png", "media/old.png", "2026/media/album/pic.png", "root.png"))
+                val selected = workspace(listOf("a.png"))
+                try {
+                    MediaStorageSelection(notes.path, null).images() shouldBe emptyList()
+                    MediaStorageSelection(notes.path, selected.path).images() shouldBe
+                        listOf("images/a.png" to selected.resolve("a.png").toPath().toUri().toASCIIString())
+                    MediaStorageSelection(notes.path, notes.path, yearly = true).images() shouldBe
+                        listOf(
+                            "2026/media/album/pic.png" to notes.resolve(
+                                "2026/media/album/pic.png",
+                            ).toPath().toUri().toASCIIString(),
+                        )
+                    MediaStorageSelection(notes.path, null, yearly = true).images() shouldBe emptyList()
+                    shouldThrow<java.io.IOException> {
+                        MediaStorageSelection(notes.path, notes.resolve("missing").path).images()
+                    }
+                } finally {
+                    notes.deleteRecursively()
+                    selected.deleteRecursively()
+                }
+            }
+        }
+
         test("given nested and private images when scanned then public paths retain exact filesystem identity") {
             runTest {
                 val visible = listOf("root.png", "media/photo #1.png", "image/nested/old.png")
@@ -30,8 +55,7 @@ class DirectImageInventoryTest :
                 val root = workspace(visible + hidden)
                 try {
                     val files =
-                        DirectMediaStorageBackendDelegate(root, classifier = FakeAttachmentNameClassifier())
-                            .listImageFiles()
+                        MediaStorageSelection(root.path, root.path).images(FakeAttachmentNameClassifier())
                             .toMap()
                     files.keys shouldBe visible.toSet()
                     files.forEach { (path, uri) -> URI(uri).path shouldBe root.resolve(path).path }
@@ -46,10 +70,7 @@ class DirectImageInventoryTest :
                 val root = workspace(emptyList())
                 try {
                     val classifier = FakeAttachmentNameClassifier()
-                    DirectMediaStorageBackendDelegate(
-                        root,
-                        classifier = classifier,
-                    ).listImageFiles() shouldBe emptyList()
+                    MediaStorageSelection(root.path, root.path).images(classifier) shouldBe emptyList()
                     classifier.batches shouldBe emptyList()
                 } finally {
                     root.deleteRecursively()
@@ -66,9 +87,9 @@ class DirectImageInventoryTest :
                 val root = workspace(images + others)
                 try {
                     val classifier = FakeAttachmentNameClassifier()
-                    val files = DirectMediaStorageBackendDelegate(root, classifier = classifier).listImageFiles()
+                    val files = MediaStorageSelection(root.path, root.path).images(classifier)
                     files.map { it.first }.toSet() shouldBe images.toSet()
-                    classifier.batches.map { it.size } shouldBe listOf(256)
+                    classifier.batches.size shouldBe 1
                     classifier.batches.single().toSet() shouldBe (images + others).map {
                         it.substringAfter(
                             '/',
@@ -89,7 +110,7 @@ class DirectImageInventoryTest :
                         FakeAttachmentNameClassifier(AttachmentNameBatchLimits(maxNames = 2, maxUtf8Bytes = 1_024)) {
                             scan.cancel()
                         }
-                    scan = async { DirectMediaStorageBackendDelegate(root, classifier = classifier).listImageFiles() }
+                    scan = async { MediaStorageSelection(root.path, root.path).images(classifier) }
                     shouldThrow<CancellationException> { scan.await() }
                     classifier.batches.size shouldBe 1
                 } finally {

@@ -1,46 +1,32 @@
 package com.lomo.app.feature.settings
 
+import com.lomo.app.feature.common.toUserMessage
 import com.lomo.domain.model.CredentialField
+import com.lomo.domain.model.CredentialFieldState
 import com.lomo.domain.model.CredentialProvider
 import com.lomo.domain.model.CredentialState
 import com.lomo.domain.model.StoredCredentialStatus
-import com.lomo.domain.model.provider
 import com.lomo.domain.repository.CredentialRepository
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.catch
 
-class SettingsCredentialCoordinator(private val credentialRepository: CredentialRepository) {
-    private val statusStates =
-        linkedMapOf<
-            Pair<CredentialProvider, CredentialField>,
-            MutableStateFlow<StoredCredentialStatus>,
-            >()
-
-    fun statusState(provider: CredentialProvider, field: CredentialField): StateFlow<StoredCredentialStatus> =
-        statusStateFor(provider, field).asStateFlow()
-
-    suspend fun refreshCredentialState(provider: CredentialProvider): CredentialState =
-        credentialRepository.credentialState(provider).also(::publishCredentialState)
-
-    suspend fun writeSecret(field: CredentialField, value: String) {
-        credentialRepository.writeSecret(field, value)
-        refreshCredentialState(field.provider)
-    }
-
-    private fun publishCredentialState(state: CredentialState) {
-        CredentialField.values()
-            .asSequence()
-            .filter { field -> field.provider == state.provider }
-            .forEach { field ->
-                statusStateFor(state.provider, field).value = state.statusFor(field)
+/** The repository publishes one complete snapshot per provider, including settings restores. */
+class SettingsCredentialCoordinator(
+    val repository: CredentialRepository,
+    private val onFailure: (SettingsOperationError) -> Unit,
+) {
+    fun observe(provider: CredentialProvider): Flow<CredentialState> =
+        repository.observeCredentialState(provider).catch { failure ->
+            if (failure is CancellationException || failure !is Exception) throw failure
+            val fallback = when (provider) {
+                CredentialProvider.GIT -> "Failed to read Git token state"
+                CredentialProvider.WEBDAV -> "Failed to read WebDAV password state"
+                CredentialProvider.S3 -> "Failed to read S3 credential state"
             }
-    }
-
-    private fun statusStateFor(
-        provider: CredentialProvider,
-        field: CredentialField,
-    ): MutableStateFlow<StoredCredentialStatus> = statusStates.getOrPut(provider to field) {
-        MutableStateFlow(StoredCredentialStatus.Missing)
-    }
+            onFailure(SettingsOperationError.Message(failure.toUserMessage(fallback)))
+            val fields = CredentialField.entries.filter { it.provider == provider }
+                .map { CredentialFieldState(it, StoredCredentialStatus.Unreadable) }
+            emit(CredentialState(provider, fields))
+        }
 }

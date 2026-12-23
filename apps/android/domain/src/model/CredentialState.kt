@@ -10,47 +10,25 @@ enum class StoredCredentialStatus {
 val StoredCredentialStatus.isConfigured: Boolean
     get() = this == StoredCredentialStatus.Present
 
-val StoredCredentialStatus.isMissing: Boolean
-    get() = this == StoredCredentialStatus.Missing
-
-enum class CredentialProvider {
-    GIT,
-    WEBDAV,
-    S3,
+enum class CredentialProvider(val backend: SyncBackendType, val displayName: String) {
+    GIT(SyncBackendType.GIT, "Git"),
+    WEBDAV(SyncBackendType.WEBDAV, "WebDAV"),
+    S3(SyncBackendType.S3, "S3"),
 }
 
-enum class CredentialField {
-    GIT_TOKEN,
-    GIT_USERNAME,
-    WEBDAV_USERNAME,
-    WEBDAV_PASSWORD,
-    S3_ACCESS_KEY_ID,
-    S3_SECRET_ACCESS_KEY,
-    S3_SESSION_TOKEN,
-    S3_ENCRYPTION_PASSWORD,
-    S3_ENCRYPTION_PASSWORD2,
+enum class CredentialField(val provider: CredentialProvider) {
+    GIT_TOKEN(CredentialProvider.GIT),
+    GIT_USERNAME(CredentialProvider.GIT),
+    WEBDAV_USERNAME(CredentialProvider.WEBDAV),
+    WEBDAV_PASSWORD(CredentialProvider.WEBDAV),
+    S3_ACCESS_KEY_ID(CredentialProvider.S3),
+    S3_SECRET_ACCESS_KEY(CredentialProvider.S3),
+    S3_SESSION_TOKEN(CredentialProvider.S3),
+    S3_ENCRYPTION_PASSWORD(CredentialProvider.S3),
+    S3_ENCRYPTION_PASSWORD2(CredentialProvider.S3),
 }
 
-val CredentialField.provider: CredentialProvider
-    get() =
-        when (this) {
-            CredentialField.GIT_TOKEN,
-            CredentialField.GIT_USERNAME,
-            -> CredentialProvider.GIT
-
-            CredentialField.WEBDAV_USERNAME,
-            CredentialField.WEBDAV_PASSWORD,
-            -> CredentialProvider.WEBDAV
-
-            CredentialField.S3_ACCESS_KEY_ID,
-            CredentialField.S3_SECRET_ACCESS_KEY,
-            CredentialField.S3_SESSION_TOKEN,
-            CredentialField.S3_ENCRYPTION_PASSWORD,
-            CredentialField.S3_ENCRYPTION_PASSWORD2,
-            -> CredentialProvider.S3
-        }
-
-fun CredentialProvider.identityField(): CredentialField? = when (this) {
+fun CredentialProvider.identityField(): CredentialField = when (this) {
     CredentialProvider.GIT -> CredentialField.GIT_USERNAME
     CredentialProvider.WEBDAV -> CredentialField.WEBDAV_USERNAME
     CredentialProvider.S3 -> CredentialField.S3_ACCESS_KEY_ID
@@ -61,23 +39,6 @@ fun CredentialProvider.secretField(): CredentialField = when (this) {
     CredentialProvider.WEBDAV -> CredentialField.WEBDAV_PASSWORD
     CredentialProvider.S3 -> CredentialField.S3_SECRET_ACCESS_KEY
 }
-
-val CredentialField.isRequiredForProviderConfiguration: Boolean
-    get() =
-        when (this) {
-            CredentialField.GIT_TOKEN,
-            CredentialField.WEBDAV_USERNAME,
-            CredentialField.WEBDAV_PASSWORD,
-            CredentialField.S3_ACCESS_KEY_ID,
-            CredentialField.S3_SECRET_ACCESS_KEY,
-            -> true
-
-            CredentialField.GIT_USERNAME,
-            CredentialField.S3_SESSION_TOKEN,
-            CredentialField.S3_ENCRYPTION_PASSWORD,
-            CredentialField.S3_ENCRYPTION_PASSWORD2,
-            -> false
-        }
 
 private val CredentialProvider.requiredFields: Set<CredentialField>
     get() =

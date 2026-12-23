@@ -1,6 +1,12 @@
 package com.lomo.data.engine
 
-import java.util.concurrent.ConcurrentHashMap
+internal const val SAF_HANDLE_BATCH_SIZE = 512
+
+internal sealed interface ChildLookup {
+    data class Found(val id: String) : ChildLookup
+    data object AbsentFromListing : ChildLookup
+    data object Unknown : ChildLookup
+}
 
 private const val MAX_RETAINED_BYTES = 8L * 1024 * 1024
 private const val MAX_LISTINGS = 128
@@ -13,7 +19,7 @@ internal class DocumentListingCache(
 ) {
     private data class ListingKey(val treeUri: String, val parentDocId: String)
 
-    private class CachedListing(val names: ConcurrentHashMap<String, String>, var bytes: Long)
+    private class CachedListing(val names: HashMap<String, String>, var bytes: Long)
 
     private val listings = LinkedHashMap<ListingKey, CachedListing>(MAX_LISTINGS, 0.75f, true)
     private val seenTrees = LinkedHashSet<String>()
@@ -29,20 +35,15 @@ internal class DocumentListingCache(
     }
 
     @Synchronized
-    fun snapshot(treeUri: String, parentDocId: String): Map<String, String>? =
-        listings[ListingKey(treeUri, parentDocId)]?.names
-
-    /** Looks up a single child id via L1 first (unless [persistedOnly]), then persistent L2 `saf_doc_cache`. */
-    @Synchronized
-    fun lookupChild(treeUri: String, parentDocId: String, name: String, persistedOnly: Boolean = false): String? {
-        if (!persistedOnly) {
-            val listing = listings[ListingKey(treeUri, parentDocId)]
-            if (listing != null) {
-                return listing.names[name]
-            }
+    fun lookupChild(treeUri: String, parentDocId: String, name: String): ChildLookup {
+        val listing = listings[ListingKey(treeUri, parentDocId)]
+        if (listing != null) {
+            val id = listing.names[name] ?: return ChildLookup.AbsentFromListing
+            return ChildLookup.Found(id)
         }
         seenTrees.add(treeUri)
-        return handleStore.get(treeUri, parentDocId, name)?.documentId
+        val saved = handleStore.get(treeUri, parentDocId, name) ?: return ChildLookup.Unknown
+        return ChildLookup.Found(saved.documentId)
     }
 
     /** Records a create in L1 (when cached) and always updates L2 persistent handles. */
@@ -109,12 +110,6 @@ internal class DocumentListingCache(
         documentId?.let { handleStore.deleteSubtree(treeUri, it) }
     }
 
-    @Synchronized
-    fun noteChildMoved(treeUri: String, source: ListingChild, target: ListingChild) {
-        noteChildRemoved(treeUri, source.parentDocId, source.name, source.documentId)
-        noteChildAdded(treeUri, target.parentDocId, target.name, target.documentId)
-    }
-
     fun beginCompleteListing(treeUri: String, parentDocId: String, targetLabel: String): ListingIngestion =
         ListingIngestion(this, handleStore, treeUri, parentDocId, targetLabel)
 
@@ -129,17 +124,9 @@ internal class DocumentListingCache(
         val key = ListingKey(treeUri, parentDocId)
         listings.remove(key)?.let { retainedBytes -= it.bytes }
         if (names == null || bytes > MAX_RETAINED_BYTES) return
-        listings[key] = CachedListing(ConcurrentHashMap(names), bytes)
+        listings[key] = CachedListing(names, bytes)
         retainedBytes += bytes
         trim()
-    }
-
-    fun rememberCompleteListing(treeUri: String, parentDocId: String, nameToDocumentId: Map<String, String>) {
-        val ingestion = beginCompleteListing(treeUri, parentDocId, parentDocId)
-        for ((name, docId) in nameToDocumentId) {
-            ingestion.record(SafCachedChild(displayName = name, documentId = docId))
-        }
-        ingestion.finish()
     }
 
     private fun trim() {
@@ -158,14 +145,14 @@ internal class ListingIngestion(
     private val parentDocId: String,
     private val targetLabel: String,
 ) {
-    private val l2Chunk = ArrayList<SafCachedChild>(L2_BATCH_CHUNK_SIZE)
+    private val l2Chunk = ArrayList<SafCachedChild>(SAF_HANDLE_BATCH_SIZE)
     private val l1Names = HashMap<String, String>()
     private var l1Exceeded = false
     private var l1Bytes = LISTING_OVERHEAD_BYTES + 2L * (treeUri.length + parentDocId.length)
 
     fun record(child: SafCachedChild) {
         l2Chunk.add(child)
-        if (l2Chunk.size >= L2_BATCH_CHUNK_SIZE) {
+        if (l2Chunk.size >= SAF_HANDLE_BATCH_SIZE) {
             flushL2Chunk()
         }
         if (l1Exceeded) return
@@ -193,13 +180,7 @@ internal class ListingIngestion(
         handleStore.upsertBatch(treeUri, parentDocId, l2Chunk.toList())
         l2Chunk.clear()
     }
-
-    private companion object {
-        const val L2_BATCH_CHUNK_SIZE = 512
-    }
 }
 
 private fun entryBytes(name: String, documentId: String): Long =
     ENTRY_OVERHEAD_BYTES + 2L * (name.length + documentId.length)
-
-internal data class ListingChild(val parentDocId: String, val name: String, val documentId: String)

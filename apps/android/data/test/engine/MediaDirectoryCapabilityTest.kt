@@ -11,21 +11,41 @@ import io.kotest.matchers.types.shouldBeInstanceOf
 import io.mockk.mockk
 import java.nio.file.Files
 
-/*
- * Behavior Contract:
- * Capability: selected media directories constrain platform reads and scans; owner: data; P0.
- * Scenarios:
- * - Given a workspace and an independent selected images directory, when reading images/a.png,
- *   then selected bytes are returned and the workspace's same-named file is excluded.
- * - Given a selected directory outside the workspace, when enumerating the root and images,
- *   then the mount is visible with canonical logical child paths.
- * Observable outcomes: verified read bytes and listed paths.
- * TDD proof: ./kotlin test --include-module=data --include-classes='*MediaDirectoryCapabilityTest';
- * RED: old workspace bytes returned; GREEN: selected bytes returned.
- * Excludes: Android DocumentsProvider implementation and Rust transaction planning.
- */
 class MediaDirectoryCapabilityTest :
     FunSpec({
+        test("notes alone grant no attachment reads and switching to yearly only grants year media") {
+            val root = Files.createTempDirectory("lomo-manual-root").toFile()
+            val exchange = Files.createTempDirectory("lomo-manual-exchange").toFile()
+            try {
+                val registry = CapabilityRegistry()
+                val token = registry.registerDirect(root).capabilityToken
+                registry.bindMediaRoots(token, emptyMap())
+                val access = AndroidPlatformActionAccess(registry, ExchangeResolver(exchange), mockk())
+                fun read(path: String) = access.execute(
+                    PlatformAction.Read("read", token, path, com.lomo.nativebridge.ExpectedFingerprint.Absent),
+                )
+                for (folder in listOf("images", "voice", "media", "2026/media")) {
+                    root.resolve(folder).mkdirs()
+                    root.resolve("$folder/item.png").writeText("private")
+                    read("$folder/item.png").shouldBeInstanceOf<ActionOutcome.Failed>()
+                        .failure.code shouldBe "document_not_found"
+                }
+                for (view in listOf(ListingView.WORKSPACE, ListingView.NOTES)) {
+                    val listing = access.execute(
+                        PlatformAction.ListChildren("list", token, WorkspaceTarget.Root, null, 64u, view),
+                    ).shouldBeInstanceOf<ActionOutcome.Applied>()
+                        .output.shouldBeInstanceOf<PlatformActionOutput.Listed>()
+                    listing.page.items.map { it.target } shouldBe listOf(WorkspaceTarget.Relative("2026"))
+                }
+                registry.setYearlyLayout(token, yearly = true)
+                read("2026/media/item.png").shouldBeInstanceOf<ActionOutcome.Applied>()
+                read("images/item.png").shouldBeInstanceOf<ActionOutcome.Failed>()
+            } finally {
+                root.deleteRecursively()
+                exchange.deleteRecursively()
+            }
+        }
+
         test(
             "given a missing selected image directory when notes are listed then only the physical notes tree is visited",
         ) {
@@ -33,6 +53,10 @@ class MediaDirectoryCapabilityTest :
             val exchange = Files.createTempDirectory("lomo-notes-exchange").toFile()
             try {
                 root.resolve("2026_09_12.md").writeText("- 12:00\nNotes remain available\n")
+                // A shadowed physical folder must not lead layout migration into the
+                // selected provider when it later follows a logical images/ path.
+                root.resolve("images").mkdir()
+                root.resolve("images/old.jpg").writeText("old")
                 val registry = CapabilityRegistry()
                 val grant = registry.registerDirect(root)
                 registry.bindMediaRoots(grant.capabilityToken, mapOf("images" to root.resolve("missing").path))

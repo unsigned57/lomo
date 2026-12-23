@@ -16,7 +16,14 @@ import java.util.concurrent.ConcurrentHashMap
  * binding so a later resolve is indistinguishable from an unknown token.
  */
 internal class CapabilityRegistry {
-    private val mediaGrants = ConcurrentHashMap<String, Map<String, RootCapabilityGrant>>()
+    private data class MediaBinding(
+        val selected: Set<String>,
+        val mounts: Map<String, RootCapabilityGrant>,
+        val yearly: Boolean,
+    )
+
+    private val mediaGrants = ConcurrentHashMap<String, MediaBinding>()
+    private val manualMediaGrants = ConcurrentHashMap<String, MediaBinding>()
     private val grants = ConcurrentHashMap<String, RootCapabilityGrant>()
 
     fun register(treeUri: String, token: String = newCapabilityToken()): SafCapabilityGrant {
@@ -36,12 +43,10 @@ internal class CapabilityRegistry {
         return putGrant(grant) as DirectCapabilityGrant
     }
 
-    // The registry owns capability-token identity: tokens are minted here, never by callers.
-    private fun newCapabilityToken(): String = "cap-${java.util.UUID.randomUUID()}"
-
     fun revoke(token: String) {
         grants.remove(token)
         mediaGrants.remove(token)
+        manualMediaGrants.remove(token)
     }
 
     fun resolve(token: String): RootCapabilityGrant = grants[token]
@@ -55,16 +60,52 @@ internal class CapabilityRegistry {
     fun bindMediaRoots(token: String, locations: Map<String, String>) {
         val workspace = resolve(token)
         val bindings = locations.mapValues { (_, location) ->
-            if (location.startsWith("content:", ignoreCase = true)) {
-                SafCapabilityGrant.bind("$token-media", location)
-            } else {
-                DirectCapabilityGrant.bind("$token-media", File(location))
-            }
+            RootCapabilityGrant.bind("$token-media", location)
         }.filterValues { it.stableWorkspaceId != workspace.stableWorkspaceId }
-        check(mediaGrants.putIfAbsent(token, bindings) == null) { "Media roots are immutable within a session" }
+        val binding = MediaBinding(locations.keys.toSet(), bindings, yearly = false)
+        check(mediaGrants.putIfAbsent(token, binding) == null) { "Media roots are already bound" }
+        manualMediaGrants[token] = binding
     }
 
-    fun mediaRoots(token: String): Map<String, RootCapabilityGrant> = mediaGrants[token].orEmpty()
+    fun setYearlyLayout(token: String, yearly: Boolean) {
+        val next = if (yearly) {
+            MediaBinding(emptySet(), emptyMap(), yearly = true)
+        } else {
+            manualMediaGrants[token] ?: MediaBinding(emptySet(), emptyMap(), yearly = false)
+        }
+        checkNotNull(mediaGrants.replace(token, next))
+    }
+
+    /** The journal needs both the old source grants and the new destinations until commit. */
+    fun <T> withYearlyDestinations(token: String, migrate: () -> T): T {
+        val original = checkNotNull(mediaGrants[token])
+        val migrating = original.copy(yearly = true)
+        check(mediaGrants.replace(token, original, migrating))
+        try {
+            return migrate()
+        } finally {
+            mediaGrants.replace(token, migrating, original)
+        }
+    }
+
+    fun permitsPath(token: String, path: String): Boolean {
+        val binding = mediaGrants[token] ?: return true
+        val prefix = path.substringBefore('/')
+        return when {
+            prefix == "images" || prefix == "voice" -> prefix in binding.selected
+
+            prefix == "media" -> false
+
+            '/' in path && com.lomo.data.source.MediaInventoryRoot.WorkspaceMedia.includes(path, true) ->
+                binding.yearly
+
+            else -> true
+        }
+    }
+
+    fun hasMediaPolicy(token: String): Boolean = token in mediaGrants.keys
+
+    fun mediaRoots(token: String): Map<String, RootCapabilityGrant> = mediaGrants[token]?.mounts.orEmpty()
 
     private fun putGrant(grant: RootCapabilityGrant): RootCapabilityGrant {
         val existing = grants.putIfAbsent(grant.capabilityToken, grant)
@@ -80,6 +121,15 @@ internal sealed interface RootCapabilityGrant {
     val stableWorkspaceId: StableWorkspaceId
 
     fun hasSameBindingAs(other: RootCapabilityGrant): Boolean
+
+    companion object {
+        fun bind(token: String, location: String): RootCapabilityGrant =
+            if (location.startsWith("content:", ignoreCase = true)) {
+                SafCapabilityGrant.bind(token, location)
+            } else {
+                DirectCapabilityGrant.bind(token, File(location))
+            }
+    }
 }
 
 @JvmInline
@@ -244,3 +294,5 @@ internal class CapabilityRegistryException(
     val diagnostic: String,
     cause: Throwable? = null,
 ) : RuntimeException("$code: $diagnostic", cause)
+
+private fun newCapabilityToken(): String = "cap-${java.util.UUID.randomUUID()}"

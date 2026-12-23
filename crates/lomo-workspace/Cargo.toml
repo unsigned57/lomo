@@ -5,27 +5,6 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish = false
-autotests = false
-
-[[test]]
-name = "source_fingerprint_contract"
-path = "tests/source_fingerprint_contract.rs"
-
-[[test]]
-name = "types_contract"
-path = "tests/types_contract.rs"
-
-[[test]]
-name = "header_contract"
-path = "tests/header_contract.rs"
-
-[[test]]
-name = "analysis_contract"
-path = "tests/analysis_contract.rs"
-
-[[test]]
-name = "document_model_contract"
-path = "tests/document_model_contract.rs"
 
 [dependencies]
 lomo-core = { path = "../lomo-core" }
@@ -38,93 +17,11 @@ serde_json.workspace = true
 sha2.workspace = true
 
 [dev-dependencies]
-serde_json.workspace = true
-sha2.workspace = true
+lomo-platform-fs = { path = "../lomo-platform-fs" }
 tempfile.workspace = true
 
 [lints]
 workspace = true
-
-[[test]]
-name = "render_document_contract"
-path = "tests/render_document_contract.rs"
-
-[[test]]
-name = "patch_contract"
-path = "tests/patch_contract.rs"
-
-[[test]]
-name = "document_fidelity_contract"
-path = "tests/document_fidelity_contract.rs"
-
-[[test]]
-name = "memo_identity_locator_contract"
-path = "tests/memo_identity_locator_contract.rs"
-
-
-[[test]]
-name = "workspace_jobs_contract"
-path = "tests/workspace_jobs_contract.rs"
-
-[[test]]
-name = "document_facts_contract"
-path = "tests/document_facts_contract.rs"
-
-[[test]]
-name = "attachment_remap_contract"
-path = "tests/attachment_remap_contract.rs"
-
-[[test]]
-name = "image_dest_contract"
-path = "tests/image_dest_contract.rs"
-
-[[test]]
-name = "media_class_contract"
-path = "tests/media_class_contract.rs"
-
-[[test]]
-name = "reminder_token_construct_contract"
-path = "tests/reminder_token_construct_contract.rs"
-
-[[test]]
-name = "memo_body_extract_contract"
-path = "tests/memo_body_extract_contract.rs"
-
-[[test]]
-name = "memo_shard_identity_merge_contract"
-path = "tests/memo_shard_identity_merge_contract.rs"
-
-[[test]]
-name = "memo_identity_journal_contract"
-path = "tests/memo_identity_journal_contract.rs"
-
-[[test]]
-name = "lomo_record_contract"
-path = "tests/lomo_record_contract.rs"
-
-[[test]]
-name = "workspace_layout_contract"
-path = "tests/workspace_layout_contract.rs"
-
-[[test]]
-name = "identity_contract"
-path = "tests/identity_contract.rs"
-
-[[test]]
-name = "history_state_v2_contract"
-path = "tests/history_state_v2_contract.rs"
-
-[[test]]
-name = "migration_v2_contract"
-path = "tests/migration_v2_contract.rs"
-
-[[test]]
-name = "trash_record_contract"
-path = "tests/trash_record_contract.rs"
-
-[[test]]
-name = "attachment_lookup_contract"
-path = "tests/attachment_lookup_contract.rs"
 
 [[example]]
 name = "workspace_scale_benchmark"
@@ -133,11 +30,3 @@ path = "examples/workspace_scale_benchmark.rs"
 [[example]]
 name = "workspace_property_fuzz"
 path = "examples/workspace_property_fuzz.rs"
-
-[[test]]
-name = "bare_link_render_contract"
-path = "tests/bare_link_render_contract.rs"
-
-[[test]]
-name = "missing_document_identity_contract"
-path = "tests/missing_document_identity_contract.rs"

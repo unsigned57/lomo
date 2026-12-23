@@ -4,139 +4,78 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import androidx.paging.PagingData
 import androidx.paging.cachedIn
-import androidx.paging.map
 import com.lomo.app.feature.common.AppConfigStateProvider
-import com.lomo.app.feature.common.MemoCollectionActionStateHolder
-import com.lomo.app.feature.common.MemoCollectionCapabilities
-import com.lomo.app.feature.common.WorkspaceProjectionStateProvider
+import com.lomo.app.feature.common.MemoCollectionActions
 import com.lomo.app.feature.common.appWhileSubscribed
-import com.lomo.app.feature.common.memoPager
+import com.lomo.app.feature.common.memoPages
+import com.lomo.app.feature.common.newMemoOperationId
 import com.lomo.app.feature.main.MemoUiMapper
 import com.lomo.app.feature.main.MemoUiModel
-import com.lomo.app.provider.MediaLocations
+import com.lomo.app.feature.main.mapPage
+import com.lomo.app.feature.main.memoMedia
 import com.lomo.app.provider.MediaResolver
 import com.lomo.domain.model.EngineDiagnosticsRecorder
 import com.lomo.domain.model.Memo
 import com.lomo.domain.usecase.MemoTrashUseCase
-import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
-import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.flatMapLatest
-import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 
-@OptIn(ExperimentalCoroutinesApi::class)
 class TrashViewModel(
     diagnostics: EngineDiagnosticsRecorder,
-    memoTrashUseCase: MemoTrashUseCase,
+    private val memoTrashUseCase: MemoTrashUseCase,
     appConfigStateProvider: AppConfigStateProvider,
     imageMapProvider: MediaResolver,
     memoUiMapper: MemoUiMapper,
-    workspaceProjectionStateProvider: WorkspaceProjectionStateProvider,
 ) : ViewModel() {
-
     sealed interface TrashScreenState {
         data object Loading : TrashScreenState
-
         data object Ready : TrashScreenState
     }
 
-    private val mappingInput =
-        combine(
-            appConfigStateProvider.rootDirectory,
-            appConfigStateProvider.imageDirectory,
-            imageMapProvider.imageMap,
-        ) { root, img, map -> UiMappingInput(root, img, map) }
-            .distinctUntilChanged { old, new -> old.sameForPaging(new) }
-            .stateIn(viewModelScope, appWhileSubscribed(), UiMappingInput.EMPTY)
+    private val authority = appConfigStateProvider.admittedAuthority
+    val uiState: StateFlow<TrashScreenState> = authority
+        .map { if (it == null) TrashScreenState.Loading else TrashScreenState.Ready }
+        .stateIn(viewModelScope, appWhileSubscribed(), TrashScreenState.Loading)
 
-    val projectionReadable: StateFlow<Boolean> =
-        workspaceProjectionStateProvider.projectionReadable
-            .stateIn(viewModelScope, appWhileSubscribed(), false)
-
-    val uiState: StateFlow<TrashScreenState> =
-        projectionReadable
-            .map { readable -> if (readable) TrashScreenState.Ready else TrashScreenState.Loading }
-            .stateIn(viewModelScope, appWhileSubscribed(), TrashScreenState.Loading)
-
-    // Trash and the main feed share the same published projection-revision admission.
+    private val media = memoMedia(
+        appConfigStateProvider.rootDirectory,
+        appConfigStateProvider.imageDirectory,
+        imageMapProvider.imageMap,
+    )
+    private val deleted = authority.memoPages(viewModelScope) { memoTrashUseCase.getDeletedMemosPagingSource() }
     val pagedUiMemos: Flow<PagingData<MemoUiModel>> =
-        projectionReadable
-            .flatMapLatest { readable ->
-                if (!readable) {
-                    flowOf(PagingData.empty())
-                } else {
-                    combine(
-                        mappingInput,
-                        memoPager(
-                            scope = viewModelScope,
-                            pagingSourceFactory = memoTrashUseCase::getDeletedMemosPagingSource,
-                        ),
-                    ) { input, pagingData ->
-                        pagingData.map { memo ->
-                            memoUiMapper.peekOrMapToCachedUiModel(
-                                memo = memo,
-                                rootPath = input.root,
-                                imagePath = input.img,
-                                imageMap = input.map,
-                                reminders = memo.reminders,
-                            )
-                        }
-                    }
-                }
-            }.cachedIn(viewModelScope)
+        combine(media, deleted, memoUiMapper::mapPage).cachedIn(viewModelScope)
 
-    private val actionStateHolder =
-        MemoCollectionActionStateHolder(
-            diagnostics = diagnostics,
-            capabilities =
-            MemoCollectionCapabilities.Trash(
-                restoreMemo = memoTrashUseCase::restoreMemo,
-                deletePermanently = memoTrashUseCase::deletePermanently,
-                clearTrash = memoTrashUseCase::clearTrash,
-            ),
-            scope = viewModelScope,
-            mapToUiModel = { memo ->
-                val input = mappingInput.value
-                memoUiMapper.peekOrMapToCachedUiModel(
-                    memo = memo,
-                    rootPath = input.root,
-                    imagePath = input.img,
-                    imageMap = input.map,
-                    reminders = memo.reminders,
-                )
-            },
+    private val actions = MemoCollectionActions(diagnostics, viewModelScope) { memo ->
+        memoUiMapper.mapToUiModel(
+            memo,
+            appConfigStateProvider.rootDirectory.value,
+            appConfigStateProvider.imageDirectory.value,
+            imageMapProvider.imageMap.value,
         )
-
-    val appPreferences = appConfigStateProvider.appPreferences
-    val errorMessage: StateFlow<String?> = actionStateHolder.errorMessage
-    val deletingMemoIds: StateFlow<Set<String>> = actionStateHolder.deletingMemoIds
-    val exitAnimationRegistry = actionStateHolder.exitAnimationRegistry
-
-    /**
-     * Restores one memo. [onCommitted] fires only after the durable restore commits — callers
-     * use it to re-present the memo (e.g. queue a main-feed focus) without racing the commit.
-     */
-    fun restoreMemo(memo: Memo, anchoredAfterKey: String?, onCommitted: (Memo) -> Unit = {}) =
-        actionStateHolder.actions.restore(memo, anchoredAfterKey, onCommitted)
-
-    fun deletePermanently(memo: Memo, anchoredAfterKey: String?) =
-        actionStateHolder.actions.deletePermanently(memo, anchoredAfterKey)
-
-    fun clearTrash() = actionStateHolder.actions.clearTrash()
-
-    fun onDeleteAnimationSettled(memoId: String) = exitAnimationRegistry.markExitAnimationSettled(memoId)
-
-    fun clearError() = actionStateHolder.errors.clear()
-}
-
-private data class UiMappingInput(val root: String?, val img: String?, val map: MediaLocations) {
-    fun sameForPaging(other: UiMappingInput): Boolean = root == other.root && img == other.img && map == other.map
-
-    companion object {
-        val EMPTY = UiMappingInput(null, null, MediaLocations())
     }
+    val appPreferences = appConfigStateProvider.appPreferences
+    val errorMessage = actions.errorMessage
+    val deletingMemoIds = actions.deletingMemoIds
+    val exitAnimationRegistry = actions.exitAnimationRegistry
+
+    fun restoreMemo(memo: Memo, anchoredAfterKey: String?, onCommitted: (Memo) -> Unit = {}) =
+        actions.removeRow(memo, anchoredAfterKey, "Failed to restore memo", onCommitted, memoTrashUseCase::restoreMemo)
+
+    fun deletePermanently(memo: Memo, anchoredAfterKey: String?) = actions.removeRow(
+        memo,
+        anchoredAfterKey,
+        "Failed to delete memo",
+        mutation = memoTrashUseCase::deletePermanently,
+    )
+
+    fun clearTrash() {
+        val operationId = newMemoOperationId()
+        actions.launchMutation("Failed to clear trash") { memoTrashUseCase.clearTrash(operationId) }
+    }
+
+    fun clearError() = actions.clearError()
 }

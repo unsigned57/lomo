@@ -1,10 +1,10 @@
 package com.lomo.app.testing
 
-import com.lomo.app.feature.memo.MemoEditSession
 import com.lomo.domain.model.DraftId
 import com.lomo.domain.model.EditableMemoSnapshot
 import com.lomo.domain.model.Memo
 import com.lomo.domain.model.MemoContentKind
+import com.lomo.domain.model.MemoEditSession
 
 /**
  * Builds an edit session the way production does: a verified full snapshot carrying the body plus

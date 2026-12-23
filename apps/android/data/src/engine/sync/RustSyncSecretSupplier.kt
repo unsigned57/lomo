@@ -1,5 +1,8 @@
 package com.lomo.data.engine.sync
 
+import kotlinx.coroutines.CancellationException
+import timber.log.Timber
+
 /**
  * Keystore-shaped secret edge for Rust sync.
  *
@@ -40,7 +43,7 @@ interface RustSyncSecretSupplier {
 }
 
 /**
- * Dark [RustSyncSecretSupplier] over [SecretMaterialSource] + [RemoteSyncRepository].
+ * [RustSyncSecretSupplier] over [SecretMaterialSource] + [RemoteSyncRepository].
  *
  * Never stores lease plaintext; never journals secret arrays.
  */
@@ -66,5 +69,16 @@ class KeystoreRustSyncSecretSupplier(
             return null
         }
         return material.toString(Charsets.UTF_8)
+    }
+}
+
+/** A failed revocation must not mask the operation outcome. Native leases also expire automatically. */
+internal fun RustSyncSecretSupplier.releaseLease(leaseId: String) {
+    try {
+        revokeLease(leaseId)
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (failure: Exception) {
+        Timber.w(failure, "Could not release a sync credential lease")
     }
 }

@@ -8,15 +8,12 @@ import com.lomo.nativebridge.ActionOutcome
 import com.lomo.nativebridge.DocumentKind
 import com.lomo.nativebridge.WorkspaceTarget
 import com.lomo.nativebridge.WriteMode
-import java.io.File
 import java.io.InputStream
 
 /**
  * Android document operations required by the platform-action protocol.
  *
- * Tree URIs arrive as opaque grant strings from [CapabilityRegistry]. Production uses
- * [ContentResolverPlatformDocumentsGateway]; unit tests inject a fake so postcondition/replay
- * behavior is proven without Robolectric or a live DocumentsProvider.
+ * Tree URIs arrive as opaque grant strings from [CapabilityRegistry].
  */
 internal interface PlatformDocumentsGateway {
     /** Opens a lease over one tree for a read-only action batch. */
@@ -45,25 +42,11 @@ internal interface PlatformDocumentsGateway {
      * when the arbitration returns null (proceed). A non-null [ActionOutcome] is satisfaction —
      * the document already holds the requested durable state and no mutation is issued.
      */
-    fun writeFromExchange(
+    fun write(
         treeUri: String,
         path: String,
-        bytes: ByteArray,
+        source: DocumentPayload,
         mode: WriteMode,
-        mimeType: String?,
-        arbitrate: WriteArbitration,
-    ): WriteOutcome
-
-    /**
-     * Streams one local file into the tree without materializing its bytes in memory, so media
-     * promotion stays bounded by the copy chunk instead of the media size. The persisted document
-     * is verified against the streamed bytes by digest before the write is reported successful.
-     * The presence of the observed target decides create-vs-replace.
-     */
-    fun writeFromFile(
-        treeUri: String,
-        path: String,
-        source: File,
         mimeType: String?,
         arbitrate: WriteArbitration,
     ): WriteOutcome
@@ -148,8 +131,6 @@ internal object PlatformActionEvidence {
 
 internal fun String.toAndroidUri(): Uri = toUri()
 
-private fun String.sha256Hex(): String = toByteArray(Charsets.UTF_8).sha256Hex()
-
 /** The document portion is the selected directory; the tree portion retains its grant. */
 internal fun selectedSafDocumentId(raw: String, uri: Uri): String =
     if ("/document/" in raw) DocumentsContract.getDocumentId(uri) else DocumentsContract.getTreeDocumentId(uri)
@@ -160,16 +141,6 @@ internal fun selectedSafDocumentId(raw: String, uri: Uri): String =
  */
 internal fun buildTreeDocumentUri(treeUriString: String, treeUri: Uri, documentId: String): Uri {
     val built = DocumentsContract.buildDocumentUriUsingTree(treeUri, documentId)
-    val authorityWithUserId = canonicalCrossUserAuthorityOrNull(treeUriString) ?: return built
-    return built.buildUpon().encodedAuthority(authorityWithUserId).build()
-}
-
-/**
- * Builds a tree-backed child-documents URI while preserving any unencoded numeric cross-user
- * authority prefix (`0@authority`).
- */
-internal fun buildTreeChildDocumentsUri(treeUriString: String, treeUri: Uri, parentDocumentId: String): Uri {
-    val built = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocumentId)
     val authorityWithUserId = canonicalCrossUserAuthorityOrNull(treeUriString) ?: return built
     return built.buildUpon().encodedAuthority(authorityWithUserId).build()
 }

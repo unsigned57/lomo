@@ -1,79 +1,55 @@
-/*
- * Behavior Contract:
- * - Unit under test: PersistShareImageUseCase
- * - Owning layer: domain
- * - Priority tier: P0
- * - Capability: persist rendered share images through a streaming writer contract.
- *
- * Scenarios:
- * - Given a share image writer, when persistence runs with the default prefix, then the writer is
- *   invoked and the bytes it emits are stored by the repository.
- * - Given a custom prefix, when persistence runs, then the same prefix is forwarded with the
- *   streamed bytes.
- * - Given the repository returns a storage path, when persistence completes, then that path is
- *   returned to the caller.
- * - Given callers should not need to materialize PNG bytes first, when the use case contract is
- *   exercised, then the observable path is a writer rather than a ByteArray payload.
- *
- * Observable outcomes:
- * - Returned storage path, repository invocation prefix, writer invocation count, and stored bytes.
- *
- * TDD proof:
- * - Fails before the fix because PersistShareImageUseCase only accepts a ByteArray payload and has
- *   no writer-based invoke contract.
- *
- * Excludes:
- * - Bitmap encoding details, filesystem persistence, FileProvider URI exposure, and cache cleanup.
- */
-
 package com.lomo.domain.usecase
 
 import com.lomo.domain.testing.DomainFunSpec
-import com.lomo.domain.testing.fakes.FakeShareImageRepository
+import io.kotest.assertions.throwables.shouldThrow
 import io.kotest.matchers.shouldBe
-import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.CancellationException
+import java.io.ByteArrayOutputStream
+import java.io.IOException
+import java.io.OutputStream
 
 class PersistShareImageUseCaseTest : DomainFunSpec() {
-    private val repository = FakeShareImageRepository()
-    private val useCase = PersistShareImageUseCase(repository)
+    private val image = object : SharePngSource {
+        var closed = 0
 
-    init {
-        test("given share image writer when invoked with default prefix then streamed bytes are stored") {
-            runTest {
-                val bytes = byteArrayOf(1, 2, 3)
-                var writerCallCount = 0
-                repository.nextPath = "/tmp/memo_share.png"
-
-                val result =
-                    useCase {
-                        writerCallCount += 1
-                        it.write(bytes)
-                    }
-
-                result shouldBe "/tmp/memo_share.png"
-                writerCallCount shouldBe 1
-                repository.storedImages.single().pngBytes.toList() shouldBe bytes.toList()
-                repository.storedImages.single().fileNamePrefix shouldBe "memo_share"
-            }
+        override suspend fun writeTo(output: OutputStream) {
+            check(closed == 0)
+            output.write(byteArrayOf(7, 9))
         }
 
-        test("given custom prefix when invoked then prefix is forwarded with streamed bytes") {
-            runTest {
-                val bytes = byteArrayOf(9, 8, 7)
-                var writerCallCount = 0
-                repository.nextPath = "/tmp/daily_review.png"
+        override fun close() {
+            closed++
+        }
+    }
 
-                val result =
-                    useCase(fileNamePrefix = "daily_review") {
-                        writerCallCount += 1
-                        it.write(bytes)
-                    }
-
-                result shouldBe "/tmp/daily_review.png"
-                writerCallCount shouldBe 1
-                repository.storedImages.single().pngBytes.toList() shouldBe bytes.toList()
-                repository.storedImages.single().fileNamePrefix shouldBe "daily_review"
+    init {
+        test("a memo share streams the complete card before releasing the image") {
+            val bytes = ByteArrayOutputStream()
+            val save = PersistShareImageUseCase { prefix, write ->
+                write(bytes)
+                "$prefix.png"
             }
+
+            save.memo(image) shouldBe "memo_share.png"
+            bytes.toByteArray().toList() shouldBe listOf<Byte>(7, 9)
+            image.closed shouldBe 1
+        }
+
+        test("an unavailable cache still releases the screenshot") {
+            val save = PersistShareImageUseCase { _, _ -> throw IOException("disk full") }
+
+            shouldThrow<IOException> { save.statistics(image) }
+            image.closed shouldBe 1
+        }
+
+        test("a cancelled share propagates cancellation and releases the image") {
+            val save = PersistShareImageUseCase { _, write ->
+                write(ByteArrayOutputStream())
+                throw CancellationException("cancelled before publish")
+            }
+
+            shouldThrow<CancellationException> { save.memo(image) }
+            image.closed shouldBe 1
         }
     }
 }

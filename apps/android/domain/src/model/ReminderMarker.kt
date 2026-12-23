@@ -41,6 +41,4 @@ data class ReminderMarker(
 ) {
     val isExhausted: Boolean
         get() = done || firedCount >= repeatCount
-
-    fun copyWithFiredCount(newFiredCount: Int): ReminderMarker = copy(firedCount = newFiredCount)
 }

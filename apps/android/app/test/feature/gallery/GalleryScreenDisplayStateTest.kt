@@ -7,16 +7,6 @@ import io.kotest.matchers.shouldBe
 import kotlinx.collections.immutable.persistentListOf
 import kotlinx.collections.immutable.persistentMapOf
 
-/*
- * Behavior Contract:
- * The app renders a loaded gallery using the display dimensions in its page.
- * Loading and empty collections retain distinct screen states.
- *
- * Test Change Justification:
- * The size probe and entry gate have retired. A memo awaiting indexing now displays
- * at the stable default aspect, and a projection with dimensions supplies its own aspect.
- * The loading and empty assertions still describe the original collection states.
- */
 class GalleryScreenDisplayStateTest : AppFunSpec() {
     init {
         test("initial gallery loading is not treated as true empty") {

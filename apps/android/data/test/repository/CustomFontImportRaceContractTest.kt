@@ -7,42 +7,10 @@ package com.lomo.data.repository
 // bytes while both report Imported — the "conflict suffix keeps both identities" invariant only
 // holds for sequential imports.
 
-/*
- * Behavior Contract:
- * - Unit under test: CustomFontStoreImpl.importFont name claiming under concurrency.
- * - Owning layer: data.
- * - Priority tier: P0.
- * - Capability: two concurrent imports of the same file name can never both observe "name free";
- *   the loser gets a conflict suffix, so both identities survive with their own bytes.
- *
- * Scenarios:
- * - Given two concurrent same-name imports, when both complete, then both report Imported and
- *   neither silently overwrites the other's bytes.
- *
- * Observable outcomes: imported file set contents and per-import reported names.
- *
- * TDD proof:
- * - RED when exists()+renameTo() ran unlocked: POSIX rename atomically replaced the first
- *   import's bytes while both reported success.
- *
- * Excludes:
- * - Font parsing/validation and the settings surface that lists imported fonts.
- *
- * Test Change Justification:
- * Reason category: Mechanical formatting and import alignment for CustomFontImportRaceContract.
- * Old behavior/assertion being replaced: None; existing scenario bodies and expected results are retained.
- * Why old assertion is no longer correct: Existing assertions remain correct. Layout, imports, and equivalent
- * fixture declaration syntax do not change their behavior.
- * Coverage preserved by: The existing scenarios, including concurrent same-name imports must not silently
- * overwrite each other.
- * Why this is not fitting the test to the implementation: No expected result is relaxed or replaced; the
- * original behavior locks remain executable.
- */
-
 import com.lomo.data.testing.DataFunSpec
 import com.lomo.domain.model.CustomFontImportResult
 import com.lomo.domain.model.CustomFontSource
-import com.lomo.domain.usecase.SingleDispatcherProvider
+import com.lomo.domain.usecase.DispatcherProvider
 import io.kotest.matchers.shouldBe
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -73,7 +41,7 @@ class CustomFontImportRaceContractTest : DataFunSpec() {
                                 barrier.await(5, TimeUnit.SECONDS)
                                 true
                             },
-                            dispatcherProvider = SingleDispatcherProvider(Dispatchers.IO),
+                            dispatcherProvider = DispatcherProvider(Dispatchers.IO),
                             maxFontFileBytes = MAX_FONT_FILE_BYTES,
                         )
                     val bytesA = VALID_MAGIC + byteArrayOf(0x0A) + ByteArray(32)

@@ -22,10 +22,12 @@ mod limits;
 mod lomo_record;
 mod memo_identity;
 mod memo_locator;
+mod memo_reference;
 mod migration_v2;
 mod parse;
 mod patch;
 mod reminder;
+pub use memo_reference::{MemoReference, format_memo_reference};
 mod render;
 mod source;
 mod tags;
@@ -49,11 +51,10 @@ pub use document::{DocumentFormat, WorkspaceDocument, WorkspaceMemo};
 pub use history_v2::{
     HISTORY_RETENTION_REVISIONS, HistoryHead, HistoryRevisionV2, HistoryTombstone, RevisionId,
     StateHead, StateRevisionCreate, StateRevisionV2, history_head_path, history_revision_path,
-    history_tombstone_path, migrate_memo_history_chain, order_v1_history_for_migration,
-    prune_history_with_tombstones, read_history_revision, retention_keep_set, revisions_to_prune,
-    state_head_path, state_revision_path, validate_parent_closure, workspace_history_root,
-    write_history_head, write_history_revision, write_history_tombstone, write_state_head,
-    write_state_revision,
+    history_tombstone_path, prune_history_with_tombstones, read_history_revision,
+    retention_keep_set, revisions_to_prune, state_head_path, state_revision_path,
+    validate_parent_closure, write_history_head, write_history_revision, write_history_tombstone,
+    write_state_head, write_state_revision,
 };
 pub use identity::{
     RemoteDatasetId, RemoteIdentityDigest, WORKSPACE_GENERATION_ID_BYTES, WorkspaceGenerationId,
@@ -75,18 +76,14 @@ pub use lomo_core::hex_encode;
 pub use lomo_record::{
     HistorySnapshotV1, LOMO_CODEC_SCHEMA, LOMO_MAGIC, LOMO_MAX_PAYLOAD_BYTES,
     LOMO_MAX_RECORD_BYTES, LomoPayload, LomoRecord, LomoRecordKind, decode_record, encode_record,
-    history_record_filename, isolate_corrupt_record, read_record, write_record_atomic,
+    history_record_filename, read_record, write_record_atomic,
 };
 pub use memo_identity::{
     IdentityPatchOutcome, MAX_RETAINED_OPERATIONS, MemoBinding, MemoIdentityChange,
     MemoIdentityConflict, MemoIdentityMap, MemoIdentityOperation, memo_identity_record_path,
 };
 pub use memo_locator::{MemoId, MemoLocator, WorkspaceRootId};
-pub use migration_v2::{
-    MigrationAction, MigrationCrashPoint, MigrationResult, all_migration_actions,
-    migrate_history_state_v1_to_v2, migrate_history_state_v1_to_v2_with_crash,
-    write_v1_history_for_test, write_v1_state_for_test,
-};
+pub use migration_v2::{MigrationResult, migrate_history_state_v1_to_v2};
 pub use parse::{extract_memo_body_from_raw, parse_workspace_document};
 pub use patch::{DocumentPatchCommand, DocumentPatchPlan, plan_document_patch};
 pub use reminder::{ReminderRef, ReminderReference};
@@ -103,7 +100,7 @@ pub use source::{
 };
 pub use trash::{
     TRASH_RECORD_DIRECTORY, TRASH_RECORD_SCHEMA_VERSION, TrashRecordCreate, TrashRecordV1,
-    decode_trash_record, encode_trash_record, is_trash_record_path, read_trash_record,
+    decode_trash_record, encode_trash_record, is_trash_record_path,
     trash_record_path_matches_identity, trash_record_relative_path, write_trash_record_atomic,
 };
 pub use types::{MemoIdentity, WorkspaceRelativePath};

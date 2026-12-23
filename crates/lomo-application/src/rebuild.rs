@@ -8,8 +8,8 @@ use lomo_core::{
     WorkspaceTarget,
 };
 use lomo_store::{
-    AppendHistoryInput, ControlStore, RebuildResult, SafProjectionRebuild, ScannedListingRow,
-    ScannedMemoProjection, ScannedTrashProjection, Store,
+    ControlStore, RebuildResult, SafProjectionRebuild, ScannedListingRow, ScannedMemoProjection,
+    ScannedTrashProjection, Store,
 };
 use lomo_workspace::{
     MemoIdentityMap, ReminderReference, SourceBytes, WorkspaceRelativePath, decode_trash_record,
@@ -255,7 +255,7 @@ fn stage_workspace_facts(
     }
 
     let mut memo_page = Vec::with_capacity(PROJECTION_PAGE_SIZE);
-    scan_markdown_files(config, executor, control, &markdown_files, |scanned| {
+    scan_markdown_files(config, executor, control, &markdown_files, |_, scanned| {
         for memo in scanned.memos {
             memo_page.push(memo);
             if memo_page.len() == PROJECTION_PAGE_SIZE {
@@ -302,13 +302,13 @@ fn stage_workspace_facts(
     Ok(())
 }
 
-/// Parses documents and admits each completed document to the caller in scan order.
+/// Parse in parallel, then commit the bounded batch before admitting any projection rows.
 pub(crate) fn scan_markdown_files(
     config: &WorkspaceSessionConfig,
     executor: &Arc<dyn PlatformActionExecutor>,
     control: &Mutex<ControlStore>,
     markdown_files: &[RelativeWorkspacePath],
-    mut admit: impl FnMut(ScannedDocument) -> Result<(), LomoError>,
+    mut admit: impl FnMut(&[RelativeWorkspacePath], ScannedBatch) -> Result<(), LomoError>,
 ) -> Result<(), LomoError> {
     let io = WorkspaceIo::physical(config, executor);
     for chunk in markdown_files.chunks(MAX_WORKSPACE_READ_BATCH) {
@@ -316,9 +316,23 @@ pub(crate) fn scan_markdown_files(
         let scanned = scan_batch(chunk.iter().zip(snapshots).collect(), |(path, snapshot)| {
             scan_document(&io, control, path, snapshot)
         })?;
-        for document in scanned {
-            admit(document)?;
+        let mut changed_maps = Vec::new();
+        let mut memos = Vec::new();
+        for (changed_map, document_memos) in scanned {
+            changed_maps.extend(changed_map);
+            memos.extend(document_memos);
         }
+        let updated_at_ms = crate::workspace_io::epoch_millis()?;
+        let initial_history = with_control_mut(control, |ctrl| {
+            ctrl.commit_scan_batch(&changed_maps, &memos, updated_at_ms)
+        })?;
+        admit(
+            chunk,
+            ScannedBatch {
+                memos,
+                initial_history,
+            },
+        )?;
     }
     Ok(())
 }
@@ -400,8 +414,7 @@ fn scan_batch<T: Send, R: Send>(
     })
 }
 
-#[derive(Default)]
-pub(crate) struct ScannedDocument {
+pub(crate) struct ScannedBatch {
     pub(crate) memos: Vec<ScannedMemoProjection>,
     pub(crate) initial_history: Vec<lomo_store::ScannedHistoryProjection>,
 }
@@ -411,9 +424,8 @@ fn scan_document(
     control: &Mutex<ControlStore>,
     md_path: &RelativeWorkspacePath,
     snapshot: FileSnapshot,
-) -> Result<ScannedDocument, LomoError> {
+) -> Result<(Option<MemoIdentityMap>, Vec<ScannedMemoProjection>), LomoError> {
     let config = io.config;
-    let mut scanned = ScannedDocument::default();
     let source = SourceBytes::try_from_bytes(snapshot.bytes)?;
     let stem = crate::document_plan::filename_stem(md_path)?;
     let document = parse_workspace_document(&source, stem)?;
@@ -423,7 +435,8 @@ fn scan_document(
         .map(|memo| memo_chronology(stem, memo.time_part(), &config.time_zone))
         .collect::<Result<Vec<_>, _>>()?;
     let path = WorkspaceRelativePath::parse(md_path.as_str())?;
-    let identity_map = reconcile_identity(io, control, &path, &document)?;
+    let (identity_map, changed) = reconcile_identity(io, control, &path, &document)?;
+    let mut memos = Vec::with_capacity(identity_map.bindings().len());
     for binding in identity_map.bindings() {
         let memo = binding
             .locator()
@@ -436,17 +449,7 @@ fn scan_document(
                     "validated block chronology is absent",
                 )
             })?;
-        let seeded = ensure_initial_history(
-            control,
-            binding.memo_id(),
-            md_path.as_str(),
-            memo,
-            chronology,
-        )?;
-        if let Some(entry) = seeded {
-            scanned.initial_history.push(entry);
-        }
-        scanned.memos.push(ScannedMemoProjection {
+        memos.push(ScannedMemoProjection {
             memo_id: binding.memo_id().as_str().to_owned(),
             source_path: md_path.as_str().to_owned(),
             time_part: memo.time_part().to_owned(),
@@ -464,45 +467,7 @@ fn scan_document(
                 .collect(),
         });
     }
-    Ok(scanned)
-}
-
-/// Ensures at least one history revision exists in `control.db` for a newly discovered memo.
-fn ensure_initial_history(
-    control: &Mutex<ControlStore>,
-    id: &lomo_workspace::MemoId,
-    source_path: &str,
-    memo: &lomo_workspace::WorkspaceMemo,
-    chronology: i64,
-) -> Result<Option<lomo_store::ScannedHistoryProjection>, LomoError> {
-    with_control_mut(control, |ctrl| {
-        if ctrl.has_history_memo(id.as_str())? {
-            return Ok(None);
-        }
-        let fp = lomo_workspace::SourceFingerprint::of_bytes(memo.content().as_bytes())
-            .as_str()
-            .to_owned();
-        let entry = ctrl.append_history_revision(&AppendHistoryInput {
-            memo_id: id.as_str(),
-            revision_seq: None,
-            revision_id: None,
-            parent_id: None,
-            created_at_ms: chronology,
-            updated_at_ms: chronology,
-            source_path,
-            content: memo.content(),
-            content_fingerprint: &fp,
-            pruned_at_ms: chronology.max(1),
-        })?;
-        Ok(Some(lomo_store::ScannedHistoryProjection {
-            memo_id: entry.memo_id,
-            record_id: entry.revision_id,
-            revision: entry.revision_seq,
-            created_at_ms: entry.created_at_ms,
-            content: entry.content,
-            file_fingerprint: entry.content_fingerprint,
-        }))
-    })
+    Ok((changed.then_some(identity_map), memos))
 }
 
 fn reconcile_identity(
@@ -510,7 +475,7 @@ fn reconcile_identity(
     control: &Mutex<ControlStore>,
     path: &WorkspaceRelativePath,
     document: &lomo_workspace::WorkspaceDocument,
-) -> Result<MemoIdentityMap, LomoError> {
+) -> Result<(MemoIdentityMap, bool), LomoError> {
     let operation = lomo_core::OperationId::parse(&format!("scan-{}", generate_hex_token(16)?))?;
     let existing = with_control(control, |ctrl| {
         ctrl.get_identity_map_for_path(io.config.root_id, path.as_str())
@@ -525,7 +490,13 @@ fn reconcile_identity(
             .collect::<Result<Vec<_>, _>>()?;
         MemoIdentityMap::initialize(operation, io.config.root_id, path.clone(), document, ids)?
     };
-    if map.conflicts().is_empty() && !map.unbound().is_empty() {
+    if !map.conflicts().is_empty() {
+        map = map.detach_conflicts(lomo_core::OperationId::parse(&format!(
+            "detach-{}",
+            generate_hex_token(16)?
+        ))?)?;
+    }
+    if !map.unbound().is_empty() {
         let ids = map
             .unbound()
             .iter()
@@ -537,17 +508,8 @@ fn reconcile_identity(
             ids,
         )?;
     }
-    if existing.as_ref() != Some(&map) {
-        let updated_at = crate::workspace_io::epoch_millis()?;
-        with_control_mut(control, |ctrl| ctrl.upsert_identity_map(&map, updated_at))?;
-    }
-    if !map.conflicts().is_empty() {
-        return Err(crate::error::conflict(
-            "memo_identity_unresolved",
-            "external document changes have ambiguous identities; evidence is preserved in control.db",
-        ));
-    }
-    Ok(map)
+    let changed = existing.as_ref() != Some(&map);
+    Ok((map, changed))
 }
 
 /// Decodes one trash record and proves the file sits at its canonical source-labelled identity path.
@@ -631,18 +593,18 @@ pub(crate) enum ListingPage {
 /// One open cursor chain over a listing target. A chain only ever continues through the cursor
 /// the provider issued for its previous page — never a guessed offset — so chains over
 /// independent directories can share a batch without breaking provider cursor semantics.
-struct ListingChain {
+struct ListingChain<Tag> {
     /// Caller-chosen correlation returned with the settled page (`list_targets_pages` uses the
-    /// target index; the recursive walk does not correlate).
-    tag: usize,
+    /// target index; the recursive walk distinguishes the trash root).
+    tag: Tag,
     target: WorkspaceTarget,
     view: ListingView,
     cursor: Option<String>,
     items: Vec<DocumentMetadata>,
 }
 
-impl ListingChain {
-    const fn new(tag: usize, target: WorkspaceTarget, view: ListingView) -> Self {
+impl<Tag> ListingChain<Tag> {
+    const fn new(tag: Tag, target: WorkspaceTarget, view: ListingView) -> Self {
         Self {
             tag,
             target,
@@ -672,11 +634,11 @@ impl ListingChain {
 /// truncated result prefix — are returned as `(tag, ListingPage)` pairs in `chains` order; the
 /// rest stay open in `chains` for the next round. Per-page results stay aligned with the chain
 /// that requested them, so parallel chains can never cross-attribute rows.
-fn page_round(
+fn page_round<Tag>(
     config: &WorkspaceSessionConfig,
     executor: &Arc<dyn PlatformActionExecutor>,
-    chains: &mut Vec<ListingChain>,
-) -> Result<Vec<(usize, ListingPage)>, LomoError> {
+    chains: &mut Vec<ListingChain<Tag>>,
+) -> Result<Vec<(Tag, ListingPage)>, LomoError> {
     debug_assert!(!chains.is_empty());
     let actions = chains
         .iter()
@@ -740,7 +702,7 @@ fn list_targets_pages(
 ) -> Result<Vec<ListingPage>, LomoError> {
     let mut settled: Vec<Option<ListingPage>> = targets.iter().map(|_| None).collect();
     let mut seeds: Vec<usize> = (0..targets.len()).collect();
-    let mut chains: Vec<ListingChain> = Vec::new();
+    let mut chains = Vec::new();
     loop {
         while chains.len() < LISTING_BATCH_WIDTH {
             let Some(index) = seeds.pop() else {
@@ -871,12 +833,12 @@ fn list_recursive(
     config: &WorkspaceSessionConfig,
     executor: &Arc<dyn PlatformActionExecutor>,
 ) -> Result<ScanEvidence, LomoError> {
-    normalize_plain_trash(config, executor)?;
     let mut files = Vec::new();
-    let control = RelativeWorkspacePath::parse(lomo_rel::ROOT)?;
     let mut pending = vec![WorkspaceTarget::Root];
+    // The private control root is a different capability from the document listing.
+    let control = RelativeWorkspacePath::parse(lomo_rel::ROOT)?;
     if WorkspaceIo::physical(config, executor)
-        .stat(&control)?
+        .inspect(&control)?
         .is_some()
     {
         pending.push(WorkspaceTarget::Relative(control));
@@ -886,20 +848,32 @@ fn list_recursive(
     // listing discovers are fanned into shared platform batches while each chain still advances
     // strictly through the cursor its own provider page issued. Only independent directories
     // interleave — page order inside one chain is untouched.
-    let mut chains: Vec<ListingChain> = Vec::new();
+    let mut chains = Vec::new();
     loop {
         while chains.len() < LISTING_BATCH_WIDTH {
             match pending.pop() {
-                Some(target) => chains.push(ListingChain::new(0, target, ListingView::Notes)),
+                Some(target) => {
+                    let trash = matches!(&target, WorkspaceTarget::Relative(path) if path.as_str() == lomo_rel::TRASH_V1);
+                    chains.push(ListingChain::new(trash, target, ListingView::Notes));
+                }
                 None => break,
             }
         }
         if chains.is_empty() {
             break;
         }
-        for (_tag, page) in page_round(config, executor, &mut chains)? {
+        for (trash_root, page) in page_round(config, executor, &mut chains)? {
             match page {
-                ListingPage::Items(items) => {
+                ListingPage::Items(mut items) => {
+                    if trash_root && normalize_plain_trash(config, executor, &items)? {
+                        let trash = WorkspaceTarget::Relative(RelativeWorkspacePath::parse(
+                            lomo_rel::TRASH_V1,
+                        )?);
+                        items = match list_target_pages(config, executor, &trash)? {
+                            ListingPage::Items(updated) => updated,
+                            ListingPage::Rejected(error) => return Err(error),
+                        };
+                    }
                     for item in &items {
                         admit_listing_item(
                             item,
@@ -928,17 +902,10 @@ fn list_recursive(
 fn normalize_plain_trash(
     config: &WorkspaceSessionConfig,
     executor: &Arc<dyn PlatformActionExecutor>,
-) -> Result<(), LomoError> {
+    listing: &[DocumentMetadata],
+) -> Result<bool, LomoError> {
     let io = WorkspaceIo::physical(config, executor);
-    let directory = RelativeWorkspacePath::parse(lomo_rel::TRASH_V1)?;
-    if io.stat(&directory)?.is_none() {
-        return Ok(());
-    }
-    let listing = match list_target_pages(config, executor, &WorkspaceTarget::Relative(directory))?
-    {
-        ListingPage::Items(items) => items,
-        ListingPage::Rejected(error) => return Err(error),
-    };
+    let mut changed = false;
     for item in listing {
         if item.kind() != DocumentKind::File {
             continue;
@@ -959,15 +926,17 @@ fn normalize_plain_trash(
                     .is_some_and(|name| name.len() == 67)
                 {
                     normalize_trash_record_name(&io, path)?;
+                    changed = true;
                 }
             } else if crate::calendar::parse_date_key(crate::document_plan::filename_stem(path)?)
                 .is_ok()
             {
                 normalize_plain_trash_document(&io, path)?;
+                changed = true;
             }
         }
     }
-    Ok(())
+    Ok(changed)
 }
 
 fn normalize_trash_record_name(
@@ -1024,7 +993,14 @@ fn normalize_plain_trash_document(
         &SourceBytes::try_from_bytes(source.bytes.clone())?,
         crate::document_plan::filename_stem(path)?,
     )?;
-    let identities = reconcile_identity(io, &control, &logical, &document)?;
+    let (identities, changed) = reconcile_identity(io, &control, &logical, &document)?;
+    if changed {
+        // Trash admission must be resumable before writing its first recovery file.
+        let updated_at = crate::workspace_io::epoch_millis()?;
+        with_control_mut(&control, |ctrl| {
+            ctrl.upsert_identity_map(&identities, updated_at)
+        })?;
+    }
     let destination = RelativeWorkspacePath::parse(
         path.as_str()
             .strip_prefix(lomo_rel::TRASH_PREFIX)

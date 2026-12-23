@@ -14,53 +14,6 @@ import java.nio.file.Files
 import kotlin.io.path.createDirectories
 import kotlin.io.path.writeText
 
-/*
- * Behavior Contract:
- * - Unit under test: NoDeprecatedKeptRule
- * - Owning layer: quality (custom detekt rule)
- * - Priority tier: P0 — forbids soft-migration landing pads. `@Deprecated` is the most common
- *   form of "migration tail" left behind by half-finished refactors, and no existing rule covers it.
- *
- * Capability: forbid any `@Deprecated` annotation in production source (`/src/`). The
- * repository has no public SDK API, so every `@Deprecated` is a migration tail that must be
- * replaced by completing the migration (delete the old API and update every call site in the
- * same change).
- *
- * Scenarios:
- * - Given `@Deprecated` on a top-level function in production source, when the rule runs,
- *   then it reports one finding citing the soft-migration ban.
- * - Given `@Deprecated` on a class declaration in production source, when the rule runs,
- *   then it reports one finding.
- * - Given `@Deprecated` on a property in production source, when the rule runs,
- *   then it reports one finding.
- * - Given a fully qualified `@kotlin.Deprecated` in production source, when the rule runs,
- *   then it reports one finding (short-name match still catches the qualified form).
- * - Given a production source with no annotations, when the rule runs, then it reports
- *   no finding.
- * - Given the same `@Deprecated` annotation in `/test/`, when the rule runs, then it
- *   reports no finding (production-only scope).
- *
- * Observable outcomes:
- * - detekt finding count matches expected; finding message contains "@Deprecated".
- *
- * TDD proof:
- * - Before the rule is registered: the registration test throws
- *   `IllegalStateException: Expected rule 'NoDeprecatedKept' to be registered.`
- *   and every positive-finding scenario fails its `shouldHaveSize(1)` assertion.
- * - After implementation: registration succeeds and all positive/negative assertions hold.
- *
- * Excludes:
- * - Test source — `@Deprecated` is acceptable in test fixtures that exercise legacy APIs.
- * - `@Deprecated` retained intentionally for a published SDK API (this repo has none today;
- *   add a path allowlist in the rule config if the future need arises).
-
- * Test Change Justification:
- * - Reason category: mechanical layout path update.
- * - Old behavior/assertion being replaced: fixture relativePath strings used maven-like or com/lomo-rooted source paths.
- * - Why old assertion is no longer correct: product modules omit the common package root on disk under Amper src/test roots.
- * - Coverage preserved by: same Detekt finding contracts and assertion messages.
- * - Why this is not fitting the test to the implementation: only path fixtures changed; rule behavior is unchanged.
-*/
 class NoDeprecatedKeptRuleTest :
     FunSpec({
         test("registers NoDeprecatedKept in the rule set") {

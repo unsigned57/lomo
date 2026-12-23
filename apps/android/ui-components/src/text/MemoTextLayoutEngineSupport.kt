@@ -7,7 +7,6 @@ internal data class ForcedSplitResult(val lines: List<NaturalLine>, val remainde
 
 internal data class NaturalLine(
     val tokens: List<LayoutToken>,
-    val forcedBreak: Boolean,
     val endsWithHardBreak: Boolean,
     val hasEllipsis: Boolean = false,
 )
@@ -23,14 +22,24 @@ internal data class LayoutToken(
     val isWhitespace: Boolean
         get() = kind == MemoTextRunKind.Whitespace
 
-    val debugText: String
-        get() = source.substring(start, end)
-
     val startsWithLineStartForbiddenPunctuation: Boolean
         get() = Character.codePointAt(source, start).isLineStartForbiddenMemoPunctuation()
 
     val endsWithLineEndForbiddenPunctuation: Boolean
         get() = Character.codePointBefore(source, end).isLineEndForbiddenMemoPunctuation()
+}
+
+/** Walk back over an entire punctuation pair or run, including nested quotation marks. */
+internal fun List<LayoutToken>.lastLegalBreakBefore(next: LayoutToken): Int {
+    var right = next
+    var boundary = size
+    while (boundary > 0) {
+        val left = this[boundary - 1]
+        if (!left.endsWithLineEndForbiddenPunctuation && !right.startsWithLineStartForbiddenPunctuation) break
+        right = left
+        boundary--
+    }
+    return boundary
 }
 
 internal fun LayoutToken.widthWithLeadingBoundary(
@@ -68,29 +77,12 @@ internal fun trimTrailingWhitespace(tokens: MutableList<LayoutToken>) {
     }
 }
 
-internal fun ellipsisSpacingAfter(tokens: List<LayoutToken>, baseLetterSpacingPx: Float): Float =
-    if (tokens.isEmpty()) {
-        0f
-    } else {
-        baseLetterSpacingPx
-    }
-
 internal fun resolveMemoTextLayoutMaxLines(requestedMaxLines: Int, maxHeightPx: Int, lineHeightPx: Float): Int {
     if (requestedMaxLines <= 0 || maxHeightPx == Int.MAX_VALUE || lineHeightPx <= 0f) {
         return requestedMaxLines
     }
     val visibleLines = ceil(maxHeightPx / lineHeightPx).toInt().coerceAtLeast(1)
     return min(requestedMaxLines, visibleLines)
-}
-
-internal fun countCodePoints(text: String, start: Int, end: Int): Int {
-    var count = 0
-    var index = start
-    while (index < end) {
-        index += Character.charCount(Character.codePointAt(text, index))
-        count += 1
-    }
-    return count
 }
 
 internal fun expansionKind(left: LayoutToken, right: LayoutToken): MemoTextExpansionSlotKind? =
@@ -100,10 +92,6 @@ internal fun expansionKind(left: LayoutToken, right: LayoutToken): MemoTextExpan
             left.endsWithLineEndForbiddenPunctuation ||
             right.startsWithLineStartForbiddenPunctuation
     }
-
-internal fun leftText(token: LayoutToken): String = token.debugText.takeLast(DEBUG_SIDE_TEXT_LIMIT)
-
-internal fun rightText(token: LayoutToken): String = token.debugText.take(DEBUG_SIDE_TEXT_LIMIT)
 
 private fun rawExpansionKind(left: LayoutToken, right: LayoutToken): MemoTextExpansionSlotKind? = when {
     left.isWhitespace -> MemoTextExpansionSlotKind.Space
@@ -119,7 +107,5 @@ private fun rawExpansionKind(left: LayoutToken, right: LayoutToken): MemoTextExp
 private fun LayoutToken.isCjkLatinBoundaryWith(right: LayoutToken): Boolean =
     (kind == MemoTextRunKind.Cjk && right.kind == MemoTextRunKind.Latin) ||
         (kind == MemoTextRunKind.Latin && right.kind == MemoTextRunKind.Cjk)
-
-private const val DEBUG_SIDE_TEXT_LIMIT = 8
 
 internal const val MEMO_TEXT_ELLIPSIS = "\u2026"

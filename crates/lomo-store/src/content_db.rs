@@ -71,7 +71,7 @@ impl ContentDb {
         })?);
         let Some((len, payload)): Option<(i64, Vec<u8>)> = self
             .connection
-            .prepare(
+            .prepare_cached(
                 "SELECT raw_bytes, CASE WHEN length(zstd_body) <= 34603008
                       THEN zstd_body END FROM body_blob WHERE digest = ?1",
             )
@@ -120,7 +120,7 @@ impl ContentDb {
         let digest = digest.as_bytes().as_slice();
         let present: bool = self
             .connection
-            .prepare("SELECT EXISTS(SELECT 1 FROM body_blob WHERE digest = ?1)")
+            .prepare_cached("SELECT EXISTS(SELECT 1 FROM body_blob WHERE digest = ?1)")
             .and_then(|mut select| select.query_row(params![digest], |row| row.get(0)))
             .map_err(|error| from_sqlite(&error))?;
         if !present {
@@ -129,7 +129,9 @@ impl ContentDb {
             let size = i64::try_from(body.len())
                 .map_err(|error| validation("projection_body_too_large", &error.to_string()))?;
             self.connection
-                .prepare("INSERT INTO body_blob VALUES (?1, ?2, ?3) ON CONFLICT(digest) DO NOTHING")
+                .prepare_cached(
+                    "INSERT INTO body_blob VALUES (?1, ?2, ?3) ON CONFLICT(digest) DO NOTHING",
+                )
                 .and_then(|mut insert| insert.execute(params![digest, size, payload]))
                 .map_err(|error| from_sqlite(&error))?;
         }

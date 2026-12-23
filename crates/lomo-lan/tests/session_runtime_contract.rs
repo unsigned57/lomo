@@ -1,50 +1,3 @@
-//! Test Change Justification:
-//! Reason category: mechanical migration.
-//! Old behavior/assertion being replaced: SHA2 digest formatting via `LowerHex`.
-//! Why old assertion is no longer correct: SHA2 0.11 returns byte arrays without `LowerHex`.
-//! Coverage preserved by: identical input bytes, expected strings, golden vectors and failures.
-//! Why this is not fitting the test to the implementation: only digest-to-text API spelling
-//! changes; the existing shared encoder retains the same fixed-width lowercase bytes.
-//!
-//! Behavior Contract (Stage-6 P6-09 product session runtime)
-//!
-//! Capability: paired Rust-owned LAN managers mutually authenticate a fresh X25519 session with
-//! external device-key signatures and durably accept its replay identity only after both sides
-//! confirm.
-//!
-//! Scenarios:
-//! - Given two paired peers, when a session hello/accept exchange completes, then both managers
-//!   expose the same transcript for their Keystore adapter.
-//! - Given only one session signature, then neither manager reports an authenticated session.
-//! - Given both valid signatures, then both managers report the same authenticated session.
-//! - Given the target peer was revoked, when a session begins, then it fails before network I/O.
-//! - Given an inbound pairing, session or batch control frame, when Android polls the bounded
-//!   runtime inbox, then it receives the Rust-owned IDs/challenges/previews needed for UI actions.
-//!
-//! Observable outcomes: session challenge bytes, authenticated snapshots and stable error codes.
-//! TDD proof: RED because the runtime had pairing lifecycle but no session lifecycle methods.
-//! - Given an authenticated session and a batch plan, when prepare and approval cross real sockets,
-//!   then the receiver exposes only bounded preview metadata and recovers the generation-bound
-//!   approval after restart.
-//! - Given another prepared batch, when the receiver rejects it, then the sender observes the
-//!   authenticated terminal rejection and the receiver recovers that decision after restart.
-//! - Given an approved batch body chunk, when it crosses the authenticated socket, then the sender
-//!   receives a durable acknowledgement and the receiver recovers verified body bytes after
-//!   restart.
-//! - Given two items reference one attachment digest at different slots, when the canonical chunk
-//!   travels once, then both items resolve the same durable verified bytes without a second wire
-//!   coordinate.
-//! - Given a sender process restarts after one receiver-confirmed chunk, when both peers
-//!   authenticate a fresh session and re-prepare the same batch, then the sender durably learns
-//!   the receiver's confirmed ranges and retransmits only the missing chunk.
-//! - Given two approved batches each with one durably confirmed chunk, when the receiver inbox is
-//!   read, then both batches stay visible with their own confirmed byte counts, and a wire-level
-//!   replay of a confirmed chunk never double-counts progress.
-//! - Given a fully confirmed payload whose staged chunk bytes were corrupted on disk, when the
-//!   receiver authorizes the commit, then the item is refused as incomplete and the corrupted
-//!   coordinate downgrades to retransmittable.
-//!   Excludes: store apply, Android Keystore and Compose.
-
 #![deny(unsafe_code)]
 
 #[cfg(test)]
@@ -1278,6 +1231,14 @@ mod tests {
             responder.join().expect("responder joins");
             challenge
         });
+        assert!(
+            phone_runtime
+                .inbox(11_001)
+                .expect("phone polls while its outbound request is pending")
+                .session_challenges()
+                .is_empty(),
+            "the caller already received the outbound challenge"
+        );
         let session_inbox = tablet_runtime.inbox(11_001).expect("session inbox builds");
         let tablet_challenge = session_inbox
             .session_challenges()

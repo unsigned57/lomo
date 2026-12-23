@@ -13,7 +13,6 @@ import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.ViewCompositionStrategy
 import androidx.core.graphics.createBitmap
 import com.lomo.app.R
-import com.lomo.app.presentation.sharecard.ShareCardDisplayFormatter
 import com.lomo.domain.repository.MarkdownWorkspaceRepository
 import com.lomo.domain.usecase.DispatcherProvider
 import com.lomo.domain.usecase.PrepareShareCardContentUseCase
@@ -28,7 +27,6 @@ import kotlin.math.roundToInt
  */
 class ShareCardComposeRenderer(
     private val prepareShareCardContentUseCase: PrepareShareCardContentUseCase,
-    private val shareCardDisplayFormatter: ShareCardDisplayFormatter,
     private val markdownWorkspaceRepository: MarkdownWorkspaceRepository,
     private val dispatcherProvider: DispatcherProvider,
 ) {
@@ -78,7 +76,7 @@ class ShareCardComposeRenderer(
         val imageDestinations = collectShareCardImageDestinations(document)
         val hasImages = imageDestinations.isNotEmpty() || options.resolvedImagePaths.isNotEmpty()
         val shareCardContent = prepareShareCardContentUseCase(document = document, sourceTags = options.tags)
-        val displayTags = shareCardDisplayFormatter.formatTagsForDisplay(shareCardContent.tags)
+        val displayTags = formatShareCardTags(shareCardContent.tags)
         val createdAtText = resolveShareCardCreatedAtText(
             createdAtText = options.createdAtText,
             timestampMillis = options.timestampMillis,

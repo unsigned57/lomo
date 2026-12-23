@@ -9,144 +9,131 @@ package com.lomo.ui.icon
  * After adding a glyph name, regenerate the bundled font with
  * `quality/scripts/subset_material_symbols.py`.
  */
-object LomoIcons {
-    val AccountTree = symbol(glyphName = "account_tree", name = "AccountTree")
-    val Add = symbol(glyphName = "add", name = "Add")
-    val Analytics = symbol(glyphName = "analytics", name = "Analytics")
-    val ArrowBack = symbol(glyphName = "arrow_back", name = "ArrowBack", autoMirror = true)
-    val ArrowOutward = symbol(glyphName = "arrow_outward", name = "ArrowOutward", autoMirror = true)
-    val Article = symbol(glyphName = "article", name = "Article", autoMirror = true)
-    val Audiotrack = symbol(glyphName = "audiotrack", name = "Audiotrack")
-    val AutoAwesome = symbol(glyphName = "auto_awesome", name = "AutoAwesome")
-    val Autorenew = symbol(glyphName = "autorenew", name = "Autorenew")
-    val Block = symbol(glyphName = "block", name = "Block")
-    val Brightness6 = symbol(glyphName = "brightness_6", name = "Brightness6")
-    val CalendarMonth = symbol(glyphName = "calendar_month", name = "CalendarMonth")
-    val CalendarToday = symbol(glyphName = "calendar_today", name = "CalendarToday")
-    val Cancel = symbol(glyphName = "cancel", name = "Cancel")
-    val Check = symbol(glyphName = "check", name = "Check")
-    val CheckBox = symbol(glyphName = "check_box", name = "CheckBox")
-    val CheckCircle = symbol(glyphName = "check_circle", name = "CheckCircle")
-    val CheckCircleFilled = symbol(glyphName = "check_circle", name = "CheckCircleFilled", filled = true)
-    val Close = symbol(glyphName = "close", name = "Close")
-    val CloseFullscreen = symbol(glyphName = "close_fullscreen", name = "CloseFullscreen")
-    val Cloud = symbol(glyphName = "cloud", name = "Cloud")
-    val CloudDone = symbol(glyphName = "cloud_done", name = "CloudDone")
-    val CloudDownload = symbol(glyphName = "cloud_download", name = "CloudDownload")
-    val CompareArrows = symbol(glyphName = "compare_arrows", name = "CompareArrows", autoMirror = true)
-    val ContentCopy = symbol(glyphName = "content_copy", name = "ContentCopy", autoMirror = true)
-    val DarkMode = symbol(glyphName = "dark_mode", name = "DarkMode")
-    val Dashboard = symbol(glyphName = "dashboard", name = "Dashboard")
-    val DataObject = symbol(glyphName = "data_object", name = "DataObject")
-    val DateRange = symbol(glyphName = "date_range", name = "DateRange")
-    val DateRangeFilled = symbol(glyphName = "date_range", name = "DateRangeFilled", filled = true)
-    val Delete = symbol(glyphName = "delete", name = "Delete")
-    val DeleteFilled = symbol(glyphName = "delete", name = "DeleteFilled", filled = true)
-    val DeleteForever = symbol(glyphName = "delete_forever", name = "DeleteForever")
-    val DeleteSweep = symbol(glyphName = "delete_sweep", name = "DeleteSweep")
-    val Description = symbol(glyphName = "description", name = "Description")
-    val Devices = symbol(glyphName = "devices", name = "Devices")
-    val DoneAll = symbol(glyphName = "done_all", name = "DoneAll")
-    val Download = symbol(glyphName = "download", name = "Download")
-    val Edit = symbol(glyphName = "edit", name = "Edit")
-    val EditCalendar = symbol(glyphName = "edit_calendar", name = "EditCalendar")
-    val EditSquare = symbol(glyphName = "edit_square", name = "EditSquare", autoMirror = true)
-    val Email = symbol(glyphName = "email", name = "Email")
-    val Error = symbol(glyphName = "error", name = "Error")
-    val ErrorFilled = symbol(glyphName = "error", name = "ErrorFilled", filled = true)
-    val FilterAlt = symbol(glyphName = "filter_alt", name = "FilterAlt")
-    val FilterList = symbol(glyphName = "filter_list", name = "FilterList")
-    val FilterListOff = symbol(glyphName = "filter_list_off", name = "FilterListOff")
-    val Fingerprint = symbol(glyphName = "fingerprint", name = "Fingerprint")
-    val FolderOpen = symbol(glyphName = "folder_open", name = "FolderOpen")
-    val FontDownload = symbol(glyphName = "font_download", name = "FontDownload")
-    val FormatUnderlined = symbol(glyphName = "format_underlined", name = "FormatUnderlined")
-    val History = symbol(glyphName = "history", name = "History")
-    val Image = symbol(glyphName = "image", name = "Image")
-    val Inbox = symbol(glyphName = "inbox", name = "Inbox")
-    val Info = symbol(glyphName = "info", name = "Info")
-    val InsertDriveFile = symbol(glyphName = "insert_drive_file", name = "InsertDriveFile", autoMirror = true)
-    val InstallMobile = symbol(glyphName = "install_mobile", name = "InstallMobile")
-    val Keep = symbol(glyphName = "keep", name = "Keep")
-    val KeepFilled = symbol(glyphName = "keep", name = "KeepFilled", filled = true)
-    val Keyboard = symbol(glyphName = "keyboard", name = "Keyboard")
-    val KeyboardArrowDown = symbol(glyphName = "keyboard_arrow_down", name = "KeyboardArrowDown")
-    val KeyboardArrowLeft = symbol(glyphName = "keyboard_arrow_left", name = "KeyboardArrowLeft", autoMirror = true)
-    val KeyboardArrowRight = symbol(glyphName = "keyboard_arrow_right", name = "KeyboardArrowRight", autoMirror = true)
-    val KeyboardArrowUp = symbol(glyphName = "keyboard_arrow_up", name = "KeyboardArrowUp")
-    val Label = symbol(glyphName = "label", name = "Label", autoMirror = true)
-    val Language = symbol(glyphName = "language", name = "Language")
-    val Lightbulb = symbol(glyphName = "lightbulb", name = "Lightbulb")
-    val Link = symbol(glyphName = "link", name = "Link")
-    val LocationOn = symbol(glyphName = "location_on", name = "LocationOn")
-    val Lock = symbol(glyphName = "lock", name = "Lock")
-    val ManageSearch = symbol(glyphName = "manage_search", name = "ManageSearch", autoMirror = true)
-    val Menu = symbol(glyphName = "menu", name = "Menu")
-    val MenuOpen = symbol(glyphName = "menu_open", name = "MenuOpen", autoMirror = true)
-    val Mic = symbol(glyphName = "mic", name = "Mic")
-    val MoreHoriz = symbol(glyphName = "more_horiz", name = "MoreHoriz")
-    val MoreVert = symbol(glyphName = "more_vert", name = "MoreVert")
-    val NightsStay = symbol(glyphName = "nights_stay", name = "NightsStay")
-    val NoteAdd = symbol(glyphName = "note_add", name = "NoteAdd", autoMirror = true)
-    val Notes = symbol(glyphName = "notes", name = "Notes", autoMirror = true)
-    val NotificationImportant = symbol(glyphName = "notification_important", name = "NotificationImportant")
-    val Notifications = symbol(glyphName = "notifications", name = "Notifications")
-    val OpenInFull = symbol(glyphName = "open_in_full", name = "OpenInFull")
-    val Palette = symbol(glyphName = "palette", name = "Palette")
-    val Pause = symbol(glyphName = "pause", name = "Pause")
-    val Person = symbol(glyphName = "person", name = "Person")
-    val PhoneAndroid = symbol(glyphName = "phone_android", name = "PhoneAndroid")
-    val PhotoCamera = symbol(glyphName = "photo_camera", name = "PhotoCamera")
-    val PhotoLibrary = symbol(glyphName = "photo_library", name = "PhotoLibrary")
-    val PlayArrow = symbol(glyphName = "play_arrow", name = "PlayArrow")
-    val PushPin = symbol(glyphName = "push_pin", name = "PushPin")
-    val PushPinFilled = symbol(glyphName = "push_pin", name = "PushPinFilled", filled = true)
-    val RadioButtonChecked = symbol(glyphName = "radio_button_checked", name = "RadioButtonChecked")
-    val Redo = symbol(glyphName = "redo", name = "Redo", autoMirror = true)
-    val Refresh = symbol(glyphName = "refresh", name = "Refresh")
-    val Remove = symbol(glyphName = "remove", name = "Remove")
-    val RestoreFromTrash = symbol(glyphName = "restore_from_trash", name = "RestoreFromTrash", autoMirror = true)
-    val Save = symbol(glyphName = "save", name = "Save")
-    val Schedule = symbol(glyphName = "schedule", name = "Schedule")
-    val Search = symbol(glyphName = "search", name = "Search")
-    val SearchOff = symbol(glyphName = "search_off", name = "SearchOff")
-    val Send = symbol(glyphName = "send", name = "Send", autoMirror = true)
-    val Settings = symbol(glyphName = "settings", name = "Settings")
-    val SettingsBackupRestore =
-        symbol(glyphName = "settings_backup_restore", name = "SettingsBackupRestore", autoMirror = true)
-    val Share = symbol(glyphName = "share", name = "Share")
-    val ShortText = symbol(glyphName = "short_text", name = "ShortText", autoMirror = true)
-    val Shuffle = symbol(glyphName = "shuffle", name = "Shuffle")
-    val Stop = symbol(glyphName = "stop", name = "Stop")
-    val SwapVert = symbol(glyphName = "swap_vert", name = "SwapVert")
-    val Sync = symbol(glyphName = "sync", name = "Sync")
-    val SyncProblem = symbol(glyphName = "sync_problem", name = "SyncProblem")
-    val Tag = symbol(glyphName = "tag", name = "Tag")
-    val TextFields = symbol(glyphName = "text_fields", name = "TextFields")
-    val TextSnippet = symbol(glyphName = "text_snippet", name = "TextSnippet", autoMirror = true)
-    val Timelapse = symbol(glyphName = "timelapse", name = "Timelapse")
-    val Timeline = symbol(glyphName = "timeline", name = "Timeline")
-    val TouchApp = symbol(glyphName = "touch_app", name = "TouchApp")
-    val Tune = symbol(glyphName = "tune", name = "Tune")
-    val Undo = symbol(glyphName = "undo", name = "Undo", autoMirror = true)
-    val Update = symbol(glyphName = "update", name = "Update")
-    val UploadFile = symbol(glyphName = "upload_file", name = "UploadFile")
-    val Verified = symbol(glyphName = "verified", name = "Verified")
-    val Vibration = symbol(glyphName = "vibration", name = "Vibration")
-    val Warning = symbol(glyphName = "warning", name = "Warning")
-    val WbSunny = symbol(glyphName = "wb_sunny", name = "WbSunny")
-    val Wifi = symbol(glyphName = "wifi", name = "Wifi")
-    val WifiFind = symbol(glyphName = "wifi_find", name = "WifiFind")
-
-    private fun symbol(
-        glyphName: String,
-        name: String,
-        filled: Boolean = false,
-        autoMirror: Boolean = false,
-    ): LomoIconSpec = LomoIconSpec(
-        glyphName = glyphName,
-        name = name,
-        filled = filled,
-        autoMirror = autoMirror,
-    )
+enum class LomoIcons(val glyphName: String, val filled: Boolean = false, val autoMirror: Boolean = false) {
+    AccountTree(glyphName = "account_tree"),
+    Add(glyphName = "add"),
+    AlternateEmail(glyphName = "alternate_email"),
+    Analytics(glyphName = "analytics"),
+    ArrowBack(glyphName = "arrow_back", autoMirror = true),
+    ArrowOutward(glyphName = "arrow_outward", autoMirror = true),
+    Article(glyphName = "article", autoMirror = true),
+    Audiotrack(glyphName = "audiotrack"),
+    AutoAwesome(glyphName = "auto_awesome"),
+    Autorenew(glyphName = "autorenew"),
+    Block(glyphName = "block"),
+    Brightness6(glyphName = "brightness_6"),
+    CalendarMonth(glyphName = "calendar_month"),
+    CalendarToday(glyphName = "calendar_today"),
+    Cancel(glyphName = "cancel"),
+    Check(glyphName = "check"),
+    CheckBox(glyphName = "check_box"),
+    CheckCircle(glyphName = "check_circle"),
+    CheckCircleFilled(glyphName = "check_circle", filled = true),
+    Close(glyphName = "close"),
+    CloseFullscreen(glyphName = "close_fullscreen"),
+    Cloud(glyphName = "cloud"),
+    CloudDone(glyphName = "cloud_done"),
+    CloudDownload(glyphName = "cloud_download"),
+    CompareArrows(glyphName = "compare_arrows", autoMirror = true),
+    ContentCopy(glyphName = "content_copy", autoMirror = true),
+    DarkMode(glyphName = "dark_mode"),
+    Dashboard(glyphName = "dashboard"),
+    DataObject(glyphName = "data_object"),
+    DateRange(glyphName = "date_range"),
+    DateRangeFilled(glyphName = "date_range", filled = true),
+    Delete(glyphName = "delete"),
+    DeleteFilled(glyphName = "delete", filled = true),
+    DeleteForever(glyphName = "delete_forever"),
+    DeleteSweep(glyphName = "delete_sweep"),
+    Description(glyphName = "description"),
+    Devices(glyphName = "devices"),
+    DoneAll(glyphName = "done_all"),
+    Download(glyphName = "download"),
+    EditCalendar(glyphName = "edit_calendar"),
+    EditSquare(glyphName = "edit_square", autoMirror = true),
+    Email(glyphName = "email"),
+    Error(glyphName = "error"),
+    ErrorFilled(glyphName = "error", filled = true),
+    FilterAlt(glyphName = "filter_alt"),
+    FilterList(glyphName = "filter_list"),
+    FilterListOff(glyphName = "filter_list_off"),
+    Fingerprint(glyphName = "fingerprint"),
+    FolderOpen(glyphName = "folder_open"),
+    FontDownload(glyphName = "font_download"),
+    FormatUnderlined(glyphName = "format_underlined"),
+    History(glyphName = "history"),
+    Image(glyphName = "image"),
+    Inbox(glyphName = "inbox"),
+    Info(glyphName = "info"),
+    InsertDriveFile(glyphName = "insert_drive_file", autoMirror = true),
+    InstallMobile(glyphName = "install_mobile"),
+    Keep(glyphName = "keep"),
+    KeepFilled(glyphName = "keep", filled = true),
+    Keyboard(glyphName = "keyboard"),
+    KeyboardArrowDown(glyphName = "keyboard_arrow_down"),
+    KeyboardArrowLeft(glyphName = "keyboard_arrow_left", autoMirror = true),
+    KeyboardArrowRight(glyphName = "keyboard_arrow_right", autoMirror = true),
+    KeyboardArrowUp(glyphName = "keyboard_arrow_up"),
+    Label(glyphName = "label", autoMirror = true),
+    Language(glyphName = "language"),
+    Lightbulb(glyphName = "lightbulb"),
+    Link(glyphName = "link"),
+    LocationOn(glyphName = "location_on"),
+    Lock(glyphName = "lock"),
+    ManageSearch(glyphName = "manage_search", autoMirror = true),
+    Menu(glyphName = "menu"),
+    MenuOpen(glyphName = "menu_open", autoMirror = true),
+    Mic(glyphName = "mic"),
+    MoreHoriz(glyphName = "more_horiz"),
+    MoreVert(glyphName = "more_vert"),
+    NightsStay(glyphName = "nights_stay"),
+    NoteAdd(glyphName = "note_add", autoMirror = true),
+    Notes(glyphName = "notes", autoMirror = true),
+    NotificationImportant(glyphName = "notification_important"),
+    Notifications(glyphName = "notifications"),
+    OpenInFull(glyphName = "open_in_full"),
+    Palette(glyphName = "palette"),
+    Pause(glyphName = "pause"),
+    PauseFilled(glyphName = "pause", filled = true),
+    Person(glyphName = "person"),
+    PhoneAndroid(glyphName = "phone_android"),
+    PhotoCamera(glyphName = "photo_camera"),
+    PhotoLibrary(glyphName = "photo_library"),
+    PlayArrow(glyphName = "play_arrow"),
+    PlayArrowFilled(glyphName = "play_arrow", filled = true),
+    RadioButtonChecked(glyphName = "radio_button_checked"),
+    Redo(glyphName = "redo", autoMirror = true),
+    Refresh(glyphName = "refresh"),
+    Remove(glyphName = "remove"),
+    RestoreFromTrash(glyphName = "restore_from_trash", autoMirror = true),
+    Save(glyphName = "save"),
+    Schedule(glyphName = "schedule"),
+    Search(glyphName = "search"),
+    SearchOff(glyphName = "search_off"),
+    Send(glyphName = "send", autoMirror = true),
+    Settings(glyphName = "settings"),
+    SettingsBackupRestore(glyphName = "settings_backup_restore", autoMirror = true),
+    Share(glyphName = "share"),
+    ShortText(glyphName = "short_text", autoMirror = true),
+    Shuffle(glyphName = "shuffle"),
+    Stop(glyphName = "stop"),
+    SwapVert(glyphName = "swap_vert"),
+    Sync(glyphName = "sync"),
+    SyncProblem(glyphName = "sync_problem"),
+    Tag(glyphName = "tag"),
+    TextFields(glyphName = "text_fields"),
+    Timelapse(glyphName = "timelapse"),
+    Timeline(glyphName = "timeline"),
+    TouchApp(glyphName = "touch_app"),
+    Tune(glyphName = "tune"),
+    Undo(glyphName = "undo", autoMirror = true),
+    Update(glyphName = "update"),
+    UploadFile(glyphName = "upload_file"),
+    Verified(glyphName = "verified"),
+    Videocam(glyphName = "videocam"),
+    Vibration(glyphName = "vibration"),
+    Warning(glyphName = "warning"),
+    WbSunny(glyphName = "wb_sunny"),
+    Wifi(glyphName = "wifi"),
+    WifiFind(glyphName = "wifi_find"),
 }

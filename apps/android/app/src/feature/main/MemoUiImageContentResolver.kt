@@ -1,9 +1,10 @@
 package com.lomo.app.feature.main
 
 import com.lomo.app.provider.MediaLocations
+import com.lomo.app.util.isVideoAttachment
+import com.lomo.app.util.parseUriPath
 import com.lomo.domain.model.MediaClass
 import com.lomo.domain.model.markdown.MarkdownRenderDocument
-import com.lomo.domain.model.markdown.MarkdownRenderInline
 import kotlinx.collections.immutable.ImmutableList
 import kotlinx.collections.immutable.toImmutableList
 import java.io.File
@@ -17,20 +18,10 @@ private const val PATH_ROOT_PREFIX = "/"
 internal const val QUERY_SEPARATOR = '?'
 internal const val FRAGMENT_SEPARATOR = '#'
 internal const val PATH_SEPARATOR = '/'
-private const val IMAGE_RESOLVE_CACHE_SIZE = 256
 
 internal data class ResolvedMemoImages(val document: MarkdownRenderDocument, val imageUrls: ImmutableList<String>)
 
-private data class ImageResolveCacheKey(
-    val url: String,
-    val rootPath: String?,
-    val imagePath: String?,
-    val mappedSignature: String?,
-)
-
 internal class MemoUiImageContentResolver {
-    private val resolvedPathCache = androidx.collection.LruCache<ImageResolveCacheKey, String>(IMAGE_RESOLVE_CACHE_SIZE)
-
     fun resolveMemoImages(
         document: MarkdownRenderDocument,
         imageUrls: List<String>,
@@ -38,36 +29,8 @@ internal class MemoUiImageContentResolver {
         imagePath: String?,
         imageMap: MediaLocations,
     ): ResolvedMemoImages {
-        val callCache = HashMap<ImageResolveCacheKey, String>()
-        fun resolveImageDestination(url: String): String = resolveCached(url, rootPath, imagePath, imageMap, callCache)
-
-        // Every non-audio destination resolves into the image-load lane; authenticity is
-        // judged fail-closed inside Coil. Audio keeps the raw workspace path its player needs.
-        fun resolveImageDestination(image: MarkdownRenderInline.Image): String =
-            if (image.mediaClass != MediaClass.AUDIO) {
-                resolveImageDestination(image.destination)
-            } else {
-                image.destination
-            }
-
-        return ResolvedMemoImages(
-            document =
-            document.copy(
-                attachments =
-                document.attachments.map { attachment ->
-                    if (attachment.mediaClass != MediaClass.AUDIO) {
-                        attachment.copy(destination = resolveImageDestination(attachment.destination))
-                    } else {
-                        attachment
-                    }
-                },
-                blocks = document.blocks.map { block -> block.resolveImages(::resolveImageDestination) },
-            ),
-            imageUrls =
-            imageUrls
-                .map(::resolveImageDestination)
-                .toImmutableList(),
-        )
+        val lookup = imageLookup(rootPath, imagePath, imageMap)
+        return ResolvedMemoImages(document.resolve(lookup), imageUrls.resolve(lookup))
     }
 
     fun resolveRenderDocumentImages(
@@ -75,117 +38,61 @@ internal class MemoUiImageContentResolver {
         rootPath: String?,
         imagePath: String?,
         imageMap: MediaLocations,
-    ): MarkdownRenderDocument = resolveMemoImages(
-        document = document,
-        imageUrls = emptyList(),
-        rootPath = rootPath,
-        imagePath = imagePath,
-        imageMap = imageMap,
-    ).document
+    ): MarkdownRenderDocument = document.resolve(imageLookup(rootPath, imagePath, imageMap))
 
     fun resolveProjectedImageUrls(
         imageUrls: List<String>,
         rootPath: String?,
         imagePath: String?,
         imageMap: MediaLocations,
-    ): ImmutableList<String> = resolveMemoImages(
-        document =
-        MarkdownRenderDocument(
-            sourceByteLength = 0uL,
-            plainText = "",
-            tagNames = emptyList(),
-            attachments = emptyList(),
-            blocks = emptyList(),
-        ),
-        imageUrls = imageUrls,
-        rootPath = rootPath,
-        imagePath = imagePath,
-        imageMap = imageMap,
-    ).imageUrls
+    ): ImmutableList<String> = imageUrls.resolve(imageLookup(rootPath, imagePath, imageMap))
+}
 
-    private fun resolveCached(
-        url: String,
-        rootPath: String?,
-        imagePath: String?,
-        imageMap: MediaLocations,
-        callCache: MutableMap<ImageResolveCacheKey, String>,
-    ): String {
-        val mappedSignature = imageMapLookupSignature(url, imageMap, hasDedicatedImageRoot(rootPath, imagePath))
-        val key = ImageResolveCacheKey(url, rootPath, imagePath, mappedSignature)
-        callCache[key]?.let { return it }
-        resolvedPathCache[key]?.let { cached ->
-            callCache[key] = cached
-            return cached
-        }
-        val resolved = resolveDestination(url, rootPath, imagePath, imageMap)
-        resolvedPathCache.put(key, resolved)
-        callCache[key] = resolved
-        return resolved
+private fun List<String>.resolve(lookup: (String) -> String): ImmutableList<String> =
+    map { if (it.isVideoAttachment()) it else lookup(it) }.toImmutableList()
+
+private fun MarkdownRenderDocument.resolve(lookup: (String) -> String): MarkdownRenderDocument {
+    // Audio and video players resolve their paths when playback starts.
+    fun resolve(destination: String, kind: MediaClass): String =
+        if (kind == MediaClass.AUDIO || kind == MediaClass.VIDEO) destination else lookup(destination)
+
+    return copy(
+        attachments = attachments.map { it.copy(destination = resolve(it.destination, it.mediaClass)) },
+        blocks = blocks.map { block ->
+            block.resolveImages { image -> resolve(image.destination, image.mediaClass) }
+        },
+    )
+}
+
+private fun imageLookup(rootPath: String?, imagePath: String?, imageMap: MediaLocations): (String) -> String {
+    if (imagePath.isNullOrBlank()) return ::normalizeImageUrl
+    val selected = imagePath.takeUnless { it == rootPath }
+    val resolved = mutableMapOf<String, String>()
+    return { url ->
+        resolved.getOrPut(url) { resolveDestination(normalizeImageUrl(url), selected, imageMap) }
     }
+}
 
-    private fun resolveDestination(
-        destination: String,
-        rootPath: String?,
-        imagePath: String?,
-        imageMap: MediaLocations,
-    ): String {
-        val resolved = resolveImageModel(
-            imageUrl = destination,
-            rootPath = rootPath,
-            imagePath = imagePath,
-            imageMap = imageMap,
-        )
-        return (resolved as? File)?.absolutePath ?: resolved.toString()
+private fun resolveDestination(url: String, selected: String?, imageMap: MediaLocations): String {
+    if (isAbsoluteOrRemoteImageUrl(url)) return url
+    val canonical = canonicalizeAttachmentPath(url) ?: return url
+    val probe = selected?.let { selectedImageFile(it, canonical.removePrefix("images/")) }
+    val candidates = imageLocationCandidates(url, imageMap, selected != null).values
+        .distinctBy(::locationIdentity)
+    // SAF document IDs are opaque. Only an observed provider location can resolve them.
+    val mapped = candidates.singleOrNull()
+    return when {
+        candidates.isEmpty() -> probe?.absolutePath ?: url
+        mapped == null -> url
+        probe != null && locationIdentity(mapped) != probe.absolutePath && probe.isFile -> url
+        else -> mapped
     }
+}
 
-    /**
-     * Resolves one normalized destination under the workspace directory law:
-     * images/ uses a dedicated image selection; other qualified paths retain workspace identity.
-     * A shared notes/image root keeps the workspace namespace instead of mounting it twice.
-     */
-    private fun resolveImageModel(
-        imageUrl: String,
-        rootPath: String?,
-        imagePath: String?,
-        imageMap: MediaLocations,
-    ): Any {
-        val normalizedImageUrl = normalizeImageUrl(imageUrl)
-        if (isAbsoluteOrRemoteImageUrl(normalizedImageUrl)) {
-            return normalizedImageUrl
-        }
-        // Canonicalize exactly like the workspace owner: `.`/`..` segments fold
-        // and a root escape rejects — `../x.png` is not a workspace file.
-        val canonical =
-            canonicalizeAttachmentPath(normalizedImageUrl) ?: return normalizedImageUrl
-        val isBareName = PATH_SEPARATOR !in canonical
-        val selectedImagePath = imagePath?.takeUnless { it == rootPath }
-        val isMountedImage = !selectedImagePath.isNullOrBlank() && canonical.startsWith("images/")
-        val probePath = if (isMountedImage) canonical.removePrefix("images/") else canonical
-        val probeInImageRoot = isBareName || isMountedImage
-
-        // Pooled verifiable candidates: image-map hits plus existing files. Two
-        // distinct locations claiming one basename fail closed — the first
-        // candidate is never a default.
-        val pooled = LinkedHashMap<String, Any>()
-        for (uri in imageLocationCandidates(normalizedImageUrl, imageMap, !selectedImagePath.isNullOrBlank()).values) {
-            pooled.putIfAbsent(locationIdentity(uri.toString()), uri)
-        }
-        for (probe in fileProbeTargets(probePath, probeInImageRoot, rootPath, selectedImagePath)) {
-            if (probe.isFile) {
-                pooled.putIfAbsent(locationIdentity(probe.absolutePath), probe)
-            }
-        }
-        when (pooled.size) {
-            0 -> Unit
-            1 -> return pooled.values.single()
-            else -> return normalizedImageUrl
-        }
-
-        // SAF locations come only from the provider-backed image map. A document ID is
-        // opaque: joining a path onto a tree ID cannot establish a readable location.
-        return resolveFallbackRelativeFile(probePath, probeInImageRoot, rootPath, selectedImagePath)
-            ?: normalizedImageUrl
-    }
+private fun selectedImageFile(base: String, relative: String): File? {
+    if (base.startsWith(CONTENT_URI_PREFIX, ignoreCase = true)) return null
+    val root = if (base.startsWith(FILE_URI_PREFIX)) requireNotNull(parseUriPath(base)) else base
+    return File(root, relative)
 }
 
 /**
@@ -212,6 +119,3 @@ private fun isAbsoluteOrRemoteImageUrl(value: String): Boolean {
         lower.startsWith(HTTPS_URI_PREFIX) ||
         lower.startsWith(DATA_IMAGE_PREFIX)
 }
-
-internal fun hasDedicatedImageRoot(rootPath: String?, imagePath: String?): Boolean =
-    !imagePath.isNullOrBlank() && imagePath != rootPath

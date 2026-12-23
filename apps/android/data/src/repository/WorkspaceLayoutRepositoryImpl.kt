@@ -7,10 +7,12 @@ import android.os.StatFs
 import android.os.storage.StorageManager
 import android.provider.DocumentsContract
 import androidx.core.net.toUri
-import com.lomo.data.engine.ManagedEngineSession
+import com.lomo.data.engine.WorkspaceLayoutBridge
 import com.lomo.data.engine.selectedSafDocumentId
 import com.lomo.domain.model.StorageLocation
 import com.lomo.domain.model.WorkspaceLayoutHealth
+import com.lomo.domain.model.WorkspaceLayoutMigrationPhase
+import com.lomo.domain.model.WorkspaceLayoutMigrationProgress
 import com.lomo.domain.repository.WorkspaceLayoutRepository
 import com.lomo.domain.usecase.DispatcherProvider
 import kotlinx.coroutines.withContext
@@ -18,18 +20,32 @@ import timber.log.Timber
 
 internal class WorkspaceLayoutRepositoryImpl(
     private val context: Context,
-    private val engine: ManagedEngineSession,
+    private val engine: WorkspaceLayoutBridge,
     private val dispatchers: DispatcherProvider,
 ) : WorkspaceLayoutRepository {
     override suspend fun inspect(): WorkspaceLayoutHealth = withContext(dispatchers.io) { currentLayout() }
+
+    override suspend fun chooseInitial(sharded: Boolean) = withContext(dispatchers.io) {
+        engine.chooseInitialLayout(sharded)
+    }
 
     override suspend fun migrate(): WorkspaceLayoutHealth = withContext(dispatchers.io) {
         engine.migrateWorkspaceLayout(::safAvailableBytes)
         currentLayout()
     }
 
+    override suspend fun migrationProgress(): WorkspaceLayoutMigrationProgress = withContext(dispatchers.io) {
+        val dto = engine.workspaceLayoutMigrationProgress() ?: return@withContext WorkspaceLayoutMigrationProgress()
+        WorkspaceLayoutMigrationProgress(
+            phase = WorkspaceLayoutMigrationPhase.fromCode(dto.phase.toInt()),
+            completed = dto.completed.toLong(),
+            total = dto.total.toLong(),
+        )
+    }
+
     private fun currentLayout(): WorkspaceLayoutHealth = engine.workspacePhysicalLayout().let { layout ->
         WorkspaceLayoutHealth(
+            layout.canChoose,
             layout.sharded,
             layout.rootJournals.toLong(),
             layout.flatImages.toLong(),

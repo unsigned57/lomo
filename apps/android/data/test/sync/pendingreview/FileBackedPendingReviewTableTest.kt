@@ -1,54 +1,15 @@
 package com.lomo.data.sync.pendingreview
 
+import io.kotest.assertions.throwables.shouldThrow
 import io.kotest.core.spec.style.FunSpec
 import io.kotest.matchers.nulls.shouldNotBeNull
 import io.kotest.matchers.shouldBe
 import io.kotest.matchers.shouldNotBe
 import kotlinx.coroutines.test.runTest
+import java.io.IOException
 import java.nio.file.Files
+import java.nio.file.Path
 
-/*
- * Behavior Contract:
- * - Unit under test: FileBackedPendingReviewTable (file-backed Sync Inbox pending-review table).
- * - Owning layer: data
- * - Priority tier: P1
- * - Capability: durable (workspaceGeneration, backend)-scoped pending-review records surviving
- *   process restarts; explicit delete and clear; corrupt table file is clean-slate discarded
- *   (documented production behavior contract).
- *
- * Scenarios:
- * - Given a fresh table, when a record is upserted and a new table instance loads the same
- *   directory, then getByBackend returns the record (durable across restart).
- * - Given two backends under one generation, when one is deleted, then only the other remains.
- * - Given records across backends and generations, when clearAll runs, then lookups miss and a
- *   fresh instance observes an empty table.
- * - Given a corrupt table file on disk, when a new table instance loads, then lookups miss and the
- *   next upsert persists cleanly.
- *
- * Observable outcomes: PendingSyncReviewRecord lookups on this and freshly loaded instances.
- *
- * TDD proof:
- * - Target: ./kotlin test --include-module=data --include-classes='com.lomo.data.sync.pendingreview.FileBackedPendingReviewTableTest'
- * - RED: FileBackedPendingReviewTable did not exist; the legacy dao/entity naming under
- *   data/local is deleted in the same change.
- *
- * Excludes:
- * - Real Android Context filesDir wiring (the constructor overload delegates to the same root).
- *
- * Test Change Justification:
- * - Reason category: legacy dao/entity naming tail deletion; the P5-13 boundary keeps the inbox
- *   pending-review table Kotlin-owned, so its durable contract gets its first locked test.
- *
- * Test Change Justification:
- * Reason category: Mechanical formatting and import alignment for FileBackedPendingReviewTable.
- * Old behavior/assertion being replaced: None; existing scenario bodies and expected results are retained.
- * Why old assertion is no longer correct: Existing assertions remain correct. Layout, imports, and equivalent
- * fixture declaration syntax do not change their behavior.
- * Coverage preserved by: The existing scenarios, including upserted record survives a fresh table instance
- * load; deleteByBackend removes only the targeted backend record.
- * Why this is not fitting the test to the implementation: No expected result is relaxed or replaced; the
- * original behavior locks remain executable.
- */
 class FileBackedPendingReviewTableTest :
     FunSpec({
         fun newTable(tablesDir: java.nio.file.Path): FileBackedPendingReviewTable =
@@ -64,8 +25,7 @@ class FileBackedPendingReviewTableTest :
             )
 
         test("upserted record survives a fresh table instance load") {
-            runTest {
-                val tablesDir = Files.createTempDirectory("lomo-pending-review")
+            withTable { tablesDir ->
                 val table = newTable(tablesDir)
                 table.upsert(record(backend = "INBOX"))
 
@@ -77,8 +37,7 @@ class FileBackedPendingReviewTableTest :
         }
 
         test("deleteByBackend removes only the targeted backend record") {
-            runTest {
-                val tablesDir = Files.createTempDirectory("lomo-pending-review")
+            withTable { tablesDir ->
                 val table = newTable(tablesDir)
                 table.upsert(record(backend = "INBOX"))
                 table.upsert(record(backend = "GIT"))
@@ -91,8 +50,7 @@ class FileBackedPendingReviewTableTest :
         }
 
         test("clearAll removes records across backends and generations") {
-            runTest {
-                val tablesDir = Files.createTempDirectory("lomo-pending-review")
+            withTable { tablesDir ->
                 val table = newTable(tablesDir)
                 table.upsert(record(backend = "INBOX", generation = "generation-1"))
                 table.upsert(record(backend = "INBOX", generation = "generation-2"))
@@ -105,9 +63,27 @@ class FileBackedPendingReviewTableTest :
             }
         }
 
+        test("a failed write never replaces the last durable decision in the same process or after restart") {
+            withTable { root ->
+                val records = root.resolve("records")
+                val saved = root.resolve("saved")
+                val table = newTable(records)
+                val original = record("INBOX")
+                table.upsert(original)
+                Files.move(records, saved)
+                Files.writeString(records, "storage temporarily unavailable")
+                shouldThrow<IOException> {
+                    table.upsert(original.copy(timestamp = original.timestamp + 1))
+                }
+                Files.delete(records)
+                Files.move(saved, records)
+                table.getByBackend("INBOX", "generation-1") shouldBe original
+                newTable(records).getByBackend("INBOX", "generation-1") shouldBe original
+            }
+        }
+
         test("corrupt table file is clean-slate discarded and next upsert persists") {
-            runTest {
-                val tablesDir = Files.createTempDirectory("lomo-pending-review")
+            withTable { tablesDir ->
                 Files.writeString(tablesDir.resolve("pending_reviews.json"), "{ not json")
 
                 val table = FileBackedPendingReviewTable(tablesDir.toFile())
@@ -119,3 +95,12 @@ class FileBackedPendingReviewTableTest :
             }
         }
     })
+
+private fun withTable(block: suspend (Path) -> Unit) = runTest {
+    val folder = Files.createTempDirectory("lomo-pending-review")
+    try {
+        block(folder)
+    } finally {
+        folder.toFile().deleteRecursively()
+    }
+}

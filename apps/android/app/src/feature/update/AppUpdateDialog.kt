@@ -19,6 +19,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import com.lomo.app.R
+import com.lomo.domain.model.AppUpdateInfo
 import com.lomo.domain.model.markdown.MarkdownRenderContractException
 import com.lomo.domain.repository.MarkdownWorkspaceRepository
 import com.lomo.domain.usecase.DispatcherProvider
@@ -33,9 +34,9 @@ import org.koin.compose.koinInject
 
 @Composable
 fun LomoAppUpdateDialog(
-    dialogState: AppUpdateDialogState?,
+    dialogState: AppUpdateInfo?,
     onDismiss: () -> Unit,
-    onStartInAppUpdate: (AppUpdateDialogState) -> Unit,
+    onStartInAppUpdate: (AppUpdateInfo) -> Unit,
     onOpenReleasePage: (String) -> Unit,
 ) {
     dialogState ?: return
@@ -129,8 +130,8 @@ fun LomoAppUpdateDialog(
     )
 }
 
-private val AppUpdateDialogState.canDownloadInApp: Boolean
-    get() = debugSimulationScenario != null || !apkDownloadUrl.isNullOrBlank()
+private val AppUpdateInfo.canDownloadInApp: Boolean
+    get() = !apkDownloadUrl.isNullOrBlank()
 
 @Composable
 private fun UpdateDialogTextContent(

@@ -17,7 +17,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import com.lomo.ui.icon.LomoIcon
-import com.lomo.ui.icon.LomoIconSpec
+import com.lomo.ui.icon.LomoIcons
 import com.lomo.ui.theme.AppShapes
 import com.lomo.ui.theme.AppSpacing
 
@@ -27,7 +27,7 @@ import com.lomo.ui.theme.AppSpacing
  * [StatCardGrid] keeps it at least as wide as its unbroken content.
  */
 @Composable
-fun StatCard(value: String, label: String, modifier: Modifier = Modifier, icon: LomoIconSpec? = null) {
+fun StatCard(value: String, label: String, modifier: Modifier = Modifier, icon: LomoIcons? = null) {
     Surface(
         modifier = modifier,
         shape = AppShapes.LargeIncreased,

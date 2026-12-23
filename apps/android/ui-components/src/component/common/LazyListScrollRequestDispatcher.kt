@@ -2,16 +2,14 @@ package com.lomo.ui.component.common
 
 import kotlinx.coroutines.Job
 
-internal fun interface LazyListScrollRequest {
+internal fun interface ScrollRequest {
     fun cancel()
 }
 
-internal class LazyListScrollRequestDispatcher(
-    private val launchRequest: (LazyListScrollTarget) -> LazyListScrollRequest,
-) {
-    private var activeRequest: LazyListScrollRequest? = null
+internal class ScrollRequestDispatcher<T>(private val launchRequest: (T) -> ScrollRequest) {
+    private var activeRequest: ScrollRequest? = null
 
-    fun dispatch(target: LazyListScrollTarget) {
+    fun dispatch(target: T) {
         activeRequest?.cancel()
         activeRequest = launchRequest(target)
     }
@@ -22,7 +20,7 @@ internal class LazyListScrollRequestDispatcher(
     }
 }
 
-internal class CoroutineLazyListScrollRequest(private val job: Job) : LazyListScrollRequest {
+internal class CoroutineScrollRequest(private val job: Job) : ScrollRequest {
     override fun cancel() {
         job.cancel()
     }

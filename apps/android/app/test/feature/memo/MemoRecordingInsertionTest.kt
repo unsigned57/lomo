@@ -1,13 +1,3 @@
-/*
- * Behavior Contract:
- * Capability: finalized recordings retain the cursor while recording UI returns to editing; owner app; P1.
- * Scenarios:
- * - Given a mid-text cursor or reversed selection, when finalization restores editor focus, then the recording inserts at the captured selection.
- * - Given text edited during finalization, when media completes, then current edits and active selection are retained.
- * Observable outcomes: resulting text, selection and undo restoration.
- * TDD proof: target/lomo/reports/manual/interaction-fixes/recording-{red,green}.log.
- * Excludes: microphone hardware, media storage and activity lifecycle.
- */
 package com.lomo.app.feature.memo
 
 import androidx.compose.ui.text.TextRange

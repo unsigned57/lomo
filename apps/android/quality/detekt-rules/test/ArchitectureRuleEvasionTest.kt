@@ -13,44 +13,6 @@ import java.nio.file.Files
 import kotlin.io.path.createDirectories
 import kotlin.io.path.writeText
 
-/*
- * Behavior Contract:
- * - Unit under test: production architecture rules through the registered Detekt provider.
- * - Owning layer: quality.
- * - Priority tier: P0.
- * - Capability: enforce source ownership and UDF contracts independently of spelling tricks.
- *
- * Scenarios:
- * - Given a forbidden import or qualified reference, when aliases, backticks or comments change
- *   its spelling, then the same owning-layer violation is reported.
- * - Given documentation containing forbidden names, when linted, then no dependency is invented.
- * - Given an absent, empty, forged or unrelated exception comment, when linted, then it cannot
- *   exempt the offending declaration; a local comment with a reason still works.
- * - Given an uncached paging result or write-only state, when comments or unrelated expressions
- *   mention the required operation, then the missing behavior remains a finding.
- * - Given a generic catch, when a string or nested branch mentions cancellation, then it cannot
- *   stand in for rethrowing the caught cancellation before handling ordinary errors.
- *
- * Observable outcomes:
- * - Finding counts and diagnostics from the production rules on parsed Kotlin fixtures.
- *
- * TDD proof:
- * - Run ArchitectureRuleEvasionTest before rule edits: forbidden native imports, forged opt-outs,
- *   false cachedIn evidence and cancellation decoys must expose missing findings.
- * - Historical RED/GREEN commands and results:
- *   audit/03-客户端与工程门禁修复计划.md#history-evidence.
- *
- * Excludes:
- * - Whole-program type inference, runtime scheduling, product state-machine implementation.
- *
- * Test Change Justification:
- * - Reason category: add regression scenarios after whole-repository verification.
- * - Old behavior/assertion being replaced: none; all earlier assertions remain unchanged.
- * - Why old assertion is no longer correct: no old assertion was incorrect; UI package and
- *   multiline-comment inputs extend the covered cases.
- * - Coverage preserved by: the existing evasion/positive cases plus the new targeted regressions.
- * - Why this is not fitting the test to the implementation: both added cases failed before their fixes.
- */
 class ArchitectureRuleEvasionTest :
     FunSpec({
         test("domain rejects generated binding aliases") {

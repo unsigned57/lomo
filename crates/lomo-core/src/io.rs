@@ -15,14 +15,6 @@ pub enum BoundedReadError {
     ExceedsLimit { limit: u64 },
 }
 
-impl BoundedReadError {
-    /// Whether the failure is the byte budget, not I/O.
-    #[must_use]
-    pub const fn is_limit(&self) -> bool {
-        matches!(self, Self::ExceedsLimit { .. })
-    }
-}
-
 impl fmt::Display for BoundedReadError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

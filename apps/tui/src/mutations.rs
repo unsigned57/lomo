@@ -6,8 +6,8 @@ use crate::{
     ops::{TuiRuntime, mint_operation_id},
 };
 use lomo_application::{
-    CreateMemoRequest, DeleteMemoRequest, PermanentDeleteRequest, PinMemoRequest, PinPolicy,
-    RestoreMemoRequest, RestoreRevisionRequest, ToggleTaskRequest,
+    CreateMemoRequest, DeleteMemoRequest, PinMemoRequest, PinPolicy, RestoreRevisionRequest,
+    TrashAction, TrashMemoRequest,
     calendar::{DateFormat, journal_stamp},
 };
 use lomo_core::RelativeWorkspacePath;
@@ -15,7 +15,8 @@ use lomo_media::{
     ArtifactId, ContentDigest, MediaRelativePath, MediaSource, PromotePlan, StageLease,
     StageLedger, StageOwnerKind, stage_directory_of, stage_media,
 };
-use std::fs;
+use sha2::Digest;
+use std::io::{self, Seek};
 
 /// Revisions newest first, each with its local creation time and a one-line preview.
 fn history_rows(
@@ -39,6 +40,7 @@ fn history_rows(
             String::new()
         };
         revisions.push(crate::model::RevisionRow {
+            record_id: item.record_id,
             revision: item.revision,
             stamp,
             preview: crate::menu::preview(&item.content),
@@ -106,12 +108,9 @@ pub fn execute(
     // "Saved" that could attach to any effect (I2).
     let outcome = match effect {
         Effect::ToggleTask { task, .. } => {
-            runtime.session.toggle_task(ToggleTaskRequest {
-                operation_id: mint_operation_id()?,
-                memo_id: task.memo_id.clone(),
-                line_index: task.line,
-                done: !task.done,
-            })?;
+            runtime
+                .session
+                .toggle_task(mint_operation_id()?, task.target.clone())?;
             MutationOutcome::TaskToggled { done: !task.done }
         }
         Effect::Pin { id, pinned, .. } => {
@@ -131,29 +130,43 @@ pub fn execute(
                 MutationOutcome::Unpinned
             }
         }
-        Effect::Delete {
-            id, fingerprint, ..
-        } => {
+        Effect::Delete { version, .. } => {
             runtime.session.delete_memo(DeleteMemoRequest {
                 operation_id: mint_operation_id()?,
-                memo_id: id.clone(),
-                expected_document_fingerprint: fingerprint.clone(),
+                version: version.clone(),
                 trashed_at_ms: None,
             })?;
             MutationOutcome::Trashed
         }
-        Effect::Restore { id, .. } => {
-            runtime.session.restore_memo(&RestoreMemoRequest {
+        Effect::ChangeTrash {
+            version, action, ..
+        } => {
+            runtime.session.apply_trash_action(&TrashMemoRequest {
                 operation_id: mint_operation_id()?,
-                memo_id: id.clone(),
+                version: version.clone(),
+                action: *action,
             })?;
-            MutationOutcome::Restored
+            match action {
+                TrashAction::Restore => MutationOutcome::Restored,
+                TrashAction::PermanentDelete => MutationOutcome::DeletedForever,
+            }
         }
         Effect::History { req, id } => return history_rows(runtime, *req, id),
-        Effect::DeleteForever { req, id } => return delete_forever(runtime, *req, id),
         Effect::EmptyTrash { req } => return empty_trash(runtime, *req, token),
-        Effect::RestoreRevision { req, id, revision } => {
-            return restore_revision(runtime, *req, id, *revision);
+        Effect::RestoreRevision {
+            version,
+            record_id,
+            revision,
+            ..
+        } => {
+            runtime.session.restore_revision(RestoreRevisionRequest {
+                operation_id: mint_operation_id()?,
+                version: version.clone(),
+                record_id: record_id.clone(),
+            })?;
+            MutationOutcome::RevisionRestored {
+                revision: *revision,
+            }
         }
         Effect::ImportClipboard { .. } => {
             import_from_clipboard(runtime, &SystemClipboard)?;
@@ -190,41 +203,6 @@ pub fn execute(
     Ok(RuntimeMessage::Mutated { req, outcome })
 }
 
-/// Permanent deletion answers with the action's own receipt line.
-fn delete_forever(
-    runtime: &TuiRuntime,
-    req: crate::model::Req,
-    id: &lomo_workspace::MemoId,
-) -> Result<RuntimeMessage, TuiError> {
-    runtime
-        .session
-        .permanently_delete_memo(&PermanentDeleteRequest {
-            operation_id: mint_operation_id()?,
-            memo_id: id.clone(),
-        })?;
-    Ok(RuntimeMessage::Mutated {
-        req,
-        outcome: MutationOutcome::DeletedForever,
-    })
-}
-
-/// A revision restore reports the revision it landed, not just "saved".
-fn restore_revision(
-    runtime: &TuiRuntime,
-    req: crate::model::Req,
-    id: &lomo_workspace::MemoId,
-    revision: u64,
-) -> Result<RuntimeMessage, TuiError> {
-    runtime.session.restore_revision(RestoreRevisionRequest {
-        operation_id: mint_operation_id()?,
-        memo_id: id.clone(),
-        revision,
-    })?;
-    Ok(RuntimeMessage::Mutated {
-        req,
-        outcome: MutationOutcome::RevisionRestored { revision },
-    })
-}
 /// Imports clipboard bytes as a new memo through staged media promotion.
 /// # Errors
 /// Clipboard backend, staging or transaction failures.
@@ -324,14 +302,8 @@ pub fn stage_attachment(
         &runtime.executor,
         path,
     )?;
-    let bytes = lomo_application::rebuild::read_workspace_file(
-        &runtime.session_config,
-        &runtime.executor,
-        &resolved,
-    )?;
-    // The digest is computed in memory — exchange staging is a durable
-    // workspace-transfer channel, not a digest calculator (D-05).
-    let digest = ContentDigest::of_slice(&bytes);
+    let mut source = runtime.open_workspace_file(&resolved)?;
+    let (digest, size) = ContentDigest::stream_from_reader(&mut source)?;
     let extension = std::path::Path::new(path.as_str())
         .extension()
         .and_then(|extension| extension.to_str())
@@ -341,6 +313,29 @@ pub fn stage_attachment(
             .paths
             .cache_dir
             .join(format!("attachment-{}.{}", digest.as_str(), extension));
-    fs::write(&staged, bytes)?;
+    if staged.try_exists()? && ContentDigest::stream_from_path(&staged)? == (digest.clone(), size) {
+        return Ok(staged);
+    }
+    source.rewind()?;
+    crate::drafts::atomic_write_with(&staged, |out| {
+        let mut hash = sha2::Sha256::default();
+        let mut buffer = [0_u8; lomo_media::DIGEST_STREAM_CHUNK_BYTES];
+        loop {
+            use io::{Read, Write};
+            let read = source.read(&mut buffer)?;
+            if read == 0 {
+                break;
+            }
+            let chunk = buffer
+                .get(..read)
+                .ok_or_else(|| TuiError::io("invalid attachment read length"))?;
+            hash.update(chunk);
+            out.write_all(chunk)?;
+        }
+        if lomo_core::hex_encode(&hash.finalize()) != digest.as_str() {
+            return Err(TuiError::io("attachment changed while staging"));
+        }
+        Ok(())
+    })?;
     Ok(staged)
 }

@@ -1,17 +1,14 @@
 //! Reqwest/Rustls `WebDAV` transport with same-origin redirect credential policy.
 
-use std::io::Write;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use crate::remote_object::{Download, header_str, stage_download};
 use reqwest::blocking::{Client, Response};
-use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use reqwest::redirect::Policy;
 use reqwest::{Method, StatusCode, Url};
-use sha2::{Digest, Sha256};
 
-use crate::error::{network, resource_limit, storage, validation};
-use crate::limits::MAX_WEBDAV_OBJECT_BYTES;
+use crate::error::{network, validation};
 use crate::ports::RemoteCapabilities;
 use crate::webdav::endpoint::{WebDavCredentials, WebDavEndpoint};
 use crate::webdav::status_map::map_http_status;
@@ -121,13 +118,13 @@ impl WebDavTransport {
         Err(map_status_response("PROPFIND", &response))
     }
 
-    /// `GET` object bytes into a temp file; returns path + optional `ETag` + sha256 hex.
+    /// `GET` object bytes into a temp file; returns path + optional `ETag` + the streamed digest.
     ///
     /// # Errors
     ///
     /// Network / HTTP / resource-limit errors.
-    pub fn get_to_temp(&self, url: &Url) -> Result<(PathBuf, Option<String>, String), LomoError> {
-        let mut response = self
+    pub fn get_to_temp(&self, url: &Url) -> Result<Download, LomoError> {
+        let response = self
             .client
             .get(url.clone())
             .basic_auth(
@@ -140,53 +137,7 @@ impl WebDavTransport {
         if !response.status().is_success() {
             return Err(map_status_response("GET", &response));
         }
-        let etag = header_str(response.headers(), "etag").map(str::to_owned);
-        if let Some(length) = response.content_length()
-            && length > MAX_WEBDAV_OBJECT_BYTES as u64
-        {
-            return Err(resource_limit(
-                "webdav_object_too_large",
-                "webdav object exceeds the 32 MiB host streaming ceiling",
-            ));
-        }
-        let temp_path = self.temp_path("get");
-        // `create_new` (O_EXCL) makes the unique-name contract OS-enforced: an existing
-        // file fails loudly instead of silently truncating an in-flight sibling download.
-        let mut file = std::fs::File::create_new(&temp_path).map_err(|error| {
-            storage(
-                "webdav_temp_create_failed",
-                &format!("failed to create webdav temp file: {error}"),
-            )
-        })?;
-        let mut hasher = Sha256::new();
-        let mut limited = LimitedWriter {
-            inner: &mut file,
-            hasher: &mut hasher,
-            written: 0,
-            limit: MAX_WEBDAV_OBJECT_BYTES,
-        };
-        response.copy_to(&mut limited).map_err(|error| {
-            let _removed: Result<(), std::io::Error> = std::fs::remove_file(&temp_path);
-            if limited.written > limited.limit {
-                return resource_limit(
-                    "webdav_object_too_large",
-                    "webdav object exceeds the 32 MiB host streaming ceiling",
-                );
-            }
-            network(
-                "webdav_get_read_failed",
-                &format!("webdav GET body read failed: {error}"),
-                RetryDisposition::Transient,
-            )
-        })?;
-        file.sync_all().map_err(|error| {
-            storage(
-                "webdav_temp_sync_failed",
-                &format!("failed to fsync webdav temp file: {error}"),
-            )
-        })?;
-        let digest = lomo_core::hex_encode(&hasher.finalize());
-        Ok((temp_path, etag, digest))
+        stage_download(response, &self.temp_dir, "webdav")
     }
 
     /// Conditional `PUT` of bytes; returns new `ETag` when present.
@@ -332,10 +283,6 @@ impl WebDavTransport {
         }
         Ok(caps)
     }
-
-    fn temp_path(&self, prefix: &str) -> PathBuf {
-        crate::temp_path::staging_path(&self.temp_dir, "webdav", prefix)
-    }
 }
 
 /// Same-origin check used when a caller wants to re-follow a redirect manually.
@@ -344,56 +291,6 @@ pub fn is_same_origin(a: &Url, b: &Url) -> bool {
     a.scheme() == b.scheme()
         && a.host_str() == b.host_str()
         && a.port_or_known_default() == b.port_or_known_default()
-}
-
-struct LimitedWriter<'a, W: Write> {
-    inner: &'a mut W,
-    hasher: &'a mut Sha256,
-    written: usize,
-    limit: usize,
-}
-
-impl<W: Write> Write for LimitedWriter<'_, W> {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        if self.written.saturating_add(buf.len()) > self.limit {
-            self.written = self.limit.saturating_add(1);
-            return Err(std::io::Error::other(
-                "webdav object exceeds streaming ceiling",
-            ));
-        }
-        self.inner.write_all(buf)?;
-        self.hasher.update(buf);
-        self.written = self.written.saturating_add(buf.len());
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        self.inner.flush()
-    }
-}
-
-fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
-    let Ok(key) = HeaderName::from_bytes(name.as_bytes()) else {
-        return None;
-    };
-    let value = headers.get(key)?;
-    optional_header_str(value)
-}
-
-/// Optional `HeaderValue` to str: invalid UTF-8 is absence for response headers.
-///
-/// Workspace forbids [`Result::ok`] via `clippy::disallowed_methods`. This helper is the
-/// intentional Option boundary rather than erasing errors at call sites with a bare `.ok()`.
-#[expect(
-    clippy::manual_ok_err,
-    clippy::option_if_let_else,
-    reason = "Result::ok is workspace-disallowed; invalid header UTF-8 is treated as missing"
-)]
-fn optional_header_str(value: &HeaderValue) -> Option<&str> {
-    match value.to_str() {
-        Ok(text) => Some(text),
-        Err(_) => None,
-    }
 }
 
 fn map_status_response(method: &str, response: &Response) -> LomoError {

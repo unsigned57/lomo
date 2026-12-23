@@ -10,7 +10,7 @@ import kotlinx.collections.immutable.ImmutableMap
 internal fun LanShareSettingsSectionContainer(
     state: LanShareSectionState,
     dialogState: SettingsDialogState,
-    lanShareFeature: SettingsLanShareFeatureViewModel,
+    lanShareFeature: LanShareSettingsActions,
 ) {
     LanShareSettingsSection(
         state = state,
@@ -24,13 +24,17 @@ internal fun LanShareSettingsSectionContainer(
 
 internal fun SettingsGroupScope.gitSyncSettingsSectionContainer(
     state: GitSectionState,
+    gitMediaSyncState: GitMediaSyncUiState,
     dialogState: SettingsDialogState,
-    gitFeature: SettingsGitFeatureViewModel,
+    gitFeature: GitSettingsActions,
     gitSyncIntervalLabels: ImmutableMap<String, String>,
+    onOpenGitMediaSyncProviderPicker: () -> Unit,
+    onOpenGitMediaSyncConflicts: () -> Unit,
 ) {
     val providerSettings = state.providerSettings
     gitSyncSettingsSection(
         state = state,
+        gitMediaSyncState = gitMediaSyncState,
         labels =
         RemoteProviderSectionLabels(
             syncInterval =
@@ -69,13 +73,15 @@ internal fun SettingsGroupScope.gitSyncSettingsSectionContainer(
             openSyncInterval =
             dialogState.providerSelectionDialogAction(RemoteProviderSelectionField.GitSyncInterval),
         ),
+        onOpenGitMediaSyncProviderPicker = onOpenGitMediaSyncProviderPicker,
+        onOpenGitMediaSyncConflicts = onOpenGitMediaSyncConflicts,
     )
 }
 
 internal fun SettingsGroupScope.webDavSyncSettingsSectionContainer(
     state: WebDavSectionState,
     dialogState: SettingsDialogState,
-    webDavFeature: SettingsWebDavFeatureViewModel,
+    webDavFeature: WebDavSettingsActions,
     gitSyncIntervalLabels: ImmutableMap<String, String>,
     webDavProviderLabels: ImmutableMap<WebDavProvider, String>,
 ) {
@@ -124,7 +130,7 @@ internal fun SettingsGroupScope.webDavSyncSettingsSectionContainer(
 internal fun SettingsGroupScope.s3SyncSettingsSectionContainer(
     state: S3SectionState,
     dialogState: SettingsDialogState,
-    s3Feature: SettingsS3FeatureViewModel,
+    s3Feature: S3SettingsActions,
     onSelectLocalSyncDirectory: () -> Unit,
     labelSources: S3SyncLabelSources,
 ) {
@@ -175,7 +181,7 @@ private fun s3SyncSectionLabels(state: S3SectionState, sources: S3SyncLabelSourc
 private fun remoteProviderSectionActions(
     provider: SyncBackendType,
     providerSettings: RemoteProviderSettingsModel,
-    providerFeature: SettingsRemoteProviderFeatureViewModel,
+    providerFeature: RemoteProviderActions,
     openSyncInterval: () -> Unit,
 ): RemoteProviderSectionActions = RemoteProviderSectionActions(
     provider = provider,

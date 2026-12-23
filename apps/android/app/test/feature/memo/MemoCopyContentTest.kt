@@ -10,20 +10,6 @@ import io.kotest.assertions.throwables.shouldThrow
 import io.kotest.matchers.shouldBe
 import kotlinx.coroutines.test.runTest
 
-/*
- * Behavior Contract:
- * Capability: copy a complete memo by identity; owner: app/feature/memo; P1.
- * Scenarios:
- * - Given a long memo whose list row is truncated, when resolving its copy, then the full body,
- *   including its tail and supplementary Unicode characters, is returned.
- * - Given a missing memo, a preview, or a claimed full snapshot with the wrong character count,
- *   when resolving its copy, then the operation fails rather than returning partial text.
- * Observable outcomes: returned clipboard body or explicit failure.
- * TDD proof: RED replayed the original `selection.state.content` copy at this boundary using
- * `./kotlin test --include-module=app --include-classes='com.lomo.app.feature.memo.MemoCopyContentTest'`:
- * the full body assertion and incomplete snapshot rejection both failed. The same command verifies GREEN.
- * Excludes: clipboard service failure and screen-reader selection behavior.
- */
 class MemoCopyContentTest : AppFunSpec() {
     init {
         test("given a long memo when copying its identity then the complete body is returned") {

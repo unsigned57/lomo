@@ -9,7 +9,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import com.lomo.ui.icon.LomoIcon
-import com.lomo.ui.icon.LomoIconSpec
+import com.lomo.ui.icon.LomoIcons
 import com.lomo.ui.theme.AppShapes
 
 /** Container edge of a settings row's leading icon (M3E compact badge proportion). */
@@ -26,7 +26,7 @@ private val LeadingIconGlyphSize = 20.dp
  * `surfaceContainerHighest` badge with `onSurfaceVariant` glyph.
  */
 @Composable
-internal fun SettingsLeadingIcon(icon: LomoIconSpec, checked: Boolean) {
+internal fun SettingsLeadingIcon(icon: LomoIcons, checked: Boolean) {
     Surface(
         color =
         if (checked) {

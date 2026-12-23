@@ -5,64 +5,6 @@ import io.kotest.matchers.collections.shouldContainExactly
 import io.kotest.matchers.shouldBe
 import kotlinx.collections.immutable.toImmutableList
 
-/*
- * Behavior Contract:
- * - Unit under test: ExitAnimationRegistry, resolveExitRenderList, uniqueMemoListRenderKeys, computeExitRenderKeyWindow
-
- * - Owning layer: ui-components common
- * - Priority tier: P1
- * - Capability: Merge active items with exiting items, positioning exiting items at their anchored slots, and guarantee unique render keys.
- *
- * Scenarios:
- * - Given no active exits, when resolved, then output contains all source items with no exit phase.
- * - Given active exits that are still in source, when resolved, then they expose an exiting phase and snapshot holds the live/snapshot value.
- * - Given an exit animation has settled while source still contains the key, when resolved, then the row is retained in a hidden phase.
- * - Given active exits removed from source, when resolved, then they are retained at their anchored position.
- * - Given animation, mutation, and source absence complete in any order, when the last condition is marked, then the registry entry is removed.
- * - Given multiple concurrent deletes, when resolved, then the transitive order of exits is preserved.
- * - Given a base key list with duplicates, when uniqueMemoListRenderKeys is called, then it returns deduplicated keys preserving order.
- * - Given an exit render list at a deep placeholder rank, when computeExitRenderKeyWindow is called, then only the window is unique-ified and unloaded ranks stay formulaic.
- * - Given duplicate ids in the loaded window, when computeExitRenderKeyWindow is called, then keys stay unique without scanning placeholders.
- * - Given a stable prefix after append, when incrementalSourceKeys runs, then it reuses the previous prefix.
- * - Given a stable suffix after prepend, when incrementalSourceKeys runs, then it reuses the previous suffix.
- * - Given a middle identity change, including one racing append/prepend, then source absence
- *   is accurate and a settled committed deletion releases its retained row.
- *
- * Observable outcomes:
- * - list of resolved entries with items, snapshot values, and exit phases.
- * - deduplicated key list matching size, order, and preserving first-occurrences.
- *
- * TDD proof:
- * - Fails if a settled animation removes its registry entry before mutation commit and source absence are both observed.
- * - Mixed growth RED: expected an empty registry but b remained Hidden after committed deletion.
- *   ./kotlin test --include-module=ui-components
- *   --include-classes='com.lomo.ui.component.common.LomoListExitSupportTest'
- *   Evidence: target/lomo/reports/manual/list-motion/source-keys-red.stdout.log.
- *   GREEN: same command with exact retained-segment equality.
- * - Fails if an exit with no position in the current window is moved to the tail.
- * - Fails when key deduplication returns empty lists because of the dummy implementations.
- *
- * Excludes:
- * - UI rendering, layout animations, lazy list viewport boundaries.
- *
- * Test Change Justification:
- * - Reason category: product contract corrected.
- * - Old behavior/assertion being replaced: orphan exits were appended at an invented tail position.
- * - Why old assertion is no longer correct: an absent predecessor means the exit is outside the
- *   current window; showing it elsewhere produces a visible teleport.
- * - Coverage preserved by: in-source, retained, transitive and head-anchored exits remain covered.
- * - Why this is not fitting the test to the implementation: an exit must retain its proven position
- *   or finish offscreen, never reappear at an unrelated position.
- *
- * Earlier key-window justification:
- * - Old behavior/assertion being replaced: O(totalItemCount) key lists that peeked unloaded ranks.
- * - Why old assertion is no longer correct: placeholder-backed itemCount is the query total, so key
- *   uniqueness must stay O(loaded window) and unloaded ranks use a formula.
- * - Coverage preserved by: exit ordering, duplicate-key, and window-key assertions remain.
- * - Why this is not fitting the test to the implementation: asserts the observable key list size and
- *   placeholder formula, which LazyColumn consumes.
- */
-
 private data class TestItem(val id: String, val content: String = "")
 private fun testKey(item: TestItem): String = item.id
 

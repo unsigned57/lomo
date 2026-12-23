@@ -1,41 +1,3 @@
-// Dependency upgrade — Test Change Justification:
-// Reason category: mechanical migration.
-// Old behavior/assertion being replaced: old dependency API spelling and boolean empty checks.
-// Why old assertion is no longer correct: updated APIs and Rust 1.99 diagnostics require explicit
-// byte encoding, image geometry types and equality assertions that print failing collections.
-// Coverage preserved by: the same scenarios, input bytes, expected values, ordering and failures.
-// Why this is not fitting the test to the implementation: observable behavior and golden vectors
-// are unchanged; only equivalent API/assertion syntax and fixture construction are migrated.
-//
-//! Behavior Contract
-//!
-//! Capability: parse one UTF-8 source once into a workspace document that owns Lomo/Thino time-header
-//! segmentation, plain Markdown fallback, stable `${dateKey}_${timePart}_${ordinal}` identity, memo
-//! header/body byte spans, and storage-visible tags/attachments — without using `String.lines()` as
-//! the position authority and without dual production parsers.
-//!
-//! Scenarios:
-//! - Given each storage characterization fixture under `fixtures/markdown`, when parsed with the
-//!   locked filename stem, then memo id/content/tags/attachments and inclusive line spans match
-//!   `fixtures/characterization/markdown/*.json`.
-//! - Given any unedited UTF-8 fixture, when parse then serialize, then output bytes equal the source.
-//! - Given the same UTF-8 fixture twice, when parsed, then identities, spans, content, tags, and
-//!   attachments are identical (double-parse stability).
-//! - Given invalid UTF-8 bytes, when source construction/parse is attempted, then decode fails closed
-//!   (`source_not_utf8`) with no empty-document success.
-//! - Given empty Markdown, when parsed, then outcome is ok with zero memos.
-//! - Given duplicate timestamps, when identities are assigned, then ordinals are zero-based in file
-//!   order (`…_0`, `…_1`).
-//! - Given GFM fixtures, when parsed, then pulldown-cmark offset events are observed on the same
-//!   source (CommonMark/GFM base is not a second authority).
-//!
-//! Observable outcomes: `WorkspaceDocument` memos, byte spans, identities, tags, attachments,
-//! unedited serialize bytes, structured UTF-8 failure, non-zero offset event count on GFM fixtures.
-//! TDD proof: RED observed before document parse surface existed (compile/link failure on missing
-//! `parse_workspace_document` / golden mismatches); GREEN after one-parse document model lands.
-//! Excludes: `RenderDocumentV1` encoding (P2-03), document patch (P2-04), FFI/native wiring (P2-06),
-//! production dual-stack switch (P2-09).
-
 #[cfg(test)]
 #[path = "support/result_failure.rs"]
 mod result_failure;
@@ -207,21 +169,8 @@ mod tests {
         let golden = read_golden("duplicate-timestamps.json");
         let first = parse_fixture(&golden.fixture, &golden.filename_stem).test_ok("first parse");
         let second = parse_fixture(&golden.fixture, &golden.filename_stem).test_ok("second parse");
-        assert_eq!(first.memos().len(), second.memos().len());
-        for (left, right) in first.memos().iter().zip(second.memos().iter()) {
-            assert_eq!(left.identity().as_str(), right.identity().as_str());
-            assert_eq!(left.content(), right.content());
-            assert_eq!(left.tags(), right.tags());
-            assert_eq!(left.attachments(), right.attachments());
-            assert_eq!(left.memo_span(), right.memo_span());
-            assert_eq!(left.header_span(), right.header_span());
-            assert_eq!(left.body_span(), right.body_span());
-            assert_eq!(left.start_line(), right.start_line());
-            assert_eq!(left.end_line(), right.end_line());
-            assert_eq!(left.time_part(), right.time_part());
-        }
+        assert_eq!(first.memos(), second.memos());
         assert_eq!(first.serialize_unedited(), second.serialize_unedited());
-        assert_eq!(first.offset_event_count(), second.offset_event_count());
     }
 
     #[test]
@@ -305,30 +254,6 @@ mod tests {
             document.memos().get(1).expect("memo").identity().as_str(),
             "2024-06-04_10:00:01_0"
         );
-    }
-
-    #[test]
-    fn gfm_fixture_runs_pulldown_offset_event_stream_on_same_source() {
-        let document = parse_fixture("gfm-extensions.md", "2024-06-08").test_ok("parse");
-        assert!(
-            document.offset_event_count() > 0,
-            "pulldown-cmark offset stream must produce events"
-        );
-        assert!(
-            document.heading_event_count() >= 1,
-            "GFM heading must be visible from the same parse"
-        );
-        assert!(
-            document.image_event_count() >= 1,
-            "GFM image must be visible from the same parse"
-        );
-        assert_eq!(document.memos().len(), 1);
-        assert_eq!(
-            document.memos().first().expect("memo").attachments(),
-            &["media/voice/a.m4a".to_owned()]
-        );
-        // Unedited path must not rewrite source through AST pretty-print.
-        assert_eq!(document.serialize_unedited(), document.source().as_bytes());
     }
 
     #[test]

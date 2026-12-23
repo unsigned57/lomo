@@ -1,73 +1,21 @@
-//! One-shot v1→v2 history/state activation migration (stage-5 P5-01).
-//!
-//! Contract:
-//! - Read-only over user Markdown/media (never delete/overwrite user files).
-//! - Write v2 objects under staging trees, validate count/digest/parent closure.
-//! - Atomic layout head switch only on full success.
-//! - Crash before head switch leaves v1 authoritative (fail-closed).
-//! - After success, runtime layout is v2; v1 trees are no longer read/written by runtime paths.
-//!
-//! Migration action types intentionally have **no** user-file delete or overwrite branches.
-//! Structural proof is the exhaustive [`all_migration_actions`] set plus
-//! [`MigrationAction::may_touch_user_files`] / delete / overwrite predicates (all `const false`).
+//! Prepare the V2 history and pin/trash trees under the private staging root.
+//! The layout head commits both. Before publication a retry may encounter a tree
+//! already installed by an interrupted attempt; only identical records can be reused.
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
+use serde::Deserialize;
 
 use crate::history_v2::{
     self, HistoryHead, HistoryRevisionV2, StateHead, StateRevisionCreate, StateRevisionV2,
     validate_parent_closure,
 };
-use crate::layout::{LomoLayoutVersion, WorkspaceLayout, write_layout_head_v2};
-use crate::limits::{corruption, storage, validation};
-use crate::lomo_record::{LomoPayload, LomoRecordKind, read_record, write_record_atomic};
-
-/// Migration action class — structural proof that no user-file delete/overwrite exists.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum MigrationAction {
-    /// Read a durable v1 history record (internal only).
-    ReadV1History,
-    /// Read a durable v1 state record (internal only).
-    ReadV1State,
-    /// Write a staged v2 history object (under `.lomo` only).
-    WriteStagedHistoryObject,
-    /// Write a staged v2 state object (under `.lomo` only).
-    WriteStagedStateObject,
-    /// Write staged history/state heads (under `.lomo` only).
-    WriteStagedHead,
-    /// Validate parent closure / digests / counts.
-    ValidateClosure,
-    /// Atomic layout head switch to v2 (under `.lomo` only).
-    SwitchLayoutHead,
-    /// Best-effort rename of old v1 trees after successful head switch (internal only).
-    RetireV1InternalTrees,
-}
-
-impl MigrationAction {
-    /// Returns true only for actions that may touch paths under user Markdown/media roots.
-    ///
-    /// Always false: migration is confined to `.lomo/**` and never emits user-file delete/overwrite.
-    #[must_use]
-    pub const fn may_touch_user_files(self) -> bool {
-        false
-    }
-
-    /// Returns true if this action class can emit a user-file delete branch.
-    #[must_use]
-    pub const fn has_user_file_delete_branch(self) -> bool {
-        false
-    }
-
-    /// Returns true if this action class can emit a user-file overwrite branch.
-    #[must_use]
-    pub const fn has_user_file_overwrite_branch(self) -> bool {
-        false
-    }
-}
+use crate::layout::{
+    LomoLayoutVersion, WorkspaceLayout, read_layout_version, write_layout_head_v2,
+};
+use crate::limits::{corruption, storage};
+use crate::lomo_record::{HistorySnapshotV1, LomoRecordKind, read_record};
 
 /// Result of a successful migration.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -78,50 +26,19 @@ pub struct MigrationResult {
     pub layout: LomoLayoutVersion,
 }
 
-/// Crash injection points for host crash-matrix tests (no production use).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum MigrationCrashPoint {
-    #[default]
-    None,
-    AfterStagingBeforeValidate,
-    AfterValidateBeforeHeadSwitch,
-    AfterHeadSwitchBeforeRetire,
-}
-
-/// Runs one-shot v1→v2 migration. Idempotent when layout head is already v2.
+/// Converts the legacy records, leaving all user Markdown and media untouched.
+/// After activation a retry only retires the old internal trees.
 ///
 /// # Errors
-///
-/// - Already v2 → Ok (no-op; still best-effort retires leftover v1 internal trees)
-/// - Corrupt v1 records → corruption (not clean-slate)
-/// - Validation failure → leaves layout at v1; staging may remain under `.lomo/migration-staging`
-/// - Crash injection → storage error with `migration_injected_crash` after partial work
-///
-/// Never deletes or overwrites user Markdown/media files.
-///
-/// Recovery rule after crash at [`MigrationCrashPoint::AfterHeadSwitchBeforeRetire`]:
-/// layout head is already V2 (authoritative); user Markdown/media are untouched; v1 history/state
-/// trees may still exist under `.lomo` as internal leftovers. Re-running migration is idempotent and
-/// only completes best-effort retire/staging cleanup — it never rewrites user files or reverts the head.
+/// Unreadable records, conflicting generations and storage errors stop migration.
+/// A damaged layout head cannot authorize replacement of a published generation.
 pub fn migrate_history_state_v1_to_v2(
     workspace_root: &Path,
 ) -> Result<MigrationResult, lomo_core::LomoError> {
-    migrate_history_state_v1_to_v2_with_crash(workspace_root, MigrationCrashPoint::None)
-}
-
-/// Same as [`migrate_history_state_v1_to_v2`] with crash injection for host tests.
-///
-/// # Errors
-///
-/// See [`migrate_history_state_v1_to_v2`].
-pub fn migrate_history_state_v1_to_v2_with_crash(
-    workspace_root: &Path,
-    crash: MigrationCrashPoint,
-) -> Result<MigrationResult, lomo_core::LomoError> {
-    let current = WorkspaceLayout::for_workspace(workspace_root);
-    if current.layout == LomoLayoutVersion::V2 {
+    let v1 = WorkspaceLayout::for_workspace_with_layout(workspace_root, LomoLayoutVersion::V1);
+    if read_layout_version(workspace_root)? == LomoLayoutVersion::V2 {
         // Layout head is authority. Finish residual internal cleanup only (crash-after-head recovery).
-        complete_post_head_cleanup(workspace_root)?;
+        retire_legacy(&v1)?;
         return Ok(MigrationResult {
             history_revisions_written: 0,
             state_revisions_written: 0,
@@ -130,109 +47,75 @@ pub fn migrate_history_state_v1_to_v2_with_crash(
         });
     }
 
-    let staging_root = prepare_staging_root(workspace_root)?;
-    let v1 = WorkspaceLayout::for_workspace_with_layout(workspace_root, LomoLayoutVersion::V1);
+    let staging_root = &v1.migration_staging;
+    clean_staging(staging_root)?;
     let (all_revisions, heads) = migrate_history_rows(&v1)?;
-    let staged_paths = create_staged_layout(workspace_root, &staging_root)?;
+    let staged_paths = create_staged_layout(workspace_root, staging_root)?;
     stage_history_objects(&staged_paths, &all_revisions, &heads)?;
-    let (state_written, state_heads) = stage_state_objects(&staged_paths, &v1)?;
-
-    if crash == MigrationCrashPoint::AfterStagingBeforeValidate {
-        return Err(storage(
-            "migration_injected_crash",
-            "injected crash after staging before validate",
-        ));
-    }
+    let state_written = stage_state_objects(&staged_paths, &v1)?;
 
     validate_staged_history(&staged_paths, &all_revisions)?;
-
-    if crash == MigrationCrashPoint::AfterValidateBeforeHeadSwitch {
-        return Err(storage(
-            "migration_injected_crash",
-            "injected crash after validate before head switch",
-        ));
-    }
-
-    promote_staged_trees(workspace_root, &staged_paths.history, &staged_paths.state)?;
+    let next = WorkspaceLayout::for_workspace_with_layout(workspace_root, LomoLayoutVersion::V2);
+    promote_dir(&staged_paths.history, &next.history)?;
+    promote_dir(&staged_paths.state, &next.state)?;
     write_layout_head_v2(workspace_root)?;
 
-    if crash == MigrationCrashPoint::AfterHeadSwitchBeforeRetire {
-        return Err(storage(
-            "migration_injected_crash",
-            "injected crash after head switch before retire",
-        ));
-    }
-
-    retire_v1_tree(&v1.history)?;
-    retire_v1_tree(&v1.state)?;
-    // Best-effort staging cleanup after success; layout head already authoritative.
-    drop(fs::remove_dir_all(&staging_root));
+    retire_legacy(&v1)?;
 
     Ok(MigrationResult {
         history_revisions_written: all_revisions.len() as u64,
         state_revisions_written: state_written,
-        memo_heads: heads.len() as u64 + state_heads,
+        memo_heads: heads.len() as u64 + state_written,
         layout: LomoLayoutVersion::V2,
     })
 }
 
-/// Completes best-effort internal cleanup when layout head is already V2.
-///
-/// Retires leftover v1 history/state trees and removes migration staging. Never touches user files.
-fn complete_post_head_cleanup(workspace_root: &Path) -> Result<(), lomo_core::LomoError> {
-    let v1 = WorkspaceLayout::for_workspace_with_layout(workspace_root, LomoLayoutVersion::V1);
+fn retire_legacy(v1: &WorkspaceLayout) -> Result<(), lomo_core::LomoError> {
     retire_v1_tree(&v1.history)?;
     retire_v1_tree(&v1.state)?;
-    let staging_root = v1.migration_staging;
-    if staging_root.exists() {
-        // Best-effort only: layout head already switched; staging is not authoritative.
-        drop(fs::remove_dir_all(&staging_root));
-    }
-    Ok(())
+    clean_staging(&v1.migration_staging)
 }
 
-fn prepare_staging_root(workspace_root: &Path) -> Result<PathBuf, lomo_core::LomoError> {
-    let staging_root =
-        WorkspaceLayout::for_workspace_with_layout(workspace_root, LomoLayoutVersion::V1)
-            .migration_staging;
-    // Clean prior failed staging (internal only).
-    if staging_root.exists() {
-        fs::remove_dir_all(&staging_root).map_err(|err| {
-            storage(
-                "migration_staging_clean_failed",
-                &format!("cannot clean migration staging: {err}"),
-            )
-        })?;
+fn clean_staging(path: &Path) -> Result<(), lomo_core::LomoError> {
+    match fs::remove_dir_all(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(storage(
+            "migration_staging_clean_failed",
+            &error.to_string(),
+        )),
     }
-    fs::create_dir_all(&staging_root).map_err(|err| {
-        storage(
-            "migration_staging_create_failed",
-            &format!("cannot create migration staging: {err}"),
-        )
-    })?;
-    Ok(staging_root)
 }
 
 fn migrate_history_rows(
     v1: &WorkspaceLayout,
 ) -> Result<(Vec<HistoryRevisionV2>, Vec<HistoryHead>), lomo_core::LomoError> {
-    let v1_history_rows = load_v1_history(v1)?;
-    let ordered = history_v2::order_v1_history_for_migration(&v1_history_rows);
-    let mut all_revisions: Vec<HistoryRevisionV2> = Vec::new();
-    let mut heads: Vec<HistoryHead> = Vec::new();
-    let created_at_ms = 0_i64;
-    for (memo_id, chain) in &ordered {
-        let migrated = history_v2::migrate_memo_history_chain(memo_id, chain, created_at_ms)?;
-        if let Some(last) = migrated.last() {
+    let mut rows =
+        read_legacy::<HistorySnapshotV1>(&v1.history, LomoRecordKind::History, "history")?;
+    rows.sort_by(|a, b| a.memo_id.cmp(&b.memo_id).then(a.revision.cmp(&b.revision)));
+    let mut revisions: Vec<HistoryRevisionV2> = Vec::with_capacity(rows.len());
+    let mut heads = Vec::new();
+    let mut rows = rows.into_iter().peekable();
+    while let Some(row) = rows.next() {
+        let parent = revisions.last().filter(|p| p.memo_id == row.memo_id);
+        let revision = HistoryRevisionV2::create(
+            &row.memo_id,
+            parent.map_or(&[], std::slice::from_ref),
+            row.content,
+            &row.file_fingerprint,
+            &format!("v1_revision={}", row.revision),
+            row.created_at_ms,
+        )?;
+        if rows.peek().is_none_or(|next| next.memo_id != row.memo_id) {
             heads.push(HistoryHead {
-                memo_id: memo_id.clone(),
-                head_revision_id: last.revision_id.clone(),
+                memo_id: row.memo_id,
+                head_revision_id: revision.revision_id.clone(),
             });
         }
-        all_revisions.extend(migrated);
+        revisions.push(revision);
     }
-    validate_parent_closure(&all_revisions)?;
-    Ok((all_revisions, heads))
+    validate_parent_closure(&revisions)?;
+    Ok((revisions, heads))
 }
 
 fn create_staged_layout(
@@ -240,31 +123,16 @@ fn create_staged_layout(
     staging_root: &Path,
 ) -> Result<WorkspaceLayout, lomo_core::LomoError> {
     let staged = WorkspaceLayout::for_staged_root(workspace_root, staging_root);
-    fs::create_dir_all(staged.history.join("objects")).map_err(|err| {
-        storage(
-            "migration_stage_history_failed",
-            &format!("cannot create staged history: {err}"),
-        )
-    })?;
-    fs::create_dir_all(staged.history.join("heads")).map_err(|err| {
-        storage(
-            "migration_stage_history_failed",
-            &format!("cannot create staged history heads: {err}"),
-        )
-    })?;
-    fs::create_dir_all(staged.state.join("objects")).map_err(|err| {
-        storage(
-            "migration_stage_state_failed",
-            &format!("cannot create staged state: {err}"),
-        )
-    })?;
-    fs::create_dir_all(staged.state.join("heads")).map_err(|err| {
-        storage(
-            "migration_stage_state_failed",
-            &format!("cannot create staged state heads: {err}"),
-        )
-    })?;
-
+    for (tree, code) in [
+        (&staged.history, "migration_stage_history_failed"),
+        (&staged.state, "migration_stage_state_failed"),
+    ] {
+        for directory in ["objects", "heads"] {
+            fs::create_dir_all(tree.join(directory)).map_err(|error| {
+                storage(code, &format!("cannot create staged {directory}: {error}"))
+            })?;
+        }
+    }
     Ok(staged)
 }
 
@@ -285,12 +153,16 @@ fn stage_history_objects(
 fn stage_state_objects(
     staged_paths: &WorkspaceLayout,
     v1: &WorkspaceLayout,
-) -> Result<(u64, u64), lomo_core::LomoError> {
-    let v1_state_rows = load_v1_state(v1)?;
-    let mut state_written = 0_u64;
-    let mut state_heads = 0_u64;
-    let created_at_ms = 0_i64;
+) -> Result<u64, lomo_core::LomoError> {
+    let v1_state_rows = read_legacy::<V1StateBody>(&v1.state, LomoRecordKind::State, "state")?;
+    let mut seen = std::collections::BTreeSet::new();
     for row in &v1_state_rows {
+        if !seen.insert(&row.memo_id) {
+            return Err(corruption(
+                "migration_duplicate_state",
+                "two legacy state records claim the same memo",
+            ));
+        }
         let rev = StateRevisionV2::create(StateRevisionCreate {
             memo_id: &row.memo_id,
             parent: None,
@@ -301,7 +173,7 @@ fn stage_state_objects(
             pin_operation_id: None,
             trash_operation_id: None,
             canonical_metadata: "v1_state",
-            created_at_ms,
+            created_at_ms: 0,
         })?;
         history_v2::write_state_revision(staged_paths, &rev)?;
         history_v2::write_state_head(
@@ -311,69 +183,48 @@ fn stage_state_objects(
                 head_revision_id: rev.revision_id,
             },
         )?;
-        state_written += 1;
-        state_heads += 1;
     }
-    Ok((state_written, state_heads))
+    Ok(v1_state_rows.len() as u64)
 }
 
 fn validate_staged_history(
     staged_paths: &WorkspaceLayout,
     all_revisions: &[HistoryRevisionV2],
 ) -> Result<(), lomo_core::LomoError> {
-    // Count / digest validation: re-read staged objects and compare ids.
-    let mut reread_count = 0_u64;
-    let mut digest = Sha256::new();
-    for rev in all_revisions {
-        let loaded = history_v2::read_history_revision(staged_paths, &rev.revision_id)?;
-        if loaded.revision_id != rev.revision_id || loaded.content_digest != rev.content_digest {
+    for expected in all_revisions {
+        if history_v2::read_history_revision(staged_paths, &expected.revision_id)? != *expected {
             return Err(corruption(
                 "migration_history_digest_mismatch",
-                "staged history digest or id mismatch on re-read",
+                "staged history differs from the legacy revision",
             ));
         }
-        digest.update(loaded.revision_id.as_str().as_bytes());
-        reread_count += 1;
     }
-    if reread_count != all_revisions.len() as u64 {
-        return Err(corruption(
-            "migration_history_count_mismatch",
-            "staged history count mismatch",
-        ));
-    }
-    // Digest retained for future multi-device audit logs; computed to fail closed on empty hashers.
-    let _closure_digest: String = lomo_core::hex_encode(&digest.finalize());
     Ok(())
 }
 
-fn promote_staged_trees(
-    workspace_root: &Path,
-    staged_history: &Path,
-    staged_state: &Path,
-) -> Result<(), lomo_core::LomoError> {
-    let live = WorkspaceLayout::for_workspace_with_layout(workspace_root, LomoLayoutVersion::V2);
-    let live_history = live.history;
-    let live_state = live.state;
-    promote_dir(staged_history, &live_history)?;
-    promote_dir(staged_state, &live_state)
-}
-
 fn promote_dir(from: &Path, to: &Path) -> Result<(), lomo_core::LomoError> {
-    if to.exists() {
-        fs::remove_dir_all(to).map_err(|err| {
-            storage(
-                "migration_promote_clean_failed",
-                &format!("cannot clean existing v2 tree {}: {err}", to.display()),
-            )
-        })?;
-    }
+    // An archive without revisions or pins has no corresponding legacy tree.
     if let Some(parent) = to.parent() {
-        fs::create_dir_all(parent).map_err(|err| {
-            storage(
-                "migration_promote_parent_failed",
-                &format!("cannot create parent for {}: {err}", to.display()),
-            )
-        })?;
+        fs::create_dir_all(parent)
+            .map_err(|error| storage("migration_promote_parent_failed", &error.to_string()))?;
+    }
+    let read_failed =
+        |error: std::io::Error| storage("migration_destination_read_failed", &error.to_string());
+    match to.symlink_metadata() {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(read_failed(error)),
+        Ok(meta) if meta.is_dir() && fs::read_dir(to).map_err(read_failed)?.next().is_none() => {
+            // ensure_layout may have created this placeholder. A concurrent write
+            // makes remove_dir fail without touching any records.
+            fs::remove_dir(to).map_err(read_failed)?;
+        }
+        Ok(_) if same_staged_tree(from, to).map_err(read_failed)? => return Ok(()),
+        Ok(_) => {
+            return Err(corruption(
+                "migration_destination_conflict",
+                "existing V2 records differ from the legacy generation",
+            ));
+        }
     }
     fs::rename(from, to).map_err(|err| {
         storage(
@@ -385,6 +236,38 @@ fn promote_dir(from: &Path, to: &Path) -> Result<(), lomo_core::LomoError> {
             ),
         )
     })
+}
+
+// The staged side is a freshly generated tree with two levels. Only descend
+// into real directories that also exist on that side, never follow destination links.
+fn same_staged_tree(staged: &Path, installed: &Path) -> std::io::Result<bool> {
+    if !installed.symlink_metadata()?.is_dir() {
+        return Ok(false);
+    }
+    let mut names = fs::read_dir(installed)?
+        .map(|entry| entry.map(|entry| entry.file_name()))
+        .collect::<std::io::Result<std::collections::BTreeSet<_>>>()?;
+    for entry in fs::read_dir(staged)? {
+        let entry = entry?;
+        if !names.remove(&entry.file_name()) {
+            return Ok(false);
+        }
+        let candidate = installed.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            if !same_staged_tree(&entry.path(), &candidate)? {
+                return Ok(false);
+            }
+        } else {
+            let meta = candidate.symlink_metadata()?;
+            if !meta.is_file()
+                || meta.len() != entry.metadata()?.len()
+                || fs::read(candidate)? != fs::read(entry.path())?
+            {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(names.is_empty())
 }
 
 fn retire_v1_tree(path: &Path) -> Result<(), lomo_core::LomoError> {
@@ -409,217 +292,52 @@ fn retire_v1_tree(path: &Path) -> Result<(), lomo_core::LomoError> {
     Ok(())
 }
 
-#[derive(Debug, Clone)]
-struct V1StateRow {
-    memo_id: String,
-    pinned: bool,
-    trashed: bool,
-    pinned_at_ms: Option<i64>,
-    trashed_at_ms: Option<i64>,
-}
-
-fn load_v1_history(
-    paths: &WorkspaceLayout,
-) -> Result<Vec<(String, u64, String, String)>, lomo_core::LomoError> {
-    if !paths.history.exists() {
-        return Ok(Vec::new());
-    }
-    let mut out = Vec::new();
-    let read = fs::read_dir(&paths.history).map_err(|err| {
+fn read_legacy<T: serde::de::DeserializeOwned>(
+    dir: &Path,
+    kind: LomoRecordKind,
+    label: &str,
+) -> Result<Vec<T>, lomo_core::LomoError> {
+    let list_failed = |error: std::io::Error| {
         storage(
-            "migration_v1_history_list_failed",
-            &format!("cannot list v1 history: {err}"),
+            &format!("migration_v1_{label}_list_failed"),
+            &error.to_string(),
         )
-    })?;
-    for entry in read {
-        let entry = entry.map_err(|err| {
-            storage(
-                "migration_v1_history_list_failed",
-                &format!("cannot read v1 history entry: {err}"),
-            )
-        })?;
-        let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("rec") {
+    };
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(list_failed(error)),
+    };
+    let mut rows = Vec::new();
+    for entry in entries {
+        let path = entry.map_err(list_failed)?.path();
+        if path.extension().is_none_or(|ext| ext != "rec") {
             continue;
         }
-        let record = read_record(&path)?;
-        if record.payload.kind != LomoRecordKind::History {
+        let payload = read_record(&path)?.payload;
+        if payload.kind != kind {
             return Err(corruption(
-                "migration_v1_history_kind_mismatch",
-                "v1 history path does not contain a History record",
+                &format!("migration_v1_{label}_kind_mismatch"),
+                &format!("expected a v1 {label} record"),
             ));
         }
-        let body: V1HistoryBody =
-            serde_json::from_str(&record.payload.body_json).map_err(|err| {
-                corruption(
-                    "migration_v1_history_payload_invalid",
-                    &format!("cannot decode v1 history body: {err}"),
-                )
-            })?;
-        out.push((
-            body.memo_id,
-            body.revision,
-            body.content,
-            body.file_fingerprint,
-        ));
-    }
-    Ok(out)
-}
-
-fn load_v1_state(paths: &WorkspaceLayout) -> Result<Vec<V1StateRow>, lomo_core::LomoError> {
-    if !paths.state.exists() {
-        return Ok(Vec::new());
-    }
-    let mut out = Vec::new();
-    let read = fs::read_dir(&paths.state).map_err(|err| {
-        storage(
-            "migration_v1_state_list_failed",
-            &format!("cannot list v1 state: {err}"),
-        )
-    })?;
-    for entry in read {
-        let entry = entry.map_err(|err| {
-            storage(
-                "migration_v1_state_list_failed",
-                &format!("cannot read v1 state entry: {err}"),
-            )
-        })?;
-        let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("rec") {
-            continue;
-        }
-        let record = read_record(&path)?;
-        if record.payload.kind != LomoRecordKind::State {
-            return Err(corruption(
-                "migration_v1_state_kind_mismatch",
-                "v1 state path does not contain a State record",
-            ));
-        }
-        let body: V1StateBody = serde_json::from_str(&record.payload.body_json).map_err(|err| {
+        rows.push(serde_json::from_str(&payload.body_json).map_err(|error| {
             corruption(
-                "migration_v1_state_payload_invalid",
-                &format!("cannot decode v1 state body: {err}"),
+                &format!("migration_v1_{label}_payload_invalid"),
+                &format!("cannot decode v1 {label} body: {error}"),
             )
-        })?;
-        out.push(V1StateRow {
-            memo_id: body.memo_id,
-            pinned: body.pinned,
-            trashed: body.trashed,
-            pinned_at_ms: body.pinned_at_ms,
-            trashed_at_ms: body.trashed_at_ms,
-        });
+        })?);
     }
-    Ok(out)
+    Ok(rows)
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct V1HistoryBody {
-    memo_id: String,
-    revision: u64,
-    content: String,
-    file_fingerprint: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Deserialize)]
 struct V1StateBody {
     memo_id: String,
     pinned: bool,
     trashed: bool,
     pinned_at_ms: Option<i64>,
     trashed_at_ms: Option<i64>,
-    #[serde(default)]
-    tags: Vec<String>,
-}
-
-/// Static enumeration of migration actions for architecture/static tests.
-#[must_use]
-pub const fn all_migration_actions() -> &'static [MigrationAction] {
-    &[
-        MigrationAction::ReadV1History,
-        MigrationAction::ReadV1State,
-        MigrationAction::WriteStagedHistoryObject,
-        MigrationAction::WriteStagedStateObject,
-        MigrationAction::WriteStagedHead,
-        MigrationAction::ValidateClosure,
-        MigrationAction::SwitchLayoutHead,
-        MigrationAction::RetireV1InternalTrees,
-    ]
-}
-
-/// Helper for tests: write a v1 history record using workspace codec.
-///
-/// # Errors
-///
-/// Encode/storage failures.
-pub fn write_v1_history_for_test(
-    workspace_root: &Path,
-    memo_id: &str,
-    revision: u64,
-    content: &str,
-    file_fingerprint: &str,
-) -> Result<PathBuf, lomo_core::LomoError> {
-    let paths = WorkspaceLayout::for_workspace_with_layout(workspace_root, LomoLayoutVersion::V1);
-    paths.ensure_layout()?;
-    let body = V1HistoryBody {
-        memo_id: memo_id.to_owned(),
-        revision,
-        content: content.to_owned(),
-        file_fingerprint: file_fingerprint.to_owned(),
-    };
-    let body_json = serde_json::to_string(&body).map_err(|err| {
-        validation(
-            "v1_history_encode_failed",
-            &format!("cannot encode v1 history: {err}"),
-        )
-    })?;
-    let record_id = format!("{memo_id}-r{revision}");
-    let path = paths.history.join(format!("{record_id}.rec"));
-    write_record_atomic(
-        &path,
-        &LomoPayload {
-            kind: LomoRecordKind::History,
-            record_id,
-            body_json,
-        },
-    )?;
-    Ok(path)
-}
-
-/// Helper for tests: write a v1 state record using workspace codec.
-///
-/// # Errors
-///
-/// Encode/storage failures.
-pub fn write_v1_state_for_test(
-    workspace_root: &Path,
-    memo_id: &str,
-    pinned: bool,
-    trashed: bool,
-) -> Result<PathBuf, lomo_core::LomoError> {
-    let paths = WorkspaceLayout::for_workspace_with_layout(workspace_root, LomoLayoutVersion::V1);
-    paths.ensure_layout()?;
-    let body = V1StateBody {
-        memo_id: memo_id.to_owned(),
-        pinned,
-        trashed,
-        pinned_at_ms: None,
-        trashed_at_ms: None,
-        tags: Vec::new(),
-    };
-    let body_json = serde_json::to_string(&body).map_err(|err| {
-        validation(
-            "v1_state_encode_failed",
-            &format!("cannot encode v1 state: {err}"),
-        )
-    })?;
-    let path = paths.state.join(format!("{memo_id}.rec"));
-    write_record_atomic(
-        &path,
-        &LomoPayload {
-            kind: LomoRecordKind::State,
-            record_id: memo_id.to_owned(),
-            body_json,
-        },
-    )?;
-    Ok(path)
+    #[serde(default, rename = "tags")]
+    _tags: Vec<String>,
 }

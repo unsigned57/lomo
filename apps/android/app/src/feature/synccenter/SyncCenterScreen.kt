@@ -49,7 +49,6 @@ import com.lomo.ui.component.common.ExpressiveContainedLoadingIndicator
 import com.lomo.ui.component.common.LomoButton
 import com.lomo.ui.component.common.LomoIconButton
 import com.lomo.ui.icon.LomoIcon
-import com.lomo.ui.icon.LomoIconSpec
 import com.lomo.ui.icon.LomoIcons
 import com.lomo.ui.theme.AppShapes
 import com.lomo.ui.theme.AppSpacing
@@ -76,33 +75,15 @@ fun SyncCenterRoute(viewModel: SyncCenterViewModel, onClose: () -> Unit, modifie
         windowSizeClass.isWidthAtLeastBreakpoint(WindowSizeClass.WIDTH_DP_EXPANDED_LOWER_BOUND)
 
     LaunchedEffect(isListDetail) {
-        viewModel.setListDetail(isListDetail)
+        viewModel.onIntent(SyncCenterIntent.SetListDetail(isListDetail))
     }
 
     SyncCenterScreen(
         state = uiState,
-        onIntent = { intent -> viewModel.applyScreenIntent(intent) },
+        onIntent = viewModel.onIntent,
         onClose = onClose,
         modifier = modifier,
     )
-}
-
-private fun SyncCenterViewModel.applyScreenIntent(intent: SyncCenterIntent) {
-    when (intent) {
-        is SyncCenterIntent.Open -> open(intent.workspaceRoot, intent.isListDetail)
-        SyncCenterIntent.Refresh -> refresh()
-        SyncCenterIntent.LoadMoreConflicts -> loadMoreConflicts()
-        is SyncCenterIntent.SelectConflict -> selectConflict(intent.path)
-        SyncCenterIntent.ClearSelection -> clearSelection()
-        is SyncCenterIntent.SetResolutionKind -> setResolutionKind(intent.path, intent.kind)
-        is SyncCenterIntent.SetMergedDraft -> setMergedDraft(intent.path, intent.draft)
-        SyncCenterIntent.ApplyResolutions -> applyResolutions()
-        SyncCenterIntent.NavigateOverview -> navigateOverview()
-        SyncCenterIntent.NavigateConflicts -> navigateConflicts()
-        SyncCenterIntent.NavigateRecovery -> navigateRecovery()
-        is SyncCenterIntent.SetListDetail -> setListDetail(intent.isListDetail)
-        SyncCenterIntent.CancelSession -> cancelSession()
-    }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -124,7 +105,7 @@ fun SyncCenterScreen(
             .testTag(BenchmarkAnchorContract.SYNC_CENTER_ROOT),
         topBar = {
             SyncCenterTopBar(
-                backendName = ready?.run { config.backend.name },
+                backendName = ready?.run { overview.backend.name },
                 scrollBehavior = scrollBehavior,
                 onClose = {
                     haptic.medium()
@@ -365,7 +346,7 @@ private fun SyncCenterNavTabs(pane: SyncCenterPane, onIntent: (SyncCenterIntent)
 }
 
 private class SyncCenterTab(
-    val icon: LomoIconSpec,
+    val icon: LomoIcons,
     val labelRes: Int,
     val selected: Boolean,
     val testTag: String,
@@ -394,15 +375,14 @@ private fun SyncCenterReadyBody(
         when (pane) {
             SyncCenterPane.Overview ->
                 SyncCenterOverviewPane(
-                    config = ready.config,
-                    session = ready.session,
+                    overview = ready.overview,
                     conflictPage = ready.conflictPage,
                     onOpenConflicts = { onIntent(SyncCenterIntent.NavigateConflicts) },
                     onCancel = { onIntent(SyncCenterIntent.CancelSession) },
                 )
 
             SyncCenterPane.Conflicts ->
-                if (state.layout.isListDetail) {
+                if (state.isListDetail) {
                     SyncCenterListDetailPane(
                         ready = ready,
                         onIntent = onIntent,
@@ -417,14 +397,14 @@ private fun SyncCenterReadyBody(
             SyncCenterPane.ConflictDetail ->
                 SyncCenterConflictDetailPane(
                     ready = ready,
-                    path = selectedConflict(state),
+                    path = ready.selected,
                     onIntent = onIntent,
-                    showBack = !state.layout.isListDetail,
+                    showBack = !state.isListDetail,
                 )
 
             SyncCenterPane.Recovery ->
                 SyncCenterRecoveryShell(
-                    session = ready.session,
+                    session = ready.overview.session,
                     onCancel = { onIntent(SyncCenterIntent.CancelSession) },
                 )
         }

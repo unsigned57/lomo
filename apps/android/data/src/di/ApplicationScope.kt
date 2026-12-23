@@ -1,7 +1,6 @@
 package com.lomo.data.di
 
 import com.lomo.domain.repository.AppBackgroundWorkRepository
-import com.lomo.domain.usecase.DefaultDispatcherProvider
 import com.lomo.domain.usecase.DispatcherProvider
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
@@ -12,7 +11,7 @@ import org.koin.dsl.module
 
 annotation class ApplicationScope
 
-class ApplicationBackgroundWorkOwner(dispatcherProvider: DispatcherProvider = DefaultDispatcherProvider()) :
+class ApplicationBackgroundWorkOwner(dispatcherProvider: DispatcherProvider = DispatcherProvider.Default) :
     AppBackgroundWorkRepository {
     val scope: CoroutineScope =
         // behavior-contract: unmanaged-scope-ok: process-lifetime owner cancelled via cancelAppBackgroundWork

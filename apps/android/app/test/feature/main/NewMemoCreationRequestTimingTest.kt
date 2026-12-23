@@ -21,18 +21,6 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 
-/*
- * Behavior Contract:
- * Capability: accepted creation requests reach their presentation owner without waiting for a UI frame; owner: app; P1.
- * Scenarios:
- * - Given an active Compose owner and a paused frame clock, when a request enters its acknowledged queue,
- *   then it starts and consumes that id before a recomposition frame; later frames do not replay it.
- * - Given a disposed owner, when a request arrives, then the queue retains it for the next owner.
- * Observable outcomes: delivered request content, queue membership and invocation count under a real Recomposer.
- * TDD proof: request-frame-red.md records waiting for a frame before delivering; request-frame-green.log does not.
- * Evidence root: target/lomo/reports/manual/four-bugs/.
- * Excludes: durable write latency, physical frame pacing and AndroidX lifecycle filtering.
- */
 @OptIn(ExperimentalCoroutinesApi::class)
 class NewMemoCreationRequestTimingTest :
     FunSpec({

@@ -37,7 +37,7 @@ import kotlinx.collections.immutable.toImmutableList
 @Composable
 internal fun DisplayPreferenceDialogs(
     uiState: SettingsScreenUiState,
-    displayFeature: SettingsDisplayFeatureViewModel,
+    displayFeature: SettingsDisplayActions,
     dialogState: SettingsDialogState,
     options: SettingsDialogOptions,
     onApplyLanguageTag: (String) -> Unit,
@@ -78,7 +78,7 @@ internal fun DisplayPreferenceDialogs(
 @Composable
 internal fun StoragePreferenceDialogs(
     uiState: SettingsScreenUiState,
-    storageFeature: SettingsStorageFeatureViewModel,
+    storageFeature: SettingsStorageActions,
     dialogState: SettingsDialogState,
     options: SettingsDialogOptions,
 ) {
@@ -107,10 +107,7 @@ internal fun StoragePreferenceDialogs(
 }
 
 @Composable
-internal fun ShareCardPreferenceDialogs(
-    shareCardFeature: SettingsShareCardFeatureViewModel,
-    dialogState: SettingsDialogState,
-) {
+internal fun ShareCardPreferenceDialogs(shareCardFeature: SettingsShareCardActions, dialogState: SettingsDialogState) {
     if (!dialogState.showShareCardSignatureDialog) {
         return
     }

@@ -2,10 +2,8 @@
 # Run on a landscape tablet window.
 appId: com.lomo.app
 ---
-- launchApp
 - runFlow: setup_workspace.yaml
-- tapOn:
-    id: "benchmark_main_create_fab"
+- runFlow: common/new_memo.yaml
 - runFlow:
     when:
       notVisible: "Add reminder"

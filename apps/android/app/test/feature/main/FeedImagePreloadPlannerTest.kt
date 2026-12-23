@@ -8,47 +8,6 @@ import io.kotest.matchers.shouldBe
 import kotlinx.collections.immutable.persistentListOf
 import kotlinx.collections.immutable.toImmutableList
 
-/*
- * Behavior Contract:
- * - Unit under test: FeedImagePreloadPlanner.
- * - Owning layer: app.
- * - Priority tier: P1.
- * - Capability: bound home-feed markdown image preloads to the current list lifecycle window.
- *
- * Scenarios:
- * - Given a viewport with many image URLs, when the feed planner creates preload work,
- *   then only the configured visible/lookahead budget is selected in stable row order.
- * - Given Paging has loaded an offscreen window after placeholders, when visible rows
- *   are planned from LazyColumn absolute indices, then the matching loaded rows are selected.
- * - Given Paging has loaded an offscreen window after placeholders, when lookahead rows
- *   are planned, then lookahead starts from the absolute visible end instead of the loaded
- *   window's offsetless list index.
- * - Given a fast scroll moves the active window, when the next plan is created,
- *   then stale URLs from the old window are returned for cancellation.
- * - Given the feed planner emits preload work, when requests are selected,
- *   then every request carries the explicit feed-rendered markdown image size policy.
- *
- * Observable outcomes:
- * - planned request URLs, cancellation URL set, and request size values.
- *
- * TDD proof:
- * - RED before paging-offset repair: absolute loaded-window scenarios do not compile because
- *   `FeedImagePreloadWindow` does not exist and the planner only accepts offsetless memo lists.
- *
- * Excludes:
- * - Coil request execution, bitmap decoding, LazyColumn frame timing, and memo height-change animation.
-
- * Test Change Justification:
- * - Reason category: production Markdown ownership cutover to Rust workspace IR / document commands.
- * - Old behavior/assertion being replaced: tests that assumed Kotlin MarkdownParser, MemoTextProcessor,
- *   JetBrains render plans, or dual-authority analysis helpers as production collaborators.
- * - Why old assertion is no longer correct: production storage analysis and presentation consume
- *   lomo-workspace typed IR and workspace adapters; the deleted Kotlin/JetBrains authorities are gone.
- * - Coverage preserved by: the same observable product outcomes (mapping, mutation gates, DI wiring,
- *   share/card presentation) re-asserted against FakeMarkdownWorkspace / IR / projector seams.
- * - Why this is not fitting the test to the implementation: assertions still check public behavior and
- *   fail-closed boundaries, not private parser implementation details.
- */
 class FeedImagePreloadPlannerTest : AppFunSpec() {
     init {
         test("given many images when planning viewport then request count is budgeted in row order") {

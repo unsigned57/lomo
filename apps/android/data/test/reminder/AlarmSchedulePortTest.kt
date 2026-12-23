@@ -1,50 +1,6 @@
 package com.lomo.data.reminder
 
-/*
- * Behavior Contract:
- * - Unit under test: ReminderRollingWindowScheduler + ReminderExecutionLedger +
- *   AlarmSchedulePort (fake)
- * - Owning layer: data
- * - Priority tier: P0
- * - Capability: pure schedule/cancel port applies a rolling-window plan keyed on durable
- *   occurrence ids, records scheduled occurrences in a durable ledger, and cancels stale
- *   PendingIntents across process restarts — no in-process map is the cancellation authority.
- *
- * Scenarios:
- * - Given a plan with two alarms, when applied, then the port schedules both and records modes.
- * - Given a plan update that drops one occurrence, when applied, then the dropped occurrence
- *   PendingIntent is cancelled by occurrence id.
- * - Given occurrences scheduled by a previous scheduler instance, when a new instance applies a
- *   plan, then stale occurrences are cancelled from the durable ledger (process-death parity).
- * - Given a memo delete after restart, when cancelForMemo runs, then the reminder's recorded
- *   occurrences are cancelled from the ledger.
- * - Given one reminder with two occurrences (catch-up + future), when applied, then both are
- *   scheduled under distinct occurrence identities.
- * - Given the fake reports canScheduleExact=false, when capability is read, then false is observed.
- * - Given schedule returns a platform error string, when applied, then the result surfaces it.
- *
- * Observable outcomes: schedule/cancel call lists keyed on occurrence id, AlarmScheduleResult
- * mode/error, ledger persistence across instances, capability.
- *
- * TDD proof:
- * - Target: ./kotlin test --include-module=data --include-classes='com.lomo.data.reminder.AlarmSchedulePortTest'
- * - RED: class/types missing before P3-08; durable-ledger identity added under C08/T30.
- *
- * Excludes:
- * - Real AlarmManager delivery, notification UI, Rust plan generation (P3-07 host tests).
- * Test Change Justification:
- * - Reason category: domain contract change (occurrence identity plus durable execution ledger).
- * - Old behavior/assertion being replaced: plan identity and cancellation keyed on reminder id
- *   via an in-process PendingIntent map.
- * - Why old assertion is no longer correct: occurrences carry durable ids recorded in a ledger
- *   that survives process death; cancellation must be ledger-driven.
- * - Coverage preserved by: schedule/cancel scenarios rewritten around occurrence ids, plus new
- *   restart-parity and multi-occurrence scenarios.
- * - Why this is not fitting the test to the implementation: ledger persistence and occurrence
- *   keying are the product contract.
- */
-
-import com.lomo.domain.usecase.SingleDispatcherProvider
+import com.lomo.domain.usecase.DispatcherProvider
 import io.kotest.core.spec.style.FunSpec
 import io.kotest.matchers.collections.shouldHaveSize
 import io.kotest.matchers.shouldBe
@@ -83,7 +39,7 @@ private class FakeAlarmSchedulePort(
 }
 
 private fun ledgerAt(dir: File): ReminderExecutionLedger =
-    ReminderExecutionLedger(dir, SingleDispatcherProvider(Dispatchers.Unconfined))
+    ReminderExecutionLedger(dir, DispatcherProvider(Dispatchers.Unconfined))
 
 private fun alarm(
     occurrenceId: String,

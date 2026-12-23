@@ -1,273 +1,140 @@
 package com.lomo.app.feature.trash
 
-import androidx.lifecycle.ViewModel
-import androidx.paging.PagingData
-import com.lomo.app.feature.common.AppConfigUiCoordinator
-import com.lomo.app.feature.common.WorkspaceProjectionStateProvider
-import com.lomo.app.feature.main.MemoUiMapper
-import com.lomo.app.feature.main.MemoUiModel
 import com.lomo.app.provider.MediaResolver
-import com.lomo.app.provider.emptyMediaResolver
 import com.lomo.app.testing.AppFunSpec
 import com.lomo.app.testing.MainDispatcherExtension
 import com.lomo.app.testing.collectWhileSubscribed
-import com.lomo.app.testing.fakes.FakeAppConfigRepository
+import com.lomo.app.testing.collectionMemo
 import com.lomo.app.testing.fakes.FakeEngineDiagnosticsRecorder
 import com.lomo.app.testing.fakes.FakeEngineReadinessRepository
+import com.lomo.app.testing.fakes.FakeMediaRepository
 import com.lomo.app.testing.fakes.FakeMemoStore
+import com.lomo.app.testing.fakes.FakeMemoTrashRepository
 import com.lomo.app.testing.fakes.testMemoUiMapper
-import com.lomo.domain.model.Memo
+import com.lomo.app.testing.present
+import com.lomo.app.testing.screen
+import com.lomo.app.testing.testAppConfig
+import com.lomo.domain.model.MemoOperationId
+import com.lomo.domain.model.ProjectionFreshness
+import com.lomo.domain.repository.MemoTrashRepository
+import com.lomo.domain.usecase.DispatcherProvider
 import com.lomo.domain.usecase.MemoTrashUseCase
 import io.kotest.matchers.shouldBe
 import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
-import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
-import java.time.LocalDate
-import java.time.ZoneId
 
-/*
- * Behavior Contract:
- * - Unit under test: TrashViewModel
- * - Owning layer: app
- * - Priority tier: P1
- * - Capability: Trash list management, batch clear dispatching, permanent item deletions, and restore animations.
- *
- * Scenarios:
- * - Given clearTrash is called with multiple memos, when the operation runs, then no row animation is retained and one batch clear command is issued to the repository.
- * - Given deletePermanently is triggered for a memo, when the repository completes removal, then the row deletion indicator is retained until animation and source absence have both settled.
- * - Given restoreMemo is triggered for a memo, when the repository completes the restore, then the row deletion indicator is retained until animation and source absence have both settled.
- * - Given the SAF projection is not verified, when the trash screen is created, then its paging read admission remains closed.
- *
- * Observable outcomes:
- * - deletingMemoIds StateFlow values, pagedUiMemos flow emissions, recorded page calls, and repository call checks.
- *
- * TDD proof:
- * - Asserts timing alignment, mutation commit, animation settlement, source-absence cleanup, and
- *   single-batch repo actions were not present before the LomoList exit animation contract.
- *
- * TDD proof (instant clear): reports/manual/trash-index-picker/trash-red.log:
- * expected empty deletion ids but received trash-1 and trash-2; GREEN: trash-green.log.
- * Test Change Justification:
- * Reason category: requested behavior change.
- * Old behavior/assertion being replaced: bulk clear retained each row until its exit animation settled.
- * Why old assertion is no longer correct: clear is a collection action and must not animate every row.
- * Coverage preserved by: single batch dispatch, item delete and restore settlement checks remain.
- * Why this is not fitting the test to the implementation: the regression checks visible deletion state.
- *
- * Excludes:
- * - Compose UI trash layouts and pixel details.
- *
- * Test Change Justification:
- * - Reason category: App layer restructuring replaced page-based memo retention and viewport delete animations with LomoList system, extracted provider settings dialogs, and added conflict/startup orchestration.
- * - Old behavior/assertion being replaced: previous app-layer tests relied on monolithic settings dialogs, DeleteViewportEntry animation system, and pre-LomoList memo retention.
- * - Why old assertion is no longer correct: the app layer was restructured: settings dialogs are now provider-specific, DeleteViewportEntry files are removed in favor of LomoList components, and paged memo content uses new pagination source.
- * - Coverage preserved by: all existing scenarios retained; assertions updated to use new LomoList animation contracts, provider settings surfaces, and paging source APIs.
- * - Why this is not fitting the test to the implementation: tests verify observable ViewModel state, UI coordinator behavior, and screen rendering outcomes, not internal animation or dialog mechanics.
- */
 @OptIn(ExperimentalCoroutinesApi::class)
 class TrashViewModelTest : AppFunSpec() {
-    private val testDispatcher = StandardTestDispatcher()
-
-    private val createdViewModels = mutableListOf<TrashViewModel>()
-    private val repository = FakeMemoStore()
-    private val appConfigRepository = FakeAppConfigRepository()
-    private val imageMapProvider: MediaResolver = emptyMediaResolver()
-    private val memoUiMapper: MemoUiMapper =
-        testMemoUiMapper(
-            dispatcherProvider =
-            com.lomo.domain.usecase.SingleDispatcherProvider(testDispatcher),
-        )
-    private val engineReadinessRepository = FakeEngineReadinessRepository()
+    private val dispatcher = StandardTestDispatcher()
+    private val engine = FakeEngineReadinessRepository()
+    private val store = FakeMemoStore()
+    private val memo = collectionMemo("removed").copy(isDeleted = true)
 
     init {
-        extension(MainDispatcherExtension(testDispatcher))
+        extension(MainDispatcherExtension(dispatcher))
 
-        beforeTest {
-            repository.setActiveMemos(emptyList())
-            repository.setDeletedMemos(emptyList())
-            repository.resetCallCounts()
-            repository.deletePermanentlyOverride = null
-            repository.restoreMemoOverride = null
-        }
-
-        afterTest {
-            createdViewModels
-                .asReversed()
-                .forEach(::clearViewModel)
-            createdViewModels.clear()
-        }
-
-        test("given trash rows when clearing then one batch clears without retaining row animations") {
+        test("trash rows disappear on loss of read access and come back on the same screen") {
             runTest {
-                val firstMemo = memo("trash-1", LocalDate.of(2026, 3, 8), 9)
-                val secondMemo = memo("trash-2", LocalDate.of(2026, 3, 8), 10)
-                repository.setDeletedMemos(listOf(firstMemo, secondMemo))
-
-                val viewModel = createViewModel()
-                val pagingEmissions = mutableListOf<PagingData<MemoUiModel>>()
-                val collectJob = backgroundScope.launch {
-                    viewModel.pagedUiMemos.collect { pagingEmissions += it }
-                }
-                advanceUntilIdle()
-
-                viewModel.clearTrash()
+                store.setDeletedMemos(listOf(memo))
+                engine.publishProjectionFreshness(ProjectionFreshness.Unavailable)
+                val model = openTrash()
+                val page = present(model.pagedUiMemos, dispatcher)
                 runCurrent()
-
-                viewModel.deletingMemoIds.value shouldBe emptySet()
-                repository.clearTrashCallCount shouldBe 1
-                collectJob.cancel()
+                page.size shouldBe 0
+                engine.publishProjectionFreshness(ProjectionFreshness.Verified(0uL))
+                runCurrent()
+                page.snapshot().items.map { it.memo.id } shouldBe listOf("removed")
+                engine.publishProjectionFreshness(ProjectionFreshness.Unavailable)
+                runCurrent()
+                page.size shouldBe 0
             }
         }
 
-        test("delete permanently keeps collapse marker until trash animation settles after repository removal") {
+        test("clearing trash removes every row without retaining individual animations") {
             runTest {
-                val memo = memo("trash-delete", LocalDate.of(2026, 3, 8), 9)
-                repository.setDeletedMemos(listOf(memo))
-                val finishDelete = CompletableDeferred<Unit>()
-                repository.deletePermanentlyOverride = { _ ->
-                    finishDelete.await()
-                    repository.setDeletedMemos(emptyList())
-                }
-
-                val viewModel = createViewModel()
-                val pagingEmissions = mutableListOf<PagingData<MemoUiModel>>()
-                val collectJob = backgroundScope.launch {
-                    viewModel.pagedUiMemos.collect { pagingEmissions += it }
-                }
-                advanceUntilIdle()
-
-                viewModel.deletePermanently(memo, null)
+                store.setDeletedMemos(listOf(memo, collectionMemo("also-removed").copy(isDeleted = true)))
+                val model = openTrash()
+                model.clearTrash()
                 runCurrent()
-
-                viewModel.deletingMemoIds.value.contains(memo.id) shouldBe true
-
-                finishDelete.complete(Unit)
-                runCurrent()
-
-                viewModel.deletingMemoIds.value.contains(memo.id) shouldBe true
-
-                viewModel.onDeleteAnimationSettled(memo.id)
-                runCurrent()
-                viewModel.deletingMemoIds.value.contains(memo.id) shouldBe true
-
-                viewModel.exitAnimationRegistry.updateSourceKeys(emptySet())
-                runCurrent()
-                viewModel.deletingMemoIds.value.isEmpty() shouldBe true
-                collectJob.cancel()
+                store.currentDeletedMemos() shouldBe emptyList()
+                model.deletingMemoIds.value shouldBe emptySet()
+                model.errorMessage.value shouldBe null
             }
         }
 
-        test("restore keeps collapse marker until trash animation settles after repository removal") {
+        test("failed batch removal leaves the list and reports the rejection") {
             runTest {
-                val memo = memo("trash-restore", LocalDate.of(2026, 3, 8), 9)
-                repository.setDeletedMemos(listOf(memo))
-                val finishRestore = CompletableDeferred<Unit>()
-                repository.restoreMemoOverride = { _ ->
-                    finishRestore.await()
-                    repository.setDeletedMemos(emptyList())
+                store.setDeletedMemos(listOf(memo))
+                val rejecting = object : MemoTrashRepository by FakeMemoTrashRepository(store) {
+                    override suspend fun clearTrash(operationId: MemoOperationId) = error("batch rejected")
                 }
-
-                val viewModel = createViewModel()
-                val pagingEmissions = mutableListOf<PagingData<MemoUiModel>>()
-                val collectJob = backgroundScope.launch {
-                    viewModel.pagedUiMemos.collect { pagingEmissions += it }
-                }
-                advanceUntilIdle()
-
-                viewModel.restoreMemo(memo, null)
+                val model = openTrash(rejecting)
+                model.clearTrash()
                 runCurrent()
-
-                viewModel.deletingMemoIds.value.contains(memo.id) shouldBe true
-
-                finishRestore.complete(Unit)
-                runCurrent()
-
-                viewModel.deletingMemoIds.value.contains(memo.id) shouldBe true
-
-                viewModel.onDeleteAnimationSettled(memo.id)
-                runCurrent()
-                viewModel.deletingMemoIds.value.contains(memo.id) shouldBe true
-
-                viewModel.exitAnimationRegistry.updateSourceKeys(emptySet())
-                runCurrent()
-                viewModel.deletingMemoIds.value.isEmpty() shouldBe true
-                collectJob.cancel()
+                store.currentDeletedMemos() shouldBe listOf(memo)
+                model.errorMessage.value shouldBe "Failed to clear trash: batch rejected"
             }
         }
 
-        test("trash paging stays closed until the active projection is verified") {
+        for (restore in listOf(true, false)) {
+            val action = if (restore) "restore" else "delete permanently"
+            test("$action keeps the exit marker until both commit and animation finish") {
+                runTest {
+                    store.setDeletedMemos(listOf(memo))
+                    val finish = CompletableDeferred<Unit>()
+                    val model = openTrash()
+                    val restored = mutableListOf<String>()
+                    if (restore) {
+                        store.restoreMemoOverride = { finish.await() }
+                        model.restoreMemo(memo, null) { restored += it.id }
+                    } else {
+                        store.deletePermanentlyOverride = { finish.await() }
+                        model.deletePermanently(memo, null)
+                    }
+                    runCurrent()
+                    restored shouldBe emptyList()
+                    model.deletingMemoIds.value shouldBe setOf(memo.id)
+                    finish.complete(Unit)
+                    runCurrent()
+                    restored shouldBe if (restore) listOf(memo.id) else emptyList()
+                    model.deletingMemoIds.value shouldBe setOf(memo.id)
+                    model.exitAnimationRegistry.markExitAnimationSettled(memo.id)
+                    runCurrent()
+                    model.deletingMemoIds.value shouldBe setOf(memo.id)
+                    model.exitAnimationRegistry.updateSourceKeys(emptySet())
+                    runCurrent()
+                    model.deletingMemoIds.value shouldBe emptySet()
+                }
+            }
+        }
+
+        test("restore failure never focuses a memo that remains in trash") {
             runTest {
-                engineReadinessRepository.publishProjectionFreshness(
-                    com.lomo.domain.model.ProjectionFreshness.Unavailable,
-                )
-
-                val viewModel = createViewModel()
-                advanceUntilIdle()
-
-                viewModel.projectionReadable.value shouldBe false
-
-                engineReadinessRepository.publishProjectionFreshness(
-                    com.lomo.domain.model.ProjectionFreshness.Verified(0uL),
-                )
-                advanceUntilIdle()
-
-                viewModel.projectionReadable.value shouldBe true
+                store.setDeletedMemos(listOf(memo))
+                store.restoreMemoOverride = { error("restore rejected") }
+                val model = openTrash()
+                var focused = false
+                model.restoreMemo(memo, null) { focused = true }
+                runCurrent()
+                focused shouldBe false
+                model.errorMessage.value shouldBe "Failed to restore memo: restore rejected"
+                model.deletingMemoIds.value shouldBe emptySet()
+                store.currentDeletedMemos() shouldBe listOf(memo)
             }
         }
     }
 
-    private fun TestScope.createViewModel(): TrashViewModel = TrashViewModel(
-        diagnostics = FakeEngineDiagnosticsRecorder(),
-        memoTrashUseCase =
-        MemoTrashUseCase(
-            com.lomo.app.testing.fakes.FakeMemoTrashRepository(repository),
-        ),
-        appConfigStateProvider =
-        com.lomo.app.feature.common.AppConfigStateProvider(
-            workspaceSession = com.lomo.domain.usecase.ObserveWorkspaceSessionUseCase(engineReadinessRepository),
-            appConfigUiCoordinator = AppConfigUiCoordinator(appConfigRepository),
-            appPreferencesSnapshotRepository = appConfigRepository,
-            customFontStore = com.lomo.app.testing.fakes.FakeCustomFontStore(),
-            customFontHost = com.lomo.app.testing.fakes.testCustomFontHost(
-                com.lomo.app.testing.fakes.FakeCustomFontStore(),
-            ),
-            preferencesHealthRepository = com.lomo.app.testing.fakes.FakePreferencesHealthRepository(),
-            appScope = CoroutineScope(SupervisorJob() + testDispatcher),
-        ),
-        imageMapProvider = imageMapProvider,
-        memoUiMapper = memoUiMapper,
-        workspaceProjectionStateProvider = WorkspaceProjectionStateProvider(engineReadinessRepository),
-    ).also { viewModel ->
-        createdViewModels.add(viewModel)
-        collectWhileSubscribed(
-            viewModel.deletingMemoIds,
-            viewModel.projectionReadable,
+    private fun TestScope.openTrash(repository: MemoTrashRepository = FakeMemoTrashRepository(store)) = screen {
+        TrashViewModel(
+            diagnostics = FakeEngineDiagnosticsRecorder(),
+            memoTrashUseCase = MemoTrashUseCase(repository),
+            appConfigStateProvider = testAppConfig(engine),
+            imageMapProvider = MediaResolver(FakeMediaRepository(), backgroundScope),
+            memoUiMapper = testMemoUiMapper(dispatcherProvider = DispatcherProvider(dispatcher)),
         )
-    }
-
-    private fun clearViewModel(viewModel: TrashViewModel) {
-        ViewModel::class.java.getDeclaredMethod("clear\$lifecycle_viewmodel").invoke(viewModel)
-        testDispatcher.scheduler.advanceUntilIdle()
-    }
-
-    private fun memo(id: String, date: LocalDate, hour: Int): Memo = Memo(
-        id = id,
-        timestamp =
-        date
-            .atTime(hour, 0)
-            .atZone(ZoneId.systemDefault())
-            .toInstant()
-            .toEpochMilli(),
-        content = id,
-        rawContent = id,
-        dateKey = date.toString().replace("-", "_"),
-        localDate = date,
-    )
+    }.also { collectWhileSubscribed(it.deletingMemoIds, it.uiState) }
 }

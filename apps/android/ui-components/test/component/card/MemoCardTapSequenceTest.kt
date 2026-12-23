@@ -4,19 +4,6 @@ import com.lomo.ui.testing.UiComponentsFunSpec
 import io.kotest.assertions.throwables.shouldThrow
 import io.kotest.matchers.shouldBe
 
-/*
- * Behavior Contract:
- * Capability: immediate single-tap expansion and non-conflicting double-tap editing; UI; P1.
- * Scenarios:
- * Given a collapsed card, when the first tap releases, then it expands immediately.
- * Given a second release in the system double-tap window, then editing replaces a second toggle.
- * Given a timeout or interrupted sequence, then the next release is a new click.
- * Given an invalid clock or timing range, then the boundary rejects it.
- * Observable outcomes: expansion and editing state after each release, including time boundaries.
- * TDD proof: device RED/GREEN in reports/manual/memo-startup/memo-tap-*.log;
- * companion unit scenarios run through MemoCardTapSequenceTest.
- * Excludes: pixel motion and link/text-selection gesture dispatch.
- */
 class MemoCardTapSequenceTest : UiComponentsFunSpec() {
     init {
         test("given two quick releases when tapping then expansion starts immediately and editing does not collapse") {

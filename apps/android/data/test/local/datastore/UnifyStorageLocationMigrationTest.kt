@@ -8,31 +8,6 @@ import io.kotest.matchers.nulls.shouldBeNull
 import io.kotest.matchers.shouldBe
 import kotlinx.coroutines.test.runTest
 
-/*
- * Behavior Contract:
- * - Unit under test: UnifyStorageLocationMigration
- * - Owning layer: data
- * - Priority tier: P1
- * - Capability: migrate each storage area from dual uri/path keys onto one persisted location.
- *
- * Scenarios:
- * - Given both a legacy URI and a legacy path, when migration runs, then the URI becomes the
- *   unified location and both legacy keys disappear.
- * - Given only a legacy path, when migration runs, then that path becomes the unified location.
- * - Given a unified location plus leftover legacy keys, when migration runs, then the unified
- *   value is kept and leftover keys disappear.
- * - Given only a unified location, when shouldMigrate is asked, then it is false.
- *
- * Observable outcomes:
- * - Preferences after migrate(); shouldMigrate boolean.
- *
- * TDD proof:
- * - Fails before UnifyStorageLocationMigration exists because dual keys remain and there is no
- *   unified location key.
- *
- * Excludes:
- * - DataStore factory wiring, SAF permission grants, workspace engine restore.
- */
 class UnifyStorageLocationMigrationTest : DataFunSpec() {
     init {
         test("given both legacy uri and path when migrated then uri wins and legacy keys are removed") {

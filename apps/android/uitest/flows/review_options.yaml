@@ -1,7 +1,6 @@
 # Native review query options must apply, persist across re-entry and reset through the sheet.
 appId: com.lomo.app
 ---
-- launchApp
 - runFlow: setup_workspace.yaml
 - tapOn:
     id: "benchmark_main_drawer_button"

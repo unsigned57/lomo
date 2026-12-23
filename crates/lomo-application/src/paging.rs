@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use lomo_core::{LomoError, PageSize};
-use lomo_store::{MemoQuery, MemoSummary, PageCursor, ReminderSessionInput};
+use lomo_store::{MemoQuery, MemoSummary, PageCursor, ReminderPlan, ReminderWindow, SnoozeStore};
 
 use crate::{
     error::{cancelled, storage, validation},
@@ -55,14 +55,14 @@ pub struct ProjectionQueryStats {
     pub task_hits: u64,
     /// Microseconds spent building task views.
     pub task_build_micros: u64,
-    /// Reminder-session extractions performed.
+    /// Indexed reminder scans performed.
     pub reminder_builds: u64,
-    /// Reminder session sets served at an unchanged revision.
+    /// Alarm windows served without repeating an indexed scan.
     pub reminder_hits: u64,
 }
 
 /// One collected summary walk plus the projection revision it was read at.
-/// Downstream derivations (corpora, task views, reminder sessions) must key
+/// Downstream derivations (corpora and task views) must key
 /// themselves by `revision`, not by a fresh read — only the walked revision is
 /// proven self-consistent.
 pub struct SummaryWalk {
@@ -78,7 +78,7 @@ pub struct SummaryWalk {
 pub struct QueryProjection {
     summaries: lru::LruCache<(String, u64), Arc<[MemoSummary]>>,
     tasks: Option<(u64, Vec<Arc<TaskMemoProjection>>)>,
-    reminder_sessions: Option<(u64, Arc<[ReminderSessionInput]>)>,
+    reminder_window: Option<(u64, SnoozeStore, ReminderWindow)>,
     statistics: Option<(u64, StatisticsSnapshot, MemoStatistics)>,
     pub stats: ProjectionQueryStats,
 }
@@ -88,7 +88,7 @@ impl QueryProjection {
         Self {
             summaries: lru::LruCache::new(SUMMARY_WALK_ENTRIES),
             tasks: None,
-            reminder_sessions: None,
+            reminder_window: None,
             statistics: None,
             stats: ProjectionQueryStats::default(),
         }
@@ -181,22 +181,29 @@ impl QueryProjection {
         self.tasks = Some((revision, memos));
     }
 
-    pub fn reminder_sessions_at(&mut self, revision: u64) -> Option<Arc<[ReminderSessionInput]>> {
-        let (cached_revision, sessions) = self.reminder_sessions.as_ref()?;
-        if *cached_revision != revision {
-            return None;
-        }
-        self.stats.reminder_hits += 1;
-        Some(Arc::clone(sessions))
-    }
-
-    pub fn record_reminder_sessions(
+    pub fn reminder_plan_at(
         &mut self,
         revision: u64,
-        sessions: Arc<[ReminderSessionInput]>,
+        snooze: &SnoozeStore,
+        now: i64,
+    ) -> Option<ReminderPlan> {
+        let (stamp, previous, window) = self.reminder_window.as_ref()?;
+        if *stamp != revision || previous != snooze {
+            return None;
+        }
+        let plan = window.at(now)?;
+        self.stats.reminder_hits += 1;
+        Some(plan)
+    }
+
+    pub fn record_reminder_window(
+        &mut self,
+        revision: u64,
+        snooze: SnoozeStore,
+        window: ReminderWindow,
     ) {
         self.stats.reminder_builds += 1;
-        self.reminder_sessions = Some((revision, sessions));
+        self.reminder_window = Some((revision, snooze, window));
     }
 }
 

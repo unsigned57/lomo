@@ -289,7 +289,7 @@ fn advance_after_read(
     batch: &PlatformActionBatch,
     result: &PlatformBatchResult,
 ) -> Result<DriverAdvance, LomoError> {
-    let (_metadata, artifact) = read_to_exchange_output(first_applied_output(batch, result, 0)?)?;
+    let (metadata, artifact) = read_to_exchange_output(first_applied_output(batch, result, 0)?)?;
     let token = state.exchange_token.clone().ok_or_else(|| {
         corruption(
             "history_scan_exchange_token_missing",
@@ -335,7 +335,14 @@ fn advance_after_read(
     if !filename_matches {
         // The bytes are self-consistent; a foreign display name (typically an SAF provider
         // sanitizing the identity's `HH:mm:ss` colons) is repaired onto the filename law.
-        return plan_filename_repair(ctx, state, &path, &expected_filename, &token);
+        return plan_filename_repair(
+            ctx,
+            state,
+            &path,
+            &expected_filename,
+            &token,
+            metadata.evidence(),
+        );
     }
     let ordinal = state
         .emitted_total
@@ -387,6 +394,7 @@ fn plan_filename_repair(
     path: &str,
     expected_filename: &str,
     token: &str,
+    source: &lomo_core::ActionEvidence,
 ) -> Result<DriverAdvance, LomoError> {
     let expected_path =
         WorkspaceRelativePath::parse(&format!("{HISTORY_RECORD_DIRECTORY}/{expected_filename}"))?;
@@ -405,7 +413,7 @@ fn plan_filename_repair(
         ctx.capability(),
         to_core_path(&WorkspaceRelativePath::parse(path)?)?,
         to_core_path(&expected_path)?,
-        ExpectedFingerprint::absent(),
+        ExpectedFingerprint::matching(source.clone()),
         ExpectedFingerprint::absent(),
     );
     state.phase = HistoryScanPhase::Repair;

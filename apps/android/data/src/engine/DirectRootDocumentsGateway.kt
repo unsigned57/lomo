@@ -2,11 +2,8 @@ package com.lomo.data.engine
 
 import com.lomo.nativebridge.WorkspaceTarget
 import com.lomo.nativebridge.WriteMode
-import java.io.File
 import java.io.IOException
-import java.nio.ByteBuffer
 import java.nio.channels.Channels
-import java.nio.channels.FileChannel
 import java.nio.file.DirectoryIteratorException
 import java.nio.file.DirectoryNotEmptyException
 import java.nio.file.FileAlreadyExistsException
@@ -260,57 +257,22 @@ internal class DirectRootDocumentsGateway {
      * [arbitrate] runs on the live snapshot before any mutation, then create-vs-replace opens
      * and the atomic write land on the same pinned path.
      */
-    fun writeFromExchange(
+    fun write(
         grant: DirectCapabilityGrant,
         path: String,
-        bytes: ByteArray,
+        source: DocumentPayload,
         mode: WriteMode,
-        mimeType: String?,
-        arbitrate: WriteArbitration,
-    ): WriteOutcome {
-        arbitrate(stat(grant, WorkspaceTarget.Relative(path), SnapshotDigestMode.CONTENT))
-            ?.let { return WriteOutcome.Satisfied(it) }
-        ensureParentDirectory(grant, path)
-        return WriteOutcome.Written(
-            access.requireFileTarget(grant, path, mode).use { target ->
-                // behavior-contract: blocking-io-ok: runs on the platform batch executor / native job driver
-                access.writeAtomically(target) { channel ->
-                    channel.writeFully(ByteBuffer.wrap(bytes))
-                }
-                access
-                    .snapshot(
-                        target,
-                        WorkspaceTarget.Relative(path),
-                        bytes,
-                        SnapshotDigestMode.CONTENT,
-                    ).copy(mimeType = mimeType)
-            },
-        )
-    }
-
-    fun writeFromFile(
-        grant: DirectCapabilityGrant,
-        path: String,
-        source: File,
         mimeType: String?,
         arbitrate: WriteArbitration,
     ): WriteOutcome {
         val existing = stat(grant, WorkspaceTarget.Relative(path), SnapshotDigestMode.CONTENT)
         arbitrate(existing)?.let { return WriteOutcome.Satisfied(it) }
-        val mode = if (existing == null) WriteMode.CREATE else WriteMode.REPLACE
         ensureParentDirectory(grant, path)
         return WriteOutcome.Written(
             access.requireFileTarget(grant, path, mode).use { target ->
                 // behavior-contract: blocking-io-ok: runs on the platform batch executor / native job driver
                 access.writeAtomically(target) { channel ->
-                    source.inputStream().use { input ->
-                        val buffer = ByteArray(WRITE_CHUNK_BYTES)
-                        while (true) {
-                            val read = input.read(buffer)
-                            if (read < 0) break
-                            channel.writeFully(ByteBuffer.wrap(buffer, 0, read))
-                        }
-                    }
+                    source.copyVerifiedTo(Channels.newOutputStream(channel))
                 }
                 access
                     // The persisted bytes are re-hashed from the descriptor so the receipt verifies
@@ -393,10 +355,6 @@ internal class DirectRootDocumentsGateway {
 
     private val incompletePage: PlatformMetadataPage =
         PlatformMetadataPage(items = emptyList(), nextCursor = null, incomplete = true)
-
-    private companion object {
-        const val WRITE_CHUNK_BYTES = 64 * 1024
-    }
 }
 
 /**
@@ -465,10 +423,4 @@ private fun snapshotPageChildren(
     // behavior-contract: silent-result-ok: an unreadable child voids the listing to an
     // incomplete page at the call site, never a shorter one.
     null
-}
-
-private fun FileChannel.writeFully(buffer: ByteBuffer) {
-    while (buffer.hasRemaining()) {
-        write(buffer)
-    }
 }

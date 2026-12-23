@@ -8,16 +8,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withContext
 
-/*
- * Behavior Contract:
- * Capability: creation presentation returns to its owning UI scope after background rank lookup; owner: app; P1.
- * Scenarios:
- * - Given a rank lookup suspended on a worker, when it completes, then paging and viewport access run on the owner thread.
- * Observable outcomes: callback thread identity and entered committed memo identity.
- * TDD proof: target/lomo/reports/manual/four-bugs/creation-scope-red.log observes a worker callback;
- * GREEN: the same controlled worker completion returns to the owner.
- * Excludes: Android frame timing, durable storage latency and query ranking correctness.
- */
 class CreationScopeAffinityTest :
     FunSpec({
         test("given rank lookup completes on a worker then paging presentation resumes on the owning scope") {

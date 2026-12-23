@@ -6,36 +6,6 @@ import io.kotest.matchers.collections.shouldContainExactly
 import io.kotest.matchers.maps.shouldBeEmpty
 import io.kotest.matchers.shouldBe
 
-/*
- * Behavior Contract:
- * - Production scope: apps/android/app/src/feature/settings/FontVariationUiPolicy.kt
- * - Unit under test: FontVariationUiPolicy axis ordering, stepping, snapping, formatting, and
- *   override normalization for SettingsFontPage sliders.
- * - Owning layer: app feature/settings UI policy.
- * - Priority tier: P1.
- * - Capability: order visible OpenType variable axes deterministically, snap slider drags to
- *   ergonomic increments within declared bounds, format clean axis readout badges, and prune
- *   overrides equal to font defaults before persisting.
- *
- * Scenarios:
- * - Given mixed hidden, degenerate, custom, and standard OpenType axes, when orderVisibleAxes runs,
- *   then only editable non-hidden axes remain with wght/wdth/opsz/slnt/ital/GRAD ordered before
- *   custom tags.
- * - Given raw slider drag coordinates, when snapAxisValue runs, then values snap to ergonomic axis
- *   steps clamped inside [minValue, maxValue].
- * - Given an axis moved back to its defaultValue, when updateAxisOverride runs, then that key is
- *   removed from the persisted override map.
- *
- * Observable outcomes: ordered axis lists, snapped coordinates, formatted value strings, and
- * canonical normalized override maps.
- *
- * TDD proof:
- * - RED: `./kotlin test --include-module=app --include-classes=com.lomo.app.feature.settings.FontVariationUiPolicyTest`
- *   fails compilation until FontVariationUiPolicy helpers are implemented.
- * - GREEN: same command passes with all assertions green.
- *
- * Excludes: Compose slider gesture handling, localization resource lookup, and DataStore persistence.
- */
 class FontVariationUiPolicyTest : AppFunSpec() {
     init {
         test(

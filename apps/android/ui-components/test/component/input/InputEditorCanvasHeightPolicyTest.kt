@@ -8,24 +8,6 @@ import io.kotest.matchers.ints.shouldBeInRange
 import io.kotest.matchers.ints.shouldBeLessThanOrEqual
 import io.kotest.matchers.shouldBe
 
-/*
- * Behavior Contract:
- * Capability: the editor canvas morphs between the compact 3..6-line card and the long-form fill along
- *   one uniform path; owning layer: ui-components input; priority: P1.
- * Scenarios:
- * - Given the compact form, when the canvas range resolves, then text wraps between the 3- and 6-line heights.
- * - Given the long-form, when the canvas range resolves, then both bounds equal the available height.
- * - Given short, medium and tall text and expansion advancing in 1% steps, when the canvas height is realized,
- *   then it starts at the text's own compact height, ends at the available height and advances by the same
- *   share on every step: no first-frame jump (the old layout switched to "fill" at once) and no mid-flight stall.
- * - Given a window shorter than the compact minimum, when the range resolves, then it never exceeds the space.
- * - Given a spring sample outside 0..1, when the range resolves, then it stays between the two forms.
- * Observable outcomes: the returned min/max canvas heights in pixels and the height they realize for a text.
- * TDD proof: RED `./kotlin test --include-module=ui-components --include-classes='com.lomo.ui.component.input.InputEditorCanvasHeightPolicyTest'`
- *   with the stub reproducing the old wrap-or-fill switch failed the uniform-path scenario with a 1280px jump at
- *   the first step and the cramped-window scenario (240 should be <= 80); GREEN after interpolation.
- * Excludes: Compose measurement of the text field, IME insets and spring tuning.
- */
 class InputEditorCanvasHeightPolicyTest : UiComponentsFunSpec() {
     init {
         val compactMin = 120

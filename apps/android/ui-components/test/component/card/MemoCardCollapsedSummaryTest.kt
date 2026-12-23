@@ -8,36 +8,6 @@ import com.lomo.ui.component.markdown.MarkdownPresentationPolicy
 import com.lomo.ui.testing.UiComponentsFunSpec
 import io.kotest.matchers.shouldBe
 
-/*
- * Behavior Contract:
- * - Unit under test: buildMemoCardCollapsedSummary
- * - Owning layer: ui-components
- * - Priority tier: P2
- * - Capability: build clean collapsed summary text from presentation plan omitting inline tags and reminders.
- *
- * Scenarios:
- * - Given markdown document with tags and reminders, when collapsed summary is built, then tags and reminders are omitted.
- *
- * Observable outcomes:
- * - clean summary text without tag or reminder noise.
- *
- * TDD proof:
- * - Red before presentation plan integration: summary included raw tag/reminder text spans.
- *
- * Excludes:
- * - Compose card layout, full document rendering.
- * Test Change Justification:
- * - Reason category: production DTO field migration — attachmentDestinations replaced by
- *   typed attachments: List<MarkdownAttachment>.
- * - Old behavior/assertion being replaced: the attachmentDestinations = emptyList() fixture
- *   field.
- * - Why old assertion is no longer correct: the render IR field was renamed and retyped; the
- *   old parameter name no longer exists.
- * - Coverage preserved by: the same collapsed-summary assertions built on
- *   attachments = emptyList().
- * - Why this is not fitting the test to the implementation: fixture rename only; the asserted
- *   summary output is unchanged.
-*/
 class MemoCardCollapsedSummaryTest : UiComponentsFunSpec() {
     init {
         test(

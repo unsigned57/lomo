@@ -25,8 +25,7 @@ pub use error::{
     validation as media_validation,
 };
 pub use identity::{
-    ContentDigest, DIGEST_STREAM_CHUNK_BYTES, ExtensionClass, MediaMime, classify_extension,
-    read_magic_header, write_bytes_for_tests,
+    ContentDigest, DIGEST_STREAM_CHUNK_BYTES, MediaMime, classify_extension, read_magic_header,
 };
 pub use lease::{
     ArtifactId, STAGE_LEDGER_FILE, StageLease, StageLedger, StageOwnerKind, StageRecord,
@@ -40,7 +39,7 @@ pub use path::{MediaRelativePath, sharded_media_path, suggest_human_relative_pat
 pub use reference::ReferenceSource;
 pub use stage::{
     MediaSource, MediaStaged, STAGE_DIR_NAME, allocate_recording_target, discard_staged,
-    finalize_recording, resolve_received_final_relative_path, stage_media, stream_buffer_capacity,
+    finalize_recording, stage_media, stream_buffer_capacity,
 };
 
 pub use thumbnail::{

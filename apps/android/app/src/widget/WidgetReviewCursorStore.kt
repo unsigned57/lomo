@@ -1,6 +1,5 @@
 package com.lomo.app.widget
 
-import com.lomo.domain.usecase.DefaultDispatcherProvider
 import com.lomo.domain.usecase.DispatcherProvider
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -34,7 +33,7 @@ internal fun selectWidgetReviewItem(reviews: List<WidgetGlanceReviewItem>, curso
 
 internal class WidgetReviewCursorStore(
     private val file: File,
-    private val dispatcherProvider: DispatcherProvider = DefaultDispatcherProvider(),
+    private val dispatcherProvider: DispatcherProvider = DispatcherProvider.Default,
 ) {
     private val fileMutex = Mutex()
 

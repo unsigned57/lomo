@@ -2,7 +2,7 @@ package com.lomo.data.local.datastore
 
 import androidx.datastore.core.DataMigration
 import androidx.datastore.preferences.core.Preferences
-import com.lomo.data.webdav.WebDavCredentialStore
+import com.lomo.data.security.DefaultCredentialRepository
 import kotlinx.coroutines.CancellationException
 import timber.log.Timber
 
@@ -19,18 +19,16 @@ import timber.log.Timber
  * A pre-existing credential value wins over the stale plaintext copy — the plaintext only
  * ever fills an empty slot.
  */
-internal class LegacyWebDavUsernameDrainMigration(private val credentialStoreFactory: () -> WebDavCredentialStore) :
-    DataMigration<Preferences> {
+internal class LegacyWebDavUsernameDrainMigration(
+    private val credentialStoreFactory: () -> DefaultCredentialRepository,
+) : DataMigration<Preferences> {
     override suspend fun shouldMigrate(currentData: Preferences): Boolean =
         !currentData[LomoDataStoreKeys.WEBDAV_USERNAME].isNullOrBlank()
 
     override suspend fun migrate(currentData: Preferences): Preferences {
         val legacyUsername = currentData[LomoDataStoreKeys.WEBDAV_USERNAME]?.trim().orEmpty()
-        val credentialStore = credentialStoreFactory()
         try {
-            if (credentialStore.getUsername().isNullOrBlank()) {
-                credentialStore.setUsername(legacyUsername)
-            }
+            credentialStoreFactory().importLegacyWebDavUsername(legacyUsername)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Exception) {

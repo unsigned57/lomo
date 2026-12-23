@@ -5,32 +5,26 @@
 //! construction happens here so `lomo-sync` never depends on `lomo-git` (no crate cycle with
 //! git2).
 
-use std::{
-    collections::BTreeMap,
-    path::Path,
-    sync::{Arc, OnceLock},
-    time::Duration,
-};
+use std::{collections::BTreeMap, path::Path, sync::OnceLock, time::Duration};
 
 use boltffi::{data, export};
-use lomo_application::{SessionSyncSnapshot, UpdateMemoRequest, WorkspaceSession};
+use lomo_application::{MemoVersion, SessionSyncSnapshot, UpdateMemoRequest, WorkspaceSession};
 use lomo_core::{
     self as core, EphemeralSecretVault, ErrorCategory, LomoError, OperationId,
-    RelativeWorkspacePath, RetryDisposition, SecretLeaseId, SecretMaterial, SharedSecretVault,
+    RelativeWorkspacePath, RetryDisposition, SecretLeaseId, SecretMaterial,
 };
 use lomo_store::SyncLocalInventory;
 use lomo_sync::{
     self as sync, ConflictPage, ConflictPathRecord, ConflictPathStatus, ConflictResolution,
     ConflictSession, ConflictSessionPresence, ConflictSessionState, DiskLocalSnapshotPort,
-    LocalSyncPort, PartitionLocalPort, RemoteSyncPort, ResolvedLocalPullMutation,
-    StoreLocalSnapshotPort, SyncBackendConfig, SyncBackendKind, SyncCyclePlanSummary,
-    SyncPartition, SyncPartitionSelection, SyncPaths, advance_baseline_after_local_pull,
+    LocalSnapshot, LocalSyncPort, PartitionLocalPort, RemoteSyncPort, ResolvedLocalPullMutation,
+    SyncBackendConfig, SyncBackendKind, SyncCyclePlanSummary, SyncPartition,
+    SyncPartitionSelection, SyncPaths, advance_baseline_after_local_pull,
     collect_resolved_local_pull_mutations, connect_sync_remote_port, list_sync_conflicts,
     read_baseline_under, read_conflict_artifact, read_conflict_session_state, read_cycle_state,
     request_sync_cycle_cancel, reset_sync_control_tree, resolve_sync_conflicts,
-    run_composed_flat_sync_cycle, run_composed_partitioned_sync_cycle, run_composed_sync_cycle,
-    run_composed_sync_cycle_with_local_port, run_composed_sync_cycle_with_ports,
-    run_composed_sync_cycle_with_remote_port,
+    run_composed_partitioned_sync_cycle, run_composed_sync_cycle_with_local_port,
+    run_composed_sync_cycle_with_ports,
 };
 use lomo_workspace::MemoId;
 
@@ -45,9 +39,9 @@ const MAX_RESOLUTION_BATCH_ITEMS: usize = 100;
 /// Process-local ephemeral secret vault for dark host / host-test lease round-trips.
 ///
 /// Never durable across process death; journals and `WorkManager` inputs must only hold lease ids.
-fn process_secret_vault() -> &'static SharedSecretVault {
-    static VAULT: OnceLock<SharedSecretVault> = OnceLock::new();
-    VAULT.get_or_init(|| Arc::new(EphemeralSecretVault::new()))
+fn process_secret_vault() -> &'static EphemeralSecretVault {
+    static VAULT: OnceLock<EphemeralSecretVault> = OnceLock::new();
+    VAULT.get_or_init(EphemeralSecretVault::new)
 }
 
 fn boundary_err(code: &str, diagnostic: &str) -> LomoError {
@@ -227,14 +221,13 @@ pub struct SyncSecretLeaseDto {
 ///
 /// `backend_kind` selects which fields are meaningful: `webdav` uses `endpoint_url` + `identity`
 /// (username); `s3` uses `endpoint_url` + `identity` (access key id) + `s3_*`; `git` uses
-/// `endpoint_url` (remote URL) + `identity` (HTTPS username) + `git_*`; `hermetic_fake` uses only
-/// `remote_dataset_id`. Fields outside the selected kind must be empty — mixed shapes are
+/// `endpoint_url` (remote URL) + `identity` (HTTPS username) + `git_*`. Fields outside the selected kind must be empty — mixed shapes are
 /// rejected at the boundary rather than silently borrowed. Secrets never appear here; the secret
 /// travels via `secret_lease_id` only.
 #[data]
 #[derive(Clone, Debug, Default)]
 pub struct SyncBackendConfigDto {
-    /// `hermetic_fake` | `webdav` | `s3` | `git`.
+    /// `webdav` | `s3` | `git`.
     pub backend_kind: String,
     /// `WebDAV` base URL / S3 endpoint / Git remote URL.
     pub endpoint_url: String,
@@ -319,7 +312,7 @@ pub struct SyncCycleStatusDto {
     pub cycle_id: String,
     /// Identity fence the cycle ran under (`generation|dataset|remote-identity`).
     pub fence_key: String,
-    /// `hermetic_fake` | `webdav` | `s3` | `git` (empty when no record).
+    /// `webdav` | `s3` | `git` (empty when no record).
     pub backend_kind: String,
     pub session_id: String,
     pub apply_remote: bool,
@@ -357,7 +350,7 @@ pub struct SyncCycleStatusDto {
 #[data]
 #[derive(Clone, Debug, Default)]
 pub struct SyncBackendProbeDto {
-    /// `hermetic_fake` | `webdav` | `s3` | `git`.
+    /// `webdav` | `s3` | `git`.
     pub backend_kind: String,
     /// Remote entries observed by the probe listing across all pages.
     pub listed_entry_count: u32,
@@ -680,7 +673,7 @@ pub fn sync_issue_secret_lease(
     }
     let material = SecretMaterial::from_bytes(secret_bytes);
     let lease = process_secret_vault()
-        .put(material, Duration::from_millis(ttl_millis), None)
+        .put(material, Duration::from_millis(ttl_millis))
         .map_err(EngineError::from)?;
     Ok(SyncSecretLeaseDto {
         lease_id: lease.as_str().to_owned(),
@@ -801,13 +794,12 @@ fn cycle_record_to_dto(record: Option<sync::SyncCycleRecord>) -> SyncCycleStatus
 
 fn parse_backend_kind(kind: &str) -> Result<SyncBackendKind, EngineError> {
     match kind.trim().to_ascii_lowercase().as_str() {
-        "hermetic_fake" | "hermetic" | "fake" => Ok(SyncBackendKind::HermeticFake),
         "webdav" => Ok(SyncBackendKind::WebDav),
         "s3" => Ok(SyncBackendKind::S3),
         "git" => Ok(SyncBackendKind::Git),
         _ => Err(EngineError::from(boundary_err(
             "sync_ffi_backend_kind_invalid",
-            "backend_kind must be hermetic_fake|webdav|s3|git",
+            "backend_kind must be webdav|s3|git",
         ))),
     }
 }
@@ -839,19 +831,6 @@ fn backend_config_from_dto(dto: &SyncBackendConfigDto) -> Result<SyncBackendConf
     let dataset_id = dto.remote_dataset_id.trim().to_owned();
 
     match kind {
-        SyncBackendKind::HermeticFake => {
-            reject_stray_backend_field("endpoint_url", &dto.endpoint_url)?;
-            reject_stray_backend_field("identity", &dto.identity)?;
-            reject_stray_backend_field("s3_bucket", &dto.s3_bucket)?;
-            reject_stray_backend_field("s3_prefix", &dto.s3_prefix)?;
-            reject_stray_backend_field("s3_region", &dto.s3_region)?;
-            reject_stray_backend_field("git_branch", &dto.git_branch)?;
-            reject_stray_backend_field("git_author_name", &dto.git_author_name)?;
-            reject_stray_backend_field("git_author_email", &dto.git_author_email)?;
-            Ok(SyncBackendConfig::HermeticFake {
-                remote_dataset_id: dataset_id,
-            })
-        }
         SyncBackendKind::WebDav => {
             reject_stray_backend_field("s3_bucket", &dto.s3_bucket)?;
             reject_stray_backend_field("s3_prefix", &dto.s3_prefix)?;
@@ -903,49 +882,6 @@ fn backend_config_from_dto(dto: &SyncBackendConfigDto) -> Result<SyncBackendConf
     }
 }
 
-/// Runs one **production-shaped** owner cycle via `lomo-sync` composition.
-///
-/// Conversion only: resolves an optional process-local secret lease (material never journals),
-/// builds non-secret [`SyncBackendConfig`], opens real store local snapshot + protocol remote port
-/// (or hermetic fake remote for host proof), then returns the owner disposition summary.
-///
-/// Git: constructs `lomo-git` at this edge (app-private bare mirror under `.lomo/sync/v1/git-mirror`)
-/// and calls [`run_composed_sync_cycle_with_remote_port`] so `lomo-sync` stays free of `git2`.
-///
-/// Does **not** re-implement planner rules.
-///
-/// Session-less apply refuses pending `KeepRemote` / Merged local pulls
-/// (`sync_local_pull_requires_workspace_session`). Production apply cycles that may pull local
-/// documents must use [`LomoEngine::sync_run_cycle`] so writes go through `WorkspaceSession`.
-///
-/// # Errors
-///
-/// Validation for blank/oversize workspace, invalid backend kind, incomplete config, missing/expired
-/// lease when required; pending local pulls without a session; store open / adapter / planner
-/// boundary errors from the owner.
-#[export]
-#[expect(
-    clippy::needless_pass_by_value,
-    reason = "BoltFFI free-function boundary requires owned wire types"
-)]
-pub fn sync_run_cycle(
-    workspace_root: String,
-    private_state_root: String,
-    config: SyncBackendConfigDto,
-    secret_lease_id: String,
-    apply_remote: bool,
-) -> Result<SyncCyclePlanSummaryDto, EngineError> {
-    execute_composed_sync_cycle(
-        &workspace_root,
-        Path::new(&private_state_root),
-        &config,
-        &secret_lease_id,
-        apply_remote,
-        None,
-        false,
-    )
-}
-
 #[export]
 impl LomoEngine {
     /// Resolves sync control storage from the active owner, never from the user directory.
@@ -964,8 +900,7 @@ impl LomoEngine {
     ///
     /// # Errors
     ///
-    /// Session unavailable, Direct workspace mismatch, pending-pull apply / CAS failures, and the
-    /// same composed-cycle failures as [`sync_run_cycle`].
+    /// Session unavailable, Direct workspace mismatch, pending-pull apply / CAS failures, and backend errors.
     #[expect(
         clippy::needless_pass_by_value,
         reason = "BoltFFI instance boundary requires owned wire types"
@@ -977,15 +912,15 @@ impl LomoEngine {
         secret_lease_id: String,
         apply_remote: bool,
     ) -> Result<SyncCyclePlanSummaryDto, EngineError> {
-        require_engine_direct_workspace(self, Path::new(&workspace_root))?;
+        let workspace = require_workspace_root(&workspace_root)?;
+        require_engine_direct_workspace(self, workspace)?;
         let session = crate::session_ffi::session_arc(self)?;
         execute_composed_sync_cycle(
-            &workspace_root,
-            session.private_state_dir(),
+            workspace,
+            &session,
             &config,
             &secret_lease_id,
             apply_remote,
-            Some(session.as_ref()),
             false,
         )
     }
@@ -1001,18 +936,11 @@ impl LomoEngine {
         config: SyncBackendConfigDto,
         secret_lease_id: String,
     ) -> Result<SyncCyclePlanSummaryDto, EngineError> {
-        require_engine_direct_workspace(self, Path::new(&workspace_root))?;
+        let workspace = require_workspace_root(&workspace_root)?;
+        require_engine_direct_workspace(self, workspace)?;
         media_backend_config(&config)?;
         let session = crate::session_ffi::session_arc(self)?;
-        execute_composed_sync_cycle(
-            &workspace_root,
-            session.private_state_dir(),
-            &config,
-            &secret_lease_id,
-            true,
-            Some(session.as_ref()),
-            true,
-        )
+        execute_composed_sync_cycle(workspace, &session, &config, &secret_lease_id, true, true)
     }
 
     /// Runs the attachment lane against a configured object provider.
@@ -1121,7 +1049,7 @@ pub fn sync_workspace_generation(
 
 /// Clears durable `.lomo/sync/v1` control records for identity reset (not user Markdown/media).
 ///
-/// Serializes against [`sync_run_cycle`] via the workspace cycle lock.
+/// Serializes against [`LomoEngine::sync_run_cycle`] via the workspace cycle lock.
 ///
 /// # Errors
 ///
@@ -1251,26 +1179,6 @@ pub fn sync_probe_backend(
     })
 }
 
-/// Composes store local + `lomo-git` remote and runs the owner cycle.
-///
-/// Git wire fields are explicit: `endpoint_url` = remote URL (userinfo rejected by `lomo-git`),
-/// `identity` = HTTPS username (default `git` when a token lease is present), `git_branch`,
-/// `git_author_name`, `git_author_email`; the secret lease carries the token (may be empty for
-/// local bare remotes).
-fn run_composed_git_cycle(
-    workspace_root: &Path,
-    config: &SyncBackendConfig,
-    secret_material: Option<&[u8]>,
-    apply_remote: bool,
-) -> Result<SyncCyclePlanSummary, LomoError> {
-    let remote = connect_git_port(
-        &SyncPaths::for_control_root(workspace_root),
-        config,
-        secret_material,
-    )?;
-    run_composed_sync_cycle_with_remote_port(workspace_root, config, &remote, apply_remote)
-}
-
 /// Builds the `lomo-git` remote port for a Git backend (composition + probe share one
 /// construction path so `testConnection` exercises the same adapter as a real cycle).
 fn connect_git_port(
@@ -1369,7 +1277,7 @@ fn workspace_sync_directory(path: &str) -> bool {
 }
 
 fn attachment_directory(path: &str) -> bool {
-    matches!(path.split('/').next(), Some("images" | "voice" | "media"))
+    sync::is_sync_media_directory(path) && !lomo_workspace::layout::is_layout_year(path)
 }
 
 fn execute_media_cycle(
@@ -1407,7 +1315,7 @@ fn execute_media_cycle(
             sync::is_sync_media_path,
             sync::is_sync_media_directory,
         )?;
-        run_composed_flat_sync_cycle(&paths, config, &local, &remote, apply_remote)
+        run_composed_sync_cycle_with_ports(&paths, config, &local, &remote, apply_remote)
     }
     .map_err(EngineError::from)?;
     if apply_remote {
@@ -1416,10 +1324,8 @@ fn execute_media_cycle(
     Ok(cycle_summary_to_dto(summary))
 }
 
-fn local_snapshot_port(
-    snapshot: SessionSyncSnapshot,
-) -> Result<StoreLocalSnapshotPort, EngineError> {
-    StoreLocalSnapshotPort::from_store_snapshot(
+fn local_snapshot_port(snapshot: SessionSyncSnapshot) -> Result<LocalSnapshot, EngineError> {
+    LocalSnapshot::from_store_snapshot(
         snapshot.generation.as_str(),
         snapshot.documents.into_iter().map(|entry| {
             (
@@ -1464,7 +1370,7 @@ fn workspace_partition_snapshot(
 ) -> Result<impl LocalSyncPort + '_, LomoError> {
     let mut directories = BTreeMap::new();
     let generation = session.observe_sync_directories(|path, entry| {
-        if (!media_only || attachment_directory(path))
+        if (!media_only || sync::is_sync_media_directory(path))
             && let Some(partition) = SyncPartition::for_directory(path)
         {
             let handle = entry.document_handle().as_str();
@@ -1501,99 +1407,82 @@ fn workspace_partition_snapshot(
 }
 
 fn execute_composed_sync_cycle(
-    workspace_root: &str,
-    private_state_root: &Path,
+    workspace: &Path,
+    session: &WorkspaceSession,
     config_dto: &SyncBackendConfigDto,
     secret_lease_id: &str,
     apply_remote: bool,
-    session: Option<&WorkspaceSession>,
     cold_audit: bool,
 ) -> Result<SyncCyclePlanSummaryDto, EngineError> {
-    let workspace = require_workspace_root(workspace_root)?;
     let config = backend_config_from_dto(config_dto)?;
-    let paths = private_sync_paths(workspace, private_state_root);
+    let paths = private_sync_paths(workspace, session.private_state_dir());
 
     let secret_owned = resolve_secret_material(secret_lease_id)?;
     let secret_ref = secret_owned.as_deref();
     let _cycle_lock = acquire_workspace_cycle_lock(&paths)?;
 
-    if apply_remote && session.is_none() {
-        refuse_sessionless_local_pulls(&paths)?;
-    }
-
-    let summary = if let Some(session) = session {
-        let partitioned = matches!(config.kind(), SyncBackendKind::WebDav | SyncBackendKind::S3)
-            && session.workspace_layout_mode().map_err(EngineError::from)?
-                == Some(lomo_workspace::WorkspaceLayoutMode::Sharded);
-        if matches!(config, SyncBackendConfig::Git { .. }) {
-            let scope = git_sync_scope(&config);
-            let local = local_snapshot_port(
-                session
-                    .snapshot_sync_workspace_files(
-                        |path| scope.includes_path(path),
-                        |path| {
-                            workspace_sync_directory(path)
-                                && (config.git_includes_small_media()
-                                    || !attachment_directory(path))
-                        },
-                    )
-                    .map_err(EngineError::from)?,
-            )?;
-            let remote =
-                connect_git_port(&paths, &config, secret_ref).map_err(EngineError::from)?;
-            run_composed_sync_cycle_with_ports(&paths, &config, &local, &remote, apply_remote)
-                .map_err(EngineError::from)?
-        } else if matches!(config.kind(), SyncBackendKind::WebDav | SyncBackendKind::S3) {
-            if partitioned {
-                let local =
-                    workspace_partition_snapshot(session, false).map_err(EngineError::from)?;
-                let remote = connect_sync_remote_port(workspace, &paths, &config, secret_ref)
-                    .map_err(EngineError::from)?;
-                let selection = sync_partition_selection(session, cold_audit)?;
-                run_composed_partitioned_sync_cycle(
-                    &paths,
-                    &config,
-                    &local,
-                    remote.as_ref(),
-                    selection,
-                    apply_remote,
+    let partitioned = matches!(config.kind(), SyncBackendKind::WebDav | SyncBackendKind::S3)
+        && session.workspace_layout_mode().map_err(EngineError::from)?
+            == Some(lomo_workspace::WorkspaceLayoutMode::Sharded);
+    let summary = if matches!(config, SyncBackendConfig::Git { .. }) {
+        let scope = git_sync_scope(&config);
+        let local = local_snapshot_port(
+            session
+                .snapshot_sync_workspace_files(
+                    |path| scope.includes_path(path),
+                    |path| {
+                        workspace_sync_directory(path)
+                            && (config.git_includes_small_media() || !attachment_directory(path))
+                    },
                 )
-                .map_err(EngineError::from)?
-            } else {
-                let local = disk_local_snapshot(
-                    session,
-                    sync::is_owned_sync_user_path,
-                    workspace_sync_directory,
-                )?;
-                let remote = connect_sync_remote_port(workspace, &paths, &config, secret_ref)
-                    .map_err(EngineError::from)?;
-                run_composed_flat_sync_cycle(&paths, &config, &local, remote.as_ref(), apply_remote)
-                    .map_err(EngineError::from)?
-            }
-        } else {
-            let local = local_snapshot_port(
-                session
-                    .snapshot_sync_documents()
-                    .map_err(EngineError::from)?,
-            )?;
-            run_composed_sync_cycle_with_local_port(
+                .map_err(EngineError::from)?,
+        )?;
+        let remote = connect_git_port(&paths, &config, secret_ref).map_err(EngineError::from)?;
+        run_composed_sync_cycle_with_ports(&paths, &config, &local, &remote, apply_remote)
+            .map_err(EngineError::from)?
+    } else if matches!(config.kind(), SyncBackendKind::WebDav | SyncBackendKind::S3) {
+        if partitioned {
+            let local = workspace_partition_snapshot(session, false).map_err(EngineError::from)?;
+            let remote = connect_sync_remote_port(workspace, &paths, &config, secret_ref)
+                .map_err(EngineError::from)?;
+            let selection = sync_partition_selection(session, cold_audit)?;
+            run_composed_partitioned_sync_cycle(
                 &paths,
                 &config,
                 &local,
-                secret_ref,
+                remote.as_ref(),
+                selection,
+                apply_remote,
+            )
+            .map_err(EngineError::from)?
+        } else {
+            let local = disk_local_snapshot(
+                session,
+                sync::is_owned_sync_user_path,
+                workspace_sync_directory,
+            )?;
+            let remote = connect_sync_remote_port(workspace, &paths, &config, secret_ref)
+                .map_err(EngineError::from)?;
+            run_composed_sync_cycle_with_ports(
+                &paths,
+                &config,
+                &local,
+                remote.as_ref(),
                 apply_remote,
             )
             .map_err(EngineError::from)?
         }
-    } else if matches!(config, SyncBackendConfig::Git { .. }) {
-        run_composed_git_cycle(workspace, &config, secret_ref, apply_remote)
-            .map_err(EngineError::from)?
     } else {
-        run_composed_sync_cycle(workspace, &config, secret_ref, apply_remote)
+        let local = local_snapshot_port(
+            session
+                .snapshot_sync_documents()
+                .map_err(EngineError::from)?,
+        )?;
+        run_composed_sync_cycle_with_local_port(&paths, &config, &local, secret_ref, apply_remote)
             .map_err(EngineError::from)?
     };
 
-    if apply_remote && let Some(session) = session {
+    if apply_remote {
         apply_resolved_local_pulls_via_session(&paths, session, |path| {
             config.kind() != SyncBackendKind::Git || git_sync_scope(&config).includes_path(path)
         })?;
@@ -1621,29 +1510,6 @@ fn sync_partition_selection(
             year,
             month: date.month(),
         })
-    }
-}
-
-fn refuse_sessionless_local_pulls(paths: &SyncPaths) -> Result<(), EngineError> {
-    let pulls = pending_resolved_local_pulls(paths)?;
-    if pulls.is_empty() {
-        Ok(())
-    } else {
-        Err(EngineError::from(boundary_err(
-            "sync_local_pull_requires_workspace_session",
-            "KeepRemote/Merged local apply requires an open WorkspaceSession",
-        )))
-    }
-}
-
-fn pending_resolved_local_pulls(
-    paths: &SyncPaths,
-) -> Result<Vec<ResolvedLocalPullMutation>, EngineError> {
-    match read_conflict_session_state(paths).map_err(EngineError::from)? {
-        ConflictSessionState::Absent => Ok(Vec::new()),
-        ConflictSessionState::Present(session) => {
-            collect_resolved_local_pull_mutations(paths, &session).map_err(EngineError::from)
-        }
     }
 }
 
@@ -1774,6 +1640,16 @@ fn apply_one_local_pull(
             )));
         }
     };
+    let snapshot = session
+        .projected_memo(memo_id.as_str())
+        .map_err(EngineError::from)?
+        .filter(|memo| !memo.summary.is_trashed && memo.summary.source_path == mutation.path)
+        .ok_or_else(|| {
+            EngineError::from(boundary_err(
+                "sync_local_pull_memo_missing",
+                "the selected note is no longer in the local document",
+            ))
+        })?;
     let operation_id = OperationId::parse(&format!(
         "spull-{}-{}",
         conflict.conflict_revision, mutation.content_digest
@@ -1782,9 +1658,12 @@ fn apply_one_local_pull(
     session
         .update_memo(UpdateMemoRequest {
             operation_id,
-            memo_id,
+            version: MemoVersion {
+                id: memo_id,
+                revision: snapshot.summary.content_revision,
+                fingerprint: planning_fingerprint.to_owned(),
+            },
             content,
-            expected_document_fingerprint: planning_fingerprint.to_owned(),
             pending_promotes: Vec::new(),
         })
         .map_err(EngineError::from)?;

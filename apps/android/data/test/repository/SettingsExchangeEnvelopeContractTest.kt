@@ -17,45 +17,6 @@ import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.PBEKeySpec
 import javax.crypto.spec.SecretKeySpec
 
-/*
- * Behavior Contract:
- * - Unit under test: settings exchange envelope decoding/decryption.
- * - Owning layer: data.
- * - Priority tier: P0.
- * - Capability: envelope metadata is AEAD-authenticated for the current version, the wire payload
- *   carries an enforced settingsSchemaVersion, and wrong-password, corrupted and
- *   unsupported-version inputs surface as distinct failures.
- *
- * Scenarios:
- * - Given envelope metadata outside the pinned profile, when decoded, then it is rejected before
- *   key derivation.
- * - Given a version-2 envelope whose ciphertext was forged without AAD, when decrypted, then the
- *   GCM tag fails.
- * - Given a corrupted or unsupported envelope, when decoded, then it fails as
- *   MigrationEnvelopeException, not MigrationPasswordException.
- * - Given a wire payload with an unknown settingsSchemaVersion, when decoded, then it is refused.
- * - Given an oversized envelope text, when decoded, then it is rejected before parsing.
- *
- * Observable outcomes: MigrationPasswordException versus MigrationEnvelopeException, manifest
- * schemaVersion, tag verification failures.
- *
- * TDD proof:
- * - The AAD and distinct-failure arms fail RED against a version-blind single-exception decoder.
- *
- * Excludes:
- * - Credential storage, DataStore persistence and device-measured KDF work factors.
- *
- * Test Change Justification:
- * Reason category: Mechanical formatting and import alignment for SettingsExchangeEnvelopeContract.
- * Old behavior/assertion being replaced: None; existing scenario bodies and expected results are retained.
- * Why old assertion is no longer correct: Existing assertions remain correct. Layout, imports, and equivalent
- * fixture declaration syntax do not change their behavior.
- * Coverage preserved by: The existing scenarios, including envelope metadata outside the pinned profile is
- * rejected before key derivation; version 2 envelope metadata is AEAD-bound: ciphertext forged without AAD
- * fails the tag.
- * Why this is not fitting the test to the implementation: No expected result is relaxed or replaced; the
- * original behavior locks remain executable.
- */
 class SettingsExchangeEnvelopeContractTest : DataFunSpec() {
     init {
         test("envelope metadata outside the pinned profile is rejected before key derivation") {

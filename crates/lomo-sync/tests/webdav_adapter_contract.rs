@@ -1,56 +1,5 @@
-//! Test Change Justification:
-//! Reason category: mechanical migration.
-//! Old behavior/assertion being replaced: SHA2 digest formatting via `LowerHex`.
-//! Why old assertion is no longer correct: SHA2 0.11 returns byte arrays without `LowerHex`.
-//! Coverage preserved by: identical input bytes, expected strings, golden vectors and failures.
-//! Why this is not fitting the test to the implementation: only digest-to-text API spelling
-//! changes; the existing shared encoder retains the same fixed-width lowercase bytes.
-//!
-//! Behavior Contract (P5-05 `WebDAV` backend adapter)
-//!
-//! Capability: public [`RemoteSyncPort`] `WebDAV` adapter compiles/executes intents only; core owns
-//! direction/conflict/baseline/tombstone/retry. Hermetic fault server (repo-owned, no public
-//! network) exercises the host matrix.
-//!
-//! Scenarios:
-//! - Given a reachable endpoint, when preflight runs, then capabilities report `ETag`/`MOVE` facts.
-//! - Given recursive Depth=1 listing with all subtrees ok, when `list_remote` runs, then completeness
-//!   is Complete and path digests match `GET` bodies.
-//! - Given a subtree `PROPFIND` failure, when `list_remote` runs, then completeness is Incomplete.
-//! - Given `EnsurePresent` with If-None-Match, when publish succeeds, then Applied with new token.
-//! - Given `EnsurePresent` with stale If-Match, when publish hits 412, then `PreconditionFailed`.
-//! - Given `EnsureAbsent` with matching If-Match, when publish runs, then Applied.
-//! - Given HTTP 401/403/404/409/412/423/429/5xx, when transport maps status, then stable codes +
-//!   retry categories match the Stage-5 policy table.
-//! - Given Multi-Status with DOCTYPE/entity, oversized body, illegal href, or path traversal,
-//!   when listed, then incomplete snapshot (fail closed for deletes).
-//! - Given redirect `Policy::none`, when server returns 302 off-origin, then preflight is non-success
-//!   with `webdav_redirect_not_followed` (Network / `AfterUserAction`) and credentials are not
-//!   automatically replayed.
-//! - Given Multi-Status href with `%2F` inside one segment, when listed, then path-collision
-//!   fail-closed yields Incomplete (never invents hierarchy).
-//! - Given nested `EnsurePresent` when the server requires parent collections, when publish runs,
-//!   then `MKCOL` parents are ensured before PUT.
-//! - Given `WebDavAdapter` Incomplete listing + established baseline, when `plan_intents` runs,
-//!   then no `EnsureAbsent`.
-//! - Given Unicode path segments, when PUT then PROPFIND/GET round-trip, then relative path and
-//!   digest match.
-//! - Wave-13 residual: `list_remote_pages` override streams multi-page listings (each page ≤512)
-//!   without raising single-shot `RemoteSnapshot` past 512; Incomplete listing never authorizes
-//!   delete under `run_sync_cycle_streaming`; residual cycle can consume `WebDAV` paged listings
-//!   host-only (dark; no production DI).
-//!
-//! Performance contract: Given sibling uploads, when a publish batch runs, then successful
-//! parent collection observations are shared within that batch; every conditional upload is
-//! still applied and verified. A later publish re-observes parents; a failed parent observation
-//! is never cached as success. Excludes cross-batch caching and parallel mutation ordering.
-//! TDD proof: parent-batch-red.log observes 96 MKCOL calls instead of 3 for 32 siblings.
-//!
-//! Observable outcomes: [`RemoteCapabilities`], [`SnapshotCompleteness`], [`PathPublishStatus`],
-//! `LomoError` code/category/`retry_disposition` (via [`map_http_status`] + transport boundary),
-//! endpoint normalization rejections, streaming page sizes / completeness.
-//! Excludes: production DI, Kotlin SAF, S3/Git adapters, six real providers, arm64 device.
-//! Host-hermetic matrix only — not Nutstore/Nextcloud wire fidelity.
+#[path = "support/object_verification.rs"]
+mod object_verification;
 
 #[cfg(test)]
 #[expect(
@@ -75,11 +24,11 @@ mod tests {
 
     use lomo_core::{ErrorCategory, RetryDisposition};
     use lomo_sync::{
-        BaselineHead, BatchAtomicity, ContentDigest, FakeLocalPort, MAX_ACTION_PAGE_ITEMS,
-        MAX_WEBDAV_SNAPSHOT_ENTRIES, MapObjectSource, PathPublishStatus, PreparedRemoteBatch,
+        BaselineHead, BatchAtomicity, ContentDigest, LocalSnapshot, MAX_ACTION_PAGE_ITEMS,
+        MAX_WEBDAV_SNAPSHOT_ENTRIES, MapRemoteObjectSource, PathPublishStatus, PreparedRemoteBatch,
         ProviderNeutralIntent, RemoteDigestFact, RemoteSyncPort, SessionKind, SnapshotCompleteness,
         SyncIdentityFence, SyncPath, SyncSession, TombstoneSet, VerifyExpectation, WebDavAdapter,
-        WebDavCredentials, WebDavEndpoint, WebDavObjectSource, connect_map_source, error_category,
+        WebDavCredentials, WebDavEndpoint, connect_workspace_webdav, error_category,
         is_same_origin, map_http_status, plan_intents, run_sync_cycle_streaming,
     };
     use lomo_workspace::{RemoteDatasetId, RemoteIdentityDigest, WorkspaceGenerationId};
@@ -772,10 +721,10 @@ mod tests {
 
     fn adapter_with(
         server: &FaultServer,
-        objects: MapObjectSource,
-    ) -> (tempfile::TempDir, WebDavAdapter<MapObjectSource>) {
+        objects: MapRemoteObjectSource,
+    ) -> (tempfile::TempDir, WebDavAdapter<MapRemoteObjectSource>) {
         let dir = tempdir().expect("temp");
-        let adapter = connect_map_source(
+        let adapter = connect_workspace_webdav(
             &server.base_url(),
             "user",
             "secret-pass",
@@ -833,7 +782,7 @@ mod tests {
     #[test]
     fn preflight_reports_etag_and_move_capabilities() {
         let server = FaultServer::start();
-        let (_dir, adapter) = adapter_with(&server, MapObjectSource::default());
+        let (_dir, adapter) = adapter_with(&server, MapRemoteObjectSource::default());
         let caps = adapter.preflight().expect("preflight");
         assert!(caps.supports_etag);
         assert!(caps.conditional_write);
@@ -857,7 +806,7 @@ mod tests {
     fn publish_refuses_conditional_writes_when_capability_probe_fails() {
         let server = FaultServer::start();
         let body = b"capability-gated";
-        let mut objects = MapObjectSource::default();
+        let mut objects = MapRemoteObjectSource::default();
         objects
             .objects
             .insert("memo/cap.md".to_owned(), body.to_vec());
@@ -904,7 +853,7 @@ mod tests {
     fn remote_capabilities_memoized_per_adapter_instance() {
         let server = FaultServer::start();
         let body = b"memoized";
-        let mut objects = MapObjectSource::default();
+        let mut objects = MapRemoteObjectSource::default();
         objects
             .objects
             .insert("memo/memo.md".to_owned(), body.to_vec());
@@ -926,7 +875,7 @@ mod tests {
         let server = FaultServer::start();
         let body = b"hello-memo";
         server.put_object("memo/a.md", body);
-        let (_dir, adapter) = adapter_with(&server, MapObjectSource::default());
+        let (_dir, adapter) = adapter_with(&server, MapRemoteObjectSource::default());
         let snap = adapter.list_remote().expect("list");
         assert_eq!(snap.completeness, SnapshotCompleteness::Complete);
         assert_eq!(snap.entries.len(), 1);
@@ -949,7 +898,7 @@ mod tests {
             propfind_fail_prefix: Some("broken".to_owned()),
             ..FaultConfig::default()
         });
-        let (_dir, adapter) = adapter_with(&server, MapObjectSource::default());
+        let (_dir, adapter) = adapter_with(&server, MapRemoteObjectSource::default());
         let snap = adapter.list_remote().expect("list");
         assert_eq!(snap.completeness, SnapshotCompleteness::Incomplete);
         assert!(
@@ -966,7 +915,7 @@ mod tests {
         let server = FaultServer::start();
         let body = b"new-bytes";
         let digest = digest_of(body);
-        let mut objects = MapObjectSource::default();
+        let mut objects = MapRemoteObjectSource::default();
         objects
             .objects
             .insert("memo/new.md".to_owned(), body.to_vec());
@@ -997,7 +946,7 @@ mod tests {
         let server = FaultServer::start();
         server.put_object("memo/x.md", b"current");
         let body = b"updated";
-        let mut objects = MapObjectSource::default();
+        let mut objects = MapRemoteObjectSource::default();
         objects
             .objects
             .insert("memo/x.md".to_owned(), body.to_vec());
@@ -1023,7 +972,7 @@ mod tests {
         let server = FaultServer::start();
         server.put_object("memo/z.md", b"delete-me");
         let etag = server.etag_of("memo/z.md");
-        let (_dir, adapter) = adapter_with(&server, MapObjectSource::default());
+        let (_dir, adapter) = adapter_with(&server, MapRemoteObjectSource::default());
         let batch = PreparedRemoteBatch::new(
             BatchAtomicity::PerPath,
             vec![ProviderNeutralIntent::EnsureAbsent {
@@ -1049,7 +998,7 @@ mod tests {
         server.put_object("memo/keep.md", b"remote");
         let etag_before = server.etag_of("memo/keep.md");
         let body = b"local-bytes";
-        let mut objects = MapObjectSource::default();
+        let mut objects = MapRemoteObjectSource::default();
         objects
             .objects
             .insert("memo/keep.md".to_owned(), body.to_vec());
@@ -1222,7 +1171,7 @@ mod tests {
                 force_status: Some(("PROPFIND".to_owned(), status)),
                 ..FaultConfig::default()
             });
-            let (_dir, adapter) = adapter_with(server, MapObjectSource::default());
+            let (_dir, adapter) = adapter_with(server, MapRemoteObjectSource::default());
             let err = adapter.preflight().expect_err("auth preflight");
             assert_eq!(err.code(), code, "status {status}");
             assert_eq!(error_category(&err), category, "status {status}");
@@ -1246,7 +1195,7 @@ mod tests {
                 ..FaultConfig::default()
             });
             let body = b"x";
-            let mut objects = MapObjectSource::default();
+            let mut objects = MapRemoteObjectSource::default();
             objects.objects.insert("t.md".to_owned(), body.to_vec());
             let (_dir, adapter) = adapter_with(server, objects);
             let batch = PreparedRemoteBatch::new(
@@ -1259,15 +1208,15 @@ mod tests {
             )
             .expect("batch");
             let receipt = adapter.publish(&batch).expect("publish maps path status");
-            match &receipt.path_results[0].1 {
-                PathPublishStatus::Failed { code: c } => assert_eq!(c, code, "status {status}"),
-                PathPublishStatus::PreconditionFailed if *status == 412 => {}
-                PathPublishStatus::Applied { .. }
-                | PathPublishStatus::PreconditionFailed
-                | PathPublishStatus::Skipped => {
-                    panic!("status {status} unexpected {:?}", receipt.path_results[0].1)
-                }
-            }
+            let [(target, outcome)] = receipt.path_results.as_slice() else {
+                panic!("one path per attempted write, got {receipt:?}");
+            };
+            assert_eq!(target, &path("t.md"));
+            assert!(
+                matches!(outcome, PathPublishStatus::Failed { code: actual } if actual == code)
+                    || (*status == 412 && *outcome == PathPublishStatus::PreconditionFailed),
+                "status {status}: {outcome:?}",
+            );
         }
     }
 
@@ -1286,7 +1235,7 @@ mod tests {
             inject_doctype: true,
             ..FaultConfig::default()
         });
-        let (_dir, adapter) = adapter_with(&server, MapObjectSource::default());
+        let (_dir, adapter) = adapter_with(&server, MapRemoteObjectSource::default());
         let snap = adapter.list_remote().expect("list");
         assert_eq!(snap.completeness, SnapshotCompleteness::Incomplete);
     }
@@ -1298,7 +1247,7 @@ mod tests {
             inject_off_origin_href: true,
             ..FaultConfig::default()
         });
-        let (_dir, adapter) = adapter_with(&server, MapObjectSource::default());
+        let (_dir, adapter) = adapter_with(&server, MapRemoteObjectSource::default());
         let snap = adapter.list_remote().expect("list");
         assert_eq!(snap.completeness, SnapshotCompleteness::Incomplete);
 
@@ -1317,7 +1266,7 @@ mod tests {
             oversized_multistatus_pad: 2 * 1_048_576 + 64,
             ..FaultConfig::default()
         });
-        let (_dir, adapter) = adapter_with(&server, MapObjectSource::default());
+        let (_dir, adapter) = adapter_with(&server, MapRemoteObjectSource::default());
         let snap = adapter.list_remote().expect("list");
         assert_eq!(snap.completeness, SnapshotCompleteness::Incomplete);
     }
@@ -1329,7 +1278,7 @@ mod tests {
             redirect_off_origin: true,
             ..FaultConfig::default()
         });
-        let (_dir, adapter) = adapter_with(&server, MapObjectSource::default());
+        let (_dir, adapter) = adapter_with(&server, MapRemoteObjectSource::default());
         // Policy::none: 302 is non-success; Authorization must never be replayed after hop.
         let err = adapter
             .preflight()
@@ -1345,7 +1294,7 @@ mod tests {
     #[test]
     fn basic_auth_header_wire_format_matches_rfc7617() {
         let server = FaultServer::start();
-        let (_dir, adapter) = adapter_with(&server, MapObjectSource::default());
+        let (_dir, adapter) = adapter_with(&server, MapRemoteObjectSource::default());
         adapter.preflight().expect("preflight");
         let sent = server.authorization_headers();
         // adapter_with uses user/secret-pass → RFC 4648 base64("user:secret-pass").
@@ -1364,7 +1313,7 @@ mod tests {
             inject_path_collision_href: true,
             ..FaultConfig::default()
         });
-        let (_dir, adapter) = adapter_with(&server, MapObjectSource::default());
+        let (_dir, adapter) = adapter_with(&server, MapRemoteObjectSource::default());
         let snap = adapter.list_remote().expect("list");
         assert_eq!(
             snap.completeness,
@@ -1389,7 +1338,7 @@ mod tests {
         });
         let body = b"nested-body";
         let rel = "memo/nested/deep.md";
-        let mut objects = MapObjectSource::default();
+        let mut objects = MapRemoteObjectSource::default();
         objects.objects.insert(rel.to_owned(), body.to_vec());
         let (_dir, adapter) = adapter_with(&server, objects);
         let batch = PreparedRemoteBatch::new(
@@ -1430,7 +1379,7 @@ mod tests {
             ..FaultConfig::default()
         });
         let body = b"shared-parent-body";
-        let mut objects = MapObjectSource::default();
+        let mut objects = MapRemoteObjectSource::default();
         let intents = (0..32)
             .map(|index| {
                 let relative = format!("media/pictures/2026/{index}.bin");
@@ -1493,7 +1442,7 @@ mod tests {
             ..FaultConfig::default()
         });
         let body = b"parent-failure-body";
-        let mut objects = MapObjectSource::default();
+        let mut objects = MapRemoteObjectSource::default();
         let intents = ["media/album/first.bin", "media/album/second.bin"]
             .into_iter()
             .map(|relative| {
@@ -1535,7 +1484,7 @@ mod tests {
             propfind_fail_prefix: Some("memo".to_owned()),
             ..FaultConfig::default()
         });
-        let (_dir, adapter) = adapter_with(&server, MapObjectSource::default());
+        let (_dir, adapter) = adapter_with(&server, MapRemoteObjectSource::default());
         let snap = adapter.list_remote().expect("list");
         assert_eq!(snap.completeness, SnapshotCompleteness::Incomplete);
 
@@ -1546,7 +1495,7 @@ mod tests {
             &digest_of(b"gone"),
             "tok-ghost".to_owned(),
         );
-        let local = lomo_sync::LocalSnapshot {
+        let local = LocalSnapshot {
             entries: Vec::new(),
             workspace_generation: None,
         };
@@ -1580,7 +1529,7 @@ mod tests {
         let body = "你好世界".as_bytes();
         let digest = digest_of(body);
         let rel = "memo/笔记.md";
-        let mut objects = MapObjectSource::default();
+        let mut objects = MapRemoteObjectSource::default();
         objects.objects.insert(rel.to_owned(), body.to_vec());
         let (_dir, adapter) = adapter_with(&server, objects);
         let batch = PreparedRemoteBatch::new(
@@ -1617,37 +1566,52 @@ mod tests {
     #[test]
     fn verify_reads_digest_and_absent_paths() {
         let server = FaultServer::start();
-        let body = b"verify-me";
-        server.put_object("memo/v.md", body);
-        let (_dir, adapter) = adapter_with(&server, MapObjectSource::default());
-        let verified = adapter
-            .verify(&[
-                VerifyExpectation {
-                    path: path("memo/v.md"),
-                    expected_digest: Some(digest_of(body)),
-                    expected_token: None,
-                },
-                VerifyExpectation {
-                    path: path("memo/missing.md"),
-                    expected_digest: None,
-                    expected_token: None,
-                },
-            ])
+        server.put_object("memo/v.md", b"verify-me");
+        let (dir, adapter) = adapter_with(&server, MapRemoteObjectSource::default());
+        crate::object_verification::verify_objects(
+            &adapter,
+            &digest_of(b"verify-me"),
+            &digest_of(b"changed"),
+            &server.etag_of("memo/v.md"),
+            || {
+                server.set_faults(FaultConfig {
+                    force_status: Some(("GET".to_owned(), 500)),
+                    ..FaultConfig::default()
+                });
+            },
+        )
+        .expect("verify remote evidence");
+        assert_eq!(dir.path().read_dir().expect("staging").count(), 0);
+    }
+
+    #[test]
+    fn a_weak_validator_cannot_confirm_the_wrong_body() {
+        let server = FaultServer::start();
+        server.put_object("memo/v.md", b"new body");
+        let weak = "W/\"unchanged\"";
+        server
+            .store
+            .lock()
+            .expect("objects")
+            .get_mut("memo/v.md")
+            .expect("object")
+            .etag = weak.to_owned();
+        let (_dir, adapter) = adapter_with(&server, MapRemoteObjectSource::default());
+        let target = path("memo/v.md");
+        let result = adapter
+            .verify(&[VerifyExpectation {
+                path: target.clone(),
+                expected_token: Some(weak.to_owned()),
+                expected_digest: Some(digest_of(b"previous body")),
+            }])
             .expect("verify");
-        assert_eq!(verified.results.len(), 2);
-        match &verified.results[0] {
-            lomo_sync::VerifyStatus::Verified { digest, .. } => {
-                assert_eq!(digest.as_str(), digest_of(body).as_str());
-            }
-            lomo_sync::VerifyStatus::Failed { .. }
-            | lomo_sync::VerifyStatus::AbsentVerified { .. } => {
-                panic!("expected verified present, got {:?}", verified.results[0])
-            }
-        }
-        assert!(matches!(
-            verified.results[1],
-            lomo_sync::VerifyStatus::AbsentVerified { .. }
-        ));
+        assert_eq!(
+            result.results,
+            [lomo_sync::VerifyStatus::Failed {
+                path: target,
+                code: "verify_digest_mismatch".to_owned(),
+            }]
+        );
     }
 
     #[test]
@@ -1660,13 +1624,25 @@ mod tests {
     }
 
     #[test]
-    fn object_source_digest_mismatch_fails_closed() {
-        let mut objects = MapObjectSource::default();
-        objects.objects.insert("a.md".to_owned(), b"bytes".to_vec());
-        let err = objects
-            .load_bytes(&path("a.md"), &digest_of(b"other"))
-            .expect_err("mismatch");
-        assert_eq!(err.code(), "webdav_object_source_digest_mismatch");
+    fn a_changed_local_file_is_never_uploaded_under_the_planned_digest() {
+        let server = FaultServer::start();
+        let objects = MapRemoteObjectSource::from_entries([("a.md", b"changed".to_vec())]);
+        let (_dir, adapter) = adapter_with(&server, objects);
+        let batch = PreparedRemoteBatch::new(
+            BatchAtomicity::PerPath,
+            vec![ProviderNeutralIntent::EnsurePresent {
+                path: path("a.md"),
+                digest: digest_of(b"planned"),
+                expected_remote_token: None,
+            }],
+        )
+        .expect("publish batch");
+        let receipt = adapter.publish(&batch).expect("publish result");
+        assert!(matches!(
+            receipt.path_results.as_slice(),
+            [(_, PathPublishStatus::Failed { .. })]
+        ));
+        assert!(!server.has("a.md"));
     }
 
     // --- Wave-13 residual: WebDAV list_remote_pages multi-page stream (mirror S3) ---
@@ -1681,7 +1657,7 @@ mod tests {
             let name = format!("p{index}.md");
             server.put_object(&format!("memo/{name}"), name.as_bytes());
         }
-        let (_dir, adapter) = adapter_with(&server, MapObjectSource::default());
+        let (_dir, adapter) = adapter_with(&server, MapRemoteObjectSource::default());
 
         let stream = adapter.list_remote_pages().expect("list pages");
         assert_eq!(stream.overall_completeness, SnapshotCompleteness::Complete);
@@ -1712,7 +1688,7 @@ mod tests {
             let name = format!("scale-{index:04}.md");
             server.put_object(&format!("memo/{name}"), name.as_bytes());
         }
-        let (_dir, adapter) = adapter_with(&server, MapObjectSource::default());
+        let (_dir, adapter) = adapter_with(&server, MapRemoteObjectSource::default());
 
         let snap = adapter.list_remote().expect("single-shot list");
         assert_eq!(snap.completeness, SnapshotCompleteness::Incomplete);
@@ -1733,7 +1709,8 @@ mod tests {
         assert_eq!(stream.overall_completeness, SnapshotCompleteness::Complete);
 
         // Wire residual cycle consumption: multi-page stream → plan without single-shot materialize.
-        let local = FakeLocalPort {
+        let local = LocalSnapshot {
+            workspace_generation: None,
             entries: Vec::new(),
         };
         let session = SyncSession::new(fence(), SessionKind::Incremental, "webdav-stream-pages")
@@ -1760,23 +1737,12 @@ mod tests {
     fn list_remote_pages_incomplete_never_authorizes_delete_in_streaming_cycle() {
         let server = FaultServer::start();
         server.put_object("memo/a.md", b"a");
+        server.put_object("broken/missing.md", b"unavailable");
         server.set_faults(FaultConfig {
-            propfind_fail_prefix: Some(String::new()),
+            propfind_fail_prefix: Some("broken".to_owned()),
             ..FaultConfig::default()
         });
-        // Force incomplete via adapter injection after construction: list root fails → Incomplete.
-        // Prefer force_incomplete on adapter when propfind fail on empty prefix is too aggressive.
-        let dir = tempdir().expect("temp");
-        let adapter = connect_map_source(
-            &server.base_url(),
-            "user",
-            "secret-pass",
-            dir.path(),
-            MapObjectSource::default(),
-            Duration::from_secs(3),
-        )
-        .expect("connect")
-        .with_force_incomplete(true);
+        let (_dir, adapter) = adapter_with(&server, MapRemoteObjectSource::default());
 
         let stream = adapter.list_remote_pages().expect("pages");
         assert_eq!(
@@ -1787,11 +1753,12 @@ mod tests {
         let mut baseline = BaselineHead::empty();
         baseline.fence = Some(fence());
         baseline.upsert(
-            &path("memo/missing.md"),
+            &path("broken/missing.md"),
             &ContentDigest::parse(&"ab".repeat(32)).expect("d"),
             "tok-miss".to_owned(),
         );
-        let local = FakeLocalPort {
+        let local = LocalSnapshot {
+            workspace_generation: None,
             entries: Vec::new(),
         };
         let session =
@@ -1810,7 +1777,7 @@ mod tests {
     #[test]
     fn hot_sync_does_not_list_remote_only_historical_partitions_but_cold_audit_discovers_them() {
         use lomo_sync::{
-            StoreLocalSnapshotPort, SyncBackendConfig, SyncPartitionSelection, SyncPaths,
+            LocalSnapshot, SyncBackendConfig, SyncPartitionSelection, SyncPaths,
             run_composed_partitioned_sync_cycle,
         };
 
@@ -1818,12 +1785,12 @@ mod tests {
         server.put_object("2026/2026_11_01.md", b"recent remote");
         server.put_object("2000/2000_01_01.md", b"historical remote");
         let dir = tempdir().expect("temp");
-        let adapter = connect_map_source(
+        let adapter = connect_workspace_webdav(
             &server.base_url(),
             "user",
             "secret-pass",
             dir.path(),
-            MapObjectSource::default(),
+            MapRemoteObjectSource::default(),
             Duration::from_secs(5),
         )
         .expect("connect");
@@ -1834,7 +1801,7 @@ mod tests {
             remote_dataset_id: "partition-contract".to_owned(),
         };
         let generation = WorkspaceGenerationId::mint().expect("generation");
-        let local = StoreLocalSnapshotPort::from_store_snapshot(
+        let local = LocalSnapshot::from_store_snapshot(
             generation.as_str(),
             std::iter::empty::<(String, String)>(),
         )
@@ -1868,13 +1835,13 @@ mod tests {
     #[test]
     fn first_sharded_sync_rejects_a_remote_still_using_flat_journals() {
         use lomo_sync::{
-            StoreLocalSnapshotPort, SyncBackendConfig, SyncPartitionSelection, SyncPaths,
+            LocalSnapshot, SyncBackendConfig, SyncPartitionSelection, SyncPaths,
             run_composed_partitioned_sync_cycle,
         };
 
         let server = FaultServer::start();
         server.put_object("2025_11_01.md", b"legacy journal");
-        let (dir, adapter) = adapter_with(&server, MapObjectSource::default());
+        let (dir, adapter) = adapter_with(&server, MapRemoteObjectSource::default());
         let paths = SyncPaths::for_control_root(dir.path());
         let config = SyncBackendConfig::WebDav {
             endpoint_url: server.base_url(),
@@ -1882,7 +1849,7 @@ mod tests {
             remote_dataset_id: "remote-legacy-layout".to_owned(),
         };
         let generation = WorkspaceGenerationId::mint().expect("generation");
-        let local = StoreLocalSnapshotPort::from_store_snapshot(
+        let local = LocalSnapshot::from_store_snapshot(
             generation.as_str(),
             std::iter::empty::<(String, String)>(),
         )
@@ -1922,12 +1889,12 @@ mod tests {
             ..FaultConfig::default()
         });
         let dir = tempdir().expect("temp");
-        let adapter = connect_map_source(
+        let adapter = connect_workspace_webdav(
             &server.base_url(),
             "user",
             "secret-pass",
             dir.path(),
-            MapObjectSource::default(),
+            MapRemoteObjectSource::default(),
             Duration::from_secs(5),
         )
         .expect("connect");
@@ -1970,7 +1937,7 @@ mod tests {
             )),
             ..FaultConfig::default()
         });
-        let (_dir, adapter) = adapter_with(&server, MapObjectSource::default());
+        let (_dir, adapter) = adapter_with(&server, MapRemoteObjectSource::default());
         let snap = adapter.list_remote().expect("list");
         assert_eq!(
             snap.entries[0].path.as_str(),
@@ -1990,7 +1957,7 @@ mod tests {
             )),
             ..FaultConfig::default()
         });
-        let (_dir, adapter) = adapter_with(&server, MapObjectSource::default());
+        let (_dir, adapter) = adapter_with(&server, MapRemoteObjectSource::default());
         let snap = adapter.list_remote().expect("list");
         assert_eq!(
             snap.entries[0].path.as_str(),
@@ -2011,7 +1978,7 @@ mod tests {
             )),
             ..FaultConfig::default()
         });
-        let (_dir, adapter) = adapter_with(&server, MapObjectSource::default());
+        let (_dir, adapter) = adapter_with(&server, MapRemoteObjectSource::default());
         let snap = adapter.list_remote().expect("list");
         assert_eq!(
             snap.completeness,

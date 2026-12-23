@@ -1,112 +1,3 @@
-//! Behavior Contract:
-//! TDD proof: Regression preservation - `cargo test -p lomo-application --test workspace_interchange_contract --test session_transaction_contract --locked`
-//! passed before lifetime refactoring (`reports/manual/remaining-gates/application-before.log`);
-//! the same scenarios run in `application-green.log` after each acceptance's lexical scope ends at commit.
-//! Test Change Justification:
-//! Reason category: explicit acceptance-resource lifetime.
-//! Old behavior/assertion being replaced: acceptance variables occupied the entire test scope despite consuming commit calls.
-//! Why old assertion is no longer correct: no assertion changes; each resource now ends at its transaction boundary.
-//! Coverage preserved by: pending visibility, frozen identity, commit, withdrawal and replay assertions retain their order and results.
-//! Why this is not fitting the test to the implementation: shortening the lexical resource scope preserves the existing consuming API.
-//! Capability: Real lomo-application session service, shared document write transaction,
-//! and full/incremental SQLite projection rebuild.
-//!
-//! - Given three memos created at the exact same second with identical body,
-//!   When committed to `yyyy_MM_dd.md`,
-//!   Then each memo gets an independent stable CSPRNG `MemoId`,
-//!   updating/deleting intermediate memos preserves sibling IDs without renumbering,
-//!   and no machine markers are injected into the Markdown content.
-//!
-//! - Given a populated workspace with Markdown, identity, `history_v2`, and pins in .lomo,
-//!   When the SQLite cache is cleared and opened in another device private directory,
-//!   Then 100% of IDs, history, and pins are reconstructed from Markdown + .lomo,
-//!   a later rebuild on the unchanged workspace reconciles without rewriting or
-//!   advancing high-water, an external Markdown file forces a rewrite,
-//!   and device identity is not inherited.
-//!
-//! - Given a session whose live projection already matches the workspace,
-//!   When the same private cache is opened again,
-//!   Then mount reports `rewritten = false` and does not read Markdown bodies.
-//!
-//! - Given a listing that reports the empty-content digest without hashing bytes,
-//!   When Markdown changes and the same weak listing is used again,
-//!   Then rebuild cannot skip: it rereads Markdown instead of certifying the old projection.
-//!
-//! - Given a complete POSIX listing that hashed a real empty file (SHA-256 of zero bytes),
-//!   When the workspace is remounted without other changes,
-//!   Then rebuild skips Markdown body reads: a verified empty file is not "digest unknown".
-//!
-//! - Given a live projection and a later incomplete directory enumeration,
-//!   When rebuild runs,
-//!   Then it fails with `metadata_enumeration_incomplete` and keeps the prior memos.
-//!
-//! - Given a baseline read followed by external edits to the Markdown file,
-//!   When a write command with the baseline fingerprint is executed,
-//!   Then it is rejected with conflict, preserving 3-way evidence and uncompleted intent,
-//!   without corrupting BOM, CRLF, or untouched bytes.
-//!
-//! - Given an injected platform executor failure midway through a write batch,
-//!   When the session re-opens or retries with the same `operation_id`,
-//!   Then it reuses the operation and memo ID without duplicate entries in the document,
-//!   and replaying with a different payload is rejected.
-//!
-//! - Given a document with multiple sibling memos,
-//!   When one memo is modified,
-//!   Then SQLite publication occurs after verified durable write,
-//!   all sibling memo fingerprints in that document are incrementally refreshed,
-//!   and event sequence advances monotonically.
-//!
-//! - Given a retained projection and an empty intent journal,
-//!   When the session opens for presentation,
-//!   Then the platform executor observes no workspace action: the first page is a function of
-//!   app-private state alone, so time-to-first-memo cannot grow with workspace size.
-//!   Layout authority is enforced where workspace facts are consumed — the projection reconcile
-//!   and the physical transaction apply — so an unsupported layout head still fails
-//!   revalidation and keeps writes closed, and one create observes the layout head exactly once.
-//!   TDD proof: RED 2026-11-07 `cargo test -p lomo-application --test session_transaction_contract
-//!   layout_authority --locked`: presentation open issued one `.lomo/layout_head.rec` read and a
-//!   create issued two (`recover_pending` plus apply); on SAF each read is an absence proof that
-//!   re-listed the workspace root (~300 ms at 1.5k dated files). GREEN: zero and one.
-//!
-//! - Given a verified session, when a create is accepted, then its pending row is queryable
-//!   (`is_pending`, acceptance clock) before the executor observes any workspace action; commit
-//!   upgrades that same identity in place. A commit failure or a dropped acceptance withdraws
-//!   the row with a later projection clock, and the workspace stays untouched.
-//!   TDD proof: RED 2026-11-07 — no acceptance stage existed (`accept_create` did not resolve;
-//!   on device the memo surfaced only after ~150 ms of SAF writes). GREEN: `cargo test -p
-//!   lomo-application --test session_transaction_contract accepted_create --locked`.
-//! - Given an explicit dated document/time, when acceptance precedes commit, then pending and
-//!   committed creation times equal the chronology reconstructed from those durable facts.
-//!   TDD proof: `instant-feed/rust-chronology-red.log` retains wall-clock time instead of the
-//!   dated document chronology; GREEN is recorded in `instant-feed/rust-chronology-green.log`.
-//!   Evidence root: reports/manual/.
-//! - Given a transient durable write failure in a live session, when the same operation is
-//!   accepted again, then the frozen transaction completes under the original identity with no
-//!   second pending row. Its receipt is a fresh completion, not a previously committed replay.
-//!   TDD proof: Regression preservation — the existing cross-process recovery scenario and new
-//!   same-session scenario pass under `instant-feed/rust-live-retry-green.log`; no retry production
-//!   behavior was changed.
-//!
-//! Additional resource scenario: appending reads the document and identity through one bounded
-//! independent batch, preserving existing memo bytes and the committed new identity.
-//! TDD proof: `reports/manual/four-bugs/source-batch-red.log` observes width 1; GREEN observes width 2.
-//!
-//! Test Change Justification:
-//! Reason category: remove redundant absence reads for minted identities and immutable objects.
-//! Old behavior/assertion being replaced: create targets, including a freshly minted history head, received a plan-time read.
-//! Why old assertion is no longer correct: a fresh CSPRNG identity has no prior history; its head and content-addressed objects are create-only and the
-//! platform write already rejects foreign bytes or acknowledges identical bytes from its own
-//! live observation; another absence read cannot strengthen that decision.
-//! Coverage preserved by: mutable baselines still require exactly one read, all durable writes
-//! remain witnessed, and the import contract reconstructs the original revision after cache loss.
-//! Why this is not fitting the test to the implementation: this tightens the immutable-object
-//! I/O bound to zero instead of weakening all read-count assertions to an upper bound.
-//!
-//! TDD proof: RED initially because `WorkspaceSession` implementation is pending.
-//! Empty-file remount RED 2026-09-17: `content_listing_digest` treated the SHA-256 of zero bytes as
-//! unknown, so a hashed empty file forced Markdown rereads; GREEN uses `ContentDigest::Unknown` vs
-//! `Verified`.
-
 use std::{
     collections::BTreeSet,
     fs,
@@ -132,6 +23,7 @@ use lomo_store::MemoQuery;
 use lomo_workspace::WorkspaceRootId;
 #[cfg(test)]
 mod schema_support;
+mod support;
 
 #[cfg(test)]
 #[expect(
@@ -146,63 +38,11 @@ mod schema_support;
 )]
 mod tests {
     use super::*;
+    use crate::support::TestWorkspace;
     use tempfile::tempdir;
 
-    struct TestContext {
-        _workspace_dir: tempfile::TempDir,
-        _state_dir: tempfile::TempDir,
-        _cache_dir: tempfile::TempDir,
-        _runtime_dir: tempfile::TempDir,
-        _exchange_dir: tempfile::TempDir,
-        workspace_path: std::path::PathBuf,
-        session: WorkspaceSession,
-        executor: Arc<FsPlatformActionExecutor>,
-        config: WorkspaceSessionConfig,
-    }
-
-    fn setup_test_context() -> TestContext {
-        let workspace_dir = tempdir().expect("workspace dir");
-        let state_dir = tempdir().expect("state dir");
-        let cache_dir = tempdir().expect("cache dir");
-        let runtime_dir = tempdir().expect("runtime dir");
-        let exchange_dir = tempdir().expect("exchange dir");
-
-        let executor =
-            Arc::new(FsPlatformActionExecutor::new(exchange_dir.path()).expect("executor"));
-        let capability = CapabilityToken::parse("test-notes-root").expect("capability token");
-        executor
-            .bind_root(capability.clone(), workspace_dir.path())
-            .expect("bind root");
-
-        let config = WorkspaceSessionConfig {
-            capability,
-            root_id: WorkspaceRootId::Notes,
-            workspace_generation: lomo_workspace::WorkspaceGenerationId::mint()
-                .expect("workspace generation"),
-            time_zone: "UTC".to_owned(),
-            date_format: lomo_application::calendar::DateFormat::default(),
-            state_dir: state_dir.path().to_path_buf(),
-            cache_dir: cache_dir.path().to_path_buf(),
-            runtime_dir: runtime_dir.path().to_path_buf(),
-            exchange_dir: exchange_dir.path().to_path_buf(),
-            media_stage_root: exchange_dir.path().join("media-stage"),
-        };
-
-        let session =
-            WorkspaceSession::open(config.clone(), executor.clone()).expect("open session");
-        let workspace_path = workspace_dir.path().to_path_buf();
-
-        TestContext {
-            _workspace_dir: workspace_dir,
-            _state_dir: state_dir,
-            _cache_dir: cache_dir,
-            _runtime_dir: runtime_dir,
-            _exchange_dir: exchange_dir,
-            workspace_path,
-            session,
-            executor,
-            config,
-        }
+    fn setup_test_context() -> TestWorkspace {
+        TestWorkspace::open("test-notes-root").expect("open direct workspace")
     }
 
     // Behavior Contract: retained startup reads the previous projection without enumerating
@@ -277,9 +117,6 @@ mod tests {
         fs::remove_file(context.workspace_path.join("2026_11_04.md"))
             .expect("remove invalid input");
         session.rebuild_projection().expect("revalidate");
-        session
-            .settle_workspace()
-            .expect("committed writes converge");
         session
             .settle_workspace()
             .expect("committed writes converge");
@@ -486,7 +323,129 @@ mod tests {
     }
 
     #[test]
-    fn first_automatic_journal_in_an_empty_workspace_uses_a_year_directory() {
+    fn mounting_a_bound_layout_does_not_walk_the_retained_workspace() {
+        let context = setup_test_context();
+        context
+            .session
+            .create_memo(create_request("op-mount-mode", "2026_11_03.md"))
+            .expect("seed flat journal");
+        context.session.settle_workspace().expect("commit");
+        drop(context.session);
+        let witness = Arc::new(WorkspaceActionWitness {
+            inner: context.executor,
+            actions: Mutex::new(Vec::new()),
+        });
+        let session = WorkspaceSession::open_for_presentation(context.config, witness.clone())
+            .expect("retained session");
+        assert!(!session.projection_is_verified());
+        witness.take();
+        assert_eq!(
+            session.workspace_mount_layout().expect("mounted mode"),
+            lomo_workspace::WorkspaceLayoutMode::FlatLegacy,
+        );
+        assert_eq!(witness.take(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn choosing_a_layout_skips_hidden_subtrees_but_rechecks_visible_nested_journals() {
+        let (context, session, witness) = witnessed_session();
+        let root = &context.workspace_path;
+        fs::create_dir_all(root.join(".cache/nested")).expect("hidden directory");
+        fs::write(root.join(".cache/nested/2026_11_03.md"), "ignored").expect("hidden file");
+        session
+            .choose_initial_layout(lomo_workspace::WorkspaceLayoutMode::Sharded)
+            .expect("empty layout");
+        assert_eq!(witness.take(), ["list"]);
+        fs::create_dir(root.join("archive")).expect("visible directory");
+        fs::write(root.join("archive/2026_11_03.md"), "external").expect("journal");
+        assert_eq!(
+            session
+                .choose_initial_layout(lomo_workspace::WorkspaceLayoutMode::Sharded)
+                .expect_err("changed layout")
+                .code(),
+            "workspace_layout_conflict",
+        );
+    }
+
+    #[test]
+    fn initial_layout_choice_controls_first_write_and_rejects_stale_choices() {
+        let context = setup_test_context();
+        let session = &context.session;
+        assert!(
+            session
+                .workspace_layout_health()
+                .expect("unbound")
+                .can_choose
+        );
+        // Empty workspaces allow toggling freely between layouts before the first write.
+        session
+            .choose_initial_layout(lomo_workspace::WorkspaceLayoutMode::Sharded)
+            .expect("choose sharded");
+        let after_sharded = session.workspace_layout_health().expect("sharded pref");
+        assert!(after_sharded.can_choose);
+        assert_eq!(
+            after_sharded.mode,
+            lomo_workspace::WorkspaceLayoutMode::Sharded
+        );
+
+        session
+            .choose_initial_layout(lomo_workspace::WorkspaceLayoutMode::FlatLegacy)
+            .expect("switch back to flat while empty");
+        let after_flat = session.workspace_layout_health().expect("flat pref");
+        assert!(after_flat.can_choose);
+        assert_eq!(
+            after_flat.mode,
+            lomo_workspace::WorkspaceLayoutMode::FlatLegacy
+        );
+
+        let mut request = create_request("op-new-flat-workspace", "2026_11_03.md");
+        request.relative_path = None;
+        request.chronology_epoch_ms = Some(1_793_664_000_000);
+        let created = session.create_memo(request).expect("create journal");
+        session.settle_workspace().expect("commit");
+        assert!(
+            !session
+                .workspace_layout_health()
+                .expect("committed")
+                .can_choose
+        );
+        let memo = session
+            .get_memo(&created.memo_id)
+            .expect("query")
+            .expect("memo");
+        assert!(!memo.summary.source_path.contains('/'));
+        assert_eq!(
+            session
+                .choose_initial_layout(lomo_workspace::WorkspaceLayoutMode::Sharded)
+                .expect_err("must migrate")
+                .code(),
+            "workspace_layout_conflict"
+        );
+    }
+
+    #[test]
+    fn initial_choice_rechecks_external_files_under_the_write_lock() {
+        let context = setup_test_context();
+        let session = &context.session;
+        assert!(
+            session
+                .workspace_layout_health()
+                .expect("unbound")
+                .can_choose
+        );
+        fs::write(context.workspace_path.join("2026_11_03.md"), "external").expect("journal");
+        assert_eq!(
+            session
+                .choose_initial_layout(lomo_workspace::WorkspaceLayoutMode::Sharded)
+                .expect_err("stale selection")
+                .code(),
+            "workspace_layout_conflict"
+        );
+        assert!(!session.workspace_layout_health().expect("flat").can_choose);
+    }
+
+    #[test]
+    fn first_journal_defaults_to_manual_storage() {
         let context = setup_test_context();
         let mut request = create_request("op-new-sharded-workspace", "2026_11_03.md");
         request.relative_path = None;
@@ -501,8 +460,33 @@ mod tests {
             .get_memo(&created.memo_id)
             .expect("query")
             .expect("memo");
-        assert!(memo.source_path.starts_with("2026/"));
-        assert!(context.workspace_path.join(&memo.source_path).is_file());
+        assert!(!memo.summary.source_path.contains('/'));
+        assert!(
+            context
+                .workspace_path
+                .join(&memo.summary.source_path)
+                .is_file()
+        );
+    }
+
+    #[test]
+    fn discovering_a_large_flat_image_library_recommends_migration()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let context = setup_test_context();
+        let images = context.workspace_path.join("images");
+        fs::create_dir(&images)?;
+        for index in 0..5_000 {
+            fs::write(images.join(format!("{index}.jpg")), [])?;
+        }
+        fs::write(images.join("index.txt"), [])?;
+        let health = context.session.workspace_layout_health()?;
+        if health.flat_images != 5_000 || !health.should_migrate() {
+            return Err(format!(
+                "Expected a migration recommendation at 5,000 images, got {health:?}"
+            )
+            .into());
+        }
+        Ok(())
     }
 
     #[test]
@@ -556,11 +540,504 @@ mod tests {
         assert_eq!(health.mode, lomo_workspace::WorkspaceLayoutMode::Sharded);
     }
 
+    // Behavior Contract: stale identity or layout evidence must fail before any write.
+    // A write receipt alone cannot attest to bytes at the time a source is removed.
+    // RED/GREEN: cargo test --locked -p lomo-application --test session_transaction_contract layout_migration
+    fn migrate(session: &WorkspaceSession) -> Result<(), LomoError> {
+        session.migrate_workspace_layout(lomo_application::WorkspaceLayoutDestination::Provider {
+            available_bytes: None,
+        })
+    }
+
+    fn migration_fixture() -> TestWorkspace {
+        let context = setup_test_context();
+        fs::write(
+            context.workspace_path.join("2024_02_03.md"),
+            "- 10:00:00\n  original\n\n",
+        )
+        .expect("seed journal");
+        context.session.rebuild_projection().expect("index journal");
+        context
+    }
+
+    #[test]
+    fn dated_layout_only_moves_previous_journals_after_explicit_migration() {
+        let context = setup_test_context();
+        let root = &context.workspace_path;
+        fs::create_dir_all(root.join("2024")).expect("year");
+        let old = root.join("2024/2024_02_03.md");
+        let new = root.join("2024/note/2024_02_03.md");
+        let markdown = "- 10:00:00\n  original\n\n";
+        fs::write(&old, markdown).expect("old journal");
+        context.session.rebuild_projection().expect("index");
+        assert!(old.is_file() && !new.exists());
+        migrate(&context.session).expect("organize year");
+        assert_eq!(fs::read_to_string(new).expect("moved journal"), markdown);
+        assert!(!old.exists());
+    }
+
+    #[test]
+    fn dated_layout_consolidation_preserves_pins_ids_and_current_media() {
+        let context = setup_test_context();
+        let root = &context.workspace_path;
+        let session = &context.session;
+        let path = "2024/note/2024_02_03.md";
+        for name in [
+            "images/2024-02/photo.png",
+            "voice/2024-02/take.m4a",
+            "media/2024-02/test.mp4",
+        ] {
+            let file = root.join(name);
+            fs::create_dir_all(file.parent().expect("month")).expect("shard");
+            fs::write(file, name).expect("attachment");
+        }
+        let mut request = create_request("dated-consolidation", path);
+        request.content = "![photo](images/2024-02/photo.png) ![audio](voice/2024-02/take.m4a) ![video](media/2024-02/test.mp4)".to_owned();
+        request.pinned = true;
+        let created = session.create_memo(request).expect("create");
+        session.settle_workspace().expect("commit");
+        migrate(session).expect("consolidate attachments");
+        migrate(session).expect("repeat");
+        let memo = session
+            .get_memo(&created.memo_id)
+            .expect("read")
+            .expect("same id");
+        assert!(memo.summary.is_pinned);
+        assert_eq!(memo.summary.source_path, "2024/note/2024_02_03.md");
+        assert_eq!(
+            memo.body,
+            "![photo](2024/media/photo.png) ![audio](2024/media/take.m4a) ![video](2024/media/test.mp4)"
+        );
+        for (folder, file) in [
+            ("images", "photo.png"),
+            ("voice", "take.m4a"),
+            ("media", "test.mp4"),
+        ] {
+            let old = format!("{folder}/2024-02/{file}");
+            assert_eq!(
+                fs::read_to_string(root.join(format!("2024/media/{file}")))
+                    .expect("preserved bytes"),
+                old
+            );
+            assert!(!root.join(old).exists());
+        }
+    }
+
+    #[test]
+    fn dated_layout_consolidation_refuses_to_overwrite_existing_media() {
+        let context = setup_test_context();
+        let root = &context.workspace_path;
+        for folder in ["images", "media"] {
+            let month = root.join(folder).join("2024-02");
+            fs::create_dir_all(&month).expect("shard");
+            fs::write(month.join("photo.png"), folder).expect("seed");
+        }
+        fs::create_dir_all(root.join("2024")).expect("year");
+        fs::write(
+            root.join("2024/2024_02_03.md"),
+            "- 10:00:00\n  original\n\n",
+        )
+        .expect("journal");
+        context.session.rebuild_projection().expect("index");
+        assert_eq!(
+            migrate(&context.session).expect_err("collision").code(),
+            "workspace_migration_conflict"
+        );
+        for folder in ["images", "media"] {
+            assert_eq!(
+                fs::read_to_string(root.join(folder).join("2024-02/photo.png")).expect("untouched"),
+                folder
+            );
+        }
+    }
+
+    #[test]
+    fn layout_migration_preflights_all_identities_before_writing_any_file() {
+        let context = migration_fixture();
+        let root = &context.workspace_path;
+        fs::write(root.join("2024_02_02.md"), "- 10:00:00\n  earlier\n").expect("earlier");
+        context.session.rebuild_projection().expect("index both");
+        fs::write(
+            root.join("2024_02_03.md"),
+            "- 10:00:00\n  original\n\n- 11:00:00\n  external\n",
+        )
+        .expect("edit");
+        migrate(&context.session).expect_err("stale identity");
+        assert!(
+            !root.join("2024").exists(),
+            "preflight must not publish any file"
+        );
+        assert!(root.join("2024_02_02.md").exists());
+        assert!(context.session.projection_is_verified());
+        drop(context.session);
+        WorkspaceSession::open(context.config, context.executor).expect("no stranded migration");
+    }
+
+    #[test]
+    fn layout_migration_rejects_an_unsupported_layout_before_file_changes() {
+        let context = migration_fixture();
+        let root = &context.workspace_path;
+        fs::create_dir_all(root.join(".lomo")).expect("metadata");
+        fs::write(
+            root.join(".lomo/layout_head.rec"),
+            unsupported_layout_head(),
+        )
+        .expect("future layout");
+        assert_eq!(
+            migrate(&context.session).expect_err("future layout").code(),
+            "unsupported_workspace_layout"
+        );
+        assert!(root.join("2024_02_03.md").exists());
+        assert!(!root.join("2024").exists());
+    }
+
+    struct ReplaceAfterWrite {
+        inner: Arc<dyn PlatformActionExecutor>,
+        root: std::path::PathBuf,
+        prefix: &'static str,
+    }
+
+    impl PlatformActionExecutor for ReplaceAfterWrite {
+        fn execute(&self, batch: &PlatformActionBatch) -> Result<PlatformBatchResult, LomoError> {
+            let receipt = self.inner.execute(batch)?;
+            for action in batch.actions() {
+                if let PlatformAction::WriteFromExchange { path, .. }
+                | PlatformAction::ArtifactWrite { path, .. } = action
+                    && path.as_str().starts_with(self.prefix)
+                {
+                    if self.prefix == "2024/media/"
+                        && !matches!(action, PlatformAction::ArtifactWrite { .. })
+                    {
+                        return Err(lomo_application::error::storage(
+                            "unexpected_inline_media",
+                            "media must use the streaming platform operation",
+                        ));
+                    }
+                    fs::write(self.root.join(path.as_str()), b"external replacement")
+                        .expect("replace after receipt");
+                }
+            }
+            Ok(receipt)
+        }
+    }
+
+    #[test]
+    fn layout_migration_preserves_original_when_destination_changed_after_write() {
+        for prefix in ["2024/note/", "2024/media/"] {
+            let context = setup_test_context();
+            let root = &context.workspace_path;
+            let source = root.join("2024_02_03.md");
+            fs::create_dir(root.join("images")).expect("media");
+            let image = root.join("images/shot.png");
+            fs::write(&image, b"original media").expect("picture");
+            let original = b"- 10:00:00\n  ![photo](images/shot.png)\n";
+            fs::write(&source, original).expect("reference");
+            drop(context.session);
+            let executor = Arc::new(ReplaceAfterWrite {
+                inner: context.executor.clone(),
+                root: root.clone(),
+                prefix,
+            });
+            let session = WorkspaceSession::open(context.config.clone(), executor).expect("reopen");
+            assert_eq!(
+                migrate(&session)
+                    .expect_err("detect changed destination")
+                    .code(),
+                "workspace_migration_conflict"
+            );
+            assert_eq!(
+                fs::read(&source).expect("original document must survive"),
+                original
+            );
+            assert_eq!(
+                fs::read(&image).expect("original image must survive"),
+                b"original media"
+            );
+            assert!(!session.projection_is_verified());
+        }
+    }
+
+    #[test]
+    fn layout_migration_failure_keeps_rebuild_and_writes_closed_until_retry() {
+        let context = migration_fixture();
+        drop(context.session);
+        let fault = Arc::new(FaultInjectingExecutor {
+            inner: context.executor,
+            fail_on_write_path_substring: Some("2024/note/2024_02_03.md".to_owned()),
+            failed: AtomicBool::new(false),
+        });
+        let session = WorkspaceSession::open(context.config, fault).expect("open legacy");
+        migrate(&session).expect_err("injected failure");
+        session
+            .rebuild_projection()
+            .expect_err("a rebuild cannot bypass migration");
+        assert!(!session.projection_is_verified());
+        migrate(&session).expect("resume migration");
+        assert!(session.projection_is_verified());
+    }
+
+    #[test]
+    fn layout_migration_does_not_delete_media_when_journal_aliases_source() {
+        let context = migration_fixture();
+        let root = &context.workspace_path;
+        fs::create_dir(root.join("images")).expect("media");
+        let photo = root.join("images/shot.png");
+        fs::write(&photo, b"only copy").expect("original image");
+        drop(context.session);
+        let fault = Arc::new(FaultInjectingExecutor {
+            inner: context.executor,
+            fail_on_write_path_substring: Some("media/".to_owned()),
+            failed: AtomicBool::new(false),
+        });
+        let session = WorkspaceSession::open(context.config.clone(), fault).expect("open legacy");
+        migrate(&session).expect_err("stop before copy");
+        let db = rusqlite::Connection::open(context.config.state_dir.join("control.db"))
+            .expect("open journal");
+        assert_eq!(db.execute("UPDATE migration_journal SET destination_path=source_path, action=2 WHERE action=0",[]).expect("simulate damaged journal"),1);
+        migrate(&session).expect_err("a source cannot be its own backup");
+        assert_eq!(fs::read(photo).expect("original survives"), b"only copy");
+    }
+
+    #[test]
+    fn layout_migration_checks_in_place_rewrites_before_removing_media() {
+        let context = migration_fixture();
+        let root = &context.workspace_path;
+        fs::create_dir(root.join("images")).expect("media");
+        let photo = root.join("images/shot.png");
+        fs::write(&photo, b"image").expect("original image");
+        let original = b"![photo](images/shot.png)\n";
+        fs::write(root.join("index.md"), original).expect("other Markdown");
+        let original_digest = lomo_workspace::SourceFingerprint::of_bytes(original);
+        let private_copy =
+            lomo_workspace::SessionStateLayout::for_state_dir(&context.config.state_dir)
+                .baselines
+                .join(original_digest.as_str());
+        drop(context.session);
+        let executor = Arc::new(ReplaceAfterWrite {
+            inner: context.executor,
+            root: root.clone(),
+            prefix: "index.md",
+        });
+        let session = WorkspaceSession::open(context.config, executor).expect("open legacy");
+        migrate(&session).expect_err("third party changed the rewritten document");
+        assert_eq!(fs::read(photo).expect("original survives"), b"image");
+        assert_eq!(
+            fs::read(root.join("index.md")).expect("third party edit"),
+            b"external replacement"
+        );
+        assert_eq!(
+            fs::read(private_copy).expect("recoverable pre-write bytes"),
+            original
+        );
+    }
+
+    struct InterruptDelete {
+        inner: Arc<dyn PlatformActionExecutor>,
+        after: bool,
+    }
+
+    impl PlatformActionExecutor for InterruptDelete {
+        fn execute(&self, batch: &PlatformActionBatch) -> Result<PlatformBatchResult, LomoError> {
+            if batch.actions().iter().any(|action| matches!(action, PlatformAction::Delete { path, .. } if path.as_str()=="2024_02_03.md")) {
+                if self.after {
+                    self.inner.execute(batch)?;
+                }
+                return Err(lomo_application::error::storage("interrupted_cleanup", "interrupted source removal"));
+            }
+            self.inner.execute(batch)
+        }
+    }
+
+    #[test]
+    fn layout_migration_resume_after_identity_transfer_preserves_bytes_and_ids() {
+        for after in [false, true] {
+            let context = migration_fixture();
+            let root = &context.workspace_path;
+            let source = "2024_02_03.md";
+            let destination = "2024/note/2024_02_03.md";
+            let original = fs::read(root.join(source)).expect("original");
+            let ids = context
+                .session
+                .active_memo_ids_for_source_path(source)
+                .expect("ids");
+            assert_eq!(ids.len(), 1);
+            drop(context.session);
+            let fault = Arc::new(InterruptDelete {
+                inner: context.executor.clone(),
+                after,
+            });
+            let session =
+                WorkspaceSession::open(context.config.clone(), fault).expect("open legacy");
+            assert_eq!(
+                migrate(&session).expect_err("interrupt cleanup").code(),
+                "interrupted_cleanup"
+            );
+            assert_eq!(root.join(source).exists(), !after);
+            assert_eq!(
+                fs::read(root.join(destination)).expect("verified copy"),
+                original
+            );
+            drop(session);
+            let resumed = WorkspaceSession::open(context.config, context.executor).expect("resume");
+            assert!(!root.join(source).exists());
+            assert_eq!(
+                resumed
+                    .active_memo_ids_for_source_path(destination)
+                    .expect("ids"),
+                ids
+            );
+            assert_eq!(
+                fs::read(root.join(destination)).expect("resumed copy"),
+                original
+            );
+            migrate(&resumed).expect("already migrated");
+        }
+    }
+
+    #[test]
+    fn layout_migration_preserves_recoverable_trash_and_its_attachment() {
+        let context = migration_fixture();
+        let root = &context.workspace_path;
+        fs::create_dir(root.join("images")).expect("media");
+        fs::write(root.join("images/photo.png"), b"original attachment").expect("picture");
+        let mut request = create_request("layout-picture", "2024_02_03.md");
+        request.content = "photo ![[images/photo.png]]".to_owned();
+        let session = &context.session;
+        let created = session.create_memo(request).expect("create");
+        session.settle_workspace().expect("settle");
+        session
+            .delete_memo(DeleteMemoRequest {
+                operation_id: OperationId::parse("layout-delete").expect("operation"),
+                version: lomo_application::MemoVersion::try_from(&created.commit_result)
+                    .expect("version"),
+                trashed_at_ms: Some(1_757_500_000_000),
+            })
+            .expect("trash");
+        session.settle_workspace().expect("settle");
+        migrate(session).expect("migrate");
+        session
+            .apply_trash_action(&lomo_application::TrashMemoRequest {
+                operation_id: OperationId::parse("layout-restore").expect("operation"),
+                version: lomo_application::MemoVersion::try_from(
+                    &session
+                        .projected_memo(created.memo_id.as_str())
+                        .expect("read trash")
+                        .expect("trashed memo")
+                        .summary,
+                )
+                .expect("version"),
+                action: lomo_application::TrashAction::Restore,
+            })
+            .expect("restore");
+        session.settle_workspace().expect("settle");
+        let restored = session
+            .get_memo(&created.memo_id)
+            .expect("get")
+            .expect("restored");
+        assert_eq!(restored.summary.source_path, "2024/note/2024_02_03.md");
+        let body = lomo_workspace::SourceBytes::try_from_str(&restored.body).expect("body");
+        let facts = lomo_workspace::project_markdown_facts(&body).expect("links");
+        let [image] = facts.attachment_destinations() else {
+            panic!("expected one restored attachment")
+        };
+        assert!(image.raw().starts_with("2024/media/"));
+        assert_eq!(
+            fs::read(root.join(image.raw())).expect("restored image"),
+            b"original attachment"
+        );
+    }
+
+    #[test]
+    fn layout_migration_low_space_and_ambiguous_links_leave_originals_intact() {
+        let context = migration_fixture();
+        let root = &context.workspace_path;
+        for folder in ["images/one", "images/two"] {
+            fs::create_dir_all(root.join(folder)).expect("media");
+            fs::write(root.join(folder).join("same.png"), folder).expect("picture");
+        }
+        let index = root.join("index.md");
+        fs::write(&index, "![[same.png]]").expect("ambiguous reference");
+        let limited = lomo_application::WorkspaceLayoutDestination::Provider {
+            available_bytes: Some(1),
+        };
+        assert_eq!(
+            context
+                .session
+                .migrate_workspace_layout(limited)
+                .expect_err("space")
+                .code(),
+            "workspace_migration_space_insufficient"
+        );
+        assert_eq!(
+            migrate(&context.session)
+                .expect_err("ambiguous reference")
+                .code(),
+            "ambiguous_attachment_destination"
+        );
+        assert_eq!(
+            fs::read_to_string(index).expect("reference"),
+            "![[same.png]]"
+        );
+        assert!(root.join("2024_02_03.md").is_file());
+        assert!(!root.join("2024").exists());
+        for folder in ["images/one", "images/two"] {
+            assert_eq!(
+                fs::read_to_string(root.join(folder).join("same.png")).expect("original"),
+                folder
+            );
+        }
+    }
+
+    #[test]
+    fn layout_migration_keeps_media_for_journals_created_during_interruption() {
+        let context = migration_fixture();
+        let root = &context.workspace_path;
+        fs::create_dir(root.join("images")).expect("images");
+        let image = root.join("images/new.png");
+        fs::write(&image, b"picture").expect("seed");
+        drop(context.session);
+        let fault = Arc::new(FaultInjectingExecutor {
+            inner: context.executor,
+            fail_on_write_path_substring: Some("2024/note/2024_02_03.md".to_owned()),
+            failed: AtomicBool::new(false),
+        });
+        let session = WorkspaceSession::open(context.config, fault).expect("open legacy");
+        assert_eq!(
+            migrate(&session).expect_err("interrupt").code(),
+            "injected_executor_failure"
+        );
+        let late = root.join("2024_02_04.md");
+        let new_bytes = b"- 12:34:56\n  ![[images/new.png]]\n";
+        fs::write(&late, new_bytes).expect("external journal");
+        migrate(&session).expect_err("new legacy journal");
+        assert_eq!(
+            fs::read(&image).expect("old link must stay readable"),
+            b"picture"
+        );
+        assert_eq!(fs::read(&late).expect("external document"), new_bytes);
+        assert_eq!(
+            session.workspace_layout_mode().expect("mode"),
+            Some(lomo_workspace::WorkspaceLayoutMode::FlatLegacy)
+        );
+        let external = tempdir().expect("external writer");
+        let index = root.join("index.md");
+        fs::rename(late, &index).expect("external writer renames document");
+        migrate(&session).expect_err("non-journal Markdown still links the old file");
+        assert_eq!(
+            fs::read(&image).expect("old image still present"),
+            b"picture"
+        );
+        fs::rename(index, external.path().join("unrelated.md"))
+            .expect("external writer withdraws document");
+        migrate(&session).expect("retry");
+        assert!(!image.exists());
+    }
+
     #[test]
     fn layout_migration_resumes_an_interrupted_move_and_keeps_the_memo_id() {
         let context = setup_test_context();
         let source = "2026_11_03.md";
-        let destination = "2026/2026_11_03.md";
+        let destination = "2026/note/2026_11_03.md";
         let created = context
             .session
             .create_memo(create_request("op-migrate-journal", source))
@@ -596,7 +1073,7 @@ mod tests {
             .get_memo(&created.memo_id)
             .expect("query")
             .expect("original memo");
-        assert_eq!(memo.source_path, destination);
+        assert_eq!(memo.summary.source_path, destination);
         assert_eq!(
             fs::read(context.workspace_path.join(destination)).expect("migrated bytes"),
             expected
@@ -639,10 +1116,10 @@ mod tests {
                 available_bytes: None,
             })
             .expect("shard library");
-        let target = "2024/2024_02_03.md";
+        let target = "2024/note/2024_02_03.md";
         let markdown =
             fs::read_to_string(context.workspace_path.join(target)).expect("sharded Markdown");
-        let media = fs::read_dir(images.join("2024-02"))
+        let media = fs::read_dir(context.workspace_path.join("2024/media"))
             .expect("media month")
             .next()
             .expect("one attachment")
@@ -656,11 +1133,9 @@ mod tests {
             .file_name()
             .and_then(std::ffi::OsStr::to_str)
             .expect("attachment name");
-        assert!(markdown.contains(&format!("![photo](images/2024-02/{name}#crop)\r\n")));
-        assert!(markdown.contains(&format!("![[images/2024-02/{name}|alias]]\r\n")));
-        assert!(markdown.contains(&format!(
-            "<img src='images/2024-02/{name}' alt='literal'>\r\n"
-        )));
+        assert!(markdown.contains(&format!("![photo](2024/media/{name}#crop)\r\n")));
+        assert!(markdown.contains(&format!("![[2024/media/{name}|alias]]\r\n")));
+        assert!(markdown.contains(&format!("<img src='2024/media/{name}' alt='literal'>\r\n")));
         assert!(markdown.contains("`<img src='images/photo.png'>`\r\n"));
         assert!(!image.exists());
         assert_eq!(
@@ -697,7 +1172,7 @@ mod tests {
             })
             .expect("shard duplicate names");
 
-        let markdown = fs::read_to_string(root.join("2024/2024_02_03.md")).expect("journal");
+        let markdown = fs::read_to_string(root.join("2024/note/2024_02_03.md")).expect("journal");
         let targets = lomo_workspace::project_markdown_facts(
             &lomo_workspace::SourceBytes::try_from_str(&markdown).expect("source"),
         )
@@ -707,7 +1182,7 @@ mod tests {
         };
         assert_ne!(first.raw(), second.raw());
         for target in [first, second] {
-            assert!(target.raw().starts_with("images/2024-02/"));
+            assert!(target.raw().starts_with("2024/media/"));
             assert_eq!(
                 fs::read(root.join(target.raw())).expect("image"),
                 b"same image bytes"
@@ -848,9 +1323,6 @@ mod tests {
         session
             .settle_workspace()
             .expect("committed writes converge");
-        session
-            .settle_workspace()
-            .expect("committed writes converge");
 
         let layout_reads = witness
             .take()
@@ -902,7 +1374,7 @@ mod tests {
             .items
     }
 
-    fn witnessed_session() -> (TestContext, WorkspaceSession, Arc<WorkspaceActionWitness>) {
+    fn witnessed_session() -> (TestWorkspace, WorkspaceSession, Arc<WorkspaceActionWitness>) {
         let context = setup_test_context();
         let witness = Arc::new(WorkspaceActionWitness {
             inner: context.executor.clone(),
@@ -1058,9 +1530,6 @@ mod tests {
         session
             .settle_workspace()
             .expect("committed writes converge");
-        session
-            .settle_workspace()
-            .expect("committed writes converge");
         assert_eq!(first_page(&session).len(), 1);
     }
 
@@ -1073,9 +1542,6 @@ mod tests {
         session
             .settle_workspace()
             .expect("committed writes converge");
-        session
-            .settle_workspace()
-            .expect("committed writes converge");
 
         let replayed = session
             .accept_create(create_request("op-accept-replay", "2026_11_10.md"))
@@ -1085,6 +1551,54 @@ mod tests {
         assert_eq!(replayed.publication().memo_id, first.memo_id.as_str());
         assert!(first_page(&session).iter().all(|memo| !memo.is_pending));
         assert_eq!(replayed.commit().expect("replay").memo_id, first.memo_id);
+    }
+
+    #[test]
+    fn memo_reference_creation_navigation_and_edit_leave_the_target_file_untouched() {
+        let ctx = setup_test_context();
+        let session = &ctx.session;
+        let target = session
+            .create_memo(create_request("reference-target", "2026_09_09.md"))
+            .expect("target");
+        session.settle_workspace().expect("target on disk");
+        let path = ctx.workspace_path.join("2026_09_09.md");
+        let original = fs::read(&path).expect("target bytes");
+        let id = target.memo_id.as_str();
+        let quote = session
+            .format_memo_reference(id, None, true, None)
+            .expect("compose quote");
+        assert!(quote.contains("[[2026_09_09#12:00:00|"), "{quote}");
+        let mut request = create_request("reference-source", "2026_09_10.md");
+        request.content = format!("{quote}\n\nNew thought");
+        let source = session.create_memo(request).expect("publish");
+        session.settle_workspace().expect("source on disk");
+        let source_id = source.memo_id.as_str();
+        assert_eq!(
+            session.memo_references(id, None, 0).expect("incoming").ids,
+            [source_id]
+        );
+        assert_eq!(
+            session
+                .memo_references(source_id, Some("2026_09_09#12:00:00"), 0)
+                .expect("target")
+                .ids,
+            [id]
+        );
+        session
+            .update_memo(UpdateMemoRequest {
+                operation_id: OperationId::parse("remove-reference").expect("operation"),
+                version: lomo_application::MemoVersion::try_from(&source.commit_result)
+                    .expect("version"),
+                content: "New thought".to_owned(),
+                pending_promotes: Vec::new(),
+            })
+            .expect("edit");
+        session.settle_workspace().expect("edit on disk");
+        assert_eq!(
+            session.memo_references(id, None, 0).expect("updated").total,
+            0
+        );
+        assert_eq!(fs::read(path).expect("target unchanged"), original);
     }
 
     #[test]
@@ -1112,12 +1626,6 @@ mod tests {
         ctx.session
             .settle_workspace()
             .expect("committed writes converge");
-        ctx.session
-            .settle_workspace()
-            .expect("committed writes converge");
-        ctx.session
-            .settle_workspace()
-            .expect("committed writes converge");
 
         let res2 = ctx
             .session
@@ -1137,12 +1645,6 @@ mod tests {
         ctx.session
             .settle_workspace()
             .expect("committed writes converge");
-        ctx.session
-            .settle_workspace()
-            .expect("committed writes converge");
-        ctx.session
-            .settle_workspace()
-            .expect("committed writes converge");
 
         let res3 = ctx
             .session
@@ -1159,12 +1661,6 @@ mod tests {
                 timestamp_format: None,
             })
             .expect("create 3");
-        ctx.session
-            .settle_workspace()
-            .expect("committed writes converge");
-        ctx.session
-            .settle_workspace()
-            .expect("committed writes converge");
         ctx.session
             .settle_workspace()
             .expect("committed writes converge");
@@ -1191,18 +1687,15 @@ mod tests {
             .session
             .update_memo(UpdateMemoRequest {
                 operation_id: OperationId::parse("op-update-mid").expect("valid op"),
-                memo_id: res2.memo_id.clone(),
+                version: lomo_application::MemoVersion {
+                    id: res2.memo_id.clone(),
+                    revision: res2.commit_result.content_revision,
+                    fingerprint: res3.commit_result.file_fingerprint.clone(),
+                },
                 content: "Updated middle content".to_string(),
-                expected_document_fingerprint: res3.commit_result.file_fingerprint.clone(),
                 pending_promotes: Vec::new(),
             })
             .expect("update middle");
-        ctx.session
-            .settle_workspace()
-            .expect("committed writes converge");
-        ctx.session
-            .settle_workspace()
-            .expect("committed writes converge");
         ctx.session
             .settle_workspace()
             .expect("committed writes converge");
@@ -1224,11 +1717,11 @@ mod tests {
             .expect("get 3")
             .expect("found 3");
 
-        assert_eq!(proj1.memo_id, res1.memo_id.as_str());
+        assert_eq!(proj1.summary.memo_id, res1.memo_id.as_str());
         assert_eq!(proj1.body, body);
-        assert_eq!(proj2.memo_id, res2.memo_id.as_str());
+        assert_eq!(proj2.summary.memo_id, res2.memo_id.as_str());
         assert_eq!(proj2.body, "Updated middle content");
-        assert_eq!(proj3.memo_id, res3.memo_id.as_str());
+        assert_eq!(proj3.summary.memo_id, res3.memo_id.as_str());
         assert_eq!(proj3.body, body);
 
         // 3. Delete middle item (res2)
@@ -1236,17 +1729,11 @@ mod tests {
             .session
             .delete_memo(DeleteMemoRequest {
                 operation_id: OperationId::parse("op-del-mid").expect("valid op"),
-                memo_id: res2.memo_id.clone(),
-                expected_document_fingerprint: update_res.file_fingerprint.clone(),
+                version: lomo_application::MemoVersion::try_from(&update_res.commit_result)
+                    .expect("version"),
                 trashed_at_ms: Some(1_700_000_000_000),
             })
             .expect("delete middle");
-        ctx.session
-            .settle_workspace()
-            .expect("committed writes converge");
-        ctx.session
-            .settle_workspace()
-            .expect("committed writes converge");
         ctx.session
             .settle_workspace()
             .expect("committed writes converge");
@@ -1262,8 +1749,8 @@ mod tests {
             .get_memo(&res3.memo_id)
             .expect("get 3")
             .expect("found 3");
-        assert_eq!(remaining1.memo_id, res1.memo_id.as_str());
-        assert_eq!(remaining3.memo_id, res3.memo_id.as_str());
+        assert_eq!(remaining1.summary.memo_id, res1.memo_id.as_str());
+        assert_eq!(remaining3.summary.memo_id, res3.memo_id.as_str());
 
         let md_after_delete =
             fs::read_to_string(ctx.workspace_path.join("2026_09_09.md")).expect("read md");
@@ -1296,12 +1783,6 @@ mod tests {
         ctx.session
             .settle_workspace()
             .expect("committed writes converge");
-        ctx.session
-            .settle_workspace()
-            .expect("committed writes converge");
-        ctx.session
-            .settle_workspace()
-            .expect("committed writes converge");
 
         let res2 = ctx
             .session
@@ -1321,30 +1802,18 @@ mod tests {
         ctx.session
             .settle_workspace()
             .expect("committed writes converge");
-        ctx.session
-            .settle_workspace()
-            .expect("committed writes converge");
-        ctx.session
-            .settle_workspace()
-            .expect("committed writes converge");
 
         // Update res2 to create history snapshot
         let _up_res = ctx
             .session
             .update_memo(UpdateMemoRequest {
                 operation_id: OperationId::parse("op-cold-update").expect("valid op"),
-                memo_id: res2.memo_id.clone(),
+                version: lomo_application::MemoVersion::try_from(&res2.commit_result)
+                    .expect("version"),
                 content: "Second memo updated text".to_string(),
-                expected_document_fingerprint: res2.commit_result.file_fingerprint.clone(),
                 pending_promotes: Vec::new(),
             })
             .expect("update 2");
-        ctx.session
-            .settle_workspace()
-            .expect("committed writes converge");
-        ctx.session
-            .settle_workspace()
-            .expect("committed writes converge");
         ctx.session
             .settle_workspace()
             .expect("committed writes converge");
@@ -1363,12 +1832,6 @@ mod tests {
                 .expect("valid pin command"),
             )
             .expect("pin memo");
-        ctx.session
-            .settle_workspace()
-            .expect("committed writes converge");
-        ctx.session
-            .settle_workspace()
-            .expect("committed writes converge");
         ctx.session
             .settle_workspace()
             .expect("committed writes converge");
@@ -1441,9 +1904,9 @@ mod tests {
             .get_memo(&res1.memo_id)
             .expect("get 1")
             .expect("found 1");
-        assert_eq!(memo1.memo_id, res1.memo_id.as_str());
+        assert_eq!(memo1.summary.memo_id, res1.memo_id.as_str());
         assert!(
-            memo1.is_pinned,
+            memo1.summary.is_pinned,
             "memo1 must be reconstructed as pinned from .lomo state facts!"
         );
 
@@ -1452,7 +1915,7 @@ mod tests {
             .get_memo(&res2.memo_id)
             .expect("get 2")
             .expect("found 2");
-        assert_eq!(memo2.memo_id, res2.memo_id.as_str());
+        assert_eq!(memo2.summary.memo_id, res2.memo_id.as_str());
         assert_eq!(memo2.body, "Second memo updated text");
 
         // Query pinned list
@@ -1493,12 +1956,6 @@ mod tests {
         ctx.session
             .settle_workspace()
             .expect("committed writes converge");
-        ctx.session
-            .settle_workspace()
-            .expect("committed writes converge");
-        ctx.session
-            .settle_workspace()
-            .expect("committed writes converge");
 
         let baseline_fingerprint = res.commit_result.file_fingerprint.clone();
 
@@ -1512,9 +1969,12 @@ mod tests {
             .session
             .update_memo(UpdateMemoRequest {
                 operation_id: OperationId::parse("op-stale-update").expect("valid op"),
-                memo_id: res.memo_id.clone(),
+                version: lomo_application::MemoVersion {
+                    id: res.memo_id.clone(),
+                    revision: res.commit_result.content_revision,
+                    fingerprint: baseline_fingerprint.clone(),
+                },
                 content: "My local draft edit".to_string(),
-                expected_document_fingerprint: baseline_fingerprint.clone(),
                 pending_promotes: Vec::new(),
             })
             .expect_err("must reject stale baseline");
@@ -1587,12 +2047,6 @@ mod tests {
         ctx.session
             .settle_workspace()
             .expect("committed writes converge");
-        ctx.session
-            .settle_workspace()
-            .expect("committed writes converge");
-        ctx.session
-            .settle_workspace()
-            .expect("committed writes converge");
         let witness = Arc::new(SourceBatchWitness {
             inner: Arc::clone(&ctx.executor),
             width: std::sync::atomic::AtomicUsize::new(0),
@@ -1602,19 +2056,10 @@ mod tests {
         ctx.session
             .settle_workspace()
             .expect("committed writes converge");
-        ctx.session
-            .settle_workspace()
-            .expect("committed writes converge");
-        ctx.session
-            .settle_workspace()
-            .expect("committed writes converge");
         witness.width.store(0, Ordering::SeqCst);
         let result = session
             .create_memo(create("batch-append", "new memo"))
             .expect("append");
-        session
-            .settle_workspace()
-            .expect("committed writes converge");
         session
             .settle_workspace()
             .expect("committed writes converge");
@@ -1649,7 +2094,9 @@ mod tests {
         fn execute(&self, batch: &PlatformActionBatch) -> Result<PlatformBatchResult, LomoError> {
             if let Some(target) = &self.fail_on_write_path_substring {
                 for action in batch.actions() {
-                    if let PlatformAction::WriteFromExchange { path, .. } = action {
+                    if let PlatformAction::WriteFromExchange { path, .. }
+                    | PlatformAction::ArtifactWrite { path, .. } = action
+                    {
                         if !path.as_str().contains(target)
                             || self.failed.swap(true, Ordering::SeqCst)
                         {
@@ -1805,12 +2252,6 @@ mod tests {
         ctx.session
             .settle_workspace()
             .expect("committed writes converge");
-        ctx.session
-            .settle_workspace()
-            .expect("committed writes converge");
-        ctx.session
-            .settle_workspace()
-            .expect("committed writes converge");
 
         let res_b = ctx
             .session
@@ -1830,12 +2271,6 @@ mod tests {
         ctx.session
             .settle_workspace()
             .expect("committed writes converge");
-        ctx.session
-            .settle_workspace()
-            .expect("committed writes converge");
-        ctx.session
-            .settle_workspace()
-            .expect("committed writes converge");
 
         // Initially, both memo A and memo B share the document's fingerprint after creating B
         let memo_a_before = ctx
@@ -1849,11 +2284,11 @@ mod tests {
             .expect("get b")
             .expect("found b");
         assert_eq!(
-            memo_a_before.file_fingerprint,
+            memo_a_before.summary.file_fingerprint,
             res_b.commit_result.file_fingerprint
         );
         assert_eq!(
-            memo_b_before.file_fingerprint,
+            memo_b_before.summary.file_fingerprint,
             res_b.commit_result.file_fingerprint
         );
 
@@ -1864,18 +2299,15 @@ mod tests {
             .session
             .update_memo(UpdateMemoRequest {
                 operation_id: OperationId::parse("op-sib-update-a").expect("valid op"),
-                memo_id: res_a.memo_id.clone(),
+                version: lomo_application::MemoVersion {
+                    id: res_a.memo_id.clone(),
+                    revision: res_a.commit_result.content_revision,
+                    fingerprint: res_b.commit_result.file_fingerprint.clone(),
+                },
                 content: "Memo A body updated".to_string(),
-                expected_document_fingerprint: res_b.commit_result.file_fingerprint.clone(),
                 pending_promotes: Vec::new(),
             })
             .expect("update a");
-        ctx.session
-            .settle_workspace()
-            .expect("committed writes converge");
-        ctx.session
-            .settle_workspace()
-            .expect("committed writes converge");
         ctx.session
             .settle_workspace()
             .expect("committed writes converge");
@@ -1892,7 +2324,7 @@ mod tests {
             .expect("get b")
             .expect("found b");
         assert_eq!(
-            memo_b_after.file_fingerprint, update_a.file_fingerprint,
+            memo_b_after.summary.file_fingerprint, update_a.file_fingerprint,
             "Sibling memo B fingerprint must be incrementally refreshed in SQLite!"
         );
     }
@@ -2005,13 +2437,7 @@ mod tests {
         session
             .settle_workspace()
             .expect("committed writes converge");
-        session
-            .settle_workspace()
-            .expect("committed writes converge");
         let seeded = session.rebuild_projection().expect("seed listing digest");
-        session
-            .settle_workspace()
-            .expect("committed writes converge");
         session
             .settle_workspace()
             .expect("committed writes converge");
@@ -2087,13 +2513,7 @@ mod tests {
         session
             .settle_workspace()
             .expect("committed writes converge");
-        session
-            .settle_workspace()
-            .expect("committed writes converge");
         let seeded = session.rebuild_projection().expect("seed listing digest");
-        session
-            .settle_workspace()
-            .expect("committed writes converge");
         session
             .settle_workspace()
             .expect("committed writes converge");
@@ -2210,9 +2630,6 @@ mod tests {
                 timestamp_format: None,
             })
             .expect("create");
-        session
-            .settle_workspace()
-            .expect("committed writes converge");
         session
             .settle_workspace()
             .expect("committed writes converge");
@@ -2509,16 +2926,10 @@ mod tests {
             .settle_workspace()
             .expect("committed writes converge");
         session
-            .settle_workspace()
-            .expect("committed writes converge");
-        session
             .rebuild_projection()
             .expect("seed weak listing digest");
         let markdown_path = workspace_dir.path().join("2026_09_12.md");
         let original = fs::read_to_string(&markdown_path).expect("read markdown");
-        session
-            .settle_workspace()
-            .expect("committed writes converge");
         session
             .settle_workspace()
             .expect("committed writes converge");
@@ -2605,9 +3016,6 @@ mod tests {
         session
             .settle_workspace()
             .expect("committed writes converge");
-        session
-            .settle_workspace()
-            .expect("committed writes converge");
         *executor
             .rejected_target
             .lock()
@@ -2666,12 +3074,6 @@ mod tests {
         ctx.session
             .settle_workspace()
             .expect("committed writes converge");
-        ctx.session
-            .settle_workspace()
-            .expect("committed writes converge");
-        ctx.session
-            .settle_workspace()
-            .expect("committed writes converge");
         let v1_fingerprint = created.commit_result.file_fingerprint.clone();
         assert!(
             baseline_names(&baselines_dir).contains(&v1_fingerprint),
@@ -2702,18 +3104,15 @@ mod tests {
             .session
             .update_memo(UpdateMemoRequest {
                 operation_id: OperationId::parse("op-baseline-update").expect("valid op"),
-                memo_id: created.memo_id.clone(),
+                version: lomo_application::MemoVersion {
+                    id: created.memo_id.clone(),
+                    revision: created.commit_result.content_revision,
+                    fingerprint: external_fingerprint.clone(),
+                },
                 content: "baseline update body".to_string(),
-                expected_document_fingerprint: external_fingerprint.clone(),
                 pending_promotes: Vec::new(),
             })
             .expect("update against the observed baseline");
-        ctx.session
-            .settle_workspace()
-            .expect("committed writes converge");
-        ctx.session
-            .settle_workspace()
-            .expect("committed writes converge");
         ctx.session
             .settle_workspace()
             .expect("committed writes converge");
@@ -2806,12 +3205,6 @@ mod tests {
         ctx.session
             .settle_workspace()
             .expect("committed writes converge");
-        ctx.session
-            .settle_workspace()
-            .expect("committed writes converge");
-        ctx.session
-            .settle_workspace()
-            .expect("committed writes converge");
         let v1_fingerprint = created.commit_result.file_fingerprint.clone();
         assert_eq!(
             baseline_names(&baselines_dir),
@@ -2828,18 +3221,15 @@ mod tests {
             .session
             .update_memo(UpdateMemoRequest {
                 operation_id: OperationId::parse("op-record-baseline-update").expect("valid op"),
-                memo_id: created.memo_id.clone(),
+                version: lomo_application::MemoVersion {
+                    id: created.memo_id.clone(),
+                    revision: created.commit_result.content_revision,
+                    fingerprint: v1_fingerprint.clone(),
+                },
                 content: "baseline update body".to_string(),
-                expected_document_fingerprint: v1_fingerprint.clone(),
                 pending_promotes: Vec::new(),
             })
             .expect("update");
-        ctx.session
-            .settle_workspace()
-            .expect("committed writes converge");
-        ctx.session
-            .settle_workspace()
-            .expect("committed writes converge");
         ctx.session
             .settle_workspace()
             .expect("committed writes converge");

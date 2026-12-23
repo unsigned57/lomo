@@ -2,15 +2,19 @@ package com.lomo.app.feature.settings
 
 import androidx.compose.ui.res.stringResource
 import com.lomo.app.R
+import com.lomo.domain.model.CredentialField
 import com.lomo.ui.component.settings.PreferenceItem
 import com.lomo.ui.component.settings.SettingsGroupScope
 import com.lomo.ui.icon.LomoIcons
 
 internal fun SettingsGroupScope.gitSyncSettingsSection(
     state: GitSectionState,
+    gitMediaSyncState: GitMediaSyncUiState,
     labels: RemoteProviderSectionLabels,
     dialogs: GitSyncDialogActions,
     actions: RemoteProviderSectionActions,
+    onOpenGitMediaSyncProviderPicker: () -> Unit,
+    onOpenGitMediaSyncConflicts: () -> Unit,
 ) {
     remoteProviderSection(
         providerSettings = state.providerSettings,
@@ -28,7 +32,11 @@ internal fun SettingsGroupScope.gitSyncSettingsSection(
                 onOpenAuthorNameDialog = dialogs.openAuthorName,
                 onOpenAuthorEmailDialog = dialogs.openAuthorEmail,
             )
-            item { GitMediaSyncPreference() }
+            gitMediaSyncPreferences(
+                uiState = gitMediaSyncState,
+                onOpenProviderPicker = onOpenGitMediaSyncProviderPicker,
+                onOpenConflicts = onOpenGitMediaSyncConflicts,
+            )
         },
         providerActionContent = {
             item {
@@ -71,7 +79,7 @@ private fun SettingsGroupScope.gitSyncConnectionPreferences(
             title = stringResource(R.string.settings_git_pat),
             subtitle =
             credentialStatusSubtitle(
-                status = providerSettings.credentialStatus(RemoteProviderCredentialField.GitPat),
+                status = providerSettings.credentials.statusFor(CredentialField.GIT_TOKEN),
                 configuredResId = R.string.settings_git_pat_configured,
                 missingResId = R.string.settings_git_pat_not_set,
             ),

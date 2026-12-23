@@ -1,60 +1,85 @@
 package com.lomo.domain.usecase
 
 import com.lomo.domain.model.RemoteSyncBinaryConflictFacts
-import com.lomo.domain.model.RemoteSyncConfigSummary
+import com.lomo.domain.model.RemoteSyncCenterFailure
 import com.lomo.domain.model.RemoteSyncConflictPage
 import com.lomo.domain.model.RemoteSyncConflictPath
 import com.lomo.domain.model.RemoteSyncConflictResolution
 import com.lomo.domain.model.RemoteSyncConflictResolveResult
 import com.lomo.domain.model.RemoteSyncMarkdownConflictFacts
+import com.lomo.domain.model.RemoteSyncOverview
 import com.lomo.domain.model.RemoteSyncSessionProgress
 import com.lomo.domain.repository.RemoteSyncCenterRepository
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.map
 
-/**
- * App-facing port for Sync Center presentation over [RemoteSyncCenterRepository].
- *
- * Keeps ViewModels free of domain.repository types while preserving expected-revision resolve
- * and markdown/binary detail honesty.
- */
-class RemoteSyncCenterUseCase(private val repository: RemoteSyncCenterRepository) {
-    suspend fun configSummary(workspaceRoot: String): RemoteSyncConfigSummary = repository.configSummary(workspaceRoot)
+/** The UI can only act on the writable library that produced its current conflict list. */
+class RemoteSyncCenterUseCase(
+    private val repository: RemoteSyncCenterRepository,
+    private val roots: ObserveDirectWorkspaceRootUseCase,
+) {
+    val sessions: Flow<Session?> = roots.sessions().map { workspace -> workspace?.let(::Session) }
 
-    suspend fun sessionProgress(workspaceRoot: String): RemoteSyncSessionProgress =
-        repository.sessionProgress(workspaceRoot)
+    inner class Session internal constructor(private val workspace: DirectWorkspace) {
+        val generation: Long get() = workspace.generation
+        val isCurrent: Boolean get() = roots.currentSession() == workspace
 
-    suspend fun requestCancel(workspaceRoot: String): RemoteSyncSessionProgress =
-        repository.requestCancel(workspaceRoot)
+        private val root: String
+            get() {
+                if (!isCurrent) throw CancellationException("Sync workspace changed")
+                return workspace.root
+            }
 
-    fun listConflicts(workspaceRoot: String, cursor: Int, limit: Int): RemoteSyncConflictPage =
-        repository.listConflicts(
-            workspaceRoot = workspaceRoot,
-            cursor = cursor,
-            limit = limit,
+        suspend fun overview(): RemoteSyncOverview = repository.overview(root)
+
+        suspend fun cancel(): RemoteSyncSessionProgress = repository.requestCancel(root)
+
+        fun conflicts(after: RemoteSyncConflictPage? = null): RemoteSyncConflictPage =
+            repository.conflictPage(root, after)
+
+        fun resolve(revision: Long, resolutions: List<RemoteSyncConflictResolution>): RemoteSyncConflictResolveResult =
+            repository.resolveConflicts(root, revision, resolutions)
+
+        fun markdown(path: RemoteSyncConflictPath, draft: String?): RemoteSyncMarkdownConflictFacts =
+            repository.markdownConflictFacts(root, path, draft)
+
+        fun binary(path: RemoteSyncConflictPath): RemoteSyncBinaryConflictFacts = repository.binaryConflictFacts(
+            root,
+            path,
         )
+    }
+}
 
-    fun resolveConflicts(
-        workspaceRoot: String,
-        expectedRevision: Long,
-        resolutions: List<RemoteSyncConflictResolution>,
-    ): RemoteSyncConflictResolveResult = repository.resolveConflicts(
-        workspaceRoot = workspaceRoot,
-        expectedRevision = expectedRevision,
-        resolutions = resolutions,
-    )
+private const val PAGE_LIMIT = 100
 
-    fun markdownConflictFacts(
-        workspaceRoot: String,
-        path: RemoteSyncConflictPath,
-        mergedDraft: String?,
-    ): RemoteSyncMarkdownConflictFacts = repository.markdownConflictFacts(
-        workspaceRoot = workspaceRoot,
-        path = path,
-        mergedDraft = mergedDraft,
-    )
-
-    fun binaryConflictFacts(workspaceRoot: String, path: RemoteSyncConflictPath): RemoteSyncBinaryConflictFacts =
-        repository.binaryConflictFacts(
-            workspaceRoot = workspaceRoot,
-            path = path,
+/** The continuation and the choices made so far are only valid for the same durable session revision. */
+internal fun RemoteSyncCenterRepository.conflictPage(
+    root: String,
+    after: RemoteSyncConflictPage? = null,
+): RemoteSyncConflictPage {
+    val cursor = if (after == null) 0 else requireNotNull(after.nextCursor)
+    val page = listConflicts(root, cursor, PAGE_LIMIT)
+    if (after != null && (
+            page.session != after.session ||
+                page.sessionId != after.sessionId ||
+                page.conflictRevision != after.conflictRevision
+            )
+    ) {
+        throw RemoteSyncCenterFailure(
+            "conflict",
+            "conflict_revision_stale",
+            "after_user_action",
+            "Conflict session changed during pagination",
         )
+    }
+    if (page.nextCursor != null && page.nextCursor <= cursor) {
+        throw RemoteSyncCenterFailure(
+            "conflict",
+            "conflict_page_cursor_invalid",
+            "never",
+            "Conflict cursor did not advance",
+        )
+    }
+    return page
 }

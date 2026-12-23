@@ -58,7 +58,7 @@ class FakeCredentialRepository(initialStates: Map<CredentialProvider, Credential
     }
 
     fun setFieldStatus(field: CredentialField, status: StoredCredentialStatus) {
-        val provider = field.provider()
+        val provider = field.provider
         val current = providerStates.getValue(provider).value
         val nextFields =
             current
@@ -75,22 +75,5 @@ class FakeCredentialRepository(initialStates: Map<CredentialProvider, Credential
     }
 
     private fun fieldStatus(field: CredentialField): StoredCredentialStatus =
-        providerStates.getValue(field.provider()).value.statusFor(field)
-}
-
-private fun CredentialField.provider(): CredentialProvider = when (this) {
-    CredentialField.GIT_TOKEN,
-    CredentialField.GIT_USERNAME,
-    -> CredentialProvider.GIT
-
-    CredentialField.WEBDAV_USERNAME,
-    CredentialField.WEBDAV_PASSWORD,
-    -> CredentialProvider.WEBDAV
-
-    CredentialField.S3_ACCESS_KEY_ID,
-    CredentialField.S3_SECRET_ACCESS_KEY,
-    CredentialField.S3_SESSION_TOKEN,
-    CredentialField.S3_ENCRYPTION_PASSWORD,
-    CredentialField.S3_ENCRYPTION_PASSWORD2,
-    -> CredentialProvider.S3
+        providerStates.getValue(field.provider).value.statusFor(field)
 }

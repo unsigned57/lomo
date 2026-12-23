@@ -1,51 +1,10 @@
 package com.lomo.data.worker
 
-// adversarial-audit: persisted WorkData (queued + deferred-lock blob) must carry credential
-// field references only; the worker leases whichever field name the persisted input supplies.
-
-/*
- * Behavior Contract:
- * - Unit under test: sync worker WorkData persistence boundary.
- * - Owning layer: data.
- * - Priority tier: P0.
- * - Capability: persisted WorkData carries credential field references only — never identity or
- *   lease material — and the worker leases whichever field name the persisted input supplies.
- *
- * Scenarios:
- * - Given a deferred WorkData blob, when round-tripped, then it carries field references only.
- * - Given persisted input naming a credential field, when the worker runs, then it leases that
- *   exact field.
- * - Given a locked session, when the blob is deferred, then input is unchanged and no extra keys
- *   leak into the blob.
- * - Given an oversized deferred blob, when decoded, then it is refused before materializing.
- *
- * Observable outcomes: persisted WorkData keys, leased credential fields, refusal decisions.
- *
- * TDD proof:
- * - The field-reference and refusal arms fail RED if identity/lease bytes or unbounded blobs are
- *   admitted into the persisted shape.
- *
- * Excludes:
- * - WorkManager scheduling internals and credential store encryption mechanics.
- *
- * Test Change Justification:
- * Reason category: Mechanical formatting and import alignment for WorkDataTrustBoundaryContract.
- * Old behavior/assertion being replaced: None; existing scenario bodies and expected results are retained.
- * Why old assertion is no longer correct: Existing assertions remain correct. Layout, imports, and equivalent
- * fixture declaration syntax do not change their behavior.
- * Coverage preserved by: The existing scenarios, including deferred WorkData roundtrip carries field
- * references only, never identity or lease; worker issues a lease for whichever credential field the
- * persisted WorkData names.
- * Why this is not fitting the test to the implementation: No expected result is relaxed or replaced; the
- * original behavior locks remain executable.
- */
-
 import android.content.Context
 import androidx.work.Data
 import androidx.work.ListenableWorker
 import androidx.work.WorkerParameters
 import com.lomo.data.engine.sync.RemoteSyncRetryDisposition
-import com.lomo.data.engine.sync.RemoteSyncRetryHint
 import com.lomo.data.engine.sync.RemoteSyncSecretLease
 import com.lomo.data.engine.sync.RustSyncSecretSupplier
 import com.lomo.data.repository.AuthorizedCredentialReadSessionPolicy
@@ -108,27 +67,27 @@ class WorkDataTrustBoundaryContractTest : DataFunSpec() {
             resolved.secretFieldKey shouldBe "S3_SECRET_ACCESS_KEY"
         }
 
-        test("worker issues a lease for whichever credential field the persisted WorkData names") {
+        test("queued work cannot read or lease a credential outside the selected backend and field role") {
             runTest {
-                // Trust-boundary documentation: nothing binds secretFieldKey to backendKind, so a
-                // tampered (or mis-authored) persisted input cross-leases an unrelated credential
-                // into the cycle — the sandbox file is the only integrity boundary.
-                val input =
-                    RustSyncWorker.inputData(
+                for ((identity, secret) in listOf(
+                    null to "S3_SECRET_ACCESS_KEY",
+                    "WEBDAV_USERNAME" to null,
+                    "GIT_TOKEN" to "GIT_USERNAME",
+                    null to "obsolete",
+                )) {
+                    val input = RustSyncWorker.inputData(
                         workspaceRoot = "/ws",
                         backendKind = "git",
                         endpointUrl = "https://git.example.invalid",
-                        secretFieldKey = "S3_SECRET_ACCESS_KEY",
+                        identityFieldKey = identity,
+                        secretFieldKey = secret,
                     )
-                val supplier = RecordingSecretSupplier(leases = mapOf("S3_SECRET_ACCESS_KEY" to "lease-s3"))
-                val executor = RecordingWorkExecutor()
-                val worker = worker(input, supplier, executor)
-
-                val result = worker.doWork()
-
-                result.shouldBeInstanceOf<ListenableWorker.Result.Success>()
-                supplier.issuedFields shouldBe listOf("S3_SECRET_ACCESS_KEY")
-                executor.lastRequest?.secretLeaseId shouldBe "lease-s3"
+                    val supplier = RecordingSecretSupplier()
+                    val executor = RecordingWorkExecutor()
+                    worker(input, supplier, executor).doWork().shouldBeInstanceOf<ListenableWorker.Result.Failure>()
+                    supplier.requestedFields shouldBe emptyList()
+                    executor.runCount shouldBe 0
+                }
             }
         }
 
@@ -157,7 +116,7 @@ class WorkDataTrustBoundaryContractTest : DataFunSpec() {
                 val result = worker.doWork()
 
                 result.shouldBeInstanceOf<ListenableWorker.Result.Success>()
-                supplier.issuedFields shouldBe emptyList()
+                supplier.requestedFields shouldBe emptyList()
                 executor.runCount shouldBe 0
                 deferred.saved shouldBe input
             }
@@ -173,30 +132,28 @@ class WorkDataTrustBoundaryContractTest : DataFunSpec() {
         }
     }
 
-    private class RecordingSecretSupplier(
-        private val leases: Map<String, String> = emptyMap(),
-        private val identities: Map<String, String> = emptyMap(),
-    ) : RustSyncSecretSupplier {
-        val issuedFields = mutableListOf<String>()
+    private class RecordingSecretSupplier : RustSyncSecretSupplier {
+        val requestedFields = mutableListOf<String>()
 
-        override fun issueLease(fieldKey: String, ttlMillis: Long): RemoteSyncSecretLease? {
-            issuedFields += fieldKey
-            return leases[fieldKey]?.let { RemoteSyncSecretLease(leaseId = it) }
+        override fun issueLease(fieldKey: String, ttlMillis: Long): RemoteSyncSecretLease {
+            requestedFields += fieldKey
+            return RemoteSyncSecretLease("synthetic-lease")
         }
 
         override fun revokeLease(leaseId: String) = Unit
 
-        override fun identityUtf8(fieldKey: String): String? = identities[fieldKey]
+        override fun identityUtf8(fieldKey: String): String {
+            requestedFields += fieldKey
+            return "synthetic-account"
+        }
     }
 
     private class RecordingWorkExecutor : RustSyncWorkExecutor {
         var runCount = 0
-        var lastRequest: RustSyncWorkRequest? = null
 
-        override suspend fun run(request: RustSyncWorkRequest): RemoteSyncRetryHint {
+        override suspend fun run(request: RustSyncWorkRequest): RemoteSyncRetryDisposition {
             runCount += 1
-            lastRequest = request
-            return RemoteSyncRetryHint(disposition = RemoteSyncRetryDisposition.AfterUserAction)
+            return RemoteSyncRetryDisposition.AfterUserAction
         }
     }
 

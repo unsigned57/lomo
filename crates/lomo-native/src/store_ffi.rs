@@ -1,146 +1,12 @@
-//! Stage-3 dark-build store FFI conversion surface (P3-09).
-//!
-//! Conversion-only mapping between `BoltFFI` DTOs and `lomo-store`. Business rules stay in
-//! `lomo-store`.
-
-use std::{collections::BTreeMap, fs, path::Path};
+//! Conversions between the `BoltFFI` schema and the Rust store.
 
 use boltffi::data;
-use lomo_core::{ErrorCategory, LomoError, OperationId, RetryDisposition};
+use lomo_core::{ErrorCategory, LomoError, RetryDisposition};
 use lomo_store::{
     self as store, MemoFilters, MemoQuery, MemoQueryBoundary, MemoQueryStart, PageCursor,
 };
 
-use crate::{EngineError, media_ffi::MediaPromotePlanDto};
-
-/// Materializes one already bounded LAN attachment into the app-private staging path.
-///
-/// The media owner deliberately accepts paths, not full byte buffers. This conversion edge is the
-/// only place where the verified LAN payload crosses into the filesystem-backed media pipeline.
-/// The LAN assembled artifact stays durable until batch retirement: the payload streams into the
-/// incoming scratch by `fs::copy`, so `StagedTemp` consumption can never delete journal state.
-fn stage_received_attachment(
-    workspace_root: &Path,
-    attachment: &lomo_lan::AuthorizedReceivedAttachment,
-) -> Result<lomo_media::MediaStaged, LomoError> {
-    let digest = lomo_media::ContentDigest::parse(attachment.digest())?;
-    let expected_size = attachment.size_bytes();
-    let incoming_dir = workspace_root
-        .join(lomo_media::STAGE_DIR_NAME)
-        .join("incoming");
-    fs::create_dir_all(&incoming_dir).map_err(|error| {
-        lomo_media::media_storage(
-            "media_stage_incoming_dir_create_failed",
-            &format!("failed to create received media scratch: {error}"),
-        )
-    })?;
-    let incoming_path = incoming_dir.join(digest.as_str());
-    if incoming_path.exists() {
-        let (existing_digest, existing_size) =
-            lomo_media::ContentDigest::stream_from_path(&incoming_path)?;
-        if existing_digest != digest || existing_size != expected_size {
-            return Err(lomo_media::media_corruption(
-                "media_stage_incoming_collision",
-                "received media scratch path contains different bytes",
-            ));
-        }
-    } else {
-        fs::copy(attachment.payload_path(), &incoming_path).map_err(|error| {
-            lomo_media::media_storage(
-                "media_stage_incoming_write_failed",
-                &format!("failed to stream received media scratch: {error}"),
-            )
-        })?;
-        let (copied_digest, copied_size) =
-            lomo_media::ContentDigest::stream_from_path(&incoming_path)?;
-        if copied_digest != digest || copied_size != expected_size {
-            return Err(lomo_media::media_corruption(
-                "media_stage_incoming_payload_mismatch",
-                "received payload bytes drifted from the authorized LAN digest",
-            ));
-        }
-    }
-    let staged = lomo_media::stage_media(
-        workspace_root,
-        lomo_media::MediaSource::StagedTemp {
-            path: incoming_path,
-        },
-        attachment.name(),
-    )?;
-    if staged.digest.as_str() != attachment.digest() || staged.size != expected_size {
-        return Err(lomo_media::media_validation(
-            "lan_attachment_media_digest_mismatch",
-            "media staging digest differs from the authorized LAN digest",
-        ));
-    }
-    Ok(staged)
-}
-
-/// Stages received LAN attachments and remaps Markdown references. Document writes belong to the
-/// workspace session; this helper must not open a second SQLite.
-///
-/// # Errors
-///
-/// Invalid operation identity, digest mismatch, generation mismatch, or staging failures.
-pub fn prepare_received_lan_create(
-    workspace_root: &Path,
-    command: &lomo_lan::AuthorizedReceivedCreate,
-) -> Result<(String, Vec<lomo_media::PromotePlan>), EngineError> {
-    let operation_id = OperationId::parse(command.item_id().as_str()).map_err(EngineError::from)?;
-    command
-        .approved_generation()
-        .assert_matches(lomo_workspace::load_workspace_generation(workspace_root)?.as_str())
-        .map_err(EngineError::from)?;
-    let mut promotes_by_digest: BTreeMap<
-        String,
-        (lomo_media::PromotePlan, lomo_media::MediaRelativePath),
-    > = BTreeMap::new();
-    let mut remaps = BTreeMap::new();
-    for attachment in command.attachments() {
-        let final_relative_path = if let Some((_plan, final_relative_path)) =
-            promotes_by_digest.get(attachment.digest())
-        {
-            final_relative_path.clone()
-        } else {
-            let staged = stage_received_attachment(workspace_root, attachment)?;
-            if staged.digest.as_str() != attachment.digest() {
-                return Err(EngineError::from(lomo_media::media_validation(
-                    "lan_attachment_media_digest_mismatch",
-                    "media staging digest differs from the authorized LAN digest",
-                )));
-            }
-            let final_relative_path =
-                lomo_media::resolve_received_final_relative_path(workspace_root, &staged)
-                    .map_err(EngineError::from)?;
-            let plan = lomo_media::PromotePlan {
-                operation_id: operation_id.as_str().to_owned(),
-                staged,
-                final_relative_path: final_relative_path.clone(),
-            };
-            promotes_by_digest.insert(
-                attachment.digest().to_owned(),
-                (plan, final_relative_path.clone()),
-            );
-            final_relative_path
-        };
-        let stored = final_relative_path.as_str().to_owned();
-        if let Some(previous) = remaps.insert(attachment.source_reference().to_owned(), stored)
-            && previous != final_relative_path.as_str()
-        {
-            return Err(EngineError::from(lomo_media::media_validation(
-                "lan_attachment_source_reference_conflict",
-                "one Markdown attachment reference cannot resolve to multiple received files",
-            )));
-        }
-    }
-    let content = lomo_workspace::remap_attachment_destinations(command.content(), &remaps)
-        .map_err(EngineError::from)?;
-    let pending_promotes = promotes_by_digest
-        .into_values()
-        .map(|(plan, _final_relative_path)| plan)
-        .collect();
-    Ok((content, pending_promotes))
-}
+use crate::EngineError;
 
 /// Opaque page cursor for Kotlin (pipe-encoded store cursor; not SQL).
 #[data]
@@ -231,6 +97,7 @@ pub struct StoreMemoSummary {
     pub reminders: Vec<crate::WorkspaceReminderReference>,
     /// Row was published by a begun create whose durable commit has not landed yet.
     pub is_pending: bool,
+    pub backlink_count: u32,
     pub char_count: i64,
 }
 
@@ -305,15 +172,6 @@ pub struct StoreSidebarProjection {
     pub tag_counts: Vec<StoreSidebarTagCount>,
 }
 
-/// One compact materialized statistics row (word/character counts live in the projection).
-#[data]
-#[derive(Clone, Copy, Debug)]
-pub struct StoreMemoStatisticsRow {
-    pub created_at_ms: i64,
-    pub word_count: i64,
-    pub char_count: i64,
-}
-
 #[data]
 #[derive(Clone, Debug)]
 pub struct StoreMemoSnapshot {
@@ -327,7 +185,7 @@ pub struct StoreMemoHistoryRevision {
     pub revision: u64,
     pub created_at_ms: i64,
     pub content: String,
-    pub file_fingerprint: String,
+    pub record_id: String,
 }
 
 #[data]
@@ -335,19 +193,6 @@ pub struct StoreMemoHistoryRevision {
 pub struct StoreMemoHistoryPage {
     pub items: Vec<StoreMemoHistoryRevision>,
     pub next_cursor: Option<String>,
-}
-
-#[data]
-#[derive(Clone, Copy, Debug)]
-pub enum StoreMemoCommandKind {
-    Create,
-    Update,
-    Delete,
-    PermanentDelete,
-    Restore,
-    Pin,
-    Unpin,
-    HistoryRestore,
 }
 
 /// Wire form of [`lomo_core::InvalidationScope`]. Integer discriminants, not UTF-8 names.
@@ -389,23 +234,6 @@ pub fn scopes_to_ffi(scopes: Vec<lomo_core::InvalidationScope>) -> Vec<StoreInva
 
 #[data]
 #[derive(Clone, Debug)]
-pub struct StoreMemoCommand {
-    pub operation_id: String,
-    pub kind: StoreMemoCommandKind,
-    pub memo_id: String,
-    pub expected_revision: u64,
-    pub expected_fingerprint: Option<String>,
-    pub content: Option<String>,
-    pub tags: Vec<String>,
-    pub pin: Option<bool>,
-    /// Path-only promote plans under the same operation-id (P4-09 dark wire).
-    pub pending_promotes: Vec<MediaPromotePlanDto>,
-    /// Source chronology required by SAF create; non-create commands may omit it.
-    pub chronology_epoch_ms: Option<i64>,
-}
-
-#[data]
-#[derive(Clone, Debug)]
 pub struct StoreMemoCommit {
     pub operation_id: String,
     pub memo_id: String,
@@ -415,25 +243,6 @@ pub struct StoreMemoCommit {
     pub file_fingerprint: String,
     pub scopes: Vec<StoreInvalidationScope>,
     pub idempotent_replay: bool,
-}
-
-/// One CAS target for an atomic permanent-delete batch.
-///
-/// `source_path` and the expected fingerprint come from the Rust-owned projection walk.
-#[data]
-#[derive(Clone, Debug)]
-pub struct StoreMemoDeleteTarget {
-    pub memo_id: String,
-    pub source_path: String,
-    pub expected_revision: u64,
-    pub expected_fingerprint: String,
-}
-
-#[data]
-#[derive(Clone, Debug)]
-pub struct StoreMemoBatchDelete {
-    pub operation_id: String,
-    pub targets: Vec<StoreMemoDeleteTarget>,
 }
 
 #[data]
@@ -452,39 +261,6 @@ pub struct StoreMemoBatchCommit {
     pub event_sequence: u64,
     pub scopes: Vec<StoreInvalidationScope>,
     pub idempotent_replay: bool,
-}
-
-/// Begin facts for a SAF memo create published before durable platform I/O.
-#[data]
-#[derive(Clone, Debug)]
-pub struct StoreSafMemoCreateBegin {
-    pub operation_id: String,
-    pub date_key: String,
-    pub time_part: String,
-    pub chronology_epoch_ms: i64,
-    pub source_path: String,
-    pub body: String,
-}
-
-#[data]
-#[derive(Clone, Debug)]
-pub struct StoreSafMemoCreateBeginResult {
-    pub memo_id: String,
-    pub core_revision: u64,
-    pub event_sequence: u64,
-    pub scopes: Vec<StoreInvalidationScope>,
-    pub idempotent_replay: bool,
-}
-
-/// Publication for a begun create's rollback. `removed=false` means nothing was pending
-/// (already swept or already rolled back) and no publication happened.
-#[data]
-#[derive(Clone, Debug)]
-pub struct StoreSafMemoRollbackResult {
-    pub removed: bool,
-    pub core_revision: u64,
-    pub event_sequence: u64,
-    pub scopes: Vec<StoreInvalidationScope>,
 }
 
 #[data]
@@ -523,120 +299,6 @@ pub struct StoreRebuildResult {
     pub rewritten: bool,
 }
 
-/// One memo already parsed by the Rust workspace scan for an Android SAF tree.
-#[data]
-#[derive(Clone, Debug)]
-pub struct StoreSafMemoProjection {
-    pub memo_id: String,
-    pub source_path: String,
-    pub time_part: String,
-    pub file_fingerprint: String,
-    pub chronology_epoch_ms: i64,
-    pub body: String,
-    pub tags: Vec<String>,
-    pub attachment_paths: Vec<String>,
-    pub has_todo: bool,
-    pub has_url: bool,
-    pub reminders: Vec<crate::WorkspaceReminderReference>,
-    pub trashed_at_ms: Option<i64>,
-}
-
-/// SAF scan facts for the streaming rebuild. Body bytes stay in Rust-owned exchange storage.
-#[data]
-#[derive(Clone, Debug)]
-pub struct StoreSafMemoProjectionReference {
-    pub memo_id: String,
-    pub source_path: String,
-    pub file_fingerprint: String,
-    pub chronology_epoch_ms: i64,
-    pub content: crate::WorkspaceMemoContentReference,
-    pub tags: Vec<String>,
-    pub attachment_paths: Vec<String>,
-    pub has_todo: bool,
-    pub has_url: bool,
-    pub reminders: Vec<crate::WorkspaceReminderReference>,
-}
-
-/// Durable SAF trash-record facts for the streaming rebuild. Body bytes stay in Rust exchange
-/// storage and the workspace scan owns record decoding and checksum verification.
-#[data]
-#[derive(Clone, Debug)]
-pub struct StoreSafTrashProjectionReference {
-    pub memo_id: String,
-    pub source_path: String,
-    pub file_fingerprint: String,
-    pub chronology_epoch_ms: i64,
-    pub trashed_at_ms: i64,
-    pub content: crate::WorkspaceMemoContentReference,
-    pub tags: Vec<String>,
-    pub attachment_paths: Vec<String>,
-    pub has_todo: bool,
-    pub has_url: bool,
-    pub reminders: Vec<crate::WorkspaceReminderReference>,
-}
-
-/// Durable SAF history facts for the streaming rebuild.
-#[data]
-#[derive(Clone, Debug)]
-pub struct StoreSafHistoryProjectionReference {
-    pub memo_id: String,
-    pub revision: u64,
-    pub created_at_ms: i64,
-    pub file_fingerprint: String,
-    pub content: crate::WorkspaceMemoContentReference,
-}
-
-pub fn workspace_document_facts_mutation(
-    command: StoreMemoCommand,
-    projection: StoreSafMemoProjection,
-) -> Result<store::SafProjectionMutation, EngineError> {
-    let kind = match command.kind {
-        StoreMemoCommandKind::Update => store::SafProjectionMutationKind::Update,
-        StoreMemoCommandKind::Create
-        | StoreMemoCommandKind::Delete
-        | StoreMemoCommandKind::PermanentDelete
-        | StoreMemoCommandKind::Restore
-        | StoreMemoCommandKind::Pin
-        | StoreMemoCommandKind::Unpin
-        | StoreMemoCommandKind::HistoryRestore => {
-            return Err(EngineError::from(boundary_err(
-                "invalid_document_projection_kind",
-                &format!(
-                    "workspace document facts require Update kind, got {:?}",
-                    command.kind
-                ),
-            )));
-        }
-    };
-    let facts = store::ScannedMemoProjection {
-        memo_id: projection.memo_id,
-        source_path: projection.source_path,
-        time_part: projection.time_part,
-        file_fingerprint: projection.file_fingerprint,
-        chronology_epoch_ms: projection.chronology_epoch_ms,
-        body: projection.body,
-        tags: projection.tags,
-        attachment_paths: projection.attachment_paths,
-        has_todo: projection.has_todo,
-        has_url: projection.has_url,
-        reminders: projection
-            .reminders
-            .into_iter()
-            .map(crate::workspace_reminder_from_ffi)
-            .collect(),
-    };
-    Ok(store::SafProjectionMutation {
-        operation_id: command.operation_id,
-        kind,
-        memo_id: command.memo_id,
-        expected_revision: command.expected_revision,
-        expected_fingerprint: command.expected_fingerprint,
-        projection: Some(facts),
-        trashed_at_ms: None,
-        batch_targets: Vec::new(),
-    })
-}
-
 pub fn summary_to_ffi(s: store::MemoSummary) -> StoreMemoSummary {
     StoreMemoSummary {
         memo_id: s.memo_id,
@@ -661,6 +323,7 @@ pub fn summary_to_ffi(s: store::MemoSummary) -> StoreMemoSummary {
             .map(crate::workspace_reminder_to_ffi)
             .collect(),
         is_pending: s.is_pending,
+        backlink_count: s.backlink_count,
         char_count: s.char_count,
     }
 }

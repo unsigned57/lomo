@@ -72,9 +72,6 @@ pub const MAX_LAN_RECORD_BYTES: usize = 256 * 1_024;
 /// the tail restarts empty, keeping both the per-chunk write and the snapshot bounded.
 pub const LAN_CONFIRMED_LOG_COMPACT_BYTES: u64 = 64 * 1_024;
 
-/// Maximum discovery / network snapshot entries accepted from the Kotlin platform adapter.
-pub const MAX_SNAPSHOT_ENTRIES: usize = 64;
-
 /// Maximum UTF-8 bytes for a peer display name.
 pub const MAX_DISPLAY_NAME_BYTES: usize = 128;
 

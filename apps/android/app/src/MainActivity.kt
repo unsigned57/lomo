@@ -10,6 +10,7 @@ import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.togetherWith
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -25,8 +26,10 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
+import com.lomo.app.benchmark.BenchmarkAnchorContract
 import com.lomo.app.feature.main.MainViewModel
 import com.lomo.app.feature.preferences.AppPreferencesState
+import com.lomo.app.media.VideoPlaybackSession
 import com.lomo.app.util.activityKoinViewModel
 import com.lomo.app.util.injectedKoinViewModel
 import com.lomo.domain.model.SecuritySessionState
@@ -219,7 +222,6 @@ private fun MainActivityScreen(
             onAuthenticated = onAuthenticated,
             onRefreshSession = onRefreshSession,
         )
-    val foregroundEntryId = rememberActivityForegroundEntryId()
     var nextLaunchNavigationId by androidx.compose.runtime.remember {
         androidx.compose.runtime.mutableLongStateOf(0L)
     }
@@ -228,31 +230,37 @@ private fun MainActivityScreen(
     }
     ApplyRecentsObscure(obscure = session.obscuresRecents())
 
-    MainActivityRoot(
-        appPreferences = appPreferences,
-        session = session,
-        appLockUiState = appLockUiState,
-        foregroundEntryId = foregroundEntryId,
-        pendingLaunchCommands = pendingLaunchCommands,
-        onPendingLaunchCommandConsumed = onPendingLaunchCommandConsumed,
-        pendingLaunchNavigation = pendingLaunchNavigation,
-        onRequestLaunchNavigation = { target ->
-            nextLaunchNavigationId += 1L
-            pendingLaunchNavigation = PendingLaunchNavigationRequest(nextLaunchNavigationId, target)
-        },
-        onConsumeLaunchNavigation = { requestId ->
-            if (pendingLaunchNavigation?.id == requestId) {
-                pendingLaunchNavigation = null
-            }
-        },
-        audioPlayerController = audioPlayerController,
-        shareServiceManager = shareServiceManager,
-        currentUiMode = currentUiMode,
-    )
+    WithActivityForegroundEntry { foregroundEntryId ->
+        MainActivityRoot(
+            appPreferences = appPreferences,
+            session = session,
+            appLockUiState = appLockUiState,
+            foregroundEntryId = foregroundEntryId,
+            pendingLaunchCommands = pendingLaunchCommands,
+            onPendingLaunchCommandConsumed = onPendingLaunchCommandConsumed,
+            pendingLaunchNavigation = pendingLaunchNavigation,
+            onRequestLaunchNavigation = { target ->
+                nextLaunchNavigationId += 1L
+                pendingLaunchNavigation = PendingLaunchNavigationRequest(nextLaunchNavigationId, target)
+            },
+            onConsumeLaunchNavigation = { requestId ->
+                if (pendingLaunchNavigation?.id == requestId) {
+                    pendingLaunchNavigation = null
+                }
+            },
+            audioPlayerController = audioPlayerController,
+            shareServiceManager = shareServiceManager,
+            currentUiMode = currentUiMode,
+        )
+    }
+}
+
+internal val LocalCameraReturn = androidx.compose.runtime.staticCompositionLocalOf<() -> Unit> {
+    error("Camera capture requires a foreground activity host")
 }
 
 @Composable
-private fun rememberActivityForegroundEntryId(): Long {
+private fun WithActivityForegroundEntry(content: @Composable (Long) -> Unit) {
     val lifecycleOwner = LocalLifecycleOwner.current
     val lifecycle = lifecycleOwner.lifecycle
     var foregroundEntryState by remember(lifecycleOwner) {
@@ -271,7 +279,16 @@ private fun rememberActivityForegroundEntryId(): Long {
         lifecycle.addObserver(observer)
         onDispose { lifecycle.removeObserver(observer) }
     }
-    return foregroundEntryState.entryId
+    val onCameraReturn: () -> Unit = remember(lifecycleOwner) {
+        {
+            if (!lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)) {
+                foregroundEntryState = ForegroundEntryPolicy.cameraResult(foregroundEntryState)
+            }
+        }
+    }
+    CompositionLocalProvider(LocalCameraReturn provides onCameraReturn) {
+        content(foregroundEntryState.entryId)
+    }
 }
 
 @Composable
@@ -364,10 +381,22 @@ private fun UnlockedAppRoot(
     shareServiceManager: LanShareService,
 ) {
     val context = LocalContext.current
+    val videoPlaybackSession = org.koin.compose.koinInject<VideoPlaybackSession>()
+    val workspace = org.koin.compose.koinInject<com.lomo.domain.usecase.ObserveWorkspaceSessionUseCase>()
+    val mount by workspace.mount.collectAsStateWithLifecycle()
+    DisposableEffect(videoPlaybackSession, mount.authority?.generation, mount.attachments) {
+        onDispose { videoPlaybackSession.release() }
+    }
+    androidx.lifecycle.compose.LifecycleEventEffect(Lifecycle.Event.ON_STOP) {
+        videoPlaybackSession.pause()
+    }
     CompositionLocalProvider(
         LocalAudioPlayerManager provides audioPlayerController,
         LocalBenchmarkAnchorConfig provides
-            BenchmarkAnchorConfig(enabled = AppBuildInfo.benchmarkAnchorsEnabled(context)),
+            BenchmarkAnchorConfig(
+                enabled = AppBuildInfo.benchmarkAnchorsEnabled(context),
+                taskCheckbox = BenchmarkAnchorContract.TASK_CHECKBOX,
+            ),
     ) {
         LomoAppRoot(
             shareServiceManager = shareServiceManager,

@@ -1,8 +1,7 @@
 package com.lomo.app.testing.fakes
 
-import com.lomo.domain.model.GitSyncResult
-import com.lomo.domain.model.GitSyncStatus
-import com.lomo.domain.model.StoredCredentialStatus
+import com.lomo.domain.model.UnifiedSyncOperation
+import com.lomo.domain.model.UnifiedSyncResult
 import com.lomo.domain.model.UnifiedSyncState
 import com.lomo.domain.repository.GitSyncRepository
 import kotlinx.coroutines.flow.Flow
@@ -33,8 +32,6 @@ class FakeGitSyncRepository : GitSyncRepository {
     override fun getBranch(): Flow<String> = MutableStateFlow("main")
     override suspend fun setBranch(branch: String) {}
 
-    override suspend fun setToken(token: String) {}
-    override suspend fun getTokenStatus(): StoredCredentialStatus = StoredCredentialStatus.Missing
     override suspend fun setAuthorInfo(name: String, email: String) {}
     override fun getAuthorName(): Flow<String> = MutableStateFlow("")
     override fun getAuthorEmail(): Flow<String> = MutableStateFlow("")
@@ -45,15 +42,11 @@ class FakeGitSyncRepository : GitSyncRepository {
     override suspend fun setAutoSyncInterval(interval: String) {}
     override fun observeLastSyncTimeMillis(): Flow<Long?> = MutableStateFlow(null)
 
-    var syncResult: GitSyncResult = GitSyncResult.Success("")
-    var testConnectionResult: GitSyncResult = GitSyncResult.Success("")
-    var initOrCloneResult: GitSyncResult = GitSyncResult.Success("")
+    override suspend fun sync(operation: UnifiedSyncOperation) = UnifiedSyncResult.Success(backendType, "")
 
-    override suspend fun initOrClone(): GitSyncResult = initOrCloneResult
-    override suspend fun sync(): GitSyncResult = syncResult
-    override suspend fun getStatus(): GitSyncStatus = GitSyncStatus(false, 0, 0, null)
-    override suspend fun testConnection(): GitSyncResult = testConnectionResult
-    override suspend fun resetRepository(): GitSyncResult = GitSyncResult.Success("")
+    override suspend fun testConnection() = UnifiedSyncResult.Success(backendType, "")
 
     override fun syncState(): Flow<UnifiedSyncState> = MutableStateFlow(UnifiedSyncState.Idle)
+
+    override suspend fun resetRepository() = UnifiedSyncResult.Success(backendType, "")
 }

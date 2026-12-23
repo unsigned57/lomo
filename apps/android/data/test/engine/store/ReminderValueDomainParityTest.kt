@@ -1,5 +1,6 @@
 package com.lomo.data.engine.store
 
+import com.lomo.data.engine.WorkspaceRenderBoundaryException
 import com.lomo.data.reminder.toDomainRecurrence
 import com.lomo.data.reminder.toNativeRecurrence
 import com.lomo.data.reminder.toNativeSnoozeInterval
@@ -8,52 +9,13 @@ import com.lomo.domain.model.Recurrence
 import com.lomo.domain.model.ReminderInterval
 import com.lomo.nativebridge.ReminderRecurrence
 import com.lomo.nativebridge.ReminderSnoozeInterval
-import com.lomo.nativebridge.StoreMemoSummary
 import com.lomo.nativebridge.WorkspaceReminderReference
 import io.kotest.assertions.throwables.shouldThrow
 import io.kotest.matchers.collections.shouldContainExactly
 import io.kotest.matchers.shouldBe
 import java.time.LocalDateTime
+import com.lomo.nativebridge.StoreMemoSummary as BridgeMemoSummary
 
-/*
- * Behavior Contract:
- * - Unit under test: reminder value-domain parity across the native boundary.
- * - Owning layer: data
- * - Priority tier: P1
- * - Capability: recurrence and snooze interval are closed owner vocabularies — Kotlin maps each
- *   wire variant verbatim, stores no grammar codes or millisecond range checks, and every
- *   out-of-vocabulary wire value fails explicitly.
- *
- * Scenarios:
- * - Given the wire enums, when enumerated against the domain enums, then names and order match
- *   and every variant maps in both directions without loss.
- * - Given one reminder per recurrence variant in a memo summary, when mapped to the domain, then
- *   the marker carries the enum, verbatim dueAtLocal, and verbatim intervalMinutes.
- * - Given each snooze option, when decoded from stored millis, then the matching variant is
- *   produced; an out-of-vocabulary stored value throws.
- * - Given an out-of-vocabulary wire value, when decoded, then fromValue throws.
- *
- * Observable outcomes:
- * - Enum parity, per-variant marker facts, and explicit failures.
- *
- * TDD proof:
- * - RED before P-25: Kotlin parsed recurrenceCode strings via `fromCode`, duplicated
- *   SUPPORTED_MILLIS ranges, and repeated the grammar default `10`.
- *
- * Excludes:
- * - JNI token construction (lomo-workspace tests), DataStore I/O, and dialog rendering.
- *
- * Test Change Justification:
- * Reason category: Mechanical formatting and import alignment for ReminderValueDomainParity.
- * Old behavior/assertion being replaced: None; existing scenario bodies and expected results are retained.
- * Why old assertion is no longer correct: Existing assertions remain correct. Layout, imports, and equivalent
- * fixture declaration syntax do not change their behavior.
- * Coverage preserved by: The existing scenarios, including given the recurrence wire enum when enumerated
- * then domain names and order match; given each recurrence variant when mapped both ways then the mapping is
- * total.
- * Why this is not fitting the test to the implementation: No expected result is relaxed or replaced; the
- * original behavior locks remain executable.
- */
 class ReminderValueDomainParityTest : DataFunSpec() {
     init {
         test("given the recurrence wire enum when enumerated then domain names and order match") {
@@ -95,6 +57,23 @@ class ReminderValueDomainParityTest : DataFunSpec() {
             shouldThrow<NoSuchElementException> { ReminderSnoozeInterval.fromValue(99) }
         }
 
+        test("a corrupt reminder cannot enter a memo summary as an exhausted or negative reminder") {
+            val valid = reminder("daily", ReminderRecurrence.DAILY)
+            val damaged = listOf(
+                valid.copy(repeatCount = UInt.MAX_VALUE) to "invalid_reminder_repeat_count",
+                valid.copy(firedCount = UInt.MAX_VALUE) to "invalid_reminder_fired_count",
+                valid.copy(intervalMinutes = UInt.MAX_VALUE) to "invalid_reminder_interval_minutes",
+                valid.copy(dueAtLocal = "never") to "invalid_reminder_due_at",
+            )
+            for ((raw, code) in damaged) {
+                shouldThrow<WorkspaceRenderBoundaryException> {
+                    memoSummary(listOf(raw)).toStoreSummary()
+                }.code shouldBe code
+            }
+            val limit = valid.copy(repeatCount = Int.MAX_VALUE.toUInt())
+            memoSummary(listOf(limit)).toStoreSummary().reminders.single().repeatCount shouldBe Int.MAX_VALUE
+        }
+
         test("given reminders per variant when the summary maps then facts are verbatim typed") {
             val summary =
                 memoSummary(
@@ -120,7 +99,8 @@ class ReminderValueDomainParityTest : DataFunSpec() {
     }
 }
 
-private fun memoSummary(reminders: List<WorkspaceReminderReference>): StoreMemoSummary = StoreMemoSummary(
+private fun memoSummary(reminders: List<WorkspaceReminderReference>): BridgeMemoSummary = BridgeMemoSummary(
+    backlinkCount = 0u,
     memoId = "memo-1",
     sourcePath = "2026-07-20_09:30:00_0.md",
     timePart = "09:30:00",

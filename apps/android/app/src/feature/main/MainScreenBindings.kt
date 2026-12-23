@@ -339,8 +339,8 @@ private fun MainViewModel.buildContentHostBindings(): MainContentHostBindings = 
         onRequestQuickBallRecording = requestQuickBallRecording,
         onRefreshMemos = refresh,
         onMarkReminderDone = markReminderDone,
-        onClearMemoFilter = clearMemoFilter,
-        onFilterMemosByDate = filterMemosByDate,
+        onClearMemoFilter = memoListFilterController.clearFilter,
+        onFilterMemosByDate = memoListFilterController.filterByDate,
     ),
     listRender =
     MainListRenderBindings(

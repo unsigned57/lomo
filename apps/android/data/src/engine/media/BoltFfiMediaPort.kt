@@ -11,7 +11,7 @@ import com.lomo.nativebridge.MediaStagedDto as BridgeStaged
  * Production [MediaPort] over [MediaNativeBridge] (ManagedEngineSession / BoltFFI).
  *
  * Mapping only — identity/digest/mime/orphan rules stay in Rust. Memo save promotes staged
- * media through `StoreMemoCommand.pendingPromotes` under the same operation-id; there is no
+ * media through `create or update` under the same operation-id; there is no
  * standalone promote surface.
  */
 internal class BoltFfiMediaPort(private val bridge: MediaNativeBridge) : MediaPort {

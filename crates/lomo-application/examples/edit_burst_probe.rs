@@ -94,20 +94,19 @@ fn sample(isolated: bool, count: usize) -> Result<Sample, Box<dyn Error>> {
     })?;
     session.settle_workspace()?;
     executor.writes.store(0, Ordering::SeqCst);
-    let mut baseline = created.commit_result.file_fingerprint;
+    let mut version = lomo_application::MemoVersion::try_from(&created.commit_result)?;
     let mut acknowledgement_time = Duration::ZERO;
     let start = Instant::now();
     for i in 0..count {
         let before = Instant::now();
         let result = session.update_memo(UpdateMemoRequest {
             operation_id: OperationId::parse(&format!("edit-{i}"))?,
-            memo_id: created.memo_id.clone(),
+            version,
             content: format!("revision {i}"),
-            expected_document_fingerprint: baseline,
             pending_promotes: Vec::new(),
         })?;
         acknowledgement_time += before.elapsed();
-        baseline = result.commit_result.file_fingerprint;
+        version = lomo_application::MemoVersion::try_from(&result.commit_result)?;
         if isolated {
             session.settle_workspace()?;
         }

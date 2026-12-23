@@ -5,7 +5,6 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.style.Hyphens
 import androidx.compose.ui.text.style.LineBreak
 import androidx.compose.ui.text.style.LineHeightStyle
-import androidx.compose.ui.text.style.TextAlign
 
 fun CharSequence.isCjkDominant(): Boolean {
     var cjkCount = 0
@@ -24,12 +23,6 @@ fun CharSequence.isCjkDominant(): Boolean {
     val cjkOnly = alphaNumericCount == 0
     return hasCjk && (cjkOnly || cjkCount >= alphaNumericCount)
 }
-
-fun CharSequence.scriptAwareTextAlign(): TextAlign = if (shouldUseCjkJustify()) TextAlign.Justify else TextAlign.Start
-
-fun CharSequence.shouldUsePlatformCjkJustification(): Boolean = shouldUseCjkJustify()
-
-fun CharSequence.platformJustificationMode(): Int = resolveMemoParagraphLayoutPolicy(this).justificationMode
 
 fun TextStyle.scriptAwareFor(text: CharSequence): TextStyle {
     val cjkAware = text.containsCjkScript()
@@ -66,7 +59,6 @@ fun CharSequence.normalizeCjkMixedSpacingForDisplay(): String {
         builder = out,
         source = this,
         state = MemoDisplayTextState(),
-        allowLeadingBoundaryFromState = true,
     )
     return out.toString()
 }

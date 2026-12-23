@@ -2,62 +2,58 @@ package com.lomo.app.testing.fakes
 
 import androidx.paging.PagingSource
 import androidx.paging.PagingState
+import com.lomo.app.testing.collectionMemo
 import com.lomo.domain.model.Memo
 import com.lomo.domain.model.MemoListFilter
-import com.lomo.domain.model.MemoQuerySpec
 import com.lomo.domain.model.MemoSearchMode
 import com.lomo.domain.model.TagSelection
-import com.lomo.domain.model.TagSelectionMode
 import com.lomo.domain.repository.MemoSearchRepository
 
-class FakeMemoSearchRepository(private val store: FakeMemoStore) : MemoSearchRepository {
-    val searchPagingCalls = mutableListOf<SearchPagingCall>()
-    var warmupCallCount: Int = 0
+/** Supplies asynchronous responses for loading and cancellation tests only. */
+internal class FakeMemoSearchRepository : MemoSearchRepository {
+    private val pages = mutableMapOf<Pair<String, String?>, PagingSource.LoadResult<String, Memo>>()
+    val tags = mutableMapOf<TagSelection, List<Memo>>()
+    var beforeLoad: suspend (String) -> Unit = {}
+    var reads = 0
         private set
 
-    override fun getMemosByTagPagingSource(selection: TagSelection): PagingSource<String, Memo> =
-        FakeMemoPagingSource { limit, offset ->
-            store.taggedMemoPage(
-                selection.path.value,
-                selection.mode == TagSelectionMode.Subtree,
-                limit,
-                offset,
-            )
+    fun matches(query: String, vararg rows: String) = pagedMatches(query, rows.toList())
+
+    fun pagedMatches(query: String, vararg groups: List<String>) {
+        var cursor: String? = null
+        for ((index, rows) in groups.withIndex()) {
+            val next = if (index == groups.lastIndex) null else "cursor-$index"
+            pages[query to cursor] =
+                PagingSource.LoadResult.Page(rows.map { collectionMemo(it) }, null, next)
+            cursor = next
         }
+    }
+
+    fun reject(query: String, error: Exception) {
+        pages[query to null] = PagingSource.LoadResult.Error(error)
+    }
+
+    override fun getMemosByTagPagingSource(selection: TagSelection): PagingSource<String, Memo> = memoSource {
+        reads++
+        PagingSource.LoadResult.Page(tags.getValue(selection), null, null)
+    }
 
     override fun searchPagingSource(
         query: String,
         mode: MemoSearchMode,
         filter: MemoListFilter,
-    ): PagingSource<String, Memo> {
-        searchPagingCalls += SearchPagingCall(query = query, mode = mode, filter = filter)
-        return store.mainListPagingSourceFor(MemoQuerySpec.fromFilter(queryText = query, filter = filter))
+    ): PagingSource<String, Memo> = memoSource { params ->
+        reads++
+        beforeLoad(query)
+        pages.getValue(query to params.key)
     }
 
-    override suspend fun warmupSearchIndex() {
-        warmupCallCount += 1
-    }
-
-    data class SearchPagingCall(val query: String, val mode: MemoSearchMode, val filter: MemoListFilter)
+    override suspend fun warmupSearchIndex() = Unit
 }
 
-private class FakeMemoPagingSource(private val pageLoader: suspend (limit: Int, offset: Int) -> List<Memo>) :
-    PagingSource<String, Memo>() {
-    override suspend fun load(params: LoadParams<String>): LoadResult<String, Memo> {
-        val offset = decodeTagCursor(params.key)
-        val items = pageLoader(params.loadSize, offset)
-        return LoadResult.Page(
-            data = items,
-            prevKey = null,
-            nextKey = if (items.size < params.loadSize) null else encodeTagCursor(offset + items.size),
-        )
-    }
-
+internal fun memoSource(
+    read: suspend (PagingSource.LoadParams<String>) -> PagingSource.LoadResult<String, Memo>,
+): PagingSource<String, Memo> = object : PagingSource<String, Memo>() {
+    override suspend fun load(params: LoadParams<String>) = read(params)
     override fun getRefreshKey(state: PagingState<String, Memo>): String? = null
 }
-
-private fun encodeTagCursor(offset: Int): String = "fake-tag-cursor:$offset"
-
-private fun decodeTagCursor(cursor: String?): Int =
-    cursor?.removePrefix("fake-tag-cursor:")?.toIntOrNull()?.coerceAtLeast(0)
-        ?: 0

@@ -7,21 +7,6 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 
-/*
- * Behavior Contract:
- * Capability: modal sheet entry waits for real content layout and its following frame;
- * owner: ui-components rendering lifecycle; priority: P1.
- * Scenarios:
- * Given unmeasured or zero-height content, when frames arrive, then entry remains blocked.
- * Given measured content, when the next frame arrives, then expansion becomes admissible.
- * Given dismissal before that frame, when the entry coroutine is cancelled, then no delayed
- * expansion survives into another sheet.
- * Observable outcomes: suspended entry completion, expansion admission and cancellation.
- * TDD proof: RED with immediate entry (the previous ModalBottomSheet show timing); GREEN with
- * the measured-content frame barrier. Command: ./kotlin test --include-module=ui-components
- * --include-classes='com.lomo.ui.component.common.ModalSheetEntryTest'.
- * Excludes: GPU frame deadlines and Android window creation; device traces measure those paths.
- */
 @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
 class ModalSheetEntryTest : UiComponentsFunSpec() {
     init {

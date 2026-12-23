@@ -4,8 +4,10 @@ use crate::error::{resource_limit, storage};
 use lomo_core::LomoError;
 use std::{fs::File, io::Read};
 
-/// A workspace document or staged attachment may occupy at most 64 MiB in one operation.
+/// A workspace document or non-video attachment may occupy at most 64 MiB in one operation.
 pub const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
+/// Video is streamed from a staged source and never retained in the intent payload.
+pub const MAX_VIDEO_BYTES: u64 = 512 * 1024 * 1024;
 /// A frozen operation may retain at most 128 MiB across unique file payloads.
 pub const MAX_TRANSACTION_BYTES: u64 = 128 * 1024 * 1024;
 /// Bound both transaction metadata and recovery I/O fanout.

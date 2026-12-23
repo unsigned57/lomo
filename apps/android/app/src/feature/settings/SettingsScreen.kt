@@ -23,9 +23,9 @@ import androidx.core.os.LocaleListCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.lomo.app.AppBuildInfo
 import com.lomo.app.R
-import com.lomo.app.feature.update.AppUpdateDialogState
 import com.lomo.app.feature.update.LomoAppUpdateDialog
 import com.lomo.app.util.injectedKoinViewModel
+import com.lomo.domain.model.AppUpdateInfo
 import com.lomo.domain.model.S3EncryptionMode
 import com.lomo.domain.model.S3PathStyle
 import com.lomo.domain.model.S3RcloneFilenameEncoding
@@ -59,17 +59,17 @@ data class SettingsResources(
 )
 
 data class SettingsFeatures(
-    val storage: SettingsStorageFeatureViewModel,
-    val display: SettingsDisplayFeatureViewModel,
-    val shareCard: SettingsShareCardFeatureViewModel,
-    val snapshot: SettingsSnapshotFeatureViewModel,
-    val interaction: SettingsInteractionFeatureViewModel,
-    val system: SettingsSystemFeatureViewModel,
-    val migration: SettingsMigrationFeatureViewModel,
-    val lanShare: SettingsLanShareFeatureViewModel,
-    val git: SettingsGitFeatureViewModel,
-    val webDav: SettingsWebDavFeatureViewModel,
-    val s3: SettingsS3FeatureViewModel,
+    val storage: SettingsStorageActions,
+    val display: SettingsDisplayActions,
+    val shareCard: SettingsShareCardActions,
+    val snapshot: SettingsSnapshotActions,
+    val interaction: SettingsInteractionActions,
+    val system: SettingsSystemActions,
+    val migration: SettingsMigrationActions,
+    val lanShare: LanShareSettingsActions,
+    val git: GitSettingsActions,
+    val webDav: WebDavSettingsActions,
+    val s3: S3SettingsActions,
 )
 
 data class StoragePickerActions(
@@ -100,7 +100,7 @@ fun SettingsScreen(
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
     val dialogState = rememberSettingsDialogState()
-    var activeUpdateDialogState by remember { mutableStateOf<AppUpdateDialogState?>(null) }
+    var activeUpdateDialogState by remember { mutableStateOf<AppUpdateInfo?>(null) }
     var lastShownUpdateDialogKey by remember { mutableStateOf<String?>(null) }
     val resources = settingsResources()
     val features = viewModel.features
@@ -224,7 +224,7 @@ private fun SettingsSubPagesAnimatedContent(
     isDebuggable: Boolean,
     manualUpdateState: SettingsManualUpdateState,
     onBackClick: () -> Unit,
-    onOpenAvailableUpdateDialog: (AppUpdateDialogState) -> Unit,
+    onOpenAvailableUpdateDialog: (AppUpdateInfo) -> Unit,
     onOpenSyncCenter: (() -> Unit)? = null,
     onOpenWorkspaceMirror: (() -> Unit)? = null,
 ) {
@@ -352,10 +352,10 @@ private fun settingsSubPagesTransitionSpec(): AnimatedContentTransitionScope<Set
 @Composable
 private fun HandleSettingsUpdateDialogs(
     manualUpdateState: SettingsManualUpdateState,
-    debugPreviewDialogState: AppUpdateDialogState?,
+    debugPreviewDialogState: AppUpdateInfo?,
     lastShownUpdateDialogKey: String?,
     onLastShownUpdateDialogKeyChange: (String) -> Unit,
-    onActiveUpdateDialogStateChange: (AppUpdateDialogState?) -> Unit,
+    onActiveUpdateDialogStateChange: (AppUpdateInfo?) -> Unit,
     onConsumeDebugPreviewDialog: () -> Unit,
 ) {
     LaunchedEffect(manualUpdateState) {

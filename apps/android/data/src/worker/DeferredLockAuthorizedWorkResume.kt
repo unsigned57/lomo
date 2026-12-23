@@ -1,5 +1,6 @@
 package com.lomo.data.worker
 
+import androidx.work.WorkManager
 import com.lomo.domain.repository.AuthorizedWorkResume
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -8,7 +9,7 @@ import timber.log.Timber
 
 class DeferredLockAuthorizedWorkResume(
     private val store: DeferredLockWorkStore,
-    private val scheduler: Lazy<RustSyncScheduler>,
+    private val workManager: Lazy<WorkManager>,
     private val scope: CoroutineScope,
 ) : AuthorizedWorkResume {
     override fun onSessionAllowsBackgroundWork() {
@@ -22,7 +23,7 @@ class DeferredLockAuthorizedWorkResume(
                     Timber.e(error, "Deferred lock work could not be resumed")
                     return@launch
                 } ?: return@launch
-            scheduler.value.enqueueSaved(pending)
+            workManager.value.enqueueSync(RustSyncWorker.DEFERRED_WORK_NAME, pending)
         }
     }
 }

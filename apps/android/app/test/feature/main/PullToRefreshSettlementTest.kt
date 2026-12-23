@@ -11,18 +11,6 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 
-/*
- * Behavior Contract:
- * Capability: a refresh settlement remains one gesture transaction until both surfaces settle;
- * owning layer: app; priority: P1.
- * Scenarios:
- * - Given the ball has settled before the content, when a reverse gesture checks animation state,
- *   then it cannot interrupt the remaining content return and leave a blank strip.
- * Observable outcomes: animation admission and final content distance with real frame samples.
- * TDD proof: target/lomo/reports/manual/directory-interaction-bugs/lomo-viewport-red.log reports false animation admission while content is returning;
- * GREEN: target/lomo/reports/manual/directory-interaction-bugs/lomo-bugs-app-green.log.
- * Excludes: provider refresh duration and physical device frame timing.
- */
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalCoroutinesApi::class)
 class PullToRefreshSettlementTest :
     FunSpec({

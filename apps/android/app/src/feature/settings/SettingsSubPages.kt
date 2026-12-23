@@ -22,7 +22,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.lomo.app.R
 import com.lomo.app.benchmark.BenchmarkAnchorContract
-import com.lomo.app.feature.update.AppUpdateDialogState
+import com.lomo.domain.model.AppUpdateInfo
 import com.lomo.ui.benchmark.benchmarkAnchor
 import com.lomo.ui.icon.LomoIcons
 import com.lomo.ui.theme.AppSpacing
@@ -94,6 +94,7 @@ private fun SyncBackupSettingsBody(
             syncIntervalLabels = gitSyncIntervalLabels,
         )
     val migrationOperationState by features.migration.operationState.collectAsStateWithLifecycle()
+    val gitMediaSyncHost = rememberGitMediaSyncHost()
 
     Column(
         modifier = Modifier
@@ -156,9 +157,12 @@ private fun SyncBackupSettingsBody(
             gitContent = {
                 gitSyncSettingsSectionContainer(
                     state = uiState.git,
+                    gitMediaSyncState = gitMediaSyncHost.uiState,
                     dialogState = dialogState,
                     gitFeature = features.git,
                     gitSyncIntervalLabels = gitSyncIntervalLabels,
+                    onOpenGitMediaSyncProviderPicker = gitMediaSyncHost.openProviderPicker,
+                    onOpenGitMediaSyncConflicts = gitMediaSyncHost.openConflicts,
                 )
             },
             webDavContent = {
@@ -230,8 +234,8 @@ internal fun StorageFormatsSettingsPage(
 
             ShareCardSettingsSection(
                 state = uiState.shareCard,
-                onToggleShowTime = features.shareCard::updateShareCardShowTime,
-                onToggleShowBrand = features.shareCard::updateShareCardShowBrand,
+                onToggleShowTime = features.shareCard.updateShareCardShowTime,
+                onToggleShowBrand = features.shareCard.updateShareCardShowBrand,
                 onOpenSignatureDialog = {
                     dialogState.shareCardSignatureInput = uiState.shareCard.signatureText
                     dialogState.showShareCardSignatureDialog = true
@@ -287,14 +291,14 @@ internal fun InteractionSecuritySettingsPage(
             }
             InteractionSettingsSection(
                 state = uiState.interaction,
-                onToggleInputHints = features.interaction::updateShowInputHints,
-                onToggleDoubleTapEdit = features.interaction::updateDoubleTapEditEnabled,
-                onToggleFreeTextCopy = features.interaction::updateFreeTextCopyEnabled,
-                onToggleQuickSaveOnBack = features.interaction::updateQuickSaveOnBackEnabled,
-                onToggleScrollbar = features.interaction::updateScrollbarEnabled,
-                onToggleAutoOpenInputOnForeground = features.interaction::updateAutoOpenInputOnForeground,
-                onToggleAppLock = features.interaction::updateAppLockEnabled,
-                onToggleHaptic = features.interaction::updateHapticFeedback,
+                onToggleInputHints = features.interaction.updateShowInputHints,
+                onToggleDoubleTapEdit = features.interaction.updateDoubleTapEditEnabled,
+                onToggleFreeTextCopy = features.interaction.updateFreeTextCopyEnabled,
+                onToggleQuickSaveOnBack = features.interaction.updateQuickSaveOnBackEnabled,
+                onToggleScrollbar = features.interaction.updateScrollbarEnabled,
+                onToggleAutoOpenInputOnForeground = features.interaction.updateAutoOpenInputOnForeground,
+                onToggleAppLock = features.interaction.updateAppLockEnabled,
+                onToggleHaptic = features.interaction.updateHapticFeedback,
             )
         }
     }
@@ -324,7 +328,7 @@ internal fun AboutSettingsPage(
     uiState: SettingsScreenUiState,
     aboutState: AboutSectionState,
     features: SettingsFeatures,
-    onOpenAvailableUpdateDialog: (AppUpdateDialogState) -> Unit,
+    onOpenAvailableUpdateDialog: (AppUpdateInfo) -> Unit,
     onPreviewDebugUpdate: () -> Unit,
     onBack: () -> Unit,
 ) {
@@ -367,7 +371,7 @@ internal fun AboutSettingsPage(
                         features.system.checkForUpdatesManually()
                     }
                 },
-                onToggleCheckUpdatesOnStartup = features.system::updateCheckUpdatesOnStartup,
+                onToggleCheckUpdatesOnStartup = features.system.updateCheckUpdatesOnStartup,
                 onPreviewDebugUpdate = onPreviewDebugUpdate,
                 onOpenGithub = { uriHandler.openUri(GITHUB_URL) },
             )

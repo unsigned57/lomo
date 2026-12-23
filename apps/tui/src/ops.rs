@@ -586,9 +586,8 @@ pub fn execute(
         Effect::ToggleTask { .. }
         | Effect::Pin { .. }
         | Effect::Delete { .. }
-        | Effect::DeleteForever { .. }
+        | Effect::ChangeTrash { .. }
         | Effect::EmptyTrash { .. }
-        | Effect::Restore { .. }
         | Effect::RestoreRevision { .. }
         | Effect::History { .. }
         | Effect::ImportClipboard { .. } => crate::mutations::execute(runtime, effect, token),
@@ -777,11 +776,30 @@ fn open_attachment(
     outbox: &crate::executor::Outbox,
 ) -> Result<RuntimeMessage, TuiError> {
     let staged = crate::mutations::stage_attachment(runtime, path)?;
-    let mut spawned = crate::media::spawn_player(
-        &crate::editor::StdCommandRunner,
+    if lomo_workspace::attachment_media_class(path.as_str()) == lomo_workspace::MediaClass::Video {
+        return Ok(RuntimeMessage::VideoReady {
+            req,
+            staged,
+            path: path.clone(),
+        });
+    }
+    spawn_attachment(
+        req,
         &runtime.config().player,
         &staged,
-    )?;
+        path.as_str(),
+        outbox,
+    )
+}
+
+pub(crate) fn spawn_attachment(
+    req: crate::model::Req,
+    argv: &[String],
+    staged: &Path,
+    label: &str,
+    outbox: &crate::executor::Outbox,
+) -> Result<RuntimeMessage, TuiError> {
+    let mut spawned = crate::media::spawn_player(&crate::editor::StdCommandRunner, argv, staged)?;
     let monitor = outbox.clone();
     // The detached monitor outlives this call; `report` retries delivery and
     // leaves a stderr trace rather than dropping the exit silently (F-08).
@@ -817,7 +835,7 @@ fn open_attachment(
         title: crate::i18n::UiStrings::detect()
             .text("Attachment opened", "附件已打开")
             .to_owned(),
-        lines: vec![path.as_str().to_owned()],
+        lines: vec![label.to_owned()],
     })
 }
 

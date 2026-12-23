@@ -16,19 +16,17 @@ internal fun resolveScrollbarThumbAlpha(state: ScrollbarThumbVisualState): Float
     ScrollbarThumbVisualState.Drag -> DraggableScrollbarTokens.DragAlpha
 }
 
-/** True iff [pointerXPx] falls inside the end-aligned scrollbar touch zone of a canvas of width [canvasWidthPx]. */
-internal fun isPointInScrollbarTouchZone(pointerXPx: Float, canvasWidthPx: Float, touchTargetWidthPx: Float): Boolean {
-    if (canvasWidthPx <= 0f) return false
-    if (pointerXPx < 0f) return false
-    val zoneStart = (canvasWidthPx - touchTargetWidthPx).coerceAtLeast(0f)
-    return pointerXPx >= zoneStart && pointerXPx <= canvasWidthPx
-}
-
 internal fun resolveDisplayedThumbOffsetPx(
     isThumbDragged: Boolean,
+    isScrollInProgress: Boolean,
     draggedThumbOffsetPx: Float,
+    directThumbOffsetPx: Float,
     settledThumbOffsetPx: Float,
-): Float = if (isThumbDragged) draggedThumbOffsetPx else settledThumbOffsetPx
+): Float = when {
+    isThumbDragged -> draggedThumbOffsetPx
+    isScrollInProgress -> directThumbOffsetPx
+    else -> settledThumbOffsetPx
+}
 
 internal fun resolveThumbDragStartOffsetFromPress(
     pressY: Float,
@@ -45,4 +43,16 @@ internal fun resolveThumbDragStartOffsetFromPress(
         return thumbTop
     }
     return null
+}
+
+internal fun resolveThumbDragOffsetFromTrackPointer(
+    pointerTrackY: Float,
+    grabOffsetInThumbPx: Float,
+    trackHeightPx: Float,
+    thumbExtentPx: Float,
+): Float {
+    val safeTrackHeight = trackHeightPx.coerceAtLeast(0f)
+    val resolvedThumbExtent = thumbExtentPx.coerceIn(0f, safeTrackHeight)
+    val maxOffset = (safeTrackHeight - resolvedThumbExtent).coerceAtLeast(0f)
+    return (pointerTrackY - grabOffsetInThumbPx).coerceIn(0f, maxOffset)
 }

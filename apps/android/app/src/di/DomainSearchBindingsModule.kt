@@ -1,12 +1,10 @@
 package com.lomo.app.di
 
-import com.lomo.domain.usecase.GetMemosByTagPageUseCase
 import com.lomo.domain.usecase.MainMemoListQueryUseCase
-import com.lomo.domain.usecase.SearchMemosPageUseCase
+import com.lomo.domain.usecase.MemoSearchUseCase
 import org.koin.dsl.module
 
 val domainSearchModule = module {
     single { MainMemoListQueryUseCase(get(), get()) }
-    single { SearchMemosPageUseCase(get()) }
-    single { GetMemosByTagPageUseCase(get()) }
+    single { MemoSearchUseCase(get()) }
 }

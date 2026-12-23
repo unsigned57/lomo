@@ -11,17 +11,6 @@ import io.kotest.matchers.types.shouldBeInstanceOf
 import io.mockk.mockk
 import kotlin.io.path.createTempDirectory
 
-/*
- * Behavior Contract:
- * Capability: shared media selections preserve one physical workspace namespace; owner: data; P0.
- * Scenarios:
- * - Given all three slots select one root, when listed, then memo documents have no synthetic aliases.
- * - Given an images file in that root, when read, then images/ is retained.
- * Observable outcomes: exact listed paths and read bytes through the production platform executor.
- * TDD proof: target/lomo/reports/manual/directory-layout/data-red.log lists synthetic images/voice roots before the fix;
- * GREEN: target/lomo/reports/manual/directory-layout/data-green.log.
- * Excludes: JNI indexing and real SAF permissions (covered by the device journey).
- */
 class SharedMediaDirectoryTest :
     FunSpec({
         test("given shared media selections when listing and reading then the workspace has one namespace") {

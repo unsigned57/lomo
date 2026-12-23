@@ -40,12 +40,8 @@ pub fn complete_edit<R: CommandRunner>(
                 TuiError::config(format!("cannot read {}: {error}", file.display()))
             })?
         }
-        EditTarget::Memo {
-            id,
-            fingerprint,
-            body,
-        } => {
-            let evidence = serde_json::json!({"memo_id": id.as_str(), "baseline": fingerprint,
+        EditTarget::Memo { version, body } => {
+            let evidence = serde_json::json!({"memo_id": version.id.as_str(), "baseline": version.fingerprint, "revision": version.revision,
                 "operation_id": operation.as_str(), "workspace": runtime.workspace});
             write_draft(&path.with_extension("json"), &evidence.to_string())?;
             body.clone()
@@ -99,11 +95,7 @@ pub fn complete_edit<R: CommandRunner>(
             }))
         }
         EditTarget::Config => finish_config_edit(runtime, model, &path, &initial, &draft),
-        EditTarget::Memo {
-            id,
-            body,
-            fingerprint,
-        } => {
+        EditTarget::Memo { version, body } => {
             if &draft == body {
                 remove_edit(&path)?;
                 return Ok(None);
@@ -113,8 +105,7 @@ pub fn complete_edit<R: CommandRunner>(
                 req,
                 edit: EditedMemo {
                     operation_id: operation,
-                    id: id.clone(),
-                    fingerprint: fingerprint.clone(),
+                    version: version.clone(),
                     content: draft,
                     draft_path: path,
                 },
@@ -217,9 +208,8 @@ pub fn commit_edit(
         .session
         .update_memo(lomo_application::UpdateMemoRequest {
             operation_id: edit.operation_id.clone(),
-            memo_id: edit.id.clone(),
+            version: edit.version.clone(),
             content: edit.content.clone(),
-            expected_document_fingerprint: edit.fingerprint.clone(),
             pending_promotes: Vec::new(),
         });
     if let Err(error) = result {

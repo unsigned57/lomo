@@ -1,10 +1,5 @@
 package com.lomo.app.feature.share
 
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.slideInVertically
-import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -32,7 +27,6 @@ import com.lomo.ui.component.common.LomoButton
 import com.lomo.ui.component.common.LomoTextButton
 import com.lomo.ui.theme.AppShapes
 import com.lomo.ui.theme.AppSpacing
-import com.lomo.ui.theme.LocalLomoMotion
 
 @Composable
 fun LanShareSettingsCard(
@@ -112,19 +106,4 @@ fun MemoPreviewCard(content: String, modifier: Modifier = Modifier) {
             )
         }
     }
-}
-
-@Composable
-internal fun DeviceNameActionsVisibility(visible: Boolean, content: @Composable () -> Unit) {
-    val motionScheme = LocalLomoMotion.current.layout
-    AnimatedVisibility(
-        visible = visible,
-        enter =
-        fadeIn(motionScheme.defaultEffectsSpec()) +
-            slideInVertically(initialOffsetY = { -it / 2 }),
-        exit =
-        fadeOut(motionScheme.defaultEffectsSpec()) +
-            slideOutVertically(targetOffsetY = { -it / 3 }),
-        content = { content() },
-    )
 }

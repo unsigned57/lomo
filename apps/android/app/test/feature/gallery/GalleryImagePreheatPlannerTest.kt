@@ -6,47 +6,6 @@ import io.kotest.matchers.collections.shouldContainExactly
 import io.kotest.matchers.shouldBe
 import kotlinx.collections.immutable.toImmutableList
 
-/*
- * Behavior Contract:
- * - Unit under test: GalleryImagePreheatPlanner.
- * - Owning layer: app.
- * - Priority tier: P1.
- * - Capability: bound gallery image preheating and window aspect resolution to the visible mosaic
- *   bands plus a fixed lookahead, with a hard cap on concurrent bitmap requests.
- *
- * Scenarios:
- * - Given a layout wider than the viewport, when a viewport window is planned, then only the
- *   visible bands plus the lookahead bands contribute urls, in stable tile order.
- * - Given a window larger than the active-request bound, when planned, then the request list is
- *   capped and extra in-window urls do not start.
- * - Given the window slides, when the next plan is created, then urls that left the window are
- *   returned for cancellation and unchanged urls are not restarted.
- * - Given the tile size changes, when the next plan is created, then size-stale urls are
- *   re-requested and cancelled.
- * - Given planned requests, when inspected, then every request carries the explicit tile size.
- *
- * Observable outcomes:
- * - planned request urls, the cancellation set, the aspect window urls, and request sizes.
- *
- * TDD proof:
- * - RED before implementation: GalleryImagePreheatPlanner did not exist; the gallery resolved
- *   aspects for every loaded item and never preheated by viewport.
- *
- * Excludes:
- * - Coil request execution, bounds decoding, LazyColumn composition, and the entry gate
- *   (GalleryScreenDisplayStateTest owns display-state gating).
- *
- * Test Change Justification:
- * Reason category: Mechanical formatting and import alignment for GalleryImagePreheatPlanner.
- * Old behavior/assertion being replaced: None; existing scenario bodies and expected results are retained.
- * Why old assertion is no longer correct: Existing assertions remain correct. Layout, imports, and equivalent
- * fixture declaration syntax do not change their behavior.
- * Coverage preserved by: The existing scenarios, including given a deep layout when a viewport window is
- * planned then only visible plus lookahead bands contribute; given more in-window urls than the bound when
- * planned then requests are capped.
- * Why this is not fitting the test to the implementation: No expected result is relaxed or replaced; the
- * original behavior locks remain executable.
- */
 class GalleryImagePreheatPlannerTest : AppFunSpec() {
     init {
         test(

@@ -56,7 +56,7 @@ internal fun clampTypographyScale(value: Float): Float = value.coerceIn(SLIDER_R
 @Composable
 internal fun TypographySettingsPage(
     uiState: DisplaySectionState,
-    displayFeature: SettingsDisplayFeatureViewModel,
+    displayFeature: SettingsDisplayActions,
     onBack: () -> Unit,
 ) {
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
@@ -101,22 +101,22 @@ internal fun TypographySettingsPage(
             TypographySliderItem(
                 label = stringResource(R.string.settings_typography_font_size),
                 value = uiState.typographyFontSizeScale,
-                onValueChange = displayFeature::updateTypographyFontSizeScale,
+                onValueChange = displayFeature.updateTypographyFontSizeScale,
             )
             TypographySliderItem(
                 label = stringResource(R.string.settings_typography_line_height),
                 value = uiState.typographyLineHeightScale,
-                onValueChange = displayFeature::updateTypographyLineHeightScale,
+                onValueChange = displayFeature.updateTypographyLineHeightScale,
             )
             TypographySliderItem(
                 label = stringResource(R.string.settings_typography_letter_spacing),
                 value = uiState.typographyLetterSpacingScale,
-                onValueChange = displayFeature::updateTypographyLetterSpacingScale,
+                onValueChange = displayFeature.updateTypographyLetterSpacingScale,
             )
             TypographySliderItem(
                 label = stringResource(R.string.settings_typography_paragraph_spacing),
                 value = uiState.typographyParagraphSpacingScale,
-                onValueChange = displayFeature::updateTypographyParagraphSpacingScale,
+                onValueChange = displayFeature.updateTypographyParagraphSpacingScale,
             )
         }
     }

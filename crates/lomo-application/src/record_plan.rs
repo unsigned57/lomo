@@ -3,36 +3,16 @@
 //! `control.db`.
 
 use lomo_core::{LomoError, RelativeWorkspacePath};
-use lomo_workspace::{HistoryRevisionV2, LomoLayoutVersion, LomoRecordKind};
-use serde::Deserialize;
+use lomo_workspace::{HistoryRevisionV2, LomoLayoutVersion};
 
-use crate::{error::corruption, workspace_io::WorkspaceIo};
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct LayoutHeadBody {
-    layout: LomoLayoutVersion,
-}
+use crate::workspace_io::WorkspaceIo;
 
 pub fn validate_workspace_layout(io: &WorkspaceIo<'_>) -> Result<(), LomoError> {
     let path = RelativeWorkspacePath::parse(lomo_workspace::layout::relative::LAYOUT_HEAD)?;
-    let Some(snapshot) = io.read(&path)? else {
-        return Ok(());
-    };
-    let record = lomo_workspace::decode_record(&snapshot.bytes)?;
-    if record.payload.kind != LomoRecordKind::LayoutHead || record.payload.record_id != "layout" {
-        return Err(corruption(
-            "invalid_workspace_layout",
-            "layout head does not contain its canonical record",
-        ));
+    if let Some(snapshot) = io.read(&path)? {
+        LomoLayoutVersion::decode_head(&snapshot.bytes)?;
     }
-    let head: LayoutHeadBody =
-        serde_json::from_str(&record.payload.body_json).map_err(|error| {
-            crate::error::validation("unsupported_workspace_layout", error.to_string())
-        })?;
-    match head.layout {
-        LomoLayoutVersion::V1 | LomoLayoutVersion::V2 => Ok(()),
-    }
+    Ok(())
 }
 
 pub fn history_projection(revision: HistoryRevisionV2) -> lomo_store::ScannedHistoryProjection {

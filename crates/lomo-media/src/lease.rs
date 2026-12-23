@@ -476,26 +476,6 @@ impl StageLedger {
             .collect()
     }
 
-    /// Resolves a collision-free media destination.
-    ///
-    /// A candidate is reusable when no other-digest record claims it and any existing workspace
-    /// file holds the same bytes. Otherwise a deterministic `_1`, `_2`, ... suffix is appended.
-    ///
-    /// # Errors
-    ///
-    /// Returns validation when the suggestion or a suffixed candidate is not a canonical path.
-    pub fn resolve_final_relative_path(
-        &self,
-        workspace_root: Option<&Path>,
-        suggested: &str,
-        digest: &ContentDigest,
-        size: u64,
-    ) -> Result<MediaRelativePath, LomoError> {
-        self.resolve_with_probe(suggested, digest, &mut |candidate| {
-            filesystem_candidate_is_available(workspace_root, candidate, digest, size)
-        })
-    }
-
     fn resolve_with_probe(
         &self,
         suggested: &str,

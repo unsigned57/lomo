@@ -32,7 +32,7 @@ import com.lomo.app.feature.memo.MemoMenuBinder
 import com.lomo.app.feature.memo.MemoMenuContextAction
 import com.lomo.app.feature.memo.MemoMenuPresentationState
 import com.lomo.app.feature.memo.MemoMenuSelection
-import com.lomo.app.feature.memo.handleMemoJumpToMain
+import com.lomo.app.feature.memo.memoMenuPreferences
 import com.lomo.app.feature.memo.memoMenuSelection
 import com.lomo.app.feature.memo.rememberMemoMenuCommandHandler
 import com.lomo.app.util.activityKoinViewModel
@@ -51,7 +51,7 @@ import kotlinx.coroutines.launch
 @Composable
 fun GalleryScreen(
     onBackClick: () -> Unit,
-    onNavigateToReel: (memoId: String, imageIndex: Int, aspectByMemoId: Map<String, Float>) -> Unit,
+    onNavigateToReel: (GallerySelection) -> Unit,
     onNavigateToShare: (String, Long) -> Unit = { _, _ -> },
     onNavigateToMain: () -> Unit = onBackClick,
     lanShareEnabled: Boolean = true,
@@ -103,10 +103,7 @@ fun GalleryScreen(
         onRequestFocusMemo = viewModel.requestFocusMemoInDefaultMainList,
         onLoadVersionHistory = { selection -> viewModel.loadVersionHistory(selection.memo) },
         onResolveMemoById = viewModel.resolveMemoById,
-        shareCardShowTime = appPreferences.shareCardShowTime,
-        shareCardShowSignature = appPreferences.shareCardShowBrand,
-        shareCardSignatureText = appPreferences.shareCardSignatureText,
-        customFontPath = appPreferences.customFontPath,
+        menuPreferences = appPreferences.memoMenuPreferences(),
         galleryState = galleryState,
         onItemAccess = { index -> galleryItems[index] },
         onNavigateToReel = onNavigateToReel,
@@ -130,13 +127,10 @@ private fun GalleryScreenMenuContent(
     onRequestFocusMemo: (String) -> Unit,
     onLoadVersionHistory: (MemoMenuSelection) -> Unit,
     onResolveMemoById: suspend (String) -> com.lomo.domain.model.Memo?,
-    shareCardShowTime: Boolean,
-    shareCardShowSignature: Boolean,
-    shareCardSignatureText: String,
-    customFontPath: String?,
+    menuPreferences: MemoMenuPresentationState,
     galleryState: GalleryUiMemosState,
     onItemAccess: (Int) -> Unit,
-    onNavigateToReel: (memoId: String, imageIndex: Int, aspectByMemoId: Map<String, Float>) -> Unit,
+    onNavigateToReel: (GallerySelection) -> Unit,
     haptic: com.lomo.ui.util.AppHapticFeedback,
     scrollBehavior: androidx.compose.material3.TopAppBarScrollBehavior,
     snackbarHostState: SnackbarHostState,
@@ -144,32 +138,14 @@ private fun GalleryScreenMenuContent(
     val scope = rememberCoroutineScope()
     val memoMenuCommandHandler =
         rememberMemoMenuCommandHandler(
-            presentationState =
-            MemoMenuPresentationState(
-                shareCardShowTime = shareCardShowTime,
-                shareCardShowSignature = shareCardShowSignature,
-                shareCardSignatureText = shareCardSignatureText,
-                customFontPath = customFontPath,
-            ),
+            presentationState = menuPreferences,
             onEditMemo = { memoId ->
                 onOpenMemo(memoId)
                 onBackClick()
             },
             onDeleteMemo = onDeleteMemo,
-            onLanShare =
-            if (lanShareEnabled) {
-                { request -> onNavigateToShare(request.content, request.timestamp) }
-            } else {
-                null
-            },
-            contextAction =
-            MemoMenuContextAction.Jump { state ->
-                handleMemoJumpToMain(
-                    selection = state,
-                    requestFocusMemo = onRequestFocusMemo,
-                    navigateToMain = onNavigateToMain,
-                )
-            },
+            onLanShare = onNavigateToShare.takeIf { lanShareEnabled },
+            contextAction = MemoMenuContextAction.Jump(onRequestFocusMemo, onNavigateToMain),
             onVersionHistory = onLoadVersionHistory,
         )
 
@@ -281,7 +257,7 @@ private fun GalleryScreenContent(
     onItemAccess: (Int) -> Unit,
     padding: PaddingValues,
     onShowMenu: (GalleryUiItem) -> Unit,
-    onNavigateToReel: (memoId: String, imageIndex: Int, aspectByMemoId: Map<String, Float>) -> Unit,
+    onNavigateToReel: (GallerySelection) -> Unit,
 ) {
     val displayState = remember(galleryState) { resolveGalleryScreenDisplayState(galleryState) }
     when (displayState) {
@@ -300,11 +276,9 @@ private fun GalleryScreenContent(
                     top = padding.calculateTopPadding() + AppSpacing.Medium,
                     start = AppSpacing.Medium,
                     end = AppSpacing.Medium,
-                    bottom = AppSpacing.Medium,
+                    bottom = padding.calculateBottomPadding() + AppSpacing.Medium,
                 ),
-                onCellClick = { memoId, imageIndex ->
-                    onNavigateToReel(memoId, imageIndex, displayState.aspectByMemoId)
-                },
+                onCellClick = onNavigateToReel,
             )
     }
 }

@@ -4,27 +4,6 @@ import com.lomo.app.testing.AppFunSpec
 import io.kotest.matchers.shouldBe
 import kotlin.math.abs
 
-/*
- * Behavior Contract:
- * Scenarios:
- * - Given portrait, square, and landscape inputs, when the mosaic is planned, then aspect boundaries and
- *   aspect-biased tile shapes are retained.
- * - Given mixed or trailing images, when rows are packed, then sealed rows retain readable tiles and every
- *   memo identity remains represented.
- * - Unit under test: GalleryGridLayout planner.
- * - Capability: aspect classification boundaries, organic mosaic rect planning, and local lookahead integrity.
- * - Observable outcomes: planned aspect kind, selected first image URL, tile rect spans, sealed-row occupancy, memo ID set.
- * - TDD proof: Fails before the fix because the planner forces later images into unreadably narrow fallback tiles
- *   and keeps extreme-aspect images in small containers that visibly crop content.
- * - Excludes: Compose custom-layout measurement, image decoding, pager gestures, shared-transition animation.
- *
- * Test Change Justification:
- * - Reason category: Product contract changed.
- * - Old behavior/assertion being replaced: fixed every-eighth square memo highlight cadence, fixed bento section grouping, and hard full-bottom fill.
- * - Why old assertion is no longer correct: the gallery now prioritizes left/right fill, then aspect-shaped organic placement, while allowing a ragged bottom edge.
- * - Coverage preserved by: boundary/fallback tests plus rect-shape, sealed-row packing, trailing-item, and ID-integrity tests.
- * - Why this is not fitting the test to the implementation: these tests define the user-requested planner contract before production edits.
- */
 class GalleryGridLayoutTest : AppFunSpec() {
     init {
         test("retiring one source page preserves the next page's mosaic in the same month") {

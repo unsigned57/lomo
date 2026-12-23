@@ -20,9 +20,12 @@ import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFontFamilyResolver
 import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.semantics.CustomAccessibilityAction
+import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.text
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontSynthesis
@@ -46,7 +49,7 @@ internal fun MemoComposeParagraphText(
     onDoubleClick: (() -> Unit)? = null,
     onLongClick: (() -> Unit)? = null,
 ) {
-    val uriHandler = LocalUriHandler.current
+    val openLink = memoLinkOpener()
     val pressHost = LocalMemoTextPressFeedback.current
     val pressTarget = remember { MemoTextPressTarget() }
     val scope = selectionRegistrar
@@ -61,13 +64,7 @@ internal fun MemoComposeParagraphText(
     // Read scope.selection here (inside the composable) so the snapshot system propagates
     // changes to this paragraph block even when its own `rangeForBlock` would return null
     // (e.g. an out-of-selection paragraph whose only signal is the scope-level boolean).
-    val scopeSelectionSnapshot = scope?.selection
-    val scopeHasSelection =
-        if (scope != null && scopeSelectionSnapshot != null) {
-            scopeSelectionSnapshot.hasSelection(scope.blockOrder())
-        } else {
-            false
-        }
+    val scopeHasSelection = scope?.run { selection.hasSelection(blockOrder()) } == true
 
     BoxWithConstraints(modifier = modifier) {
         val paragraphLayout =
@@ -103,18 +100,13 @@ internal fun MemoComposeParagraphText(
                 MemoParagraphCallbacks(
                     onSelectionChange = bindings.onSelectionChange,
                     clearScopeSelection = { scope?.clear() },
-                    onOpenUrl = { url -> runCatching { uriHandler.openUri(url) } },
+                    onOpenLink = openLink,
                     onPress = { position ->
                         pressHost?.let { host -> pressTarget.press(this, host, position) }
                     },
                     onTapFeedback = onTapFeedback,
                     onBodyClick = onBodyClick,
-                    onDoubleClick =
-                    onDoubleClick?.let { doubleClick ->
-                        { _: Offset ->
-                            doubleClick()
-                        }
-                    },
+                    onDoubleClick = onDoubleClick,
                     onLongClick = onLongClick,
                 ),
             )
@@ -122,7 +114,17 @@ internal fun MemoComposeParagraphText(
             modifier =
             Modifier
                 .height(heightDp)
-                .semantics { this.text = AnnotatedString(text.text) }
+                .semantics {
+                    this.text = AnnotatedString(text.text)
+                    if (paragraphLayout.linkRanges.isNotEmpty()) {
+                        customActions = paragraphLayout.linkRanges.map { range ->
+                            CustomAccessibilityAction(text.text.substring(range.start, range.end)) {
+                                currentCallbacks.value.onOpenLink(range.item)
+                                true
+                            }
+                        }
+                    }
+                }
                 .onGloballyPositioned { coordinates ->
                     pressTarget.coordinates = coordinates
                     bindings.onCoordinatesChanged(coordinates)
@@ -148,6 +150,23 @@ internal fun MemoComposeParagraphText(
                     customTypeface = customTypeface,
                     typefaceResolver = typefaceLookup,
                 )
+            }
+        }
+    }
+}
+
+@Composable
+private fun memoLinkOpener(): (LinkAnnotation) -> Unit {
+    val uriHandler = LocalUriHandler.current
+    val open = LocalMemoTextActions.current?.open
+    return { link ->
+        when (link) {
+            is LinkAnnotation.Clickable -> open?.invoke(link.tag)
+
+            is LinkAnnotation.Url -> try {
+                uriHandler.openUri(link.url)
+            } catch (failure: IllegalArgumentException) {
+                android.util.Log.w("MemoLink", "No handler for this link", failure)
             }
         }
     }
@@ -259,7 +278,7 @@ private fun rememberMemoComposeParagraphLayout(
     val engine = remember(measurer) { MemoTextLayoutEngine(measurer) }
     val lineMetrics = remember(style, density, textPaint) { style.resolveLineMetrics(density, textPaint) }
     val baseLetterSpacingPx = remember(style, density) { style.resolveMemoLetterSpacingPx(density) }
-    val linkRanges = remember(text) { text.toMemoTextLinkRanges() }
+    val linkRanges = remember(text) { text.getLinkAnnotations(0, text.length) }
     val effectiveMaxLines =
         remember(maxLines, maxHeightPx, lineMetrics) {
             resolveMemoTextLayoutMaxLines(
@@ -322,12 +341,16 @@ private data class MemoParagraphCallbacks(
     val onPress: suspend androidx.compose.foundation.gestures.PressGestureScope.(Offset) -> Unit,
     val onSelectionChange: (MemoTextSelectionState) -> Unit,
     val clearScopeSelection: () -> Unit,
-    val onOpenUrl: (String) -> Unit,
+    val onOpenLink: (LinkAnnotation) -> Unit,
     val onTapFeedback: (() -> Unit)?,
     val onBodyClick: (() -> Unit)?,
-    val onDoubleClick: ((Offset) -> Unit)?,
+    val onDoubleClick: (() -> Unit)?,
     val onLongClick: (() -> Unit)?,
 )
+
+private fun MemoParagraphCallbacks.clearSelection(state: MemoTextSelectionState) {
+    if (state.hasSelection) onSelectionChange(state.clear()) else clearScopeSelection()
+}
 
 private fun Modifier.memoParagraphPointerInput(
     selectable: Boolean,
@@ -351,7 +374,7 @@ private fun Modifier.memoParagraphPointerInput(
         },
         onTap = { position ->
             val offset = paragraphLayout.offsetForPosition(position)
-            val link = paragraphLayout.linkRanges.firstOrNull { range -> range.contains(offset) }
+            val link = paragraphLayout.linkRanges.firstOrNull { range -> offset in range.start until range.end }?.item
             val outcome =
                 resolveMemoParagraphTapOutcome(
                     link = link,
@@ -360,28 +383,15 @@ private fun Modifier.memoParagraphPointerInput(
                 )
             val activeCallbacks = callbacks.value
             when (outcome) {
-                is MemoParagraphTapOutcome.OpenLink -> activeCallbacks.onOpenUrl(outcome.url)
-
-                MemoParagraphTapOutcome.ClearSelection -> {
-                    // When the current paragraph owns the selection we clear via the binding so
-                    // its own selectionState reflects the change; otherwise we go straight to
-                    // the scope-level clear so cross-paragraph selections collapse from a tap
-                    // on any block in the memo body.
-                    if (selectionState.hasSelection) {
-                        activeCallbacks.onSelectionChange(selectionState.clear())
-                    } else {
-                        activeCallbacks.clearScopeSelection()
-                    }
-                }
-
+                is MemoParagraphTapOutcome.OpenLink -> activeCallbacks.onOpenLink(outcome.link)
+                MemoParagraphTapOutcome.ClearSelection -> activeCallbacks.clearSelection(selectionState)
                 MemoParagraphTapOutcome.InvokeBodyClick -> activeCallbacks.onBodyClick?.invoke()
-
                 MemoParagraphTapOutcome.Ignore -> Unit
             }
         },
         onDoubleTap =
         callbacks.value.onDoubleClick?.let {
-            { position ->
+            { _: Offset ->
                 val outcome =
                     resolveMemoParagraphDoubleTapOutcome(
                         hasDoubleClickHandler = true,
@@ -391,14 +401,8 @@ private fun Modifier.memoParagraphPointerInput(
                 when (outcome) {
                     is MemoParagraphDoubleTapOutcome.OpenEditor -> {
                         val activeCallbacks = callbacks.value
-                        if (outcome.clearSelectionFirst) {
-                            if (selectionState.hasSelection) {
-                                activeCallbacks.onSelectionChange(selectionState.clear())
-                            } else {
-                                activeCallbacks.clearScopeSelection()
-                            }
-                        }
-                        activeCallbacks.onDoubleClick?.invoke(position)
+                        if (outcome.clearSelectionFirst) activeCallbacks.clearSelection(selectionState)
+                        activeCallbacks.onDoubleClick?.invoke()
                     }
 
                     MemoParagraphDoubleTapOutcome.Ignore -> Unit
@@ -427,7 +431,7 @@ internal data class MemoComposeParagraphLayout(
     val measurer: MemoTextMeasurer,
     val lineMetrics: MemoLineMetrics,
     val baseLetterSpacingPx: Float,
-    val linkRanges: List<MemoTextLinkRange>,
+    val linkRanges: List<AnnotatedString.Range<LinkAnnotation>>,
 ) {
     fun offsetForPosition(position: Offset): Int = layout.offsetForPosition(position, measurer, baseLetterSpacingPx)
 

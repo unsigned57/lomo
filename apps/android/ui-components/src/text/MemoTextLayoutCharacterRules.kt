@@ -28,7 +28,7 @@ internal fun Int.isClosingMemoPunctuation(): Boolean = this.toChar() in CLOSING_
 
 /**
  * Kinsoku line-start prohibition: closing marks and neutral sentence punctuation (CJK and ASCII)
- * must never open a line; the greedy breaker hangs them onto the overflowing line instead.
+ * move to the next line with the preceding glyph when the current line has no room.
  */
 internal fun Int.isLineStartForbiddenMemoPunctuation(): Boolean =
     isMemoLayoutPunctuation() && !isOpeningMemoPunctuation()

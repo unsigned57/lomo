@@ -1,8 +1,6 @@
 package com.lomo.app.widget
 
-import android.appwidget.AppWidgetProvider
 import android.content.Context
-import android.content.Intent
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.dp
@@ -99,15 +97,6 @@ class LomoReviewWidget : GlanceAppWidget() {
                 )
             }
         }
-    }
-}
-
-class LomoReviewWidgetReceiver : AppWidgetProvider() {
-    private val dispatcher =
-        LomoProjectionWidgetDispatcher(LomoReviewWidgetReceiver::class.java, LomoReviewWidget())
-
-    override fun onReceive(context: Context, intent: Intent) {
-        dispatcher.onReceive(this, context, intent) { super.onReceive(context, intent) }
     }
 }
 

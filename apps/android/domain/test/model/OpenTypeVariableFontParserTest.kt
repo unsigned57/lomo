@@ -10,32 +10,6 @@ import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import kotlin.math.roundToInt
 
-/*
- * Behavior Contract:
- * - Unit under test: OpenTypeVariableFontParser and CustomFontVariationResolver.
- * - Owning layer: domain.
- * - Priority tier: P0.
- * - Capability: extract valid OpenType fvar variable axes with localized/fallback display names,
- *   ignore corrupted/hidden/non-variable tables, and deterministically resolve variation axis
- *   values across Compose weights and italic styles.
- *
- * Scenarios:
- * - Given an SFNT binary with fvar and name tables (or a TTC collection wrapper), when parsed,
- *   then visible axes keep exact min/default/max bounds, order, and resolved names.
- * - Given a hidden axis (flag 0x0001), malformed fvar bounds, or a static SFNT without fvar,
- *   when parsed, then hidden flags are marked, malformed entries are dropped safely, and static
- *   fonts yield an empty axis list.
- * - Given user axis overrides and target Compose weights/italic states, when variation settings are
- *   resolved, then wght shifts monotonically around user baseline within [min, max], italic maps
- *   through ital/slnt, and out-of-range/unknown/non-finite overrides are rejected or clamped.
- *
- * Observable outcomes: List<FontVariationAxis>, sanitized override maps, resolved axis value maps.
- *
- * TDD proof: Fails compilation before OpenTypeVariableFontParser / FontVariationAxis /
- * CustomFontVariationResolver are implemented.
- *
- * Excludes: Android Typeface rasterization and Compose UI rendering.
- */
 class OpenTypeVariableFontParserTest : DomainFunSpec() {
     init {
         test("given sfnt with fvar and name tables when parsed then axes and bounds match spec") {

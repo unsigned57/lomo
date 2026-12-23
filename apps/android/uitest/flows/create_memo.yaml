@@ -3,17 +3,19 @@
 # first flow on a freshly installed device.
 appId: com.lomo.app
 ---
-- launchApp
 - runFlow: setup_workspace.yaml
-- tapOn:
-    id: "benchmark_main_create_fab"
-- assertVisible:
-    id: "benchmark_input_editor"
+- evalScript: ${output.run = String(Date.now())}
+- runFlow: common/new_memo.yaml
 - tapOn:
     id: "benchmark_input_editor"
-- inputText: "uitest create-memo probe"
+- setClipboard: "Meeting with C# team ${output.run} #work #todo"
+- pasteText
 - hideKeyboard
 - tapOn:
     id: "benchmark_input_submit"
-- assertVisible: "uitest create-memo probe"
+- assertNotVisible:
+    id: "benchmark_input_editor"
+- assertVisible: "Meeting with C# team ${output.run}"
+- assertVisible: "#?work"
+- assertVisible: "#?todo"
 - takeScreenshot: created-memo

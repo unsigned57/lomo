@@ -1,30 +1,3 @@
-/*
- * Behavior Contract:
- * - Unit under test: NSD service-to-endpoint registry.
- * - Owning layer: data.
- * - Priority tier: P0.
- * - Capability: remove only the endpoint belonging to a lost NSD service instance.
- *
- * Scenarios:
- * - Given same-named peers resolved under different service keys, when one service is lost, then only its endpoint is removed.
- * - Given a service resolves to a changed endpoint, when the mapping is updated, then the stale endpoint is returned for deletion.
- *
- * Observable outcomes:
- * - Returned endpoint keys and the remaining discovered-device list.
- *
- * TDD proof:
- * - RED: before the fix, production had no service-to-endpoint registry and deleted every device sharing the lost display name.
- *
- * Excludes:
- * - Android NsdManager delivery and ServiceInfoCallback lifecycle.
- *
- * Test Change Justification:
- * - Reason category: domain identity and product-port contract change.
- * - Old behavior/assertion being replaced: UUID-shaped fixture values and the deleted LAN v1 discovery-port constant.
- * - Why old assertion is no longer correct: discovered peers now carry the LAN v2 cryptographic deviceId and the test must not depend on a deleted wire constant.
- * - Coverage preserved by: lost-service endpoint removal and stale-endpoint replacement assertions are unchanged.
- * - Why this is not fitting the test to the implementation: fixture data now satisfies the public LAN v2 boundary while observable registry behavior remains identical.
- */
 package com.lomo.data.share
 
 import com.lomo.data.testing.DataFunSpec

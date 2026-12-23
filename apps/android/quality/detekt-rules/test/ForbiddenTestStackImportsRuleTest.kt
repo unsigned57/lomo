@@ -1,21 +1,5 @@
 package com.lomo.detektrules
 
-/*
- * Behavior Contract:
- * Capability: Kotest Migration
- * Scenarios: Given standard test execution, when tests run, then assertions hold.
- * Observable outcomes: Green tests
- * TDD proof: Compilation failure on Kotest transition
- * Excludes: none
- *
- * Test Change Justification:
- * Reason category: Migration
- * Old behavior/assertion being replaced: JUnit4 assertions
- * Why old assertion is no longer correct: Transitioning to Kotest
- * Coverage preserved by: Kotest functional matching
- * Why this is not fitting the test to the implementation: Syntax translation
- */
-
 import dev.detekt.api.Config
 import dev.detekt.api.Rule
 import dev.detekt.api.RuleName
@@ -28,27 +12,6 @@ import java.nio.file.Files
 import kotlin.io.path.createDirectories
 import kotlin.io.path.writeText
 
-/*
- * Behavior Contract:
- * - Unit under test: ForbiddenTestStackImportsRule
- * - Owning layer: quality
- * - Priority tier: P2
- *
- * Scenarios:
- * - Given the happy path, when the rule runs, then import io.kotest.matchers.shouldBe produces no finding.
- * - Given the boundary path, when the rule runs, then production source with banned import produces no finding (rule is test-only).
- * - Given the failure path, when the rule runs, then import org.junit.Assert.assertTrue / org.mockito.Mockito / strikt.api.expectThat each produces a finding.
- * - Given the must-not-happen risk, when tests run, then never flag dev.detekt or kotlinx.coroutines imports.
- *
- * Observable outcomes:
- * - detekt finding count and message mentioning the banned package.
- *
- * TDD proof:
- * - Fails before the rule exists because banned imports return no finding.
- *
- * Excludes:
- * - production source.
- */
 class ForbiddenTestStackImportsRuleTest :
     FunSpec({
         test("flags org.junit.Assert imports") {

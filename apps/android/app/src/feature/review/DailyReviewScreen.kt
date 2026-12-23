@@ -41,10 +41,9 @@ import com.lomo.app.feature.memo.MemoCardEntry
 import com.lomo.app.feature.memo.MemoEditorSessionState
 import com.lomo.app.feature.memo.MemoInteractionHost
 import com.lomo.app.feature.memo.MemoMenuContextAction
-import com.lomo.app.feature.memo.MemoMenuPresentationState
 import com.lomo.app.feature.memo.MemoMenuSelection
 import com.lomo.app.feature.memo.existingMemoEditorSurface
-import com.lomo.app.feature.memo.handleMemoJumpToMain
+import com.lomo.app.feature.memo.memoMenuPreferences
 import com.lomo.app.feature.memo.rememberAutoSaveCommittedNotifier
 import com.lomo.app.feature.memo.rememberFullMemoEditorOpener
 import com.lomo.app.feature.memo.rememberMemoEditorController
@@ -104,15 +103,13 @@ fun DailyReviewScreen(
     DailyReviewErrorEffect(errorMessage, snackbarHostState, viewModel::clearError)
     val mainViewModel: com.lomo.app.feature.main.MainViewModel = com.lomo.app.util.activityKoinViewModel()
     val memoMenuCommandHandler =
-        rememberDailyReviewMenuCommands(
-            appPreferences = appPreferences,
+        rememberMemoMenuCommandHandler(
+            presentationState = appPreferences.memoMenuPreferences(),
             onDeleteMemo = viewModel::deleteMemo,
             onVersionHistory = { selection -> mainViewModel.loadVersionHistory(selection.memo) },
-            openFullMemoEditor = openFullMemoEditor,
-            lanShareEnabled = lanShareEnabled,
-            onNavigateToShare = onNavigateToShare,
-            onRequestFocusMemo = onRequestFocusMemo,
-            onNavigateToMain = onNavigateToMain,
+            onEditMemo = openFullMemoEditor,
+            onLanShare = onNavigateToShare.takeIf { lanShareEnabled },
+            contextAction = MemoMenuContextAction.Jump(onRequestFocusMemo, onNavigateToMain),
         )
 
     val editorSurface =
@@ -491,40 +488,3 @@ private fun rememberDailyReviewOptionsAction(
     }
     return remember { { visible = true } }
 }
-
-@Composable
-private fun rememberDailyReviewMenuCommands(
-    appPreferences: com.lomo.app.feature.preferences.AppPreferencesState,
-    onDeleteMemo: (Memo, String?) -> Unit,
-    onVersionHistory: (MemoMenuSelection) -> Unit,
-    openFullMemoEditor: (String) -> Unit,
-    lanShareEnabled: Boolean,
-    onNavigateToShare: (String, Long) -> Unit,
-    onRequestFocusMemo: (String) -> Unit,
-    onNavigateToMain: () -> Unit,
-): com.lomo.app.feature.memo.MemoMenuCommandHandler = rememberMemoMenuCommandHandler(
-    presentationState =
-    MemoMenuPresentationState(
-        shareCardShowTime = appPreferences.shareCardShowTime,
-        shareCardShowSignature = appPreferences.shareCardShowBrand,
-        shareCardSignatureText = appPreferences.shareCardSignatureText,
-        customFontPath = appPreferences.customFontPath,
-    ),
-    onEditMemo = openFullMemoEditor,
-    onDeleteMemo = onDeleteMemo,
-    onLanShare =
-    if (lanShareEnabled) {
-        { request -> onNavigateToShare(request.content, request.timestamp) }
-    } else {
-        null
-    },
-    contextAction =
-    MemoMenuContextAction.Jump { state ->
-        handleMemoJumpToMain(
-            selection = state,
-            requestFocusMemo = onRequestFocusMemo,
-            navigateToMain = onNavigateToMain,
-        )
-    },
-    onVersionHistory = onVersionHistory,
-)

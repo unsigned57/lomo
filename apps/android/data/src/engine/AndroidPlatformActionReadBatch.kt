@@ -6,7 +6,7 @@ import com.lomo.nativebridge.WorkspaceTarget
 
 internal fun List<PlatformAction>.requiresIndependentRead(mediaRoots: Set<String>): Boolean =
     all { it is PlatformAction.ListChildren && it.cursor != null } ||
-        any { it is PlatformAction.ReadToExchange || it.readsMountedRoot(mediaRoots) }
+        any { it is PlatformAction.Read || it is PlatformAction.ReadToExchange || it.readsMountedRoot(mediaRoots) }
 
 internal fun PlatformAction.readCapabilityToken(): String = when (this) {
     is PlatformAction.Stat -> capabilityToken

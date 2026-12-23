@@ -1,38 +1,5 @@
 package com.lomo.data.reminder
 
-/*
- * Behavior Contract:
- * - Unit under test: AndroidAlarmSchedulePort (production AlarmSchedulePort).
- * - Owning layer: data
- * - Priority tier: P0
- * - Capability: choose AlarmClock vs AllowWhileIdle vs InexactFallback from capability + SDK
- *   and SecurityException fallbacks; cancel uses same pending-intent identity.
- *
- * Scenarios:
- * - Given SDK ≥ S and canScheduleExact=true, when schedule runs, then AlarmClock mode is used.
- * - Given SDK ≥ S and canScheduleExact=false, when schedule runs, then AllowWhileIdle is used.
- * - Given setAlarmClock throws SecurityException then allow-while-idle succeeds, when schedule runs,
- *   then AllowWhileIdle is reported with platformError.
- * - Given both exact paths throw SecurityException, when schedule runs, then InexactFallback is used.
- * - Given cancel, when invoked, then gateway cancel receives the pending intent for that identity.
- *
- * Observable outcomes: AlarmScheduleResult.mode/platformError; gateway call lists.
- *
- * TDD proof:
- * - Target: ./kotlin test --include-module=data --include-classes='com.lomo.data.reminder.AndroidAlarmSchedulePortTest'
- * - RED: AndroidAlarmSchedulePort was zero-hit under host coverage (C1).
- *
- * Excludes:
- * - Real AlarmManager delivery, notification UI, ReminderAlarmReceiver lifecycle.
- * Test Change Justification:
- * - Reason category: domain contract change (occurrence-keyed alarm identity).
- * - Old behavior/assertion being replaced: PendingIntent identity keyed on an Int requestCode.
- * - Why old assertion is no longer correct: alarm identity is the durable occurrence id; the
- *   request code is derived, never the discriminator.
- * - Coverage preserved by: the same schedule/cancel assertions keyed on occurrenceId.
- * - Why this is not fitting the test to the implementation: occurrence identity is the domain law.
- */
-
 import android.app.PendingIntent
 import io.kotest.core.spec.style.FunSpec
 import io.kotest.matchers.collections.shouldHaveSize

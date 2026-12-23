@@ -4,44 +4,9 @@ import com.lomo.domain.model.AppUpdateFetchException
 import com.lomo.domain.model.AppUpdateFetchFailure
 import com.lomo.domain.model.AppUpdateInfo
 import com.lomo.domain.model.LatestAppRelease
-import com.lomo.domain.model.SyncConflictFile
 import com.lomo.domain.repository.AppRuntimeInfoRepository
 import com.lomo.domain.repository.AppUpdateRepository
 import com.lomo.domain.repository.AppVersionRepository
-import com.lomo.domain.repository.ShareImageRepository
-import com.lomo.domain.repository.SyncConflictBackupRepository
-import java.io.ByteArrayOutputStream
-
-class FakeShareImageRepository : ShareImageRepository {
-    data class StoredImage(val pngBytes: ByteArray, val fileNamePrefix: String)
-
-    val storedImages = mutableListOf<StoredImage>()
-    var nextPath: String = "/tmp/share.png"
-
-    override suspend fun storeShareImage(
-        fileNamePrefix: String,
-        writer: suspend (java.io.OutputStream) -> Unit,
-    ): String {
-        val output = ByteArrayOutputStream()
-        writer(output)
-        storedImages += StoredImage(pngBytes = output.toByteArray(), fileNamePrefix = fileNamePrefix)
-        return nextPath
-    }
-}
-
-class FakeSyncConflictBackupRepository : SyncConflictBackupRepository {
-    data class BackupRequest(val files: List<SyncConflictFile>, val readResults: Map<String, ByteArray?>)
-
-    val backupRequests = mutableListOf<BackupRequest>()
-
-    override suspend fun backupFiles(files: List<SyncConflictFile>, localFileReader: suspend (String) -> ByteArray?) {
-        backupRequests +=
-            BackupRequest(
-                files = files,
-                readResults = files.associate { file -> file.relativePath to localFileReader(file.relativePath) },
-            )
-    }
-}
 
 class FakeAppUpdateRepository(
     var latestRelease: LatestAppRelease? = null,

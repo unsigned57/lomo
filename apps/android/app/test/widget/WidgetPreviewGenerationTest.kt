@@ -1,155 +1,59 @@
-/*
- * Behavior Contract:
- * - Unit under test: WidgetPreviewFixtures & WidgetPreviewPublishCoordinator
- * - Owning layer: app
- * - Priority tier: P1
- * - Production scope: deterministic Glance preview fixture generation and API 35+
- *   AppWidgetManager.setWidgetPreview stamp deduplication without OS rate-limit thrash.
- * - Capability: Home-screen preview publishing is a no-op below API 35, publishes all 4 widgets
- *   on API 35+ when version/locale/nightMode stamp changes, only saves the stamp when every widget
- *   preview is accepted, and builds non-empty realistic READY fixtures.
- *
- * Scenarios:
- * - Given SDK < 35, when publishIfNeeded runs, then it skips without invoking preview composition.
- * - Given SDK >= 35 and matching persisted stamp, when publishIfNeeded runs, then it skips.
- * - Given SDK >= 35 and stale/changed stamp with all providers returning true, when publishIfNeeded
- *   runs, then all 4 providers are published and the new stamp is stored.
- * - Given SDK >= 35 and one provider returning false (rate-limited), when publishIfNeeded runs,
- *   then the new stamp is not persisted so future launches retry.
- * - Given sample localized copy, when buildSampleWidgetRenderSnapshot is called, then Quick Notes,
- *   Tasks, Insights stats + 126 heatmap days and Review quote/tags are READY and populated.
- * Observable outcomes: publication result, provider IDs, persisted stamp, and populated preview slices.
- * TDD proof: original RED execution is not recorded in this snapshot; verify the existing scenarios
- * with `./kotlin test --include-module=app --include-classes='com.lomo.app.widget.WidgetPreviewGenerationTest'`.
- * Excludes: launcher rendering and Android's actual preview rate-limit implementation.
- */
-
 package com.lomo.app.widget
 
 import com.lomo.app.testing.AppFunSpec
-import io.kotest.matchers.collections.shouldHaveSize
+import io.kotest.matchers.collections.shouldContain
+import io.kotest.matchers.collections.shouldContainExactlyInAnyOrder
 import io.kotest.matchers.nulls.shouldNotBeNull
 import io.kotest.matchers.shouldBe
+import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.runTest
-
-private const val API_34 = 34
-private const val API_35 = 35
+import kotlin.io.path.createTempDirectory
 
 class WidgetPreviewGenerationTest : AppFunSpec() {
     init {
-        test("below API 35, preview publishing returns UnsupportedSdk without invoking publisher") {
+        test("the launcher gets four previews once per configuration, including after an interrupted publish") {
             runTest {
-                var persistedStamp: String? = null
-                val publishedTargets = mutableListOf<WidgetPreviewTarget>()
-                val coordinator =
-                    WidgetPreviewPublishCoordinator(
-                        sdkInt = API_34,
-                        readStamp = { persistedStamp },
-                        writeStamp = { persistedStamp = it },
-                        publishTarget = { target ->
-                            publishedTargets += target
-                            true
-                        },
-                    )
+                val folder = createTempDirectory("widget-previews").toFile()
+                val io = StandardTestDispatcher(testScheduler)
+                suspend fun launch(
+                    version: Long = 1L,
+                    update: Long = 100L,
+                    locale: String = "en",
+                    theme: Int = 16,
+                    reject: HomeWidget? = null,
+                ): List<String> {
+                    val published = mutableListOf<String>()
+                    publishWidgetPreviews(
+                        folder.resolve("preview"),
+                        buildWidgetPreviewStamp(version, update, locale, theme),
+                        io,
+                    ) { target ->
+                        published += target.receiver.name
+                        target != reject
+                    }
+                    return published
+                }
 
-                val outcome =
-                    coordinator.publishIfNeeded(
-                        stamp =
-                        buildWidgetPreviewStamp(
-                            versionCode = 100L,
-                            lastUpdateTime = 1234L,
-                            localeTag = "en-US",
-                            nightModeMask = 16,
-                        ),
-                    )
-
-                outcome shouldBe WidgetPreviewPublishOutcome.UnsupportedSdk
-                publishedTargets shouldBe emptyList()
-                persistedStamp shouldBe null
-            }
-        }
-
-        test("on API 35, matching stamp skips redundant setWidgetPreview calls") {
-            runTest {
-                val currentStamp =
-                    buildWidgetPreviewStamp(
-                        versionCode = 100L,
-                        lastUpdateTime = 1234L,
-                        localeTag = "zh-CN",
-                        nightModeMask = 32,
-                    )
-                var persistedStamp: String? = currentStamp
-                val publishedTargets = mutableListOf<WidgetPreviewTarget>()
-                val coordinator =
-                    WidgetPreviewPublishCoordinator(
-                        sdkInt = API_35,
-                        readStamp = { persistedStamp },
-                        writeStamp = { persistedStamp = it },
-                        publishTarget = { target ->
-                            publishedTargets += target
-                            true
-                        },
-                    )
-
-                val outcome = coordinator.publishIfNeeded(currentStamp)
-
-                outcome shouldBe WidgetPreviewPublishOutcome.UpToDate
-                publishedTargets shouldBe emptyList()
-            }
-        }
-
-        test("on API 35, changed stamp publishes all 4 home-screen widgets and saves stamp") {
-            runTest {
-                var persistedStamp: String? = "old-stamp"
-                val publishedTargets = mutableListOf<WidgetPreviewTarget>()
-                val newStamp =
-                    buildWidgetPreviewStamp(
-                        versionCode = 101L,
-                        lastUpdateTime = 5678L,
-                        localeTag = "en-US",
-                        nightModeMask = 32,
-                    )
-                val coordinator =
-                    WidgetPreviewPublishCoordinator(
-                        sdkInt = API_35,
-                        readStamp = { persistedStamp },
-                        writeStamp = { persistedStamp = it },
-                        publishTarget = { target ->
-                            publishedTargets += target
-                            true
-                        },
-                    )
-
-                val outcome = coordinator.publishIfNeeded(newStamp)
-
-                outcome shouldBe WidgetPreviewPublishOutcome.Published
-                publishedTargets shouldBe WidgetPreviewTarget.entries
-                persistedStamp shouldBe newStamp
-            }
-        }
-
-        test("on API 35, rate-limited partial rejection preserves old stamp for later retry") {
-            runTest {
-                var persistedStamp: String? = "old-stamp"
-                val newStamp =
-                    buildWidgetPreviewStamp(
-                        versionCode = 101L,
-                        lastUpdateTime = 5678L,
-                        localeTag = "en-US",
-                        nightModeMask = 16,
-                    )
-                val coordinator =
-                    WidgetPreviewPublishCoordinator(
-                        sdkInt = API_35,
-                        readStamp = { persistedStamp },
-                        writeStamp = { persistedStamp = it },
-                        publishTarget = { target -> target != WidgetPreviewTarget.REVIEW },
-                    )
-
-                val outcome = coordinator.publishIfNeeded(newStamp)
-
-                outcome shouldBe WidgetPreviewPublishOutcome.PartialFailure
-                persistedStamp shouldBe "old-stamp"
+                val providers = listOf(
+                    LomoWidgetReceiver::class.java.name,
+                    LomoTasksWidgetReceiver::class.java.name,
+                    LomoInsightsWidgetReceiver::class.java.name,
+                    LomoReviewWidgetReceiver::class.java.name,
+                )
+                try {
+                    launch(reject = HomeWidget.TASKS).shouldContainExactlyInAnyOrder(providers)
+                    launch().shouldContainExactlyInAnyOrder(providers)
+                    launch() shouldBe emptyList()
+                    launch(locale = "zh-CN", reject = HomeWidget.INSIGHTS)
+                    launch() shouldBe emptyList()
+                    launch(locale = "zh-CN").shouldContainExactlyInAnyOrder(providers)
+                    launch(locale = "zh-CN", theme = 32).shouldContainExactlyInAnyOrder(providers)
+                    launch(locale = "zh-CN", theme = 32, version = 2).shouldContainExactlyInAnyOrder(providers)
+                    launch(locale = "zh-CN", theme = 32, version = 2, update = 200)
+                        .shouldContainExactlyInAnyOrder(providers)
+                } finally {
+                    folder.deleteRecursively()
+                }
             }
         }
 
@@ -172,20 +76,12 @@ class WidgetPreviewGenerationTest : AppFunSpec() {
                 )
 
             snapshot.availability shouldBe WidgetSnapshotAvailability.READY
-            snapshot.items shouldHaveSize 2
-            snapshot.items[0].isPinned shouldBe true
-            snapshot.tasks shouldHaveSize 2
-            snapshot.tasks[0].done shouldBe true
-            snapshot.tasks[1].done shouldBe false
-            snapshot.stats.shouldNotBeNull().apply {
-                currentStreak shouldBe 7
-                totalMemos shouldBe 148
-                thisWeekCount shouldBe 12
-                activeDays shouldBe 46
-                heatmapDays shouldHaveSize WIDGET_HEATMAP_DAY_LIMIT
-            }
-            snapshot.reviews shouldHaveSize 2
-            snapshot.reviews[0].dateKey.isNotBlank() shouldBe true
+            snapshot.items.map { it.previewText }.shouldContain("Capture ideas fast with tags and Markdown.")
+            snapshot.tasks.filterNot { it.done }.map { it.text }.shouldContain("Sketch weekend reading list")
+            snapshot.stats.shouldNotBeNull().heatmapDays.any { it.count > 0 } shouldBe true
+            snapshot.reviews.map { it.previewText }.shouldContain(
+                "Let fleeting fragments compound into lasting clarity.",
+            )
         }
     }
 }

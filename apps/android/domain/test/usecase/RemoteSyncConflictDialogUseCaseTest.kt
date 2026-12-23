@@ -1,43 +1,8 @@
-/*
- * Behavior Contract:
- * - Unit under test: RemoteSyncConflictDialogUseCase
- * - Owning layer: domain
- * - Priority tier: P1
- * - Capability: map Rust RemoteSyncCenterRepository conflict pages into original dialog
- *   SyncConflictSet and resolve via expected-revision wire (keep_local/keep_remote/
- *   merged_body/skip_for_now). Sole remote-conflict authority for host dialog UX.
- *
- * Scenarios:
- * - Given open markdown paths with artifact bodies, when loadOpenSession, then dialog files
- *   carry local/remote bodies and backend from config summary.
- * - Given no open paths, when loadOpenSession, then null.
- * - Given KEEP_LOCAL + KEEP_REMOTE choices, when resolveSuspending, then repository receives
- *   expected revision and named kinds; empty remaining → Resolved + memo refresh.
- * - Given remaining open after resolve, when resolveSuspending, then Pending with remaining set
- *   and no memo refresh.
- * - Given MERGE_TEXT on mergeable markdown, when resolve, then merged_body kind carries body.
- * - Given blank workspace root, when loadOpenSession, then null.
- *
- * Observable outcomes: OpenSession fields, resolve result, fake repository request log, memo refresh count.
- * TDD proof: verified by fake repository request log and resolve assertions.
- * Excludes: Compose dialog, BoltFFI/JNI, Sync Inbox review path, deleted Kotlin engines.
- *
- * Test Change Justification:
- * - Task: T20 session presence.
- * - Reason category: Domain contract change.
- * - Old behavior/assertion being replaced: RemoteSyncConflictPage had no session presence; empty
- *   fake fallback invented sessionId "sess-empty".
- * - Why old assertion is no longer correct: missing durable head is Absent, not a present empty session.
- * - Coverage preserved by: existing loadOpenSession/resolve scenarios still assert dialog files and
- *   revision fences; fallback now uses Absent.
- * - Why this is not fitting the test to the implementation: matches the closed Absent/Present wire.
- */
-
 package com.lomo.domain.usecase
 
 import com.lomo.domain.model.RemoteSyncBackendLabel
 import com.lomo.domain.model.RemoteSyncBinaryConflictFacts
-import com.lomo.domain.model.RemoteSyncConfigSummary
+import com.lomo.domain.model.RemoteSyncCenterFailure
 import com.lomo.domain.model.RemoteSyncConflictPage
 import com.lomo.domain.model.RemoteSyncConflictPath
 import com.lomo.domain.model.RemoteSyncConflictPathStatus
@@ -45,25 +10,83 @@ import com.lomo.domain.model.RemoteSyncConflictResolution
 import com.lomo.domain.model.RemoteSyncConflictResolveResult
 import com.lomo.domain.model.RemoteSyncConflictSessionState
 import com.lomo.domain.model.RemoteSyncMarkdownConflictFacts
+import com.lomo.domain.model.RemoteSyncOverview
 import com.lomo.domain.model.RemoteSyncSessionPhase
 import com.lomo.domain.model.RemoteSyncSessionProgress
+import com.lomo.domain.model.StorageLocation
 import com.lomo.domain.model.SyncBackendType
 import com.lomo.domain.model.SyncConflictFile
 import com.lomo.domain.model.SyncConflictResolution
 import com.lomo.domain.model.SyncConflictResolutionChoice
 import com.lomo.domain.model.SyncMergeChoice
 import com.lomo.domain.model.SyncMergeSuggestion
-import com.lomo.domain.repository.MemoMutationRepository
 import com.lomo.domain.repository.RemoteSyncCenterRepository
+import com.lomo.domain.repository.SyncConflictBackupRepository
+import com.lomo.domain.repository.WorkspaceStateResolver
 import com.lomo.domain.testing.DomainFunSpec
+import com.lomo.domain.testing.fakes.FakeEngineReadinessRepository
+import io.kotest.assertions.throwables.shouldThrow
 import io.kotest.matchers.nulls.shouldBeNull
 import io.kotest.matchers.nulls.shouldNotBeNull
 import io.kotest.matchers.shouldBe
 import io.kotest.matchers.types.shouldBeInstanceOf
-import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.first
 
 class RemoteSyncConflictDialogUseCaseTest : DomainFunSpec() {
     init {
+        test("a previous session cannot inspect or resolve a new library mounted at the same path") {
+            val repository = FakeRemoteSyncCenterRepository(
+                pages = listOf(page(9, listOf(openMarkdown("a.md")))),
+            )
+            val engine = FakeEngineReadinessRepository()
+            val center = RemoteSyncCenterUseCase(repository, ObserveDirectWorkspaceRootUseCase(engine))
+            center.sessions.first().shouldBeNull()
+            engine.activateWorkspace(StorageLocation("/notes"), null)
+            val previous = center.sessions.first().shouldNotBeNull()
+            engine.activateWorkspace(StorageLocation("/notes"), null)
+            val choice = RemoteSyncConflictResolution("a.md", "keep_local")
+            shouldThrow<CancellationException> { previous.overview() }
+            shouldThrow<CancellationException> { previous.resolve(9, listOf(choice)) }
+            repository.lastResolutions.shouldBeNull()
+            val active = center.sessions.first().shouldNotBeNull()
+            active.resolve(9, listOf(choice)).appliedPaths shouldBe listOf("a.md")
+            engine.clearWorkspace()
+            shouldThrow<CancellationException> { active.cancel() }
+        }
+
+        test("a conflict review follows continuations, omitting resolved files and duplicate paths") {
+            val repository = FakeRemoteSyncCenterRepository(
+                pages = listOf(
+                    page(9, listOf(openMarkdown("a.md"), resolvedMarkdown("closed.md")), nextCursor = 14),
+                    page(9, listOf(openMarkdown("a.md"), openBinary("media/b.png"))),
+                ),
+            )
+            val review = RemoteSyncConflictDialogUseCase(repository, RecordingWorkspace(), repository.backups)
+            review.loadOpenSession("/ws").shouldNotBeNull().conflictSet.files.map { it.relativePath } shouldBe
+                listOf("a.md", "media/b.png")
+        }
+
+        test("a revision change or a different session between pages cannot produce a mixed review") {
+            val first = page(9, listOf(openMarkdown("a.md")), nextCursor = 14)
+            val second = page(9, listOf(openMarkdown("b.md")))
+            for (changed in listOf(second.copy(conflictRevision = 10), second.copy(sessionId = "other"))) {
+                val repository = FakeRemoteSyncCenterRepository(pages = listOf(first, changed))
+                val review = RemoteSyncConflictDialogUseCase(repository, RecordingWorkspace(), repository.backups)
+                val failure = shouldThrow<RemoteSyncCenterFailure> { review.loadOpenSession("/ws") }
+                failure.code shouldBe "conflict_revision_stale"
+            }
+        }
+
+        test("an invalid continuation must not silently truncate the review") {
+            val repository = FakeRemoteSyncCenterRepository(
+                pages = listOf(page(9, listOf(openMarkdown("a.md")), nextCursor = 0)),
+            )
+            val review = RemoteSyncConflictDialogUseCase(repository, RecordingWorkspace(), repository.backups)
+            val failure = shouldThrow<RemoteSyncCenterFailure> { review.loadOpenSession("/ws") }
+            failure.code shouldBe "conflict_page_cursor_invalid"
+        }
+
         test("loadOpenSession maps open markdown bodies and backend label") {
             val repo =
                 FakeRemoteSyncCenterRepository(
@@ -85,7 +108,7 @@ class RemoteSyncConflictDialogUseCaseTest : DomainFunSpec() {
                         "memos/a.md" to ("local-a" to "remote-a"),
                     ),
                 )
-            val useCase = RemoteSyncConflictDialogUseCase(repo, RecordingMemoMutationRepository())
+            val useCase = RemoteSyncConflictDialogUseCase(repo, RecordingWorkspace(), repo.backups)
 
             val session = useCase.loadOpenSession("/ws")
 
@@ -115,19 +138,19 @@ class RemoteSyncConflictDialogUseCaseTest : DomainFunSpec() {
                 FakeRemoteSyncCenterRepository(
                     pages = listOf(page(revision = 1, items = listOf(resolvedMarkdown("x.md")))),
                 )
-            val useCase = RemoteSyncConflictDialogUseCase(repo, RecordingMemoMutationRepository())
+            val useCase = RemoteSyncConflictDialogUseCase(repo, RecordingWorkspace(), repo.backups)
 
             useCase.loadOpenSession("/ws").shouldBeNull()
         }
 
         test("loadOpenSession returns null for blank workspace") {
             val repo = FakeRemoteSyncCenterRepository()
-            val useCase = RemoteSyncConflictDialogUseCase(repo, RecordingMemoMutationRepository())
+            val useCase = RemoteSyncConflictDialogUseCase(repo, RecordingWorkspace(), repo.backups)
 
             useCase.loadOpenSession("   ").shouldBeNull()
         }
 
-        test("resolveSuspending applies expected revision and refreshes when fully resolved") {
+        test("resolving the remaining files refreshes the workspace at the reviewed revision") {
             val repo =
                 FakeRemoteSyncCenterRepository(
                     backend = RemoteSyncBackendLabel.Git,
@@ -145,26 +168,24 @@ class RemoteSyncConflictDialogUseCaseTest : DomainFunSpec() {
                     ),
                     postResolvePages = listOf(page(revision = 4, items = emptyList())),
                 )
-            val memos = RecordingMemoMutationRepository()
-            val useCase = RemoteSyncConflictDialogUseCase(repo, memos)
+            val memos = RecordingWorkspace()
+            val useCase = RemoteSyncConflictDialogUseCase(repo, memos, repo.backups)
             val session = useCase.loadOpenSession("/ws").shouldNotBeNull()
 
-            val result =
-                runBlocking {
-                    useCase.resolveSuspending(
-                        session = session,
-                        resolution =
-                        SyncConflictResolution(
-                            mapOf(
-                                "memos/a.md" to SyncConflictResolutionChoice.KEEP_LOCAL,
-                                "memos/b.md" to SyncConflictResolutionChoice.KEEP_REMOTE,
-                            ),
-                        ),
-                    )
-                }
+            val result = useCase.resolve(
+                session = session,
+                resolution =
+                SyncConflictResolution(
+                    mapOf(
+                        "memos/a.md" to SyncConflictResolutionChoice.KEEP_LOCAL,
+                        "memos/b.md" to SyncConflictResolutionChoice.KEEP_REMOTE,
+                    ),
+                ),
+            )
 
             result shouldBe RemoteSyncConflictDialogUseCase.DialogResolveResult.Resolved
             memos.refreshCount shouldBe 1
+            repo.originals shouldBe listOf(mapOf("memos/a.md" to "L", "memos/b.md" to "L2"))
             repo.lastResolveExpectedRevision shouldBe 3
             repo.lastResolutions shouldBe
                 listOf(
@@ -179,7 +200,7 @@ class RemoteSyncConflictDialogUseCaseTest : DomainFunSpec() {
                 )
         }
 
-        test("resolveSuspending returns Pending remaining open set without refresh") {
+        test("a partial resolution keeps remaining files in review without refreshing") {
             val remainingPath = openMarkdown("memos/b.md")
             val repo =
                 FakeRemoteSyncCenterRepository(
@@ -201,27 +222,25 @@ class RemoteSyncConflictDialogUseCaseTest : DomainFunSpec() {
                         page(revision = 3, items = listOf(remainingPath)),
                     ),
                 )
-            val memos = RecordingMemoMutationRepository()
-            val useCase = RemoteSyncConflictDialogUseCase(repo, memos)
+            val memos = RecordingWorkspace()
+            val useCase = RemoteSyncConflictDialogUseCase(repo, memos, repo.backups)
             val session = useCase.loadOpenSession("/ws").shouldNotBeNull()
 
-            val result =
-                runBlocking {
-                    useCase.resolveSuspending(
-                        session = session,
-                        resolution =
-                        SyncConflictResolution(
-                            mapOf(
-                                "memos/a.md" to SyncConflictResolutionChoice.KEEP_REMOTE,
-                                "memos/b.md" to SyncConflictResolutionChoice.SKIP_FOR_NOW,
-                            ),
-                        ),
-                    )
-                }
+            val result = useCase.resolve(
+                session = session,
+                resolution =
+                SyncConflictResolution(
+                    mapOf(
+                        "memos/a.md" to SyncConflictResolutionChoice.KEEP_REMOTE,
+                        "memos/b.md" to SyncConflictResolutionChoice.SKIP_FOR_NOW,
+                    ),
+                ),
+            )
 
             val pending = result.shouldBeInstanceOf<RemoteSyncConflictDialogUseCase.DialogResolveResult.Pending>()
             pending.session.conflictSet.files.map { it.relativePath } shouldBe listOf("memos/b.md")
             pending.session.conflictRevision shouldBe 3
+            repo.originals shouldBe listOf(mapOf("memos/a.md" to "alpha"))
             memos.refreshCount shouldBe 0
             repo.lastResolutions!!.any { it.kind == RemoteSyncConflictResolution.KIND_SKIP_FOR_NOW } shouldBe true
         }
@@ -253,7 +272,7 @@ class RemoteSyncConflictDialogUseCaseTest : DomainFunSpec() {
                     ),
                     postResolvePages = listOf(page(revision = 2, items = emptyList())),
                 )
-            val useCase = RemoteSyncConflictDialogUseCase(repo, RecordingMemoMutationRepository())
+            val useCase = RemoteSyncConflictDialogUseCase(repo, RecordingWorkspace(), repo.backups)
             val session = useCase.loadOpenSession("/ws").shouldNotBeNull()
 
             useCase.resolve(
@@ -312,37 +331,13 @@ private fun page(
     nextCursor = nextCursor,
 )
 
-private class RecordingMemoMutationRepository : MemoMutationRepository {
+private class RecordingWorkspace : WorkspaceStateResolver {
     var refreshCount: Int = 0
         private set
 
     override suspend fun refreshMemos() {
         refreshCount += 1
     }
-
-    override suspend fun saveMemo(
-        attempt: com.lomo.domain.model.MemoCreateAttempt,
-        onAccepted: (String) -> Unit,
-    ): com.lomo.domain.model.Memo = error("unused")
-
-    override suspend fun updateMemo(attempt: com.lomo.domain.model.MemoUpdateAttempt) = error("unused")
-
-    override suspend fun deleteMemo(
-        memo: com.lomo.domain.model.Memo,
-        operationId: com.lomo.domain.model.MemoOperationId,
-    ) = error("unused")
-
-    override suspend fun restoreMemoRevision(
-        currentMemo: com.lomo.domain.model.Memo,
-        revision: com.lomo.domain.model.MemoRevision,
-        operationId: com.lomo.domain.model.MemoOperationId,
-    ) = error("unused")
-
-    override suspend fun setMemoPinned(
-        memoId: String,
-        pinned: Boolean,
-        operationId: com.lomo.domain.model.MemoOperationId,
-    ) = error("unused")
 }
 
 private class FakeRemoteSyncCenterRepository(
@@ -352,6 +347,9 @@ private class FakeRemoteSyncCenterRepository(
     private val markdownBodies: Map<String, Pair<String?, String?>> = emptyMap(),
     private val suggestions: Map<String, SyncMergeSuggestion> = emptyMap(),
 ) : RemoteSyncCenterRepository {
+    val originals = mutableListOf<Map<String, String>>()
+    val backups = SyncConflictBackupRepository { originals += it }
+
     var lastResolveExpectedRevision: Long? = null
         private set
     var lastResolutions: List<RemoteSyncConflictResolution>? = null
@@ -359,22 +357,16 @@ private class FakeRemoteSyncCenterRepository(
 
     private var listPhase: ListPhase = ListPhase.Initial
 
-    override suspend fun configSummary(workspaceRoot: String): RemoteSyncConfigSummary = RemoteSyncConfigSummary(
+    override suspend fun overview(workspaceRoot: String): RemoteSyncOverview = RemoteSyncOverview(
+        session = RemoteSyncSessionProgress(RemoteSyncSessionPhase.ConflictOpen, 0, null, false),
         backend = backend,
         attentionCount = pages.firstOrNull()?.items?.count { it.status == RemoteSyncConflictPathStatus.Open } ?: 0,
         lastVerifiedAtEpochMillis = null,
         schedulePolicyLabel = null,
     )
 
-    override suspend fun sessionProgress(workspaceRoot: String): RemoteSyncSessionProgress = RemoteSyncSessionProgress(
-        phase = RemoteSyncSessionPhase.ConflictOpen,
-        completedActions = 0,
-        totalActions = null,
-        canCancel = false,
-    )
-
     override suspend fun requestCancel(workspaceRoot: String): RemoteSyncSessionProgress =
-        sessionProgress(workspaceRoot)
+        overview(workspaceRoot).session
 
     override fun listConflicts(workspaceRoot: String, cursor: Int, limit: Int): RemoteSyncConflictPage {
         val source =
@@ -382,15 +374,17 @@ private class FakeRemoteSyncCenterRepository(
                 ListPhase.Initial -> pages
                 ListPhase.PostResolve -> postResolvePages ?: pages
             }
-        // Single-page fakes for dialog contract.
-        return source.firstOrNull()
-            ?: RemoteSyncConflictPage(
-                session = RemoteSyncConflictSessionState.Absent,
-                sessionId = "",
-                conflictRevision = 0,
-                items = emptyList(),
-                nextCursor = null,
-            )
+        if (source.isNotEmpty()) {
+            if (cursor == 0) return source.first()
+            return source.zipWithNext().single { (previous, _) -> previous.nextCursor == cursor }.second
+        }
+        return RemoteSyncConflictPage(
+            session = RemoteSyncConflictSessionState.Absent,
+            sessionId = "",
+            conflictRevision = 0,
+            items = emptyList(),
+            nextCursor = null,
+        )
     }
 
     override fun resolveConflicts(

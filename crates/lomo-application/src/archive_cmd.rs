@@ -10,7 +10,9 @@ use lomo_core::{
     ActionId, LomoError, PlatformAction, PlatformActionOutput, RelativeWorkspacePath,
     WorkspaceTarget,
 };
-use lomo_store::{ControlStore, ProjectionDigest, RebuildResult, archive_activate, archive_import};
+use lomo_store::{
+    ControlStore, ProjectionDigest, RebuildResult, archive_activate, archive_inspect,
+};
 
 use crate::{csprng::generate_hex_token, error::validation, session::WorkspaceSession};
 
@@ -102,6 +104,7 @@ impl WorkspaceSession {
             lomo_archive::archive_year(path).is_none_or(|year| !sealed_years.contains(year))
         };
         let state = self.io().visit_workspace_files(
+            lomo_core::ListingView::Workspace,
             state,
             |path| lomo_archive::includes_directory(path) && active(path),
             |mut state, page| {
@@ -169,15 +172,20 @@ impl WorkspaceSession {
         staging_root: &Path,
     ) -> Result<RebuildResult, LomoError> {
         let _held = self.write_behind.exclusive()?;
-        archive_import(archive_path, staging_root)?;
-        archive_activate(
-            staging_root,
-            workspace_root,
-            &previous_generation_root(staging_root)?,
-        )?;
-        // An archive may carry a pre-migration `.lomo` tree; normalize the activated root to V2
-        // before the projection consumes durable records.
-        lomo_workspace::migrate_history_state_v1_to_v2(workspace_root)?;
+        let previous = previous_generation_root(staging_root)?;
+        archive_inspect(archive_path, staging_root)?;
+        // A valid ZIP can still contain an unreadable legacy journal. Normalize
+        // the isolated generation before either rename can affect the active one.
+        if let Err(error) = lomo_workspace::migrate_history_state_v1_to_v2(staging_root) {
+            std::fs::remove_dir_all(staging_root).map_err(|cleanup| {
+                crate::error::storage(
+                    "archive_staging_cleanup_failed",
+                    format!("migration failed ({error}); cannot remove staging: {cleanup}"),
+                )
+            })?;
+            return Err(error);
+        }
+        archive_activate(staging_root, workspace_root, &previous)?;
         self.rebuild_locked(false)
     }
 }

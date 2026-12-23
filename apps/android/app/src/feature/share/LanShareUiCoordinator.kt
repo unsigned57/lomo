@@ -1,71 +1,83 @@
 package com.lomo.app.feature.share
 
 import com.lomo.domain.model.DiscoveredDevice
+import com.lomo.domain.model.LanShareRuntimeState
+import com.lomo.domain.model.LanShareStartupFailure
 import com.lomo.domain.repository.LanShareService
+import kotlinx.collections.immutable.ImmutableList
+import kotlinx.collections.immutable.persistentListOf
+import kotlinx.collections.immutable.toImmutableList
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.launch
 
-class LanShareUiCoordinator(private val lanShareService: LanShareService) {
-    val discoveredDevices = lanShareService.discoveredDevices
-    val pendingPairing = lanShareService.pendingPairing
-    val incomingBatches = lanShareService.incomingBatches
-    val trustedPeers = lanShareService.trustedPeers
-    val transferState = lanShareService.transferState
-    val lanShareRuntimeState = lanShareService.lanShareRuntimeState
-    val lanShareDiscoveryDiagnostics = lanShareService.lanShareDiscoveryDiagnostics
-    val lanShareStartupFailures = lanShareService.lanShareStartupFailures
-    val lanShareEnabled = lanShareService.lanShareEnabled
-    val lanShareDeviceName = lanShareService.lanShareDeviceName
-    val refreshNetworkPermissionState: () -> Unit = lanShareService::refreshNetworkPermissionState
+data class LanDiscoveryUiState(
+    val enabled: Boolean = false,
+    val permission: LanSharePermissionState = LanSharePermissionState.Unrequested,
+    val devices: ImmutableList<DiscoveredDevice> = persistentListOf(),
+    val error: LanShareStartupFailure? = null,
+)
 
-    val startDiscovery: () -> Unit = lanShareService::startDiscovery
+/** Each screen owns its permission result. Only authorized subscribers keep device discovery running. */
+class LanShareUiCoordinator(private val service: LanShareService) {
+    private val permission = MutableStateFlow<LanSharePermissionState>(LanSharePermissionState.Unrequested)
+    private val failure = MutableStateFlow<LanShareStartupFailure?>(null)
+    val transferState = service.transferState
+    val deviceName = service.lanShareDeviceName
 
-    fun startServices() {
-        lanShareService.startServices()
+    fun granted() {
+        failure.value = null
+        permission.value = LanSharePermissionState.Granted
     }
 
-    fun stopDiscovery() {
-        lanShareService.stopDiscovery()
+    fun denied() {
+        permission.value = LanSharePermissionState.Denied
+        failure.value = null
     }
 
-    suspend fun isLanShareEnabled(): Boolean = lanShareService.lanShareEnabled.first()
+    @OptIn(ExperimentalCoroutinesApi::class)
+    fun discovery(scope: CoroutineScope): Flow<LanDiscoveryUiState> {
+        scope.launch {
+            service.lanShareRuntimeState.collect { runtime ->
+                when (runtime) {
+                    LanShareRuntimeState.PermissionBlocked -> denied()
 
-    suspend fun sendMemo(
-        device: DiscoveredDevice,
-        content: String,
-        timestamp: Long,
-        attachmentUris: Map<String, String>,
-    ): Result<Unit> = lanShareService.sendMemo(
-        device = device,
-        content = content,
-        timestamp = timestamp,
-        attachmentUris = attachmentUris,
-    )
+                    LanShareRuntimeState.Running, LanShareRuntimeState.WaitingForTopology -> {
+                        if (permission.value == LanSharePermissionState.Denied) granted()
+                    }
 
-    fun confirmPairing(pairingId: String) {
-        lanShareService.confirmPairing(pairingId)
+                    LanShareRuntimeState.Stopped -> Unit
+                }
+            }
+        }
+        scope.launch {
+            service.lanShareStartupFailures.collect { failure.value = it }
+        }
+        val access = combine(service.lanShareEnabled, permission, failure) { enabled, permission, failure ->
+            LanDiscoveryUiState(enabled = enabled, permission = permission, error = failure)
+        }
+        return access.flatMapLatest { current ->
+            if (!current.enabled || current.permission != LanSharePermissionState.Granted || current.error != null) {
+                flowOf(current)
+            } else {
+                service.discoveredDevices.map { current.copy(devices = it.toImmutableList()) }
+            }
+        }
     }
 
-    fun declinePairing(pairingId: String) {
-        lanShareService.declinePairing(pairingId)
-    }
+    suspend fun enabled(): Boolean = service.lanShareEnabled.first()
 
-    fun approveIncoming(sessionId: String, batchId: String) {
-        lanShareService.approveIncoming(sessionId, batchId)
-    }
+    suspend fun send(device: DiscoveredDevice, content: String, timestamp: Long) =
+        service.sendMemo(device, content, timestamp).getOrThrow()
 
-    fun rejectIncoming(sessionId: String, batchId: String) {
-        lanShareService.rejectIncoming(sessionId, batchId)
-    }
+    suspend fun rename(name: String) = service.setLanShareDeviceName(name)
 
-    fun revokePeer(deviceId: String) {
-        lanShareService.revokePeer(deviceId)
-    }
-
-    suspend fun setLanShareDeviceName(deviceName: String) {
-        lanShareService.setLanShareDeviceName(deviceName)
-    }
-
-    fun resetTransferState() {
-        lanShareService.resetTransferState()
-    }
+    fun resetTransfer() = service.resetTransferState()
 }

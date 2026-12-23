@@ -5,16 +5,19 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
-use crate::{util::remove_if_exists, workspace::Workspace};
+use crate::{
+    util::remove_if_exists,
+    verification::{Resource, VerificationPlan},
+    workspace::Workspace,
+};
 
-/// Project scratch files are disposable after a week without modification. Cargo artifact
-/// retention is delegated to cargo-sweep, which enforces both a 7-day staleness window and a
-/// hard size ceiling so rapid dependency/feature churn cannot exhaust the disk.
-const STALE_SCRATCH_AGE: Duration = Duration::from_hours(24 * 7);
-const CARGO_SWEEP_MAX_AGE_DAYS: &str = "7";
+/// Project scratch files and Cargo artifacts are pruned in-process without external tools.
+/// Each Cargo profile enforces both a 7-day staleness window and a hard size ceiling so rapid
+/// dependency/feature churn cannot exhaust the disk.
+const STALE_ARTIFACT_AGE: Duration = Duration::from_hours(24 * 7);
 const CARGO_TARGET_MAX_SIZE: &str = "20GB";
 const BOLTFFI_TARGET_MAX_SIZE: &str = "2GB";
 const KOTLIN_LOG_RETAINED_RUNS: usize = 20;
@@ -114,44 +117,57 @@ fn audit(workspace: &Workspace) -> Result<Value> {
 
 pub fn prune(workspace: &Workspace) -> Result<Value> {
     let target = &workspace.rust_target;
-    crate::tools::ensure_pinned_tool(workspace, "cargo-sweep")?;
     let lomo_output = workspace.lomo_output_dir();
     let _cargo_locks = lock_cargo_profiles(target, &lomo_output)?;
     let removed_instrumented = clean_instrumented_target(workspace, target)?;
-    let sweep_log = run_cargo_sweep(workspace, target, &["--time", CARGO_SWEEP_MAX_AGE_DAYS])?;
+    let Some(cutoff) = SystemTime::now().checked_sub(STALE_ARTIFACT_AGE) else {
+        bail!("system clock predates the stale-artifact cutoff");
+    };
     let boltffi_target = target.join("boltffi-source-records");
     let boltffi_max_bytes = parse_byte_size(&sweep_size_limit(
         "LOMO_BOLTFFI_SWEEP_MAX_SIZE",
         BOLTFFI_TARGET_MAX_SIZE,
     )?)?;
-    let freed_boltffi_bytes = if boltffi_target.try_exists()? {
-        prune_cargo_to_budget(&boltffi_target, &lomo_output, boltffi_max_bytes)?
+    let boltffi_stats = if boltffi_target.try_exists()? {
+        prune_cargo_artifacts(&boltffi_target, &[&lomo_output], cutoff, boltffi_max_bytes)?
     } else {
-        0
+        CargoPruneStats::default()
     };
     let cargo_max_bytes = parse_byte_size(&sweep_size_limit(
         "LOMO_CARGO_SWEEP_MAX_SIZE",
         CARGO_TARGET_MAX_SIZE,
     )?)?;
-    let freed_budget_bytes = prune_cargo_to_budget(target, &lomo_output, cargo_max_bytes)?;
-    let Some(cutoff) = SystemTime::now().checked_sub(STALE_SCRATCH_AGE) else {
-        bail!("system clock predates the stale-artifact cutoff");
-    };
+    let main_budget = cargo_max_bytes.saturating_sub(boltffi_stats.remaining);
+    let main_stats = prune_cargo_artifacts(
+        target,
+        &[&lomo_output, &boltffi_target],
+        cutoff,
+        main_budget,
+    )?;
+    let freed_age_bytes = main_stats
+        .freed_by_age
+        .saturating_add(boltffi_stats.freed_by_age);
+    let freed_budget_bytes = main_stats
+        .freed_by_budget
+        .saturating_add(boltffi_stats.freed_by_budget);
+    let freed_boltffi_bytes = boltffi_stats
+        .freed_by_age
+        .saturating_add(boltffi_stats.freed_by_budget);
     let scratch = lomo_output.join("tmp");
     let (removed, freed) = prune_stale_scratch(&scratch, cutoff)?;
     let reports_dir = workspace.reports_dir();
     let removed_verification_runs =
         crate::verification::prune_verification_reports(&reports_dir, None)?;
-    let removed_detekt_symbol_dirs = prune_stale_detekt_symbols(&reports_dir)?;
+    let removed_detekt_symbol_dirs = prune_stale_detekt_symbols(&reports_dir, cutoff)?;
     let removed_kotlin_log_dirs = prune_stale_kotlin_logs(&workspace.kotlin_build)?;
     crate::util::emit_stderr(format_args!(
-        "xtask: prune freed {freed_budget_bytes} cargo budget bytes ({freed_boltffi_bytes} boltffi bytes), removed {removed} scratch files ({freed} bytes), {removed_verification_runs} old verification runs, {removed_detekt_symbol_dirs} stale detekt symbol dirs, and {removed_kotlin_log_dirs} old kotlin log dirs"
+        "xtask: prune freed {freed_age_bytes} stale cargo bytes and {freed_budget_bytes} cargo budget bytes ({freed_boltffi_bytes} boltffi bytes), removed {removed} scratch files ({freed} bytes), {removed_verification_runs} old verification runs, {removed_detekt_symbol_dirs} stale detekt symbol dirs, and {removed_kotlin_log_dirs} old kotlin log dirs"
     ));
     Ok(json!({
         "target": target,
-        "cargo_sweep": sweep_log,
+        "freed_cargo_age_bytes": freed_age_bytes,
         "freed_cargo_budget_bytes": freed_budget_bytes,
-        "freed_boltffi_budget_bytes": freed_boltffi_bytes,
+        "freed_boltffi_bytes": freed_boltffi_bytes,
         "scratch": scratch,
         "removed_scratch_files": removed,
         "freed_scratch_bytes": freed,
@@ -162,35 +178,38 @@ pub fn prune(workspace: &Workspace) -> Result<Value> {
     }))
 }
 
-/// Keeps verification runs (`just check`, `just dev`, `just ci`) bounded without slowing down
-/// small incremental loops: always rotates Amper logs, and invokes full `prune` once Cargo
-/// artifacts cross the soft trigger budget. Lock contention is logged rather than failing a
-/// completed verification run.
-pub fn prune_after_verification(workspace: &Workspace) {
+/// Rotate Kotlin logs after verification. Only plans using Cargo can grow its build outputs.
+pub fn prune_after_verification(workspace: &Workspace, plan: &VerificationPlan) {
     if let Err(error) = prune_stale_kotlin_logs(&workspace.kotlin_build) {
         crate::util::emit_stderr(format_args!(
             "xtask: skipped kotlin log rotation after verification: {error}"
         ));
     }
-    let cargo_over =
-        directory_exceeds_bytes(&workspace.rust_target, AUTO_PRUNE_CARGO_TRIGGER_BYTES)
-            .unwrap_or(false);
-    let boltffi_over = directory_exceeds_bytes(
-        &workspace.rust_target.join("boltffi-source-records"),
-        AUTO_PRUNE_BOLTFFI_TRIGGER_BYTES,
-    )
-    .unwrap_or(false);
-    if !cargo_over && !boltffi_over {
-        return;
-    }
-    crate::util::emit_stderr(format_args!(
-        "xtask: cargo target exceeded auto-prune threshold; running bounded cache prune"
-    ));
-    if let Err(error) = prune(workspace) {
+    if plan
+        .tasks
+        .iter()
+        .any(|task| task.resources.contains(&Resource::Cargo))
+        && let Err(error) = prune_oversize_targets(workspace)
+    {
         crate::util::emit_stderr(format_args!(
             "xtask: deferred post-verification cache prune: {error}"
         ));
     }
+}
+
+fn prune_oversize_targets(workspace: &Workspace) -> Result<()> {
+    if directory_exceeds_bytes(&workspace.rust_target, AUTO_PRUNE_CARGO_TRIGGER_BYTES)?
+        || directory_exceeds_bytes(
+            &workspace.rust_target.join("boltffi-source-records"),
+            AUTO_PRUNE_BOLTFFI_TRIGGER_BYTES,
+        )?
+    {
+        crate::util::emit_stderr(format_args!(
+            "xtask: cargo target exceeded auto-prune threshold; running bounded cache prune"
+        ));
+        prune(workspace)?;
+    }
+    Ok(())
 }
 
 fn clean_instrumented_target(workspace: &Workspace, target: &Path) -> Result<bool> {
@@ -246,20 +265,48 @@ fn parse_byte_size(raw: &str) -> Result<u64> {
         .with_context(|| format!("byte size overflow for `{raw}`"))
 }
 
+#[derive(Default)]
+struct CargoPruneStats {
+    freed_by_age: u64,
+    freed_by_budget: u64,
+    remaining: u64,
+}
+
 struct FingerprintBucket {
     latest: SystemTime,
     bytes: u64,
     paths: Vec<PathBuf>,
 }
 
-/// Enforces a hard byte ceiling across every Cargo profile under `root` by evicting the oldest
-/// fingerprint hashes first. Unlike `cargo-sweep 0.8 --maxsize`, this tracks hashes per profile
-/// so fresh cross-target or `BoltFFI` artifacts are never evicted by another profile's hash set.
-fn prune_cargo_to_budget(root: &Path, lomo_output: &Path, max_bytes: u64) -> Result<u64> {
-    if !root.try_exists()? || !directory_exceeds_bytes(root, max_bytes)? {
-        return Ok(0);
+impl FingerprintBucket {
+    /// A linked executable can be regenerated from its dependencies. Evicting those
+    /// dependencies first can force every consumer to compile again on the next run.
+    fn contains_executable(&self) -> bool {
+        self.paths.iter().any(|path| {
+            matches!(
+                path.parent()
+                    .and_then(Path::file_name)
+                    .and_then(|name| name.to_str()),
+                Some("deps" | "examples")
+            ) && path.extension().is_none_or(|extension| extension == "exe")
+        })
     }
-    let profiles = discover_cargo_profiles(root, lomo_output)?;
+}
+
+/// Enforces both age-based expiry and a hard byte ceiling across every Cargo profile under `root`
+/// in a single filesystem pass. Tracks fingerprint hashes per profile (plus orphaned hashed
+/// artifacts and incremental caches) so fresh cross-target or `BoltFFI` artifacts are never
+/// evicted by another profile's hash set.
+fn prune_cargo_artifacts(
+    root: &Path,
+    excluded: &[&Path],
+    stale_cutoff: SystemTime,
+    max_bytes: u64,
+) -> Result<CargoPruneStats> {
+    if !root.try_exists()? {
+        return Ok(CargoPruneStats::default());
+    }
+    let profiles = discover_cargo_profiles(root, excluded)?;
     let mut total_bytes = 0_u64;
     let mut buckets = Vec::new();
     for profile in profiles {
@@ -267,22 +314,37 @@ fn prune_cargo_to_budget(root: &Path, lomo_output: &Path, max_bytes: u64) -> Res
         total_bytes = total_bytes.saturating_add(profile_bytes);
         buckets.append(&mut profile_buckets);
     }
-    if total_bytes <= max_bytes {
-        return Ok(0);
-    }
-    buckets.sort_by_key(|bucket| bucket.latest);
-    let mut freed = 0_u64;
+    let mut freed_age_bytes = 0_u64;
+    let mut retained = Vec::with_capacity(buckets.len());
     for bucket in buckets {
-        if total_bytes.saturating_sub(freed) <= max_bytes {
-            break;
+        if bucket.latest < stale_cutoff {
+            remove_bucket_paths(&bucket.paths)?;
+            freed_age_bytes = freed_age_bytes.saturating_add(bucket.bytes);
+        } else {
+            retained.push(bucket);
         }
-        remove_bucket_paths(&bucket.paths)?;
-        freed = freed.saturating_add(bucket.bytes);
     }
-    Ok(freed)
+    let mut remaining_bytes = total_bytes.saturating_sub(freed_age_bytes);
+    let mut freed_budget_bytes = 0_u64;
+    if remaining_bytes > max_bytes {
+        retained.sort_by_cached_key(|bucket| (!bucket.contains_executable(), bucket.latest));
+        for bucket in retained {
+            if remaining_bytes <= max_bytes {
+                break;
+            }
+            remove_bucket_paths(&bucket.paths)?;
+            freed_budget_bytes = freed_budget_bytes.saturating_add(bucket.bytes);
+            remaining_bytes = remaining_bytes.saturating_sub(bucket.bytes);
+        }
+    }
+    Ok(CargoPruneStats {
+        freed_by_age: freed_age_bytes,
+        freed_by_budget: freed_budget_bytes,
+        remaining: remaining_bytes,
+    })
 }
 
-fn discover_cargo_profiles(root: &Path, lomo_output: &Path) -> Result<Vec<PathBuf>> {
+fn discover_cargo_profiles(root: &Path, excluded: &[&Path]) -> Result<Vec<PathBuf>> {
     let mut profiles = Vec::new();
     let mut pending = vec![root.to_path_buf()];
     let llvm_cov = root.join("llvm-cov-target");
@@ -302,7 +364,7 @@ fn discover_cargo_profiles(root: &Path, lomo_output: &Path) -> Result<Vec<PathBu
             let path = entry?.path();
             let metadata =
                 fs::symlink_metadata(&path).with_context(|| format!("stat {}", path.display()))?;
-            if metadata.is_dir() && path != lomo_output && path != llvm_cov {
+            if metadata.is_dir() && path != llvm_cov && !excluded.contains(&path.as_path()) {
                 pending.push(path);
             }
         }
@@ -312,6 +374,7 @@ fn discover_cargo_profiles(root: &Path, lomo_output: &Path) -> Result<Vec<PathBu
 
 fn collect_profile_buckets(profile: &Path) -> Result<(u64, Vec<FingerprintBucket>)> {
     let mut by_hash: BTreeMap<String, FingerprintBucket> = BTreeMap::new();
+    let mut orphans: BTreeMap<String, FingerprintBucket> = BTreeMap::new();
     let mut total_bytes = 0_u64;
     let fp_dir = profile.join(".fingerprint");
     for entry in fs::read_dir(&fp_dir).with_context(|| format!("read {}", fp_dir.display()))? {
@@ -321,29 +384,46 @@ fn collect_profile_buckets(profile: &Path) -> Result<(u64, Vec<FingerprintBucket
         };
         let (bytes, latest) = entry_size_and_latest(&path)?;
         total_bytes = total_bytes.saturating_add(bytes);
-        let bucket = by_hash.entry(hash).or_insert_with(|| FingerprintBucket {
-            latest,
-            bytes: 0,
-            paths: Vec::new(),
-        });
-        if latest > bucket.latest {
-            bucket.latest = latest;
-        }
-        bucket.bytes = bucket.bytes.saturating_add(bytes);
-        bucket.paths.push(path);
+        insert_bucket_entry(&mut by_hash, hash, path, bytes, latest);
     }
     for subdir in ["deps", "examples", "build"] {
         total_bytes = total_bytes.saturating_add(attach_profile_artifacts(
             &profile.join(subdir),
             &mut by_hash,
+            &mut orphans,
         )?);
     }
-    Ok((total_bytes, by_hash.into_values().collect()))
+    let mut buckets: Vec<FingerprintBucket> =
+        by_hash.into_values().chain(orphans.into_values()).collect();
+    let (inc_bytes, mut inc_buckets) = collect_incremental_buckets(&profile.join("incremental"))?;
+    total_bytes = total_bytes.saturating_add(inc_bytes);
+    buckets.append(&mut inc_buckets);
+    Ok((total_bytes, buckets))
+}
+
+fn insert_bucket_entry(
+    map: &mut BTreeMap<String, FingerprintBucket>,
+    hash: String,
+    path: PathBuf,
+    bytes: u64,
+    latest: SystemTime,
+) {
+    let bucket = map.entry(hash).or_insert_with(|| FingerprintBucket {
+        latest,
+        bytes: 0,
+        paths: Vec::new(),
+    });
+    if latest > bucket.latest {
+        bucket.latest = latest;
+    }
+    bucket.bytes = bucket.bytes.saturating_add(bytes);
+    bucket.paths.push(path);
 }
 
 fn attach_profile_artifacts(
     dir: &Path,
     by_hash: &mut BTreeMap<String, FingerprintBucket>,
+    orphans: &mut BTreeMap<String, FingerprintBucket>,
 ) -> Result<u64> {
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
@@ -353,16 +433,42 @@ fn attach_profile_artifacts(
     let mut total_bytes = 0_u64;
     for entry in entries {
         let path = entry?.path();
-        let (bytes, _) = entry_size_and_latest(&path)?;
+        let (bytes, latest) = entry_size_and_latest(&path)?;
         total_bytes = total_bytes.saturating_add(bytes);
-        if let Some(hash) = extract_cargo_hash(&path)
-            && let Some(bucket) = by_hash.get_mut(&hash)
-        {
-            bucket.bytes = bucket.bytes.saturating_add(bytes);
-            bucket.paths.push(path);
+        if let Some(hash) = extract_cargo_hash(&path) {
+            if let Some(bucket) = by_hash.get_mut(&hash) {
+                if latest > bucket.latest {
+                    bucket.latest = latest;
+                }
+                bucket.bytes = bucket.bytes.saturating_add(bytes);
+                bucket.paths.push(path);
+            } else {
+                insert_bucket_entry(orphans, hash, path, bytes, latest);
+            }
         }
     }
     Ok(total_bytes)
+}
+
+fn collect_incremental_buckets(dir: &Path) -> Result<(u64, Vec<FingerprintBucket>)> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok((0, Vec::new())),
+        Err(error) => return Err(error).with_context(|| format!("read {}", dir.display())),
+    };
+    let mut total_bytes = 0_u64;
+    let mut buckets = Vec::new();
+    for entry in entries {
+        let path = entry?.path();
+        let (bytes, latest) = entry_size_and_latest(&path)?;
+        total_bytes = total_bytes.saturating_add(bytes);
+        buckets.push(FingerprintBucket {
+            latest,
+            bytes,
+            paths: vec![path],
+        });
+    }
+    Ok((total_bytes, buckets))
 }
 
 fn extract_cargo_hash(path: &Path) -> Option<String> {
@@ -379,14 +485,15 @@ fn extract_cargo_hash(path: &Path) -> Option<String> {
 fn entry_size_and_latest(path: &Path) -> Result<(u64, SystemTime)> {
     let metadata =
         fs::symlink_metadata(path).with_context(|| format!("stat {}", path.display()))?;
-    let mut latest = newest_timestamp(&metadata);
+    let dir_latest = newest_timestamp(&metadata);
     if metadata.is_file() {
-        return Ok((metadata.len(), latest));
+        return Ok((metadata.len(), dir_latest));
     }
     if !metadata.is_dir() {
-        return Ok((0, latest));
+        return Ok((0, dir_latest));
     }
     let mut total = 0_u64;
+    let mut file_latest: Option<SystemTime> = None;
     let mut pending = vec![path.to_path_buf()];
     while let Some(directory) = pending.pop() {
         for entry in
@@ -395,18 +502,16 @@ fn entry_size_and_latest(path: &Path) -> Result<(u64, SystemTime)> {
             let child = entry?.path();
             let child_meta = fs::symlink_metadata(&child)
                 .with_context(|| format!("stat {}", child.display()))?;
-            let child_ts = newest_timestamp(&child_meta);
-            if child_ts > latest {
-                latest = child_ts;
-            }
             if child_meta.is_dir() {
                 pending.push(child);
             } else if child_meta.is_file() {
+                let child_ts = newest_timestamp(&child_meta);
+                file_latest = Some(file_latest.map_or(child_ts, |prev| prev.max(child_ts)));
                 total = total.saturating_add(child_meta.len());
             }
         }
     }
-    Ok((total, latest))
+    Ok((total, file_latest.unwrap_or(dir_latest)))
 }
 
 fn newest_timestamp(metadata: &fs::Metadata) -> SystemTime {
@@ -429,31 +534,6 @@ fn remove_bucket_paths(paths: &[PathBuf]) -> Result<()> {
         }
     }
     Ok(())
-}
-
-fn run_cargo_sweep(workspace: &Workspace, target_dir: &Path, args: &[&str]) -> Result<String> {
-    let mut sweep = crate::util::repository_command(
-        workspace,
-        workspace
-            .tool_bin()
-            .join(format!("cargo-sweep{}", std::env::consts::EXE_SUFFIX)),
-    );
-    sweep
-        .arg("sweep")
-        .args(args)
-        .arg(&workspace.root)
-        .env("CARGO_TARGET_DIR", target_dir);
-    let output = crate::util::output(&mut sweep)?;
-    let sweep_log = String::from_utf8(output.stdout).context("cargo-sweep output is not UTF-8")?;
-    crate::util::emit_stderr(format_args!("{sweep_log}"));
-    // cargo-sweep 0.8 reports per-target failures with [ERROR] but can still exit zero.
-    ensure!(
-        !sweep_log
-            .lines()
-            .any(|line| line.starts_with("[ERROR]") || line.starts_with("[WARN] Failed to remove:")),
-        "cargo-sweep reported a cleanup failure"
-    );
-    Ok(sweep_log)
 }
 
 fn prune_stale_kotlin_logs(kotlin_build: &Path) -> Result<u64> {
@@ -557,7 +637,7 @@ fn prune_stale_scratch(scratch: &Path, cutoff: SystemTime) -> Result<(u64, u64)>
     Ok((removed, freed))
 }
 
-fn prune_stale_detekt_symbols(reports_dir: &Path) -> Result<u64> {
+fn prune_stale_detekt_symbols(reports_dir: &Path, cutoff: SystemTime) -> Result<u64> {
     let symbols_dir = reports_dir.join("detekt/symbols");
     let entries = match fs::read_dir(&symbols_dir) {
         Ok(entries) => entries,
@@ -566,63 +646,24 @@ fn prune_stale_detekt_symbols(reports_dir: &Path) -> Result<u64> {
             return Err(error).with_context(|| format!("failed to read {}", symbols_dir.display()));
         }
     };
-    let mut active_dirs = std::collections::BTreeSet::new();
-    let mut candidates = Vec::new();
+    // Published snapshots are files. A directory can be an in-flight analysis
+    // even while an older snapshot is visible for the same module.
+    let mut removed = 0;
     for entry in entries {
-        let path = entry?.path();
-        let metadata = fs::symlink_metadata(&path)
-            .with_context(|| format!("failed to stat {}", path.display()))?;
-        if metadata.is_dir() {
-            candidates.push(path);
-        } else if metadata.is_file() && is_detekt_symbol_index(&path) {
-            record_indexed_symbol_dir(&path, &mut active_dirs)?;
+        let entry = entry?;
+        let metadata = match entry.metadata() {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        };
+        if metadata.is_dir() && metadata.modified()? < cutoff {
+            let path = entry.path();
+            fs::remove_dir_all(&path)
+                .with_context(|| format!("failed to remove {}", path.display()))?;
+            removed += 1;
         }
-    }
-    let mut removed = 0_u64;
-    for candidate in candidates {
-        if is_active_symbol_dir(&candidate, &active_dirs) {
-            continue;
-        }
-        fs::remove_dir_all(&candidate)
-            .with_context(|| format!("failed to remove {}", candidate.display()))?;
-        removed += 1;
     }
     Ok(removed)
-}
-
-fn is_detekt_symbol_index(path: &Path) -> bool {
-    path.file_name()
-        .and_then(|name| name.to_str())
-        .is_some_and(|name| name.starts_with("index-"))
-        && path
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
-}
-
-fn record_indexed_symbol_dir(
-    index_path: &Path,
-    active_dirs: &mut std::collections::BTreeSet<PathBuf>,
-) -> Result<()> {
-    let raw = fs::read_to_string(index_path)
-        .with_context(|| format!("failed to read {}", index_path.display()))?;
-    let doc: Value = serde_json::from_str(&raw)
-        .with_context(|| format!("failed to parse {}", index_path.display()))?;
-    if let Some(directory) = doc.get("directory").and_then(Value::as_str) {
-        let dir_path = PathBuf::from(directory);
-        active_dirs.insert(dir_path.clone());
-        if let Ok(canonical) = fs::canonicalize(&dir_path) {
-            active_dirs.insert(canonical);
-        }
-    }
-    Ok(())
-}
-
-fn is_active_symbol_dir(
-    candidate: &Path,
-    active_dirs: &std::collections::BTreeSet<PathBuf>,
-) -> bool {
-    active_dirs.contains(candidate)
-        || fs::canonicalize(candidate).is_ok_and(|canonical| active_dirs.contains(&canonical))
 }
 
 // Cargo holds these same profile locks while compiling. Acquire every existing profile lock

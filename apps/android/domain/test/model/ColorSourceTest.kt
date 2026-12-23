@@ -4,31 +4,6 @@ import com.lomo.domain.testing.DomainFunSpec
 import io.kotest.matchers.shouldBe
 import io.kotest.matchers.types.shouldBeInstanceOf
 
-/*
- * Behavior Contract:
- * - Unit under test: ColorSource sealed model + storage value round-trip.
- * - Owning layer: domain
- * - Priority tier: P1
- * - Capability: ColorSource is the single source of truth for where the app's M3 ColorScheme hues come from
- *   (Material You wallpaper, a curated preset, or a user-picked seed). Persistence is a stable opaque string.
- *
- * Scenarios:
- * - Given each ColorSource variant, when serialised then deserialised, then the original value is recovered.
- * - Given a null or blank storage value, when parsed, then default() is returned (treated as fresh install).
- * - Given an unknown/corrupt storage value, when parsed, then default() is returned (no exception).
- * - Given a preset id with an unknown identifier, when parsed, then default() is returned.
- * - Given a custom seed value, when serialised, then the persisted form is uppercase hex with the 'seed:#'
- *   prefix (no alpha leakage).
- *
- * Observable outcomes:
- * - ColorSource.fromStorageValue / ColorSource.storageValue parity and graceful corruption handling.
- *
- * TDD proof:
- * - Compiles after ColorSource + ColorPresetId are introduced; fails before because the symbols don't exist.
- *
- * Excludes:
- * - HCT/material-color-utilities scheme derivation (covered at the ui-components layer).
- */
 class ColorSourceTest : DomainFunSpec() {
     init {
         test("given DynamicWallpaper variant when round-tripped through storage value then it is preserved") {

@@ -4,19 +4,26 @@ use std::{collections::BTreeMap, sync::Arc};
 
 use lomo_core::{LomoError, OperationId, PageSize};
 use lomo_store::{MemoFilters, MemoQuery, MemoQueryStart, MemoSummary, PageCursor};
-use lomo_workspace::MemoId;
-use serde::{Deserialize, Serialize};
 
 use crate::{
     error::{storage, validation},
     paging::{NEVER_CANCELLED, collect_summaries, verify_summary_version},
-    session::WorkspaceSession,
-    types::{UpdateMemoRequest, UpdateMemoResult},
+    session::{MemoEdit, WorkspaceSession, update_result},
+    transaction::payload_digest,
+    types::{MemoVersion, UpdateMemoResult},
 };
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+/// The exact rendered marker and the committed version the user saw.
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
+pub struct TaskTarget {
+    pub version: MemoVersion,
+    pub start: u64,
+    pub end: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TaskItem {
-    pub memo_id: String,
+    pub target: TaskTarget,
     pub line_index: u32,
     pub done: bool,
     pub text: String,
@@ -44,14 +51,6 @@ pub struct TaskPage {
     pub items: Vec<TaskItem>,
     pub previous: Option<PageCursor>,
     pub next: Option<PageCursor>,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
-pub struct ToggleTaskRequest {
-    pub operation_id: OperationId,
-    pub memo_id: MemoId,
-    pub line_index: u32,
-    pub done: bool,
 }
 
 impl WorkspaceSession {
@@ -122,7 +121,7 @@ impl WorkspaceSession {
                 verify_summary_version(summary, &snapshot.summary)?;
                 memos.push(Arc::new(TaskMemoProjection {
                     summary: summary.clone(),
-                    items: parse_tasks(&summary.memo_id, &summary.source_path, &snapshot.body)?,
+                    items: parse_tasks(summary, &snapshot.body)?,
                 }));
             }
         }
@@ -191,114 +190,77 @@ impl WorkspaceSession {
         collect_limited_tasks(self, revision, limit)
     }
 
-    /// Toggles a rendered task span through the same durable memo transaction as edits.
+    /// Card, board and widget clicks all address the original rendered marker.
     ///
     /// # Errors
-    /// Invalid source spans, missing memos, stale writes, or platform failures.
-    pub fn toggle_task_marker(
+    /// A stale view, invalid marker or a failed durable write leaves the task unchanged.
+    pub fn toggle_task(
         &self,
         operation_id: OperationId,
-        memo_id: MemoId,
-        start: u64,
-        end: u64,
+        target: TaskTarget,
     ) -> Result<UpdateMemoResult, LomoError> {
-        let current = self.current_memo(&memo_id)?;
-        let content = rewrite_task_marker(&current.body, &current.summary.source_path, start, end)?;
-        self.update_memo(UpdateMemoRequest {
-            operation_id,
-            memo_id,
-            content,
-            expected_document_fingerprint: current.summary.file_fingerprint,
-            pending_promotes: Vec::new(),
-        })
-    }
-
-    /// Rewrites one task marker through the shared memo update transaction.
-    ///
-    /// # Errors
-    /// Missing lines, stale baselines and write failures.
-    pub fn toggle_task(&self, request: ToggleTaskRequest) -> Result<UpdateMemoResult, LomoError> {
-        let current = self.current_memo(&request.memo_id)?;
-        let content = rewrite_task(&current.body, request.line_index, request.done)?;
-        self.update_memo(UpdateMemoRequest {
-            operation_id: request.operation_id,
-            memo_id: request.memo_id,
-            content,
-            expected_document_fingerprint: current.summary.file_fingerprint,
-            pending_promotes: Vec::new(),
-        })
+        target.version.validate()?;
+        let held = self.lock_edit(&target.version.id, false)?;
+        let digest = payload_digest(&("toggle_task", &operation_id, &target))?;
+        if let Some(receipt) = self.replay(&held, &operation_id, &digest)? {
+            return Ok(update_result(receipt));
+        }
+        let (current, _, loaded) = self.load_active_memo_for_mutation(&held, &target.version.id)?;
+        target.version.check_snapshot(&current.summary)?;
+        loaded.check_baseline(&target.version.fingerprint)?;
+        let command = lomo_workspace::DocumentPatchCommand::ToggleTask {
+            path: loaded.logical_path.clone(),
+            expected_fingerprint: loaded.document.source().fingerprint().clone(),
+            identity: loaded.memo(&target.version.id)?.identity().clone(),
+            body_start: target.start,
+            body_end: target.end,
+        };
+        self.commit_edit(
+            &held,
+            loaded,
+            MemoEdit {
+                operation_id,
+                digest,
+                version: target.version,
+                command,
+                pending_promotes: Vec::new(),
+            },
+        )
     }
 }
 
-fn rewrite_task_marker(
-    body: &str,
-    source_path: &str,
-    start: u64,
-    end: u64,
-) -> Result<String, LomoError> {
-    let source = lomo_workspace::SourceBytes::try_from_str(body)?;
-    let document = lomo_workspace::parse_workspace_document(&source, "task-body")?;
-    // Durable IDs identify a memo across edits; source locators belong only to this parse.
-    // Rendering a memo body gives one source-local memo, never a durable ID spelling.
-    let identity = document
-        .memos()
-        .first()
-        .ok_or_else(|| validation("task_body_missing", "memo body has no source memo"))?
-        .identity()
-        .clone();
-    let rendered = lomo_workspace::project_markdown_facts(&source)?;
-    let start_index = usize::try_from(start)
-        .map_err(|error| validation("task_action_span_out_of_bounds", error.to_string()))?;
-    let end_index = usize::try_from(end)
-        .map_err(|error| validation("task_action_span_out_of_bounds", error.to_string()))?;
-    if !rendered.semantic_facts().iter().any(|fact| {
-        fact.kind() == lomo_workspace::SemanticFactKind::TaskItem
-            && fact.source_span().start() == start_index
-            && fact.source_span().end() == end_index
-    }) {
-        return Err(validation(
-            "task_target_not_found",
-            "span must address a rendered task marker",
-        ));
-    }
-    let plan = lomo_workspace::plan_document_patch(
-        &document,
-        &lomo_workspace::DocumentPatchCommand::ToggleTask {
-            path: lomo_workspace::WorkspaceRelativePath::parse(source_path)?,
-            expected_fingerprint: source.fingerprint().clone(),
-            identity,
-            body_start: start,
-            body_end: end,
-        },
-    )?;
-    String::from_utf8(plan.result_bytes().to_vec())
-        .map_err(|error| validation("invalid_task_body", error.to_string()))
-}
-
-fn parse_tasks(memo_id: &str, source_path: &str, body: &str) -> Result<Vec<TaskItem>, LomoError> {
+fn parse_tasks(summary: &MemoSummary, body: &str) -> Result<Vec<TaskItem>, LomoError> {
     let source = lomo_workspace::SourceBytes::try_from_str(body)?;
     let document = lomo_workspace::project_markdown_facts(&source)?;
+    let version = MemoVersion::try_from(summary)?;
+    // Child tasks can precede their parent in the render facts. Index newlines once
+    // and preserve that traversal order without rescanning a growing prefix per row.
+    let breaks: Vec<_> = body.match_indices('\n').map(|(index, _)| index).collect();
     document
         .semantic_facts()
         .iter()
         .filter(|fact| fact.kind() == lomo_workspace::SemanticFactKind::TaskItem)
         .map(|fact| {
-            let prefix = source.slice(lomo_workspace::ByteSpan::try_new(
-                0,
-                fact.source_span().start(),
-                body.len(),
-            )?)?;
-            let line_index = u32::try_from(prefix.bytes().filter(|byte| *byte == b'\n').count())
+            let span = fact.source_span();
+            let line_index = u32::try_from(breaks.partition_point(|offset| *offset < span.start()))
                 .map_err(|error| validation("invalid_task_line", error.to_string()))?;
-            let marker = source.slice(fact.source_span())?;
-            let tail = body.get(fact.source_span().end()..).ok_or_else(|| {
+            let marker = source.slice(span)?;
+            let tail = body.get(span.end()..).ok_or_else(|| {
                 validation(
                     "task_action_span_out_of_bounds",
                     "task span is outside body",
                 )
             })?;
             Ok(TaskItem {
-                memo_id: memo_id.to_owned(),
+                target: TaskTarget {
+                    version: version.clone(),
+                    start: u64::try_from(span.start()).map_err(|error| {
+                        validation("task_action_span_out_of_bounds", error.to_string())
+                    })?,
+                    end: u64::try_from(span.end()).map_err(|error| {
+                        validation("task_action_span_out_of_bounds", error.to_string())
+                    })?,
+                },
                 line_index,
                 done: marker != "[ ]",
                 text: tail
@@ -306,49 +268,10 @@ fn parse_tasks(memo_id: &str, source_path: &str, body: &str) -> Result<Vec<TaskI
                     .map_or(tail, |(line, _)| line)
                     .trim()
                     .to_owned(),
-                source_path: source_path.to_owned(),
+                source_path: summary.source_path.clone(),
             })
         })
         .collect()
-}
-
-fn rewrite_task(body: &str, line_index: u32, done: bool) -> Result<String, LomoError> {
-    let source = lomo_workspace::SourceBytes::try_from_str(body)?;
-    let rendered = lomo_workspace::project_markdown_facts(&source)?;
-    for fact in rendered
-        .semantic_facts()
-        .iter()
-        .filter(|fact| fact.kind() == lomo_workspace::SemanticFactKind::TaskItem)
-    {
-        let prefix = body.get(..fact.source_span().start()).ok_or_else(|| {
-            validation(
-                "task_action_span_out_of_bounds",
-                "task span is outside body",
-            )
-        })?;
-        let line = u32::try_from(prefix.bytes().filter(|byte| *byte == b'\n').count())
-            .map_err(|error| validation("invalid_task_line", error.to_string()))?;
-        if line == line_index {
-            let checked = source.slice(fact.source_span())? != "[ ]";
-            if checked == done {
-                return Ok(body.to_owned());
-            }
-            return rewrite_task_marker(
-                body,
-                "task.md",
-                u64::try_from(fact.source_span().start()).map_err(|error| {
-                    validation("task_action_span_out_of_bounds", error.to_string())
-                })?,
-                u64::try_from(fact.source_span().end()).map_err(|error| {
-                    validation("task_action_span_out_of_bounds", error.to_string())
-                })?,
-            );
-        }
-    }
-    Err(validation(
-        "task_line_missing",
-        "addressed line has no rendered task marker",
-    ))
 }
 
 const LIMITED_TASK_PAGE_SIZE: u32 = 32;
@@ -501,11 +424,7 @@ fn hydrate_task_page(
                 .remove(&summary.memo_id)
                 .ok_or_else(|| validation("memo_not_found", "task memo disappeared"))?;
             verify_summary_version(summary, &snapshot.summary)?;
-            out.push(parse_tasks(
-                &summary.memo_id,
-                &summary.source_path,
-                &snapshot.body,
-            )?);
+            out.push(parse_tasks(summary, &snapshot.body)?);
         }
     }
     Ok(out)

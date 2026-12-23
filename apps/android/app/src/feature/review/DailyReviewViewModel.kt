@@ -2,32 +2,22 @@ package com.lomo.app.feature.review
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
-import com.lomo.app.feature.common.AppConfigStateProvider
-import com.lomo.app.feature.common.AppConfigUiCoordinator
+import com.lomo.app.feature.common.EditableMemoCollectionDependencies
 import com.lomo.app.feature.common.appWhileSubscribed
 import com.lomo.app.feature.common.newMemoOperationId
 import com.lomo.app.feature.common.reportUserFailure
-import com.lomo.app.feature.main.MemoUiMapper
 import com.lomo.app.feature.main.MemoUiModel
 import com.lomo.app.feature.main.mapToUiModels
 import com.lomo.app.feature.memo.MemoEditorUpdateSubmission
 import com.lomo.app.feature.preferences.AppPreferencesState
 import com.lomo.app.provider.MediaLocations
-import com.lomo.app.provider.MediaResolver
 import com.lomo.app.util.runSuspendCatching
 import com.lomo.domain.model.DailyReviewCollectionSource
 import com.lomo.domain.model.DailyReviewOptions
 import com.lomo.domain.model.DailyReviewSession
-import com.lomo.domain.model.EngineDiagnosticsRecorder
 import com.lomo.domain.model.Memo
-import com.lomo.domain.model.StorageLocation
 import com.lomo.domain.usecase.DailyReviewQueryUseCase
 import com.lomo.domain.usecase.DailyReviewSessionUseCase
-import com.lomo.domain.usecase.DeleteMemoUseCase
-import com.lomo.domain.usecase.ObserveActiveDayCountUseCase
-import com.lomo.domain.usecase.SaveImageUseCase
-import com.lomo.domain.usecase.ToggleMemoCheckboxUseCase
-import com.lomo.domain.usecase.UpdateMemoContentUseCase
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -53,62 +43,40 @@ sealed interface DailyReviewScreenState {
     data class Failed(val message: String, val throwable: Throwable? = null) : DailyReviewScreenState
 }
 
-/** Collaborators of the daily-review screen. */
-data class DailyReviewViewModelDependencies(
-    val diagnostics: EngineDiagnosticsRecorder,
-    val observeActiveDayCountUseCase: ObserveActiveDayCountUseCase,
-    val appConfigStateProvider: AppConfigStateProvider,
-    val appConfigUiCoordinator: AppConfigUiCoordinator,
-    val imageMapProvider: MediaResolver,
-    val memoUiMapper: MemoUiMapper,
-    val deleteMemoUseCase: DeleteMemoUseCase,
-    val updateMemoContentUseCase: UpdateMemoContentUseCase,
-    val toggleMemoCheckboxUseCase: ToggleMemoCheckboxUseCase,
-    val saveImageUseCase: SaveImageUseCase,
-    val dailyReviewQueryUseCase: DailyReviewQueryUseCase,
-    val dailyReviewSessionUseCase: DailyReviewSessionUseCase,
-)
-
-class DailyReviewViewModel(dependencies: DailyReviewViewModelDependencies) : ViewModel() {
-    private val diagnostics = dependencies.diagnostics
-    private val observeActiveDayCountUseCase = dependencies.observeActiveDayCountUseCase
-    private val appConfigStateProvider = dependencies.appConfigStateProvider
-    private val appConfigUiCoordinator = dependencies.appConfigUiCoordinator
-    private val imageMapProvider = dependencies.imageMapProvider
-    private val memoUiMapper = dependencies.memoUiMapper
-    private val deleteMemoUseCase = dependencies.deleteMemoUseCase
-    private val updateMemoContentUseCase = dependencies.updateMemoContentUseCase
-    private val toggleMemoCheckboxUseCase = dependencies.toggleMemoCheckboxUseCase
-    private val saveImageUseCase = dependencies.saveImageUseCase
-    private val dailyReviewQueryUseCase = dependencies.dailyReviewQueryUseCase
-    private val dailyReviewSessionUseCase = dependencies.dailyReviewSessionUseCase
+class DailyReviewViewModel(
+    private val notes: EditableMemoCollectionDependencies,
+    private val dailyReviewQueryUseCase: DailyReviewQueryUseCase,
+    private val dailyReviewSessionUseCase: DailyReviewSessionUseCase,
+) : ViewModel() {
     private val reviewData = MutableStateFlow<DailyReviewData>(DailyReviewData.Loading)
     private val _errorMessage = MutableStateFlow<String?>(null)
     val errorMessage: StateFlow<String?> = _errorMessage.asStateFlow()
-    private val memoUpdater = DailyReviewMemoUpdater(updateMemoContentUseCase, ::updateVisibleMemoContent)
     private val draftId = com.lomo.domain.model.DraftId.mint()
     internal val editorSubmission =
         MemoEditorUpdateSubmission(
             draftId = { draftId },
             scope = viewModelScope,
-            updateMemo = memoUpdater::update,
+            updateMemo = { attempt ->
+                notes.edits.update(attempt)
+                refreshVisibleMemo(attempt.snapshot.memo.id)
+            },
             onFailure = { throwable ->
-                _errorMessage.value = diagnostics.reportUserFailure("review.update", throwable, "Failed to update memo")
+                _errorMessage.value = notes.diagnostics.reportUserFailure(
+                    "review.update",
+                    throwable,
+                    "Failed to update memo",
+                )
             },
         )
     private var loadJob: Job? = null
 
-    val appPreferences: StateFlow<AppPreferencesState> = appConfigStateProvider.appPreferences
+    val appPreferences: StateFlow<AppPreferencesState> = notes.appConfigStateProvider.appPreferences
 
-    val activeDayCount: StateFlow<Int> =
-        observeActiveDayCountUseCase()
-            .stateIn(viewModelScope, appWhileSubscribed(), 0)
+    val rootDirectory: StateFlow<String?> = notes.appConfigStateProvider.rootDirectory
 
-    val rootDirectory: StateFlow<String?> = appConfigStateProvider.rootDirectory
+    val imageDirectory: StateFlow<String?> = notes.appConfigStateProvider.imageDirectory
 
-    val imageDirectory: StateFlow<String?> = appConfigStateProvider.imageDirectory
-
-    val imageMap: StateFlow<MediaLocations> = imageMapProvider.imageMap
+    val imageMap: StateFlow<MediaLocations> = notes.imageMapProvider.imageMap
 
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     private val mappedMemos: StateFlow<List<MemoUiModel>> =
@@ -121,8 +89,8 @@ class DailyReviewViewModel(dependencies: DailyReviewViewModelDependencies) : Vie
             .mapToUiModels(
                 rootDirectory = rootDirectory,
                 imageDirectory = imageDirectory,
-                imageMap = imageMapProvider.imageMap,
-                memoUiMapper = memoUiMapper,
+                imageMap = notes.imageMapProvider.imageMap,
+                memoUiMapper = notes.memoUiMapper,
             ).stateIn(viewModelScope, appWhileSubscribed(), emptyList())
 
     val uiState: StateFlow<DailyReviewScreenState> =
@@ -222,7 +190,7 @@ class DailyReviewViewModel(dependencies: DailyReviewViewModelDependencies) : Vie
                 reviewData.update { latest ->
                     if (latest is DailyReviewData.Loaded) latest.copy(isLoadingMore = false) else latest
                 }
-                _errorMessage.value = diagnostics.reportUserFailure(
+                _errorMessage.value = notes.diagnostics.reportUserFailure(
                     "review.load_more",
                     throwable,
                     "Failed to load more memos",
@@ -260,28 +228,30 @@ class DailyReviewViewModel(dependencies: DailyReviewViewModelDependencies) : Vie
         }
     }
 
-    private fun updateVisibleMemoContent(memoId: String, content: String) {
-        reviewData.update { publication ->
-            if (publication is DailyReviewData.Loaded) {
-                publication.copy(
-                    memos = publication.memos.map { memo ->
-                        if (memo.id == memoId) memo.copy(content = content, rawContent = content) else memo
-                    },
-                )
-            } else {
-                publication
-            }
-        }
+    /** After a durable write the next click needs the new revision, fingerprint and render facts. */
+    private suspend fun refreshVisibleMemo(memoId: String) {
+        val visible = reviewData.value as? DailyReviewData.Loaded ?: return
+        val previous = visible.memos.firstOrNull { it.id == memoId } ?: return
+        runSuspendCatching { dailyReviewQueryUseCase.getMemoById(memoId) }
+            .onSuccess { latest ->
+                reviewData.update { current ->
+                    if (current is DailyReviewData.Loaded && current.session.seed == visible.session.seed) {
+                        current.copy(memos = current.memos.mapNotNull { if (it == previous) latest else it })
+                    } else {
+                        current
+                    }
+                }
+            }.onFailure(::reportError)
     }
 
     fun toggleTodo(memo: Memo, actionSpan: com.lomo.domain.model.markdown.MarkdownSourceSpan) {
         viewModelScope.launch {
             runSuspendCatching {
-                toggleMemoCheckboxUseCase(memo, actionSpan)
-            }.onSuccess { newContent ->
-                updateVisibleMemoContent(memo.id, newContent)
+                notes.toggleMemoCheckboxUseCase(memo, actionSpan)
+            }.onSuccess {
+                refreshVisibleMemo(memo.id)
             }.onFailure { throwable ->
-                _errorMessage.value = diagnostics.reportUserFailure(
+                _errorMessage.value = notes.diagnostics.reportUserFailure(
                     "review.toggle_task",
                     throwable,
                     "Failed to update todo",
@@ -297,7 +267,7 @@ class DailyReviewViewModel(dependencies: DailyReviewViewModelDependencies) : Vie
         val operationId = newMemoOperationId()
         viewModelScope.launch {
             runSuspendCatching {
-                deleteMemoUseCase(memo, operationId)
+                notes.edits.delete(memo, operationId)
             }.onSuccess {
                 reviewData.update { publication ->
                     if (publication is DailyReviewData.Loaded) {
@@ -307,7 +277,11 @@ class DailyReviewViewModel(dependencies: DailyReviewViewModelDependencies) : Vie
                     }
                 }
             }.onFailure { throwable ->
-                _errorMessage.value = diagnostics.reportUserFailure("review.delete", throwable, "Failed to delete memo")
+                _errorMessage.value = notes.diagnostics.reportUserFailure(
+                    "review.delete",
+                    throwable,
+                    "Failed to delete memo",
+                )
             }
         }
     }
@@ -320,22 +294,8 @@ class DailyReviewViewModel(dependencies: DailyReviewViewModelDependencies) : Vie
     ) {
         if (uris.isEmpty()) return
         viewModelScope.launch {
-            val savedPaths = mutableListOf<String>()
-            runSuspendCatching {
-                for (uri in uris) {
-                    val path =
-                        saveImageUseCase.saveWithCacheSyncStatus(
-                            StorageLocation(uri.toString()),
-                            draftId,
-                        ).location.raw
-                    savedPaths += path
-                }
-                onResult(savedPaths)
-            }.onFailure { throwable ->
-                if (savedPaths.isNotEmpty()) {
-                    onResult(savedPaths)
-                }
-                _errorMessage.value = diagnostics.reportUserFailure(
+            notes.imageImporter.importImages(uris, draftId, onResult) { throwable ->
+                _errorMessage.value = notes.diagnostics.reportUserFailure(
                     "review.save_image",
                     throwable,
                     "Failed to save image",
@@ -345,27 +305,13 @@ class DailyReviewViewModel(dependencies: DailyReviewViewModelDependencies) : Vie
         }
     }
 
-    fun saveImage(
-        uri: android.net.Uri,
-        draftId: com.lomo.domain.model.DraftId,
-        onResult: (String) -> Unit,
-        onError: (() -> Unit)? = null,
-    ) {
-        saveImages(
-            uris = listOf(uri),
-            draftId = draftId,
-            onResult = { paths -> paths.firstOrNull()?.let(onResult) },
-            onError = onError,
-        )
-    }
-
     /** The draft identity this surface's media leases belong to. */
     internal val ownerDraftId: com.lomo.domain.model.DraftId
         get() = draftId
 
     /** Surfaces a non-mutation failure (e.g. editor open) on the shared error channel. */
     fun reportError(throwable: Throwable) {
-        _errorMessage.value = diagnostics.reportUserFailure("review.open_memo", throwable, "Failed to open memo")
+        _errorMessage.value = notes.diagnostics.reportUserFailure("review.open_memo", throwable, "Failed to open memo")
     }
 
     fun clearError() {
@@ -374,7 +320,7 @@ class DailyReviewViewModel(dependencies: DailyReviewViewModelDependencies) : Vie
 
     val updateInputToolbarToolOrder: (List<String>) -> Unit = { toolIds ->
         viewModelScope.launch {
-            appConfigUiCoordinator.updateInputToolbarToolOrder(toolIds)
+            notes.appConfigUiCoordinator.updateInputToolbarToolOrder(toolIds)
         }
     }
 }
@@ -395,16 +341,6 @@ private sealed interface DailyReviewData {
 }
 
 private const val DAILY_REVIEW_WINDOW_SIZE = 100
-
-private class DailyReviewMemoUpdater(
-    private val updateMemoContentUseCase: UpdateMemoContentUseCase,
-    private val onCommitted: (String, String) -> Unit,
-) {
-    suspend fun update(attempt: com.lomo.domain.model.MemoUpdateAttempt) {
-        updateMemoContentUseCase(attempt)
-        onCommitted(attempt.snapshot.memo.id, attempt.content)
-    }
-}
 
 private fun mergeLoadedMemos(
     visibleAtRequestStart: List<Memo>,

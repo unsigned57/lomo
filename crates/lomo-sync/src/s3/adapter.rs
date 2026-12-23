@@ -1,5 +1,6 @@
 //! `RemoteSyncPort` implementation for S3 (protocol adapter only).
 
+use crate::{PublishObjectSource, WorkspaceFileObjectSource};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -11,66 +12,24 @@ use sha2::{Digest, Sha256};
 use crate::durable::{
     SYNC_RECORD_MAGIC, decode_sync_record, encode_sync_record, write_sync_record_atomic,
 };
-use crate::error::{corrupt_state, resource_limit, storage, validation};
+use crate::error::{corrupt_state, storage, validation};
 use crate::limits::{
-    MAX_ACTION_PAGE_ITEMS, MAX_DURABLE_RECORD_BYTES, MAX_S3_OBJECT_BYTES, MAX_S3_SNAPSHOT_ENTRIES,
+    MAX_ACTION_PAGE_ITEMS, MAX_DURABLE_RECORD_BYTES, MAX_S3_SNAPSHOT_ENTRIES,
     S3_MULTIPART_PART_BYTES, S3_MULTIPART_SESSION_TTL_MILLIS, SYNC_DURABLE_SCHEMA,
 };
 use crate::pipeline::{
-    BatchAtomicity, ContentDigest, PathPublishStatus, PreparedRemoteBatch, ProviderNeutralIntent,
-    PublishReceipt, RemoteDigestFact, RemotePathEntry, RemoteSnapshot, RemoteValidator, SyncPath,
-    VerifiedRemoteState, VerifyExpectation, VerifyStatus,
+    BatchAtomicity, ContentDigest, PathPublishStatus, PreparedRemoteBatch, PublishReceipt,
+    RemoteDigestFact, RemotePathEntry, RemoteSnapshot, RemoteValidator, SyncPath,
+    VerifiedRemoteState, VerifyExpectation,
 };
 use crate::ports::{
     RemoteCapabilities, RemoteListingEvidence, RemoteListingStream, RemotePageVisitor,
     RemoteResolvedObject, RemoteSyncPort,
 };
+use crate::remote_object::{self, Download};
 use crate::s3::endpoint::{S3Credentials, S3Endpoint};
 use crate::s3::transport::S3Transport;
 use lomo_core::LomoError;
-
-/// Supplies object bytes for `EnsurePresent` publishes.
-pub trait S3ObjectSource {
-    /// Loads full object bytes for a workspace-relative path.
-    ///
-    /// # Errors
-    ///
-    /// Validation when the path is unknown or digest mismatches.
-    fn load_bytes(
-        &self,
-        path: &SyncPath,
-        expected_digest: &ContentDigest,
-    ) -> Result<Vec<u8>, LomoError>;
-}
-
-/// In-memory object source for hermetic contracts.
-#[derive(Clone, Debug, Default)]
-pub struct MapS3ObjectSource {
-    pub objects: BTreeMap<String, Vec<u8>>,
-}
-
-impl S3ObjectSource for MapS3ObjectSource {
-    fn load_bytes(
-        &self,
-        path: &SyncPath,
-        expected_digest: &ContentDigest,
-    ) -> Result<Vec<u8>, LomoError> {
-        let bytes = self.objects.get(path.as_str()).ok_or_else(|| {
-            validation(
-                "s3_object_source_missing",
-                "s3 object source has no bytes for the ensure-present path",
-            )
-        })?;
-        let digest = lomo_core::hex_encode(&Sha256::digest(bytes));
-        if digest != expected_digest.as_str() {
-            return Err(validation(
-                "s3_object_source_digest_mismatch",
-                "s3 object source digest does not match the ensure-present intent",
-            ));
-        }
-        Ok(bytes.clone())
-    }
-}
 
 /// Confirmed multipart part (durable-facing facts for host resume slice).
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -125,10 +84,9 @@ struct DurableMultipartRecord {
 }
 
 /// S3 remote adapter implementing the public [`RemoteSyncPort`].
-pub struct S3Adapter<S: S3ObjectSource> {
+pub struct S3Adapter<S: PublishObjectSource> {
     transport: S3Transport,
     objects: S,
-    force_incomplete: bool,
     /// Threshold above which publish uses multipart (default [`S3_MULTIPART_PART_BYTES`]).
     multipart_threshold: usize,
     /// In-memory multipart sessions for hermetic resume (path → session).
@@ -141,8 +99,8 @@ pub struct S3Adapter<S: S3ObjectSource> {
     multipart_session_ttl_ms: u64,
 }
 
-impl<S: S3ObjectSource> S3Adapter<S> {
-    /// Constructs an adapter for dark-host tests and future composition (not production DI).
+impl<S: PublishObjectSource> S3Adapter<S> {
+    /// Connects the remote transport to its local object source.
     ///
     /// # Errors
     ///
@@ -158,20 +116,12 @@ impl<S: S3ObjectSource> S3Adapter<S> {
         Ok(Self {
             transport,
             objects,
-            force_incomplete: false,
             multipart_threshold: S3_MULTIPART_PART_BYTES,
             multipart_sessions: std::sync::Mutex::new(BTreeMap::new()),
             durable_workspace_root: None,
             multipart_fence: String::new(),
             multipart_session_ttl_ms: S3_MULTIPART_SESSION_TTL_MILLIS,
         })
-    }
-
-    /// Test-only: mark the next snapshot incomplete regardless of listing outcome.
-    #[must_use]
-    pub const fn with_force_incomplete(mut self, force: bool) -> Self {
-        self.force_incomplete = force;
-        self
     }
 
     /// Test-only: lower multipart threshold so small bodies exercise multipart resume.
@@ -442,7 +392,7 @@ impl<S: S3ObjectSource> S3Adapter<S> {
     ) -> Result<RemoteListingEvidence, LomoError> {
         let mut current_page: Vec<RemotePathEntry> = Vec::new();
         let mut total_entries = 0usize;
-        let mut incomplete = self.force_incomplete;
+        let mut incomplete = false;
         let mut continuation: Option<String> = None;
         let mut cursors = lomo_store::SyncRemoteSeenSession::open()?;
 
@@ -816,109 +766,29 @@ impl<S: S3ObjectSource> S3Adapter<S> {
     }
 
     /// Observes the current validator for one path via `HEAD` without downloading the body.
-    fn observe_validator(&self, path: &SyncPath) -> Result<ObservedRemote, LomoError> {
+    fn observe_validator(&self, path: &SyncPath) -> Result<Option<RemoteValidator>, LomoError> {
         let key = self.transport.endpoint().object_key(path.as_str())?;
         match self.transport.head(&key) {
-            Ok(etag) => Ok(ObservedRemote::Present { etag }),
-            Err(error) if error.code() == "s3_not_found" => Ok(ObservedRemote::Missing),
-            Err(error) => Err(error),
-        }
-    }
-
-    /// Streams one remote object into a temp file and returns body + computed digest + `ETag`.
-    fn fetch_object(&self, path: &SyncPath) -> Result<Option<FetchedObject>, LomoError> {
-        let key = self.transport.endpoint().object_key(path.as_str())?;
-        match self.transport.get_to_temp(&key) {
-            Ok((temp_path, etag, digest_hex)) => {
-                let bytes = lomo_core::read_bounded(&temp_path, MAX_S3_OBJECT_BYTES as u64)
-                    .map_err(|error| {
-                        let _removed: Result<(), std::io::Error> = fs::remove_file(&temp_path);
-                        match error {
-                            lomo_core::BoundedReadError::ExceedsLimit { .. } => resource_limit(
-                                "s3_object_too_large",
-                                "s3 object body exceeds the 32 MiB object bound",
-                            ),
-                            lomo_core::BoundedReadError::Io(error) => storage(
-                                "s3_object_read_failed",
-                                &format!("failed to read s3 object body: {error}"),
-                            ),
-                        }
-                    })?;
-                let _removed: Result<(), std::io::Error> = fs::remove_file(&temp_path);
-                Ok(Some((bytes, ContentDigest::parse(&digest_hex)?, etag)))
-            }
+            Ok(etag) => Ok(Some(
+                etag.map_or(RemoteValidator::Absent, RemoteValidator::Strong),
+            )),
             Err(error) if error.code() == "s3_not_found" => Ok(None),
             Err(error) => Err(error),
         }
     }
 
-    /// Token-first verify: when `expected_token` still matches the observed `ETag`, the publish
-    /// receipt + validator equality are the postcondition — no body re-read. Otherwise the object
-    /// is streamed once and its digest compared to the expectation.
-    fn verify_expectation(&self, expectation: &VerifyExpectation) -> VerifyStatus {
-        let path = &expectation.path;
-        let observed = match self.observe_validator(path) {
-            Ok(observed) => observed,
-            Err(error) => {
-                return VerifyStatus::Failed {
-                    path: path.clone(),
-                    code: error.code().to_owned(),
-                };
-            }
-        };
-        let ObservedRemote::Present {
-            etag: observed_etag,
-        } = observed
-        else {
-            return match expectation.expected_digest {
-                Some(_) => VerifyStatus::Failed {
-                    path: path.clone(),
-                    code: "verify_expected_present_missing".to_owned(),
-                },
-                None => VerifyStatus::AbsentVerified { path: path.clone() },
-            };
-        };
-        let Some(expected_digest) = expectation.expected_digest.as_ref() else {
-            return VerifyStatus::Failed {
-                path: path.clone(),
-                code: "verify_expected_absent_present".to_owned(),
-            };
-        };
-        if expectation.expected_token.as_deref().is_some()
-            && expectation.expected_token.as_deref() == observed_etag.as_deref()
-        {
-            return VerifyStatus::Verified {
-                path: path.clone(),
-                digest: expected_digest.clone(),
-                remote_token: observed_etag.unwrap_or_else(String::new),
-            };
-        }
-        // Token absent or changed: only then stream the body and compare digests.
-        match self.fetch_object(path) {
-            Ok(Some((_bytes, digest, etag))) if digest.as_str() == expected_digest.as_str() => {
-                VerifyStatus::Verified {
-                    path: path.clone(),
-                    digest,
-                    remote_token: etag.unwrap_or_else(String::new),
-                }
-            }
-            Ok(Some(_)) => VerifyStatus::Failed {
-                path: path.clone(),
-                code: "verify_digest_mismatch".to_owned(),
-            },
-            Ok(None) => VerifyStatus::Failed {
-                path: path.clone(),
-                code: "verify_expected_present_missing".to_owned(),
-            },
-            Err(error) => VerifyStatus::Failed {
-                path: path.clone(),
-                code: error.code().to_owned(),
-            },
+    /// Streams one remote object into a temp file and returns body + computed digest + `ETag`.
+    fn fetch_object(&self, path: &SyncPath) -> Result<Option<Download>, LomoError> {
+        let key = self.transport.endpoint().object_key(path.as_str())?;
+        match self.transport.get_to_temp(&key) {
+            Ok(download) => Ok(Some(download)),
+            Err(error) if error.code() == "s3_not_found" => Ok(None),
+            Err(error) => Err(error),
         }
     }
 }
 
-impl<S: S3ObjectSource> S3Adapter<S> {
+impl<S: PublishObjectSource> S3Adapter<S> {
     fn discover_partitions(
         &self,
         prefixes: &[&str],
@@ -983,7 +853,7 @@ impl<S: S3ObjectSource> S3Adapter<S> {
     }
 }
 
-impl<S: S3ObjectSource> RemoteSyncPort for S3Adapter<S> {
+impl<S: PublishObjectSource> RemoteSyncPort for S3Adapter<S> {
     fn list_remote(&self) -> Result<RemoteSnapshot, LomoError> {
         let listing = RemoteListingStream::collect(|visit| {
             self.visit_pages_under("", MAX_S3_SNAPSHOT_ENTRIES, visit)
@@ -1010,7 +880,7 @@ impl<S: S3ObjectSource> RemoteSyncPort for S3Adapter<S> {
     }
 
     fn discover_remote_media_partitions(&self) -> Result<Vec<crate::SyncPartition>, LomoError> {
-        self.discover_partitions(&["images/", "voice/", "media/"])
+        self.discover_partitions(&["", "images/", "voice/", "media/"])
     }
 
     fn list_remote_partition_pages(
@@ -1048,51 +918,26 @@ impl<S: S3ObjectSource> RemoteSyncPort for S3Adapter<S> {
                 "s3 adapter only executes PerPath batches",
             ));
         }
-        let mut path_results = Vec::with_capacity(batch.intents.len());
-        for intent in &batch.intents {
-            match intent {
-                ProviderNeutralIntent::EnsurePresent {
-                    path,
-                    digest,
-                    expected_remote_token,
-                } => {
-                    let status =
-                        self.publish_ensure_present(path, digest, expected_remote_token.as_deref());
-                    path_results.push((path.clone(), status));
-                }
-                ProviderNeutralIntent::EnsureAbsent {
-                    path,
-                    expected_remote_token,
-                } => {
-                    let status = self.publish_ensure_absent(path, expected_remote_token);
-                    path_results.push((path.clone(), status));
-                }
-                ProviderNeutralIntent::PullPresent { path, .. }
-                | ProviderNeutralIntent::OpenConflict { path, .. }
-                | ProviderNeutralIntent::ReportUnrecognized { path }
-                | ProviderNeutralIntent::Hold { path, .. } => {
-                    path_results.push((path.clone(), PathPublishStatus::Skipped));
-                }
-            }
-        }
-        Ok(PublishReceipt { path_results })
+        Ok(remote_object::publish_paths(
+            batch,
+            |path, digest, token| self.publish_ensure_present(path, digest, token),
+            |path, token| self.publish_ensure_absent(path, token),
+        ))
     }
 
     fn verify(&self, expectations: &[VerifyExpectation]) -> Result<VerifiedRemoteState, LomoError> {
-        let results = expectations
-            .iter()
-            .map(|expectation| self.verify_expectation(expectation))
-            .collect();
-        Ok(VerifiedRemoteState { results })
+        Ok(remote_object::verify_objects(
+            expectations,
+            |path| self.observe_validator(path),
+            |path| self.fetch_object(path),
+        ))
     }
 
     fn resolve_remote_object(
         &self,
         path: &SyncPath,
     ) -> Result<Option<RemoteResolvedObject>, LomoError> {
-        Ok(self
-            .fetch_object(path)?
-            .map(|(body, digest, _etag)| RemoteResolvedObject { digest, body }))
+        remote_object::resolve_body(self.fetch_object(path)?, "s3")
     }
 
     fn load_object(
@@ -1100,70 +945,8 @@ impl<S: S3ObjectSource> RemoteSyncPort for S3Adapter<S> {
         path: &SyncPath,
         expected_digest: &ContentDigest,
     ) -> Result<Option<Vec<u8>>, LomoError> {
-        match self.fetch_object(path)? {
-            Some((bytes, digest, _etag)) => {
-                if digest.as_str() != expected_digest.as_str() {
-                    return Err(validation(
-                        "s3_object_digest_mismatch",
-                        "s3 object digest does not match the conflict candidate digest",
-                    ));
-                }
-                Ok(Some(bytes))
-            }
-            None => Ok(None),
-        }
+        remote_object::conflict_body(self.resolve_remote_object(path)?, expected_digest, "s3")
     }
-}
-
-/// Outcome of a metadata validator probe (`HEAD` on the object key).
-enum ObservedRemote {
-    /// The path is absent remotely.
-    Missing,
-    /// The path exists; carries the observed `ETag` when the server returned one.
-    Present { etag: Option<String> },
-}
-
-/// A fetched remote object: body bytes, the digest computed while streaming, and the `ETag`.
-type FetchedObject = (Vec<u8>, ContentDigest, Option<String>);
-
-/// Parameters for the hermetic map-source S3 adapter constructor.
-#[derive(Clone, Debug)]
-pub struct MapS3ConnectParams<'a> {
-    pub endpoint_url: &'a str,
-    pub bucket: &'a str,
-    pub prefix: &'a str,
-    pub region: &'a str,
-    pub access_key_id: &'a str,
-    pub secret_access_key: &'a str,
-    pub temp_dir: &'a Path,
-    pub objects: MapS3ObjectSource,
-    pub timeout: Duration,
-}
-
-/// Convenience constructor using a filesystem temp directory path.
-///
-/// # Errors
-///
-/// Endpoint / credential / transport construction errors.
-pub fn connect_map_s3_source(
-    params: MapS3ConnectParams<'_>,
-) -> Result<S3Adapter<MapS3ObjectSource>, LomoError> {
-    use crate::s3::endpoint::S3AddressingStyle;
-    let endpoint = S3Endpoint::parse(
-        params.endpoint_url,
-        params.bucket,
-        params.prefix,
-        params.region,
-        S3AddressingStyle::PathStyle,
-    )?;
-    let credentials = S3Credentials::new(params.access_key_id, params.secret_access_key)?;
-    S3Adapter::connect(
-        endpoint,
-        credentials,
-        params.temp_dir,
-        params.objects,
-        params.timeout,
-    )
 }
 
 fn strip_quotes(token: &str) -> &str {
@@ -1179,62 +962,6 @@ fn now_epoch_ms() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(u128::MAX, |duration| duration.as_millis());
     u64::try_from(millis).unwrap_or(u64::MAX)
-}
-
-/// Production object source: loads user file bytes from the Direct workspace filesystem.
-#[derive(Clone, Debug)]
-pub struct WorkspaceFileObjectSource {
-    workspace_root: PathBuf,
-}
-
-impl WorkspaceFileObjectSource {
-    /// Builds a workspace-rooted object source.
-    #[must_use]
-    pub fn new(workspace_root: impl Into<PathBuf>) -> Self {
-        Self {
-            workspace_root: workspace_root.into(),
-        }
-    }
-
-    /// Workspace root backing both object reads and the durable multipart directory.
-    #[must_use]
-    pub fn workspace_root(&self) -> &Path {
-        &self.workspace_root
-    }
-}
-
-impl S3ObjectSource for WorkspaceFileObjectSource {
-    fn load_bytes(
-        &self,
-        path: &SyncPath,
-        expected_digest: &ContentDigest,
-    ) -> Result<Vec<u8>, LomoError> {
-        let absolute = self.workspace_root.join(path.as_str());
-        let bytes =
-            lomo_core::read_bounded(&absolute, MAX_S3_OBJECT_BYTES as u64).map_err(|error| {
-                match error {
-                    lomo_core::BoundedReadError::ExceedsLimit { .. } => resource_limit(
-                        "workspace_object_source_too_large",
-                        "workspace object source exceeds the 32 MiB object bound",
-                    ),
-                    lomo_core::BoundedReadError::Io(err) => validation(
-                        "workspace_object_source_missing",
-                        &format!(
-                            "workspace object source cannot read {}: {err}",
-                            path.as_str()
-                        ),
-                    ),
-                }
-            })?;
-        let digest = lomo_core::hex_encode(&Sha256::digest(&bytes));
-        if digest != expected_digest.as_str() {
-            return Err(validation(
-                "workspace_object_source_digest_mismatch",
-                "workspace object source digest does not match the ensure-present intent",
-            ));
-        }
-        Ok(bytes)
-    }
 }
 
 /// Connects a production path-style S3 adapter over workspace file object source.

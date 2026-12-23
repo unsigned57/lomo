@@ -23,37 +23,6 @@ import io.mockk.every
 import io.mockk.mockk
 import io.mockk.verify
 
-/*
- * Behavior Contract:
- * - Production scope: apps/android/ui-components/src/text/MemoTextPaint.kt
- * - Production scope: apps/android/ui-components/src/text/MemoTextDrawing.kt
- * - Production scope: apps/android/ui-components/src/text/MemoComposeParagraphText.kt
- * - Unit under test: MemoTextPaint typeface key collection and span typeface lookup.
- * - Owning layer: ui-components text renderer.
- * - Priority tier: P1.
- * - Capability: pre-resolve distinct (FontFamily, FontWeight, FontStyle) combinations from base
- *   TextStyle and AnnotatedString inline spans through Compose FontFamilyResolver so variable-font
- *   bold, italic, and monospace spans preserve full variation settings instead of falling back to
- *   single-weight Typeface.create synthesis.
- *
- * Scenarios:
- * - Given a paragraph with base regular text plus bold, italic, and monospace spans, when
- *   collectMemoSpanTypefaceKeys runs, then each distinct (fontFamily, fontWeight, fontStyle) key
- *   is extracted without duplicates.
- * - Given a span-aware typefaceResolver callback, when resolveMemoTypeface resolves base or
- *   inline-span styles, then the exact Typeface supplied by the resolver is returned directly.
- *
- * Observable outcomes: distinct MemoSpanTypefaceKey set and resolved Typeface identity per span.
- *
- * TDD proof:
- * - RED: `./kotlin test --include-module=ui-components --include-classes=com.lomo.ui.text.MemoTextPaintTypefaceTest`
- *   fails compilation until MemoSpanTypefaceKey, collectMemoSpanTypefaceKeys, and resolveMemoTypeface
- *   exist in MemoTextPaint.kt.
- * - GREEN: same command passes after wiring span-aware typeface lookup across MemoTextPaint,
- *   MemoTextDrawing, and MemoComposeParagraphText.
- *
- * Excludes: Android Canvas rasterization and FontFamilyResolver native asset decoding.
- */
 class MemoTextPaintTypefaceTest : UiComponentsFunSpec() {
     init {
         test(

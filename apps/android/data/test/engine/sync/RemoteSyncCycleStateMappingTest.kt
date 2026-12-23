@@ -1,62 +1,83 @@
 package com.lomo.data.engine.sync
 
-/*
- * Behavior Contract:
- * - Unit under test: RemoteSyncCycleStateMapping (durable cycle_state.rec → provider/Sync Center)
- * - Owning layer: data
- * - Priority tier: P0
- * - Capability: the durable Rust cycle record is the sole sync-status authority — Kotlin maps
- *   record fields verbatim and never invents timestamps, counts, or completion.
- *
- * Scenarios:
- * - Given null/no-record status, when mapped, then provider state is Idle and session is Idle
- *   with canCancel=false.
- * - Given a running record on a non-apply stage, when mapped, then Running(LISTING) / session Plan.
- * - Given a running record on the applying stage, when mapped, then Running(COMMITTING) /
- *   session Apply with canCancel=true.
- * - Given a running record with a persisted cancel request, when mapped, then session is
- *   Cancelling and canCancel=false.
- * - Given a completed record, when mapped, then Success carries finishedAtMs and a count-built
- *   summary; open conflicts project the session as ConflictOpen.
- * - Given a failed record, when mapped, then Error carries the durable code/message/timestamp.
- * - Given a cancelled record, when mapped, then Error code is sync_cycle_cancelled and session
- *   is Cancelled.
- *
- * Observable outcomes: UnifiedSyncState / WebDavSyncState / S3SyncState /
- * RemoteSyncSessionProgress fields.
- * TDD proof:
- * - Fails before the fix because the cycle-state mapping surface does not exist.
- * Excludes: real JNI and WorkManager (covered by native/data worker contracts).
- *
- * Test Change Justification:
- * Reason category: Mechanical formatting and import alignment for RemoteSyncCycleStateMapping.
- * Old behavior/assertion being replaced: None; existing scenario bodies and expected results are retained.
- * Why old assertion is no longer correct: Existing assertions remain correct. Layout, imports, and equivalent
- * fixture declaration syntax do not change their behavior.
- * Coverage preserved by: The existing scenarios, including missing record maps to Idle across providers and
- * session; running non-apply stage maps to Running(LISTING) and session Plan.
- * Why this is not fitting the test to the implementation: No expected result is relaxed or replaced; the
- * original behavior locks remain executable.
- */
-
+import com.lomo.data.engine.media.WorkspaceFilesystemRoot
 import com.lomo.data.testing.DataFunSpec
+import com.lomo.data.testing.withDataModules
 import com.lomo.domain.model.RemoteSyncSessionPhase
-import com.lomo.domain.model.S3SyncState
 import com.lomo.domain.model.SyncBackendType
 import com.lomo.domain.model.UnifiedSyncPhase
 import com.lomo.domain.model.UnifiedSyncState
-import com.lomo.domain.model.WebDavSyncState
+import com.lomo.domain.repository.UnifiedSyncProvider
+import com.lomo.domain.usecase.SyncProviderRegistry
 import io.kotest.matchers.shouldBe
 import io.kotest.matchers.types.shouldBeInstanceOf
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.runTest
+import org.koin.core.qualifier.named
+import org.koin.dsl.module
 
 class RemoteSyncCycleStateMappingTest : DataFunSpec() {
     init {
+        test("configured remote providers surface durable phases, failures and completion to their subscribers") {
+            runTest {
+                var status = noRecord()
+                val store = RustSyncCycleStatusStore(
+                    SyncStatusReader { status },
+                    WorkspaceFilesystemRoot { "/notes" },
+                    backgroundScope,
+                    StandardTestDispatcher(testScheduler),
+                )
+                withDataModules(module { single { store } }) {
+                    val registry = SyncProviderRegistry(get<Set<UnifiedSyncProvider>>(named<UnifiedSyncProvider>()))
+                    for (backend in listOf(SyncBackendType.GIT, SyncBackendType.WEBDAV, SyncBackendType.S3)) {
+                        val provider = checkNotNull(registry.active(backend))
+                        suspend fun reported(value: RemoteSyncCycleStatus): UnifiedSyncState {
+                            status = value.copy(backendKind = backend.storageValue())
+                            testScheduler.runCurrent()
+                            return provider.syncState().first()
+                        }
+                        reported(noRecord()) shouldBe UnifiedSyncState.Idle
+                        val planning = record(phase = RemoteSyncCycleStatus.PHASE_RUNNING)
+                        reported(planning) shouldBe UnifiedSyncState.Running(backend, UnifiedSyncPhase.LISTING)
+                        val applying = planning.copy(stage = RemoteSyncCycleStatus.STAGE_APPLYING)
+                        val phase = if (backend == SyncBackendType.GIT) {
+                            UnifiedSyncPhase.COMMITTING
+                        } else {
+                            UnifiedSyncPhase.UPLOADING
+                        }
+                        reported(applying) shouldBe UnifiedSyncState.Running(backend, phase)
+                        val failure = reported(
+                            record(
+                                phase = RemoteSyncCycleStatus.PHASE_FAILED,
+                                failureCode = "network",
+                                failureMessage = "timeout",
+                                finishedAtMs = 42L,
+                            ),
+                        ).shouldBeInstanceOf<UnifiedSyncState.Error>()
+                        failure.error.provider shouldBe backend
+                        failure.error.message shouldBe "timeout"
+                        failure.error.providerCode shouldBe if (backend == SyncBackendType.GIT) "network" else "UNKNOWN"
+                        failure.timestamp shouldBe 42L
+                        val completed = record(
+                            phase = RemoteSyncCycleStatus.PHASE_COMPLETED,
+                            ensurePresentCount = 4,
+                            ensureAbsentCount = 1,
+                            pullPresentCount = 2,
+                            pagesApplied = 2,
+                            finishedAtMs = 99L,
+                        )
+                        reported(completed) shouldBe
+                            UnifiedSyncState.Success(backend, 99L, "ensure=5 pull=2 conflicts=0 pages=2")
+                    }
+                }
+            }
+        }
+
         test("missing record maps to Idle across providers and session") {
             val status: RemoteSyncCycleStatus? = null
 
             status.toUnifiedSyncState(SyncBackendType.GIT) shouldBe UnifiedSyncState.Idle
-            status.toWebDavSyncState() shouldBe WebDavSyncState.Idle
-            status.toS3SyncState() shouldBe S3SyncState.Idle
 
             noRecord().toUnifiedSyncState(SyncBackendType.GIT) shouldBe UnifiedSyncState.Idle
             val session = status.toSessionProgress()
@@ -69,8 +90,6 @@ class RemoteSyncCycleStateMappingTest : DataFunSpec() {
 
             status.toUnifiedSyncState(SyncBackendType.GIT) shouldBe
                 UnifiedSyncState.Running(SyncBackendType.GIT, UnifiedSyncPhase.LISTING)
-            status.toWebDavSyncState() shouldBe WebDavSyncState.Listing
-            status.toS3SyncState() shouldBe S3SyncState.Listing
 
             val session = status.toSessionProgress()
             session.phase shouldBe RemoteSyncSessionPhase.Plan
@@ -87,8 +106,6 @@ class RemoteSyncCycleStateMappingTest : DataFunSpec() {
 
             status.toUnifiedSyncState(SyncBackendType.GIT) shouldBe
                 UnifiedSyncState.Running(SyncBackendType.GIT, UnifiedSyncPhase.COMMITTING)
-            status.toWebDavSyncState() shouldBe WebDavSyncState.Uploading
-            status.toS3SyncState() shouldBe S3SyncState.Uploading
 
             val session = status.toSessionProgress()
             session.phase shouldBe RemoteSyncSessionPhase.Apply
@@ -147,7 +164,7 @@ class RemoteSyncCycleStateMappingTest : DataFunSpec() {
                     finishedAtMs = 42L,
                 )
 
-            val unified = status.toUnifiedSyncState(SyncBackendType.WEBDAV)
+            val unified = status.toUnifiedSyncState(SyncBackendType.GIT)
             unified.shouldBeInstanceOf<UnifiedSyncState.Error>()
             unified.error.providerCode shouldBe "remote_unreachable"
             unified.error.message shouldBe "endpoint refused connection"
@@ -163,7 +180,7 @@ class RemoteSyncCycleStateMappingTest : DataFunSpec() {
                     finishedAtMs = 77L,
                 )
 
-            val unified = status.toUnifiedSyncState(SyncBackendType.S3)
+            val unified = status.toUnifiedSyncState(SyncBackendType.GIT)
             unified.shouldBeInstanceOf<UnifiedSyncState.Error>()
             unified.error.providerCode shouldBe "sync_cycle_cancelled"
             unified.error.message shouldBe "sync cycle cycle-000007 cancelled"

@@ -5,63 +5,6 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish = false
-autotests = false
-
-[[test]]
-name = "open_schema_contract"
-path = "tests/open_schema_contract.rs"
-
-[[test]]
-name = "operation_lifecycle_contract"
-path = "tests/operation_lifecycle_contract.rs"
-
-[[test]]
-name = "direct_trash_record_contract"
-path = "tests/direct_trash_record_contract.rs"
-
-[[test]]
-name = "tokenizer_fts_contract"
-path = "tests/tokenizer_fts_contract.rs"
-
-[[test]]
-name = "query_cursor_contract"
-path = "tests/query_cursor_contract.rs"
-
-[[test]]
-name = "query_plan_contract"
-path = "tests/query_plan_contract.rs"
-
-[[test]]
-name = "read_projection_contract"
-path = "tests/read_projection_contract.rs"
-
-[[test]]
-name = "reader_contract"
-path = "tests/reader_contract.rs"
-
-[[test]]
-name = "lomo_format_contract"
-path = "tests/lomo_format_contract.rs"
-
-[[test]]
-name = "transaction_contract"
-path = "tests/transaction_contract.rs"
-
-[[test]]
-name = "received_create_contract"
-path = "tests/received_create_contract.rs"
-
-[[test]]
-name = "rebuild_contract"
-path = "tests/rebuild_contract.rs"
-
-[[test]]
-name = "saf_pending_create_contract"
-path = "tests/saf_pending_create_contract.rs"
-
-[[test]]
-name = "reminder_core_contract"
-path = "tests/reminder_core_contract.rs"
 
 [dependencies]
 lomo-core = { path = "../lomo-core" }
@@ -70,7 +13,7 @@ lomo-media = { path = "../lomo-media" }
 getrandom.workspace = true
 blake3.workspace = true
 jiff.workspace = true
-rusqlite = { workspace = true, features = ["functions"] }
+rusqlite = { workspace = true, features = ["cache", "functions"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -82,58 +25,5 @@ charabia.workspace = true
 hanconv.workspace = true
 pinyin = { workspace = true, features = ["heteronym"] }
 
-[dev-dependencies]
-serde_json.workspace = true
-sha2.workspace = true
-zip.workspace = true
-
 [lints]
 workspace = true
-
-[[test]]
-name = "archive_contract"
-path = "tests/archive_contract.rs"
-
-[[test]]
-name = "history_refs_contract"
-path = "tests/history_refs_contract.rs"
-
-[[test]]
-name = "history_paging_contract"
-path = "tests/history_paging_contract.rs"
-
-[[test]]
-name = "sync_local_contract"
-path = "tests/sync_local_contract.rs"
-
-[[test]]
-name = "batch_hydration_contract"
-path = "tests/batch_hydration_contract.rs"
-
-[[test]]
-name = "reminder_snooze_contract"
-path = "tests/reminder_snooze_contract.rs"
-
-[[test]]
-name = "review_query_contract"
-path = "tests/review_query_contract.rs"
-
-[[test]]
-name = "preview_render_contract"
-path = "tests/preview_render_contract.rs"
-
-[[test]]
-name = "incremental_stats_contract"
-path = "tests/incremental_stats_contract.rs"
-
-[[test]]
-name = "recovered_edit_chain_contract"
-path = "tests/recovered_edit_chain_contract.rs"
-
-[[test]]
-name = "control_db_contract"
-path = "tests/control_db_contract.rs"
-
-[[test]]
-name = "sync_db_contract"
-path = "tests/sync_db_contract.rs"

@@ -13,33 +13,21 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
-class FakeSyncPolicyRepository(
-    initialBackend: SyncBackendType = SyncBackendType.NONE,
-    private val eventLog: MutableList<String>? = null,
-) : SyncPolicyRepository {
+class FakeSyncPolicyRepository(initialBackend: SyncBackendType = SyncBackendType.NONE) : SyncPolicyRepository {
     private val backend = MutableStateFlow(initialBackend)
-
-    val setBackendRequests = mutableListOf<SyncBackendType>()
-    var applyRemoteSyncPolicyCallCount = 0
-        private set
-    var ensureCoreSyncActiveCallCount = 0
+    var appliedBackend = initialBackend
         private set
 
-    override fun ensureCoreSyncActive() {
-        ensureCoreSyncActiveCallCount += 1
-    }
+    override fun ensureCoreSyncActive() = Unit
 
     override fun observeRemoteSyncBackend(): Flow<SyncBackendType> = backend.asStateFlow()
 
     override suspend fun setRemoteSyncBackend(type: SyncBackendType) {
-        eventLog?.add("syncPolicy.setRemoteSyncBackend:$type")
-        setBackendRequests += type
         backend.value = type
     }
 
     override suspend fun applyRemoteSyncPolicy() {
-        eventLog?.add("syncPolicy.applyRemoteSyncPolicy")
-        applyRemoteSyncPolicyCallCount += 1
+        appliedBackend = backend.value
     }
 }
 

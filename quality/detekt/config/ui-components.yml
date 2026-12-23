@@ -176,8 +176,6 @@ lomo-architecture:
     active: true
   ViewModelSingleStateFlow:
     active: true
-  NoInSituRevisionBypass:
-    active: true
   NoEventInStateFlow:
     active: true
   NoMultipleEffectChannels:

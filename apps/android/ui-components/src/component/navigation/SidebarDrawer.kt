@@ -51,7 +51,6 @@ import com.lomo.ui.generated.resources.stat_day
 import com.lomo.ui.generated.resources.stat_memo
 import com.lomo.ui.generated.resources.stat_tag
 import com.lomo.ui.icon.LomoIcon
-import com.lomo.ui.icon.LomoIconSpec
 import com.lomo.ui.icon.LomoIcons
 import com.lomo.ui.theme.AppShapes
 import com.lomo.ui.theme.AppSpacing
@@ -265,7 +264,7 @@ private fun SidebarFooter(
 
 @Composable
 private fun UtilityButton(
-    icon: LomoIconSpec,
+    icon: LomoIcons,
     label: String,
     isSelected: Boolean,
     onClick: () -> Unit,
@@ -322,7 +321,7 @@ private fun UtilityButton(
 
 @Composable
 private fun NavigationItem(
-    icon: LomoIconSpec,
+    icon: LomoIcons,
     label: String,
     badge: String? = null,
     isSelected: Boolean = false,

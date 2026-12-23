@@ -81,14 +81,14 @@ fn prepare_root(root: &Path) -> Result<(), GitProbeError> {
 fn init_bare(bare: &Path) -> Result<(), GitProbeError> {
     let mut bare_opts = RepositoryInitOptions::new();
     bare_opts.bare(true);
-    bare_opts.initial_head("main");
+    bare_opts.initial_head("main").map_err(git_err)?;
     Repository::init_opts(bare, &bare_opts).map_err(git_err)?;
     Ok(())
 }
 
 fn init_worktree(work: &Path) -> Result<Repository, GitProbeError> {
     let mut options = RepositoryInitOptions::new();
-    options.initial_head("main");
+    options.initial_head("main").map_err(git_err)?;
     Repository::init_opts(work, &options).map_err(git_err)
 }
 

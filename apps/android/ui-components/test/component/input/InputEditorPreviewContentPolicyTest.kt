@@ -6,37 +6,6 @@ import com.lomo.ui.testing.UiComponentsFunSpec
 import io.kotest.matchers.shouldBe
 import io.kotest.matchers.types.shouldBeInstanceOf
 
-/*
- * Behavior Contract:
- * - Unit under test: Input editor preview presentation policy.
- * - Owning layer: ui-components input/editor surface.
- * - Priority tier: P1.
- * - Capability: preview only a typed Rust-owned render document and expose pending/failure states.
- *
- * Scenarios:
- * - Given blank editor text, when preview is shown, then the explicit blank presentation wins.
- * - Given non-blank text whose render is pending, when preview is shown, then loading is observable.
- * - Given a typed render document, when preview is shown, then that exact document is selected.
- * - Given rendering failed, when preview is shown, then failure is observable without raw fallback.
- *
- * Observable outcomes:
- * - The resolved presentation is Blank, Pending, Ready(document), or Failed.
- *
- * TDD proof:
- * - RED: the old surface only selected `previewContent ?: inputText`, so typed Ready/Pending/Failed
- *   states and fail-closed preview behavior did not compile.
- *
- * Excludes:
- * - Compose animation timing, Rust Markdown semantics, and image loading.
- *
- * Test Change Justification:
- * - Reason category: product contract changed from raw-string fallback to typed owner IR.
- * - Old behavior/assertion being replaced: nullable resolved Markdown text fell back to editor text.
- * - Why old assertion is no longer correct: fallback reparsed Markdown in Kotlin and hid owner failure.
- * - Coverage preserved by: all blank, pending, ready, and failed preview branches are asserted.
- * - Why this is not fitting the test to the implementation: the assertions enforce the public
- *   fail-closed ownership boundary, independent of Compose structure.
- */
 class InputEditorPreviewContentPolicyTest : UiComponentsFunSpec() {
     init {
         test("given blank input when preview resolves then blank presentation wins") {

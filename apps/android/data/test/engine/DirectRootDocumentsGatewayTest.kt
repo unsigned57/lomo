@@ -1,73 +1,3 @@
-/*
- * Behavior Contract:
- * - Unit under test: DirectRootDocumentsGateway.
- * - Owning layer: data Android Direct filesystem capability edge.
- * - Priority tier: P0.
- * - Capability: execute document IO against a registered Direct root by walking one path segment
- *   at a time with NOFOLLOW, without treating canonicalize()+startsWith(root) as a capability, and
- *   without publishing a complete empty listing when the directory cannot be trusted.
- *
- * Scenarios:
- * - Given an empty directory, when children are listed, then the page is complete and empty.
- * - Given a missing relative directory, when children are listed, then the page is incomplete.
- * - Given a symlink child pointing outside the root, when children are listed, then the page is
- *   incomplete and the outside target is not read.
- * - Given a relative path whose segment is `..` or a symlink, when Stat/open runs, then traversal
- *   is rejected before following the link.
- * - Given a CREATE write, when it completes, then the bound file contains the exchanged bytes.
- * - Given a write or move target whose parent chain is absent, when the operation runs, then
- *   the chain materializes descriptor-relatively before the target resolves — the platform
- *   write law `lomo-platform-fs::ensure_parent_directory_beneath` and the SAF writer's
- *   `ensureDirectory(parentPath)` already share; a file occupying the parent path fails closed
- *   conflict instead of being silently replaced.
- * - Given a directory of files, when children are listed or a move receipt is observed, then
- *   digests stay unknown because no content channel is opened for metadata observations.
- * - Given a file, when stat requests CONTENT then the digest is the streamed SHA-256, and when it
- *   requests METADATA_ONLY then the digest stays unknown.
- * - Given more children than one page, when pages are walked by cursor, then no child repeats and
- *   none is missed, the emitted order is the sorted name order, and every minted cursor stays
- *   inside the protocol identifier alphabet (`MetadataPage.next_cursor` is a `CapabilityToken`:
- *   1..=128 bytes of letters, digits, `-`, `_`, `.`, `:`) so the page survives the FFI boundary.
- * - Given a child added or removed between pages, when the next page runs, then the minted cursor
- *   fails closed stale instead of silently re-paging a shifted name set.
- * - Given a malformed, legacy decimal, cross-directory or cross-grant cursor, when listing runs,
- *   then it fails closed invalid instead of being read as an offset.
- * - Given only child bytes change between pages, when the next page runs, then the bound still
- *   validates because membership — not content — is the ordering context.
- * - Given a symlink that sorts past the first page, when its own page is listed, then it is still
- *   refused incomplete rather than silently dropped or followed.
- *
- * Observable outcomes:
- * - PlatformMetadataPage.incomplete/items/nextCursor, DirectRootAccessException codes
- *   (invalid_page_cursor, stale_cursor), durable file bytes, and snapshot digest presence/absence
- *   per requested evidence depth.
- *
- * TDD proof:
- * - RED on 2026-09-16: listing skipped symlink children and returned a complete page, so a scan
- *   could treat a memo replaced by an escaping symlink as deleted.
- * - RED on 2026-10-04: every listed child and move receipt digested whole files because the
- *   snapshot builder always ran a CONTENT pass.
- * - RED on 2026-10-09 (P-43): the decimal-offset implementation accepted "2"/foreign/garbage
- *   cursors silently, kept paging after mid-scan membership changes, and refused the whole
- *   directory on page one instead of at the symlink's own page.
- *
- * Production scope: apps/android/data/src/engine/DirectRootDocumentsGateway.kt
- * Production scope: apps/android/data/src/engine/DirectListPageCursor.kt
- *
- * Excludes:
- * - SAF ContentResolver IO, session mount orchestration, and native StoreHandle lifecycle.
- * Test Change Justification:
- * - Reason category: production API signature change — stat now takes SnapshotDigestMode — plus
- *   new cursor-paging coverage for the directory listing contract.
- * - Old behavior/assertion being replaced: stat calls without an evidence-depth argument.
- * - Why old assertion is no longer correct: the gateway requires callers to declare the digest
- *   depth per stat; the old call shape does not compile.
- * - Coverage preserved by: traversal-rejection assertions now pass SnapshotDigestMode.CONTENT,
- *   and added scenarios pin digest-depth outcomes and cursor page semantics.
- * - Why this is not fitting the test to the implementation: the asserted safety outcomes
- *   (fail-closed traversal, complete pages) are unchanged; only the call shape migrated.
-*/
-
 package com.lomo.data.engine
 
 import com.lomo.data.testing.DataFunSpec
@@ -482,10 +412,10 @@ class DirectRootDocumentsGatewayTest : DataFunSpec() {
             DirectRootFixture().use { fixture ->
                 val bytes = "hello-direct".toByteArray(StandardCharsets.UTF_8)
                 val outcome =
-                    fixture.gateway.writeFromExchange(
+                    fixture.gateway.write(
                         grant = fixture.grant,
                         path = "memo.md",
-                        bytes = bytes,
+                        source = fixture.payload(bytes),
                         mode = WriteMode.CREATE,
                         mimeType = "text/markdown",
                         arbitrate = { null },
@@ -507,10 +437,10 @@ class DirectRootDocumentsGatewayTest : DataFunSpec() {
                 val bytes = "nested".toByteArray(StandardCharsets.UTF_8)
 
                 val outcome =
-                    fixture.gateway.writeFromExchange(
+                    fixture.gateway.write(
                         grant = fixture.grant,
                         path = ".lomo/identity/v1/rec.memo",
-                        bytes = bytes,
+                        source = fixture.payload(bytes),
                         mode = WriteMode.CREATE,
                         mimeType = null,
                         arbitrate = { null },
@@ -548,10 +478,10 @@ class DirectRootDocumentsGatewayTest : DataFunSpec() {
 
                 val error =
                     shouldThrow<DirectRootAccessException> {
-                        fixture.gateway.writeFromExchange(
+                        fixture.gateway.write(
                             grant = fixture.grant,
                             path = "blocker/child.md",
-                            bytes = "x".toByteArray(StandardCharsets.UTF_8),
+                            source = fixture.payload("x".toByteArray(StandardCharsets.UTF_8)),
                             mode = WriteMode.CREATE,
                             mimeType = null,
                             arbitrate = { null },
@@ -567,6 +497,10 @@ private class DirectRootFixture : AutoCloseable {
     val root = Files.createTempDirectory("lomo-direct-gateway").toFile()
     val grant = CapabilityRegistry().registerDirect(token = "cap-direct-gateway", rootPath = root)
     val gateway = DirectRootDocumentsGateway()
+
+    fun payload(bytes: ByteArray): DocumentPayload = root.resolve(
+        "source",
+    ).apply { writeBytes(bytes) }.declaredPayload()
 
     override fun close() {
         root.deleteRecursively()

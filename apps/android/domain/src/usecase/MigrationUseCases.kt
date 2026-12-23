@@ -2,8 +2,8 @@ package com.lomo.domain.usecase
 
 import com.lomo.domain.repository.MigrationArchiveRepository
 import com.lomo.domain.repository.WorkspaceStateResolver
+import com.lomo.domain.repository.WorkspaceVolumeArchiveRepository
 import java.io.InputStream
-import java.io.OutputStream
 
 data class MigrationArchiveSummary(
     val noteCount: Int = 0,
@@ -27,23 +27,15 @@ class MigrationPasswordException(
  */
 class MigrationEnvelopeException(message: String, cause: Throwable? = null) : Exception(message, cause)
 
-class ImportAllNotesArchiveUseCase(
+class MigrationUseCase(
     private val repository: MigrationArchiveRepository,
     private val workspaceStateResolver: WorkspaceStateResolver,
-) {
-    suspend operator fun invoke(input: InputStream): MigrationArchiveSummary {
+    archives: WorkspaceVolumeArchiveRepository,
+) : MigrationArchiveRepository by repository,
+    WorkspaceVolumeArchiveRepository by archives {
+    override suspend fun importAllNotesArchive(input: InputStream): MigrationArchiveSummary {
         val summary = repository.importAllNotesArchive(input)
-        workspaceStateResolver.rebuildFromCurrentWorkspace()
+        workspaceStateResolver.refreshMemos()
         return summary
     }
-}
-
-class ExportEncryptedSettingsUseCase(private val repository: MigrationArchiveRepository) {
-    suspend operator fun invoke(output: OutputStream, password: String): MigrationSettingsSummary =
-        repository.exportEncryptedSettings(output, password)
-}
-
-class ImportEncryptedSettingsUseCase(private val repository: MigrationArchiveRepository) {
-    suspend operator fun invoke(input: InputStream, password: String): MigrationSettingsSummary =
-        repository.importEncryptedSettings(input, password)
 }

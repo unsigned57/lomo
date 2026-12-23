@@ -15,40 +15,6 @@ import java.nio.file.Files
 import kotlin.io.path.createDirectories
 import kotlin.io.path.writeText
 
-/*
- * Behavior Contract:
- * - Unit under test: NoUnconfinedIoOrNativeRule, NoUnpaginatedFullLoadRule
- * - Owning layer: quality (runtime thread boundary and memory guardrails)
- * - Priority tier: P0
- *
- * Capability:
- * - NoUnconfinedIoOrNativeRule: flags blocking I/O calls outside Dispatchers.IO.
- * - NoUnpaginatedFullLoadRule: flags unpaginated collection queries and unbuffered readBytes.
- *
- * Scenarios:
- * - Given blocking I/O outside Dispatchers.IO, when linted, then the thread-boundary finding is reported.
- * - Given an unpaginated full collection load or readBytes, when linted, then the memory finding is reported.
- *
- * Observable outcomes:
- * - Registered rule presence and finding counts for compiled fixtures.
- *
- * TDD proof:
- * - Fails before the rules exist because unconfined I/O and unpaginated loads compile without findings.
- *
- * Excludes:
- * - Test fixtures and explicitly bounded one-shot reads.
- *
- * Test Change Justification:
- * Reason category: Mechanical formatting and import alignment for ThreadBoundaryAndMemoryRules.
- * Old behavior/assertion being replaced: None; existing scenario bodies and expected results are retained.
- * Why old assertion is no longer correct: Existing assertions remain correct. Layout, imports, and equivalent
- * fixture declaration syntax do not change their behavior.
- * Coverage preserved by: The existing scenarios, including registers NoUnconfinedIoOrNative and
- * NoUnpaginatedFullLoad in rule set; NoUnconfinedIoOrNative: flags readText outside
- * withContext(Dispatchers.IO).
- * Why this is not fitting the test to the implementation: No expected result is relaxed or replaced; the
- * original behavior locks remain executable.
- */
 class ThreadBoundaryAndMemoryRulesTest :
     FunSpec({
         test("registers NoUnconfinedIoOrNative and NoUnpaginatedFullLoad in rule set") {

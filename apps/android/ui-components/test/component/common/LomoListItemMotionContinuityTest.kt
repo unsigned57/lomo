@@ -8,23 +8,6 @@ import com.lomo.ui.theme.lomoMotionForDurationScale
 import io.kotest.core.spec.style.FunSpec
 import io.kotest.matchers.shouldBe
 
-/*
- * Behavior Contract:
- * Capability: preserve real row motion and position tracking through a height-driven list mutation;
- * owning layer: ui-components; priority: P1.
- * Scenarios:
- * - Given measured height animates, when layout measures each frame, then neighbor placement follows each measured position directly
- *   while row height and fades retain progressive nonzero-duration motion.
- * - Given ordinary reordering, when placement is sampled, then placement still has intermediate positions.
- * - Given duration scale changes 0 -> 1 -> 0, when motion resolves, then the selected scheme follows that live owner.
- * - Given a preview without a platform scale, when motion resolves, then the full spatial scheme is available.
- * Observable outcomes: sampled animation positions, durations and progressive height/alpha values.
- * TDD proof: actual device RED at scale=1: the survivor moved 842 -> 378 -> 1413 -> 378;
- * target/lomo/reports/manual/list-motion/delete-real-red-trajectory.json and delete-real-motion.mp4.
- * Previous zero-scale videos do not prove spatial motion. GREEN requires both these specs and
- * a new scale=1 device trajectory with intermediate positions and no reverse displacement.
- * Excludes: persistence and physical-device performance.
- */
 class LomoListItemMotionContinuityTest :
     FunSpec({
         test("given row height owns movement then placement follows layout while height and effects still animate") {

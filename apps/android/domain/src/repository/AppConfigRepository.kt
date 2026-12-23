@@ -2,4 +2,10 @@ package com.lomo.domain.repository
 
 interface AppConfigRepository :
     DirectorySettingsRepository,
-    PreferencesRepository
+    DisplayPreferencesRepository,
+    StoragePreferencesRepository,
+    InteractionPreferencesRepository,
+    SidebarTagOrderPreferencesRepository,
+    SecurityPreferencesRepository,
+    ShareCardPreferencesRepository,
+    SyncInboxPreferencesRepository

@@ -4,23 +4,13 @@ import com.lomo.domain.model.GitSyncErrorCode
 import com.lomo.domain.model.RemoteSyncSessionPhase
 import com.lomo.domain.model.RemoteSyncSessionProgress
 import com.lomo.domain.model.S3SyncErrorCode
-import com.lomo.domain.model.S3SyncState
 import com.lomo.domain.model.SyncBackendType
 import com.lomo.domain.model.UnifiedSyncError
 import com.lomo.domain.model.UnifiedSyncPhase
 import com.lomo.domain.model.UnifiedSyncState
 import com.lomo.domain.model.WebDavSyncErrorCode
-import com.lomo.domain.model.WebDavSyncState
 
-/**
- * Durable cycle record → provider sync state mapping (post P5-13).
- *
- * The Rust `cycle_state.rec` record is the sole authority — Kotlin never invents bodies,
- * timestamps or completion. `null`/`hasRecord=false` is the real "never synced" state (Idle).
- * A `cancelled` terminal is surfaced as a non-success Error with the `sync_cycle_cancelled`
- * code — the sealed provider states have no dedicated Cancelled variant.
- */
-
+/** The durable cycle record owns progress. Admission to the work queue cannot indicate success. */
 internal fun RemoteSyncCycleStatus?.toUnifiedSyncState(provider: SyncBackendType): UnifiedSyncState = when {
     this == null || !hasRecord -> UnifiedSyncState.Idle
 
@@ -28,10 +18,10 @@ internal fun RemoteSyncCycleStatus?.toUnifiedSyncState(provider: SyncBackendType
         UnifiedSyncState.Running(
             provider = provider,
             phase =
-            if (stage == RemoteSyncCycleStatus.STAGE_APPLYING) {
-                UnifiedSyncPhase.COMMITTING
-            } else {
-                UnifiedSyncPhase.LISTING
+            when {
+                stage != RemoteSyncCycleStatus.STAGE_APPLYING -> UnifiedSyncPhase.LISTING
+                provider == SyncBackendType.GIT -> UnifiedSyncPhase.COMMITTING
+                else -> UnifiedSyncPhase.UPLOADING
             },
         )
 
@@ -48,56 +38,12 @@ internal fun RemoteSyncCycleStatus?.toUnifiedSyncState(provider: SyncBackendType
             UnifiedSyncError(
                 provider = provider,
                 message = failureMessage ?: terminalMessage(),
-                providerCode = failureCode ?: terminalCode(),
+                providerCode = when (provider) {
+                    SyncBackendType.S3 -> S3SyncErrorCode.UNKNOWN.name
+                    SyncBackendType.WEBDAV -> WebDavSyncErrorCode.UNKNOWN.name
+                    else -> failureCode ?: terminalCode()
+                },
             ),
-            timestamp = finishedAtMs ?: updatedAtMs,
-        )
-}
-
-internal fun RemoteSyncCycleStatus?.toWebDavSyncState(): WebDavSyncState = when {
-    this == null || !hasRecord -> WebDavSyncState.Idle
-
-    phase == RemoteSyncCycleStatus.PHASE_RUNNING ->
-        if (stage == RemoteSyncCycleStatus.STAGE_APPLYING) {
-            WebDavSyncState.Uploading
-        } else {
-            WebDavSyncState.Listing
-        }
-
-    phase == RemoteSyncCycleStatus.PHASE_COMPLETED ->
-        WebDavSyncState.Success(
-            timestamp = finishedAtMs ?: updatedAtMs,
-            summary = outcomeSummary(),
-        )
-
-    else ->
-        WebDavSyncState.Error(
-            code = WebDavSyncErrorCode.UNKNOWN,
-            message = failureMessage ?: terminalMessage(),
-            timestamp = finishedAtMs ?: updatedAtMs,
-        )
-}
-
-internal fun RemoteSyncCycleStatus?.toS3SyncState(): S3SyncState = when {
-    this == null || !hasRecord -> S3SyncState.Idle
-
-    phase == RemoteSyncCycleStatus.PHASE_RUNNING ->
-        if (stage == RemoteSyncCycleStatus.STAGE_APPLYING) {
-            S3SyncState.Uploading
-        } else {
-            S3SyncState.Listing
-        }
-
-    phase == RemoteSyncCycleStatus.PHASE_COMPLETED ->
-        S3SyncState.Success(
-            timestamp = finishedAtMs ?: updatedAtMs,
-            summary = outcomeSummary(),
-        )
-
-    else ->
-        S3SyncState.Error(
-            code = S3SyncErrorCode.UNKNOWN,
-            message = failureMessage ?: terminalMessage(),
             timestamp = finishedAtMs ?: updatedAtMs,
         )
 }

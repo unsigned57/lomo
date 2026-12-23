@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
 use std::fs;
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -22,7 +23,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{conflict, corruption, from_sqlite, storage, validation};
 use crate::purge::{PurgeRecordV1, decode_purge_record, purge_record_relative_path};
-use crate::rebuild::{ScannedHistoryProjection, ScannedPinProjection};
+use crate::rebuild::{ScannedHistoryProjection, ScannedMemoProjection, ScannedPinProjection};
 use crate::schema::BUSY_TIMEOUT_MS;
 
 /// Filename inside `<state_dir>` for the private control SQLite database.
@@ -217,6 +218,19 @@ pub struct ControlHistoryEntry {
     pub content: String,
 }
 
+impl From<ControlHistoryEntry> for ScannedHistoryProjection {
+    fn from(entry: ControlHistoryEntry) -> Self {
+        Self {
+            memo_id: entry.memo_id,
+            record_id: entry.revision_id,
+            revision: entry.revision_seq,
+            created_at_ms: entry.created_at_ms,
+            content: entry.content,
+            file_fingerprint: entry.content_fingerprint,
+        }
+    }
+}
+
 /// Inputs required to append a revision to `ControlStore`.
 #[derive(Debug, Clone)]
 pub struct AppendHistoryInput<'a> {
@@ -234,6 +248,7 @@ pub struct AppendHistoryInput<'a> {
 
 /// Device-private SQLite store owning memo identities, states, compressed history chains, and purges.
 pub struct ControlStore {
+    handle: Arc<()>,
     connection: Connection,
     db_path: PathBuf,
 }
@@ -287,9 +302,17 @@ impl ControlStore {
         configure_control_connection(&connection)?;
         ensure_control_schema(&mut connection)?;
         Ok(Self {
+            handle: Arc::new(()),
             connection,
             db_path,
         })
+    }
+
+    pub(crate) fn observation(&self) -> Result<(&Arc<()>, crate::reconcile::Changes), LomoError> {
+        Ok((
+            &self.handle,
+            crate::reconcile::Changes::read(&self.connection)?,
+        ))
     }
 
     /// Filesystem path of the opened `control.db`.
@@ -367,6 +390,7 @@ impl ControlStore {
             return Err(corruption("control_backup_invalid", &check));
         }
         let store = Self {
+            handle: Arc::new(()),
             connection,
             db_path: path.to_owned(),
         };
@@ -386,6 +410,8 @@ impl ControlStore {
     pub fn replace_with_backup_snapshot(&mut self, path: &Path) -> Result<(), LomoError> {
         let source = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
             .map_err(|error| from_sqlite(&error))?;
+        // Backup API writes bypass SQLite total_changes, including a partially failed restore.
+        self.handle = Arc::new(());
         Backup::new(&source, &mut self.connection)
             .and_then(|backup| backup.run_to_completion(128, Duration::ZERO, None))
             .map_err(|error| from_sqlite(&error))
@@ -482,6 +508,51 @@ impl ControlStore {
             .transpose()
     }
 
+    /// Loads the user's uncommitted layout preference before any user files bind the workspace.
+    ///
+    /// # Errors
+    /// SQLite failures and unknown layout tokens are reported.
+    pub fn workspace_layout_preference(
+        &self,
+    ) -> Result<Option<lomo_workspace::WorkspaceLayoutMode>, LomoError> {
+        let mode: Option<String> = self
+            .connection
+            .query_row(
+                "SELECT value FROM control_meta WHERE key = 'workspace_layout_preference'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|error| from_sqlite(&error))?;
+        mode.as_deref()
+            .map(lomo_workspace::WorkspaceLayoutMode::from_token)
+            .transpose()
+    }
+
+    /// Updates the uncommitted layout preference while the workspace has no committed layout.
+    ///
+    /// # Errors
+    /// Fails closed with `workspace_layout_conflict` once a layout is committed.
+    pub fn set_workspace_layout_preference(
+        &mut self,
+        mode: lomo_workspace::WorkspaceLayoutMode,
+    ) -> Result<(), LomoError> {
+        if self.workspace_layout_mode()?.is_some() {
+            return Err(conflict(
+                "workspace_layout_conflict",
+                "workspace layout already established",
+            ));
+        }
+        self.connection
+            .execute(
+                "INSERT INTO control_meta(key, value) VALUES('workspace_layout_preference', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                [mode.token()],
+            )
+            .map_err(|error| from_sqlite(&error))?;
+        Ok(())
+    }
+
     /// Binds a previously unclassified workspace to the observed physical layout.
     ///
     /// # Errors
@@ -503,6 +574,12 @@ impl ControlStore {
                 "physical workspace disagrees with its committed layout mode",
             ));
         }
+        self.connection
+            .execute(
+                "DELETE FROM control_meta WHERE key = 'workspace_layout_preference'",
+                [],
+            )
+            .map_err(|error| from_sqlite(&error))?;
         Ok(())
     }
 
@@ -550,6 +627,20 @@ impl ControlStore {
         tx.commit().map_err(|error| from_sqlite(&error))
     }
 
+    /// Counts pending rows in the active layout migration journal.
+    ///
+    /// # Errors
+    /// Reports SQLite failures.
+    pub fn workspace_layout_migration_remaining_count(&self) -> Result<u64, LomoError> {
+        let count: i64 = self
+            .connection
+            .query_row("SELECT count(*) FROM migration_journal", [], |row| {
+                row.get(0)
+            })
+            .map_err(|error| from_sqlite(&error))?;
+        Ok(u64::try_from(count).unwrap_or(0))
+    }
+
     /// Reads the pending migration, including an active migration with zero remaining rows.
     ///
     /// # Errors
@@ -595,6 +686,38 @@ impl ControlStore {
         .transpose()
     }
 
+    /// Reconstructs the indexed attachment lookup for the remaining cleanup rows.
+    /// The original preflight scratch file may no longer exist after a restart.
+    ///
+    /// # Errors
+    /// Reports invalid ordering, private storage or SQLite errors.
+    pub fn workspace_layout_cleanup_plan(
+        &self,
+        exchange: &Path,
+    ) -> Result<crate::WorkspaceLayoutPlan, LomoError> {
+        let plan = crate::WorkspaceLayoutPlan::open(exchange)?;
+        let mut statement = self.connection.prepare(
+            "SELECT source_path, destination_path, source_digest, action FROM migration_journal"
+        ).map_err(|error| from_sqlite(&error))?;
+        let mut rows = statement.query([]).map_err(|error| from_sqlite(&error))?;
+        while let Some(row) = rows.next().map_err(|error| from_sqlite(&error))? {
+            let action = row.get(3).map_err(|error| from_sqlite(&error))?;
+            if WorkspaceLayoutMigrationAction::from_order(action)?
+                != WorkspaceLayoutMigrationAction::RemoveMedia
+            {
+                return Err(corruption(
+                    "invalid_migration_action",
+                    "unpublished file before media cleanup",
+                ));
+            }
+            let source: String = row.get(0).map_err(|error| from_sqlite(&error))?;
+            let destination: String = row.get(1).map_err(|error| from_sqlite(&error))?;
+            let digest: String = row.get(2).map_err(|error| from_sqlite(&error))?;
+            plan.add_media(&source, &destination, &digest)?;
+        }
+        Ok(plan)
+    }
+
     /// Records a verified media copy. The old path remains until all document rewrites finish.
     ///
     /// # Errors
@@ -633,14 +756,15 @@ impl ControlStore {
             .map_err(|error| from_sqlite(&error))?;
         let source_removed = tx
             .execute(
-                "DELETE FROM memo_identity_doc WHERE source_path = ?1",
-                [source],
+                "DELETE FROM memo_identity_doc WHERE source_path = ?1
+                 AND NOT EXISTS(SELECT 1 FROM memo_identity_doc WHERE source_path = ?2)",
+                [source, destination.path().as_str()],
             )
             .map_err(|error| from_sqlite(&error))?;
         if source_removed != 1 {
             return Err(conflict(
                 "workspace_migration_identity_changed",
-                "migration source identity changed",
+                "migration source identity changed or destination already has an identity",
             ));
         }
         tx.execute("DELETE FROM memo_identity WHERE source_path = ?1", [source])
@@ -691,6 +815,11 @@ impl ControlStore {
         tx.execute(
             "INSERT INTO control_meta(key, value) VALUES('workspace_layout_mode', 'sharded')
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            [],
+        )
+        .map_err(|error| from_sqlite(&error))?;
+        tx.execute(
+            "DELETE FROM control_meta WHERE key = 'workspace_layout_preference'",
             [],
         )
         .map_err(|error| from_sqlite(&error))?;
@@ -817,40 +946,6 @@ impl ControlStore {
         Ok(removed)
     }
 
-    /// Keyset-paginated listing of `(memo_id, source_path, anchor, updated_at_ms)` rows.
-    ///
-    /// # Errors
-    /// Rejects `limit == 0` or SQLite errors.
-    pub fn list_all_identities_batched(
-        &self,
-        limit: usize,
-        after_memo_id: Option<&str>,
-    ) -> Result<Vec<(String, String, String, i64)>, LomoError> {
-        if limit == 0 {
-            return Err(validation("invalid_limit", "batch limit must be positive"));
-        }
-        let limit_i64 = i64::try_from(limit)
-            .map_err(|_error| validation("invalid_limit", "batch limit exceeds sqlite range"))?;
-        let after = after_memo_id.unwrap_or("");
-        let mut stmt = self
-            .connection
-            .prepare(
-                "SELECT memo_id, source_path, anchor, updated_at_ms
-                 FROM memo_identity
-                 WHERE memo_id > ?1
-                 ORDER BY memo_id ASC
-                 LIMIT ?2",
-            )
-            .map_err(|error| from_sqlite(&error))?;
-        let rows = stmt
-            .query_map(params![after, limit_i64], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
-            })
-            .map_err(|error| from_sqlite(&error))?;
-        rows.collect::<Result<Vec<_>, _>>()
-            .map_err(|error| from_sqlite(&error))
-    }
-
     /// Reads `(source_path, anchor)` for a single `memo_id` in $O(1)$.
     ///
     /// # Errors
@@ -866,22 +961,6 @@ impl ControlStore {
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()
-            .map_err(|error| from_sqlite(&error))
-    }
-
-    /// Lists all `source_path` keys currently stored in `memo_identity_doc`.
-    ///
-    /// # Errors
-    /// Propagates SQLite failures.
-    pub fn list_all_identity_paths(&self) -> Result<Vec<String>, LomoError> {
-        let mut stmt = self
-            .connection
-            .prepare("SELECT source_path FROM memo_identity_doc ORDER BY source_path ASC")
-            .map_err(|error| from_sqlite(&error))?;
-        let rows = stmt
-            .query_map([], |row| row.get(0))
-            .map_err(|error| from_sqlite(&error))?;
-        rows.collect::<Result<Vec<_>, _>>()
             .map_err(|error| from_sqlite(&error))
     }
 
@@ -930,21 +1009,6 @@ impl ControlStore {
             operation_id,
             updated_at_ms,
         )
-    }
-
-    /// Sets or clears trash status while preserving existing pin status.
-    ///
-    /// # Errors
-    /// Propagates validation or SQLite failures.
-    pub fn set_trash_state(
-        &mut self,
-        memo_id: &str,
-        trashed_at_ms: Option<i64>,
-        operation_id: &str,
-        updated_at_ms: i64,
-    ) -> Result<ControlMemoState, LomoError> {
-        let change = trashed_at_ms.map_or(ControlStateChange::Restore, ControlStateChange::Trash);
-        self.apply_state_change(memo_id, change, operation_id, updated_at_ms)
     }
 
     /// Reads and validates every attested row's pin timestamp in `memo_state`.
@@ -1006,18 +1070,48 @@ impl ControlStore {
         Ok(())
     }
 
-    /// Returns `true` if `control.db` already stores at least one history revision for `memo_id`.
+    /// Commits one validated scan batch. Existing chains are never reseeded on retry.
     ///
     /// # Errors
-    /// Propagates SQLite errors.
-    pub fn has_history_memo(&self, memo_id: &str) -> Result<bool, LomoError> {
-        self.connection
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM memo_history_chain WHERE memo_id = ?1)",
-                params![memo_id],
-                |row| row.get(0),
-            )
-            .map_err(|error| from_sqlite(&error))
+    /// Invalid identities, history encoding errors or SQLite failures abort the entire batch.
+    pub fn commit_scan_batch(
+        &mut self,
+        changed_maps: &[MemoIdentityMap],
+        memos: &[ScannedMemoProjection],
+        updated_at_ms: i64,
+    ) -> Result<Vec<ScannedHistoryProjection>, LomoError> {
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| from_sqlite(&error))?;
+        for map in changed_maps {
+            upsert_identity_map_tx(&tx, map, updated_at_ms)?;
+        }
+        let mut seeded = Vec::new();
+        for memo in memos {
+            if has_history_memo_tx(&tx, &memo.memo_id)? {
+                continue;
+            }
+            let fingerprint = SourceFingerprint::of_bytes(memo.body.as_bytes());
+            let entry = append_history_revision_tx(
+                &tx,
+                &AppendHistoryInput {
+                    memo_id: &memo.memo_id,
+                    revision_seq: None,
+                    revision_id: None,
+                    parent_id: None,
+                    created_at_ms: memo.chronology_epoch_ms,
+                    updated_at_ms: memo.chronology_epoch_ms,
+                    source_path: &memo.source_path,
+                    content: &memo.body,
+                    content_fingerprint: fingerprint.as_str(),
+                    pruned_at_ms: memo.chronology_epoch_ms.max(1),
+                },
+            )?;
+            seeded.push(entry.into());
+        }
+        tx.commit().map_err(|error| from_sqlite(&error))?;
+        Ok(seeded)
     }
 
     /// Lists pinned non-trashed (or pinned) memos by keyset batch (`is_pinned = 1`).
@@ -1266,14 +1360,7 @@ impl ControlStore {
         let entries = self.list_history_revisions(memo_id)?;
         Ok(entries
             .into_iter()
-            .map(|entry| ScannedHistoryProjection {
-                memo_id: entry.memo_id,
-                record_id: entry.revision_id,
-                revision: entry.revision_seq,
-                created_at_ms: entry.created_at_ms,
-                content: entry.content,
-                file_fingerprint: entry.content_fingerprint,
-            })
+            .map(ScannedHistoryProjection::from)
             .collect())
     }
 
@@ -1444,6 +1531,8 @@ impl ControlStore {
         if self.workspace_legacy_import_completed()? || stop.load(Ordering::Acquire) {
             return Ok(());
         }
+        // Only the retired subtrees route to the documents capability. Probing
+        // the private .lomo parent cannot establish absence on that provider.
         let subtrees = legacy_subtree_paths(Path::new(lomo_workspace::LOMO_DIR_NAME));
         let (.., finished) = self.import_legacy_records(source, &subtrees, 64, stop)?;
         if finished {
@@ -1627,50 +1716,6 @@ impl ControlStore {
         tx.commit().map_err(|error| from_sqlite(&error))?;
         Ok(imported > 0)
     }
-
-    /// Imports the single legacy `.lomo/purged/v1/<hash>.rec` record for `memo_id` on demand.
-    ///
-    /// # Errors
-    /// Fails closed on memo ID validation, corrupt purge records, or SQLite errors.
-    pub fn import_legacy_purge_for_memo(
-        &mut self,
-        lomo_root: &Path,
-        memo_id: &str,
-    ) -> Result<bool, LomoError> {
-        validate_memo_id_token(memo_id)?;
-        if self.legacy_import_completed()? || self.is_purged(memo_id)? {
-            return Ok(false);
-        }
-        let expected_rel = purge_record_relative_path(memo_id)?;
-        let rel_under_lomo = expected_rel
-            .as_str()
-            .strip_prefix(".lomo/")
-            .unwrap_or(expected_rel.as_str());
-        let record_path = lomo_root.join(rel_under_lomo);
-        if !record_path.exists() {
-            return Ok(false);
-        }
-        let stem = Path::new(expected_rel.as_str())
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("");
-        let bytes = read_legacy_bytes(&record_path)?;
-        let record: PurgeRecordV1 = decode_purge_record(&bytes)?;
-        validate_legacy_purge_stem(&record, stem)?;
-        let tx = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|error| from_sqlite(&error))?;
-        let changed = tx
-            .execute(
-                "INSERT OR IGNORE INTO purged_memo(memo_id, purged_at_ms, reason)
-                 VALUES(?1, ?2, ?3)",
-                params![record.memo_id, record.purged_at_ms, record.operation_id],
-            )
-            .map_err(|error| from_sqlite(&error))?;
-        tx.commit().map_err(|error| from_sqlite(&error))?;
-        Ok(changed > 0)
-    }
 }
 
 fn legacy_subtree_paths(lomo_root: &Path) -> [PathBuf; 4] {
@@ -1811,24 +1856,22 @@ fn upsert_identity_map_tx(
     })?;
     let compressed = compress_zstd(&json)?;
     let _del = tx
-        .execute(
-            "DELETE FROM memo_identity WHERE source_path = ?1",
-            params![source_path],
-        )
+        .prepare_cached("DELETE FROM memo_identity WHERE source_path = ?1")
+        .and_then(|mut stmt| stmt.execute(params![source_path]))
         .map_err(|error| from_sqlite(&error))?;
     let _doc = tx
-        .execute(
+        .prepare_cached(
             "INSERT INTO memo_identity_doc(source_path, root_id, map_zstd, updated_at_ms)
              VALUES(?1, ?2, ?3, ?4)
              ON CONFLICT(source_path) DO UPDATE SET
                 root_id = excluded.root_id,
                 map_zstd = excluded.map_zstd,
                 updated_at_ms = excluded.updated_at_ms",
-            params![source_path, root_id, compressed, updated_at_ms],
         )
+        .and_then(|mut stmt| stmt.execute(params![source_path, root_id, compressed, updated_at_ms]))
         .map_err(|error| from_sqlite(&error))?;
     let mut insert = tx
-        .prepare(
+        .prepare_cached(
             "INSERT INTO memo_identity(memo_id, source_path, anchor, updated_at_ms)
              VALUES(?1, ?2, ?3, ?4)
              ON CONFLICT(memo_id) DO UPDATE SET
@@ -2200,14 +2243,16 @@ fn insert_chain_and_blob_tx(
     let seq_i64 = i64::try_from(row.revision_seq)
         .map_err(|_error| validation("revision_seq_overflow", "revision_seq exceeds sqlite"))?;
     let _chain = tx
-        .execute(
+        .prepare_cached(
             "INSERT INTO memo_history_chain(
                  memo_id, revision_seq, revision_id, parent_id,
                  created_at_ms, updated_at_ms, source_path,
                  content_fingerprint, is_keyframe
              )
              VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-            params![
+        )
+        .and_then(|mut stmt| {
+            stmt.execute(params![
                 row.memo_id,
                 seq_i64,
                 row.revision_id,
@@ -2217,20 +2262,22 @@ fn insert_chain_and_blob_tx(
                 row.source_path,
                 row.content_fingerprint,
                 i64::from(row.is_keyframe),
-            ],
-        )
+            ])
+        })
         .map_err(|error| from_sqlite(&error))?;
     let _blob = tx
-        .execute(
+        .prepare_cached(
             "INSERT INTO memo_history_blob(revision_id, base_revision_id, codec, zstd_payload)
              VALUES(?1, ?2, ?3, ?4)",
-            params![
+        )
+        .and_then(|mut stmt| {
+            stmt.execute(params![
                 row.revision_id,
                 row.base_revision_id,
                 row.codec,
                 row.payload
-            ],
-        )
+            ])
+        })
         .map_err(|error| from_sqlite(&error))?;
     Ok(())
 }
@@ -2380,7 +2427,9 @@ fn load_memo_chain_metas(
          WHERE c.memo_id = ?1
          ORDER BY c.revision_seq DESC"
     };
-    let mut stmt = conn.prepare(sql).map_err(|error| from_sqlite(&error))?;
+    let mut stmt = conn
+        .prepare_cached(sql)
+        .map_err(|error| from_sqlite(&error))?;
     let rows = stmt
         .query_map(params![memo_id], row_to_chain_meta)
         .map_err(|error| from_sqlite(&error))?;
@@ -2867,12 +2916,9 @@ fn has_identity_doc_tx(tx: &Transaction<'_>, source_path: &str) -> Result<bool, 
 }
 
 fn has_history_memo_tx(tx: &Transaction<'_>, memo_id: &str) -> Result<bool, LomoError> {
-    tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM memo_history_chain WHERE memo_id = ?1)",
-        params![memo_id],
-        |row| row.get(0),
-    )
-    .map_err(|error| from_sqlite(&error))
+    tx.prepare_cached("SELECT EXISTS(SELECT 1 FROM memo_history_chain WHERE memo_id = ?1)")
+        .and_then(|mut stmt| stmt.query_row(params![memo_id], |row| row.get(0)))
+        .map_err(|error| from_sqlite(&error))
 }
 
 fn current_max_history_seq_tx(tx: &Transaction<'_>, memo_id: &str) -> Result<u64, LomoError> {

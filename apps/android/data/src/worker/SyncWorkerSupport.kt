@@ -29,11 +29,6 @@ internal fun CoroutineWorker.errorWorkResult(
     return retryOrFailure(maxRetryAttempts)
 }
 
-internal fun CoroutineWorker.conflictWorkResult(workerName: String, message: String): ListenableWorker.Result {
-    Timber.w("%s conflict detected: %s", workerName, message)
-    return ListenableWorker.Result.success()
-}
-
 internal fun skipWorkResult(workerName: String, detail: Any? = null): ListenableWorker.Result {
     if (detail == null) {
         Timber.d("%s skipped", workerName)

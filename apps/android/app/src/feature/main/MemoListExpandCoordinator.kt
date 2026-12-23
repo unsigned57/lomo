@@ -292,12 +292,11 @@ internal fun rememberMainMemoListExpandCoordinator(): MemoListExpandCoordinator 
             scope = scope,
             loadFullMemo = repository::getMemoById,
             mapFullMemo = { memo ->
-                mapper.mapToCachedUiModel(
+                mapper.mapToUiModel(
                     memo = memo,
                     rootPath = appConfig.rootDirectory.value,
                     imagePath = appConfig.imageDirectory.value,
                     imageMap = imageMapProvider.imageMap.value,
-                    reminders = memo.reminders,
                 )
             },
         )

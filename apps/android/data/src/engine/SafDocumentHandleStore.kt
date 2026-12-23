@@ -24,7 +24,7 @@ internal data class SafCachedChild(
     val lastModifiedMs: Long = 0L,
 )
 
-/** L2 persistent SAF document handle store decoupled from Android framework APIs for tests. */
+/** Durable document handles used across provider connections and workspace restarts. */
 internal interface SafDocumentHandleStore : AutoCloseable {
     fun get(treeUri: String, parentDocId: String, displayName: String): SafCachedChild?
 
@@ -79,25 +79,20 @@ internal class NativeSafDocumentHandleStore(
     override fun upsertBatch(treeUri: String, parentDocId: String, children: List<SafCachedChild>) {
         if (children.isEmpty()) return
         val nowMs = currentTimeMillis()
-        var offset = 0
-        while (offset < children.size) {
-            val end = minOf(offset + BATCH_CHUNK_SIZE, children.size)
-            val batch =
-                children.subList(offset, end).map { child ->
-                    SafDocCacheEntry(
-                        treeUri = treeUri,
-                        parentDocId = parentDocId,
-                        displayName = child.displayName,
-                        relativePath = child.relativePath,
-                        documentId = child.documentId,
-                        sizeBytes = child.sizeBytes.coerceAtLeast(0L).toULong(),
-                        lastModifiedMs = child.lastModifiedMs,
-                        updatedAtMs = nowMs,
-                    )
-                }
-            handle.upsertBatch(batch)
-            offset = end
+        require(children.size <= SAF_HANDLE_BATCH_SIZE) { "Oversized document handle batch" }
+        val batch = children.map { child ->
+            SafDocCacheEntry(
+                treeUri = treeUri,
+                parentDocId = parentDocId,
+                displayName = child.displayName,
+                relativePath = child.relativePath,
+                documentId = child.documentId,
+                sizeBytes = child.sizeBytes.coerceAtLeast(0L).toULong(),
+                lastModifiedMs = child.lastModifiedMs,
+                updatedAtMs = nowMs,
+            )
         }
+        handle.upsertBatch(batch)
     }
 
     override fun deleteEntry(treeUri: String, parentDocId: String, displayName: String) {
@@ -114,10 +109,6 @@ internal class NativeSafDocumentHandleStore(
 
     override fun close() {
         handle.close()
-    }
-
-    private companion object {
-        const val BATCH_CHUNK_SIZE = 512
     }
 }
 

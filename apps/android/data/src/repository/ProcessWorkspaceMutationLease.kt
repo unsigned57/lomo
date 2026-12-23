@@ -10,8 +10,6 @@ import com.lomo.domain.repository.EngineReadinessRepository
 import com.lomo.domain.repository.WorkspaceMutationLease
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
@@ -42,9 +40,6 @@ class ProcessWorkspaceMutationLease(private val engineReadinessRepository: Engin
     private var inFlight = 0
 
     override val authority: Flow<WorkspaceAuthority?> = engineReadinessRepository.workspaceAuthority
-
-    /** Exposed for drains that need to observe when a transition opens or closes admissions. */
-    val transitionOpen: StateFlow<Boolean> = admissionsOpen.asStateFlow()
 
     override fun isWritable(): Boolean = synchronized(monitor) {
         engineReadinessRepository.readiness.value.isWritable(writeFrozen = !admissionsOpen.value) &&

@@ -31,7 +31,6 @@ private const val DEFAULT_SHIMMER_TARGET = 1000f
 private const val SHIMMER_DURATION_MILLIS = 800
 private const val PRIMARY_CONTENT_WIDTH_FRACTION = 0.9f
 private const val SECONDARY_CONTENT_WIDTH_FRACTION = 0.6f
-private const val SKELETON_ITEM_COUNT = 5
 
 @Composable
 fun shimmerBrush(showShimmer: Boolean = true, targetValue: Float = DEFAULT_SHIMMER_TARGET): Brush = if (showShimmer) {
@@ -128,16 +127,5 @@ fun SkeletonMemoItem(modifier: Modifier = Modifier, brush: Brush = shimmerBrush(
                 )
             }
         }
-    }
-}
-
-@Composable
-fun MemoListSkeleton(modifier: Modifier = Modifier) {
-    val brush = shimmerBrush()
-    Column(
-        modifier = modifier.padding(SkeletonTokens.ItemContentPadding),
-        verticalArrangement = Arrangement.spacedBy(SkeletonTokens.ItemVerticalSpacing),
-    ) {
-        repeat(SKELETON_ITEM_COUNT) { SkeletonMemoItem(brush = brush) }
     }
 }

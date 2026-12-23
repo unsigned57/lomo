@@ -1,5 +1,12 @@
 package com.lomo.app.testing.fakes
 
+import com.lomo.domain.model.S3EncryptionMode
+import com.lomo.domain.model.S3PathStyle
+import com.lomo.domain.model.S3RcloneFilenameEncoding
+import com.lomo.domain.model.S3RcloneFilenameEncryption
+import com.lomo.domain.model.UnifiedSyncOperation
+import com.lomo.domain.model.UnifiedSyncResult
+import com.lomo.domain.model.UnifiedSyncState
 import com.lomo.domain.repository.S3SyncRepository
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -28,37 +35,67 @@ class FakeS3SyncRepository : S3SyncRepository {
     override suspend fun setEndpointUrl(url: String) {}
     override fun getRegion(): Flow<String?> = MutableStateFlow(null)
     override suspend fun setRegion(region: String) {}
-    override fun getBucket(): Flow<String?> = MutableStateFlow(null)
-    override suspend fun setBucket(bucket: String) {}
+    private val bucket = MutableStateFlow<String?>(null)
+    override fun getBucket(): Flow<String?> = bucket
+    override suspend fun setBucket(bucket: String) {
+        this.bucket.value = bucket
+    }
+
     override fun getPrefix(): Flow<String?> = MutableStateFlow(null)
     override suspend fun setPrefix(prefix: String) {}
-    override fun getLocalSyncDirectory(): Flow<String?> = MutableStateFlow(null)
-    override suspend fun setLocalSyncDirectory(pathOrUri: String) {}
-    override suspend fun clearLocalSyncDirectory() {}
-    override fun getPathStyle(): Flow<com.lomo.domain.model.S3PathStyle> = MutableStateFlow(
-        com.lomo.domain.model.S3PathStyle.AUTO,
-    )
-    override suspend fun setPathStyle(pathStyle: com.lomo.domain.model.S3PathStyle) {}
+    private val localSyncDirectory = MutableStateFlow<String?>(null)
+    override fun getLocalSyncDirectory(): Flow<String?> = localSyncDirectory
+    override suspend fun setLocalSyncDirectory(pathOrUri: String) {
+        this.localSyncDirectory.value = pathOrUri
+    }
 
-    override fun getEncryptionMode(): Flow<com.lomo.domain.model.S3EncryptionMode> = MutableStateFlow(
-        com.lomo.domain.model.S3EncryptionMode.NONE,
+    override suspend fun clearLocalSyncDirectory() {
+        localSyncDirectory.value = null
+    }
+    private val pathStyle = MutableStateFlow<S3PathStyle>(S3PathStyle.AUTO)
+    override fun getPathStyle(): Flow<S3PathStyle> = pathStyle
+    override suspend fun setPathStyle(pathStyle: S3PathStyle) {
+        this.pathStyle.value = pathStyle
+    }
+
+    private val encryptionMode = MutableStateFlow<S3EncryptionMode>(S3EncryptionMode.NONE)
+    override fun getEncryptionMode(): Flow<S3EncryptionMode> = encryptionMode
+    override suspend fun setEncryptionMode(mode: S3EncryptionMode) {
+        this.encryptionMode.value = mode
+    }
+
+    private val rcloneFilenameEncryption = MutableStateFlow<S3RcloneFilenameEncryption>(
+        S3RcloneFilenameEncryption.STANDARD,
     )
-    override suspend fun setEncryptionMode(mode: com.lomo.domain.model.S3EncryptionMode) {}
-    override fun getRcloneFilenameEncryption(): Flow<com.lomo.domain.model.S3RcloneFilenameEncryption> =
-        MutableStateFlow(
-            com.lomo.domain.model.S3RcloneFilenameEncryption.OFF,
-        )
-    override suspend fun setRcloneFilenameEncryption(mode: com.lomo.domain.model.S3RcloneFilenameEncryption) {}
-    override fun getRcloneFilenameEncoding(): Flow<com.lomo.domain.model.S3RcloneFilenameEncoding> = MutableStateFlow(
-        com.lomo.domain.model.S3RcloneFilenameEncoding.BASE32,
-    )
-    override suspend fun setRcloneFilenameEncoding(encoding: com.lomo.domain.model.S3RcloneFilenameEncoding) {}
-    override fun getRcloneDirectoryNameEncryption(): Flow<Boolean> = MutableStateFlow(false)
-    override suspend fun setRcloneDirectoryNameEncryption(enabled: Boolean) {}
-    override fun getRcloneDataEncryptionEnabled(): Flow<Boolean> = MutableStateFlow(false)
-    override suspend fun setRcloneDataEncryptionEnabled(enabled: Boolean) {}
-    override fun getRcloneEncryptedSuffix(): Flow<String> = MutableStateFlow(".bin")
-    override suspend fun setRcloneEncryptedSuffix(suffix: String) {}
+    override fun getRcloneFilenameEncryption(): Flow<S3RcloneFilenameEncryption> = rcloneFilenameEncryption
+    override suspend fun setRcloneFilenameEncryption(mode: S3RcloneFilenameEncryption) {
+        this.rcloneFilenameEncryption.value = mode
+    }
+
+    private val rcloneFilenameEncoding = MutableStateFlow<S3RcloneFilenameEncoding>(S3RcloneFilenameEncoding.BASE64)
+    override fun getRcloneFilenameEncoding(): Flow<S3RcloneFilenameEncoding> = rcloneFilenameEncoding
+    override suspend fun setRcloneFilenameEncoding(encoding: S3RcloneFilenameEncoding) {
+        this.rcloneFilenameEncoding.value = encoding
+    }
+
+    private val rcloneDirectoryNameEncryption = MutableStateFlow<Boolean>(true)
+    override fun getRcloneDirectoryNameEncryption(): Flow<Boolean> = rcloneDirectoryNameEncryption
+    override suspend fun setRcloneDirectoryNameEncryption(enabled: Boolean) {
+        this.rcloneDirectoryNameEncryption.value = enabled
+    }
+
+    private val rcloneDataEncryptionEnabled = MutableStateFlow<Boolean>(true)
+    override fun getRcloneDataEncryptionEnabled(): Flow<Boolean> = rcloneDataEncryptionEnabled
+    override suspend fun setRcloneDataEncryptionEnabled(enabled: Boolean) {
+        this.rcloneDataEncryptionEnabled.value = enabled
+    }
+
+    private val rcloneEncryptedSuffix = MutableStateFlow<String>(".bin")
+    override fun getRcloneEncryptedSuffix(): Flow<String> = rcloneEncryptedSuffix
+    override suspend fun setRcloneEncryptedSuffix(suffix: String) {
+        this.rcloneEncryptedSuffix.value = suffix
+    }
+
     override fun getAutoSyncEnabled(): Flow<Boolean> = MutableStateFlow(false)
     override suspend fun setAutoSyncEnabled(enabled: Boolean) {}
     override fun getAutoSyncInterval(): Flow<String> = MutableStateFlow("15m")
@@ -66,29 +103,9 @@ class FakeS3SyncRepository : S3SyncRepository {
     override fun observeLastSyncTimeMillis(): Flow<Long?> = MutableStateFlow(null)
 
     override suspend fun setAccessKeyId(accessKeyId: String) {}
-    override suspend fun setSecretAccessKey(secretAccessKey: String) {}
-    override suspend fun setSessionToken(sessionToken: String) {}
-    override suspend fun setEncryptionPassword(password: String) {}
-    override suspend fun setEncryptionPassword2(password: String) {}
-    override suspend fun isAccessKeyConfigured(): Boolean = false
-    override suspend fun isSecretAccessKeyConfigured(): Boolean = false
-    override suspend fun isSessionTokenConfigured(): Boolean = false
-    override suspend fun isEncryptionPasswordConfigured(): Boolean = false
-    override suspend fun isEncryptionPassword2Configured(): Boolean = false
+    override suspend fun sync(operation: UnifiedSyncOperation) = UnifiedSyncResult.Success(backendType, "")
 
-    override suspend fun sync(): com.lomo.domain.model.S3SyncResult = com.lomo.domain.model.S3SyncResult.Success("")
-    override suspend fun getStatus(): com.lomo.domain.model.S3SyncStatus = com.lomo.domain.model.S3SyncStatus(
-        0,
-        0,
-        0,
-        null,
-    )
-    override suspend fun testConnection(): com.lomo.domain.model.S3SyncResult =
-        com.lomo.domain.model.S3SyncResult.Success(
-            "",
-        )
+    override suspend fun testConnection() = UnifiedSyncResult.Success(backendType, "")
 
-    override fun syncState(): Flow<com.lomo.domain.model.S3SyncState> = MutableStateFlow(
-        com.lomo.domain.model.S3SyncState.Idle,
-    )
+    override fun syncState(): Flow<UnifiedSyncState> = MutableStateFlow(UnifiedSyncState.Idle)
 }

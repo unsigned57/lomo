@@ -31,7 +31,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::limits::{corruption, storage, validation};
-use crate::lomo_record::{LomoPayload, LomoRecordKind, read_record, write_record_atomic};
+use crate::lomo_record::{LomoPayload, LomoRecordKind, decode_record, write_record_atomic};
 
 /// Logical control directory routed to the host-private state root by the application.
 pub const LOMO_DIR_NAME: &str = ".lomo";
@@ -58,6 +58,20 @@ pub const LEGACY_TRASH_ROOT_NAME: &str = "trash";
 /// A git checkout internal directory that must never be treated as documents.
 pub const GIT_ROOT_NAME: &str = ".git";
 
+/// A calendar directory shared by notes and attachments.
+#[must_use]
+pub fn is_layout_year(value: &str) -> bool {
+    value.len() == 4 && value != "0000" && value.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+/// Includes the directory itself so walkers can prune it before listing children.
+#[must_use]
+pub fn is_year_media(path: &str) -> bool {
+    path.split_once('/').is_some_and(|(year, tail)| {
+        is_layout_year(year) && tail.split('/').next() == Some(MEDIA_ROOT_NAME)
+    })
+}
+
 /// Returns whether a relative directory is a calendar month of committed media.
 #[must_use]
 pub fn is_media_month_partition(path: &str) -> bool {
@@ -66,11 +80,7 @@ pub fn is_media_month_partition(path: &str) -> bool {
         return false;
     };
     month.split_once('-').is_some_and(|(year, month)| {
-        year.len() == 4
-            && year != "0000"
-            && year.bytes().all(|byte| byte.is_ascii_digit())
-            && month.len() == 2
-            && ("01"..="12").contains(&month)
+        is_layout_year(year) && month.len() == 2 && ("01"..="12").contains(&month)
     })
 }
 
@@ -94,20 +104,10 @@ pub mod relative {
     pub const HISTORY_V1: &str = ".lomo/history/v1";
     /// `.lomo/history/v2` — the DAG history tree.
     pub const HISTORY_V2: &str = ".lomo/history/v2";
-    /// `.lomo/history/v2/heads/` — per-memo head records.
-    pub const HISTORY_V2_HEADS_PREFIX: &str = ".lomo/history/v2/heads/";
-    /// `.lomo/history/v2/objects/` — content-addressed revision records.
-    pub const HISTORY_V2_OBJECTS_PREFIX: &str = ".lomo/history/v2/objects/";
-    /// `.lomo/history/v2/tombstones/` — permanent history-prune tombstones.
-    pub const HISTORY_V2_TOMBSTONES_PREFIX: &str = ".lomo/history/v2/tombstones/";
     /// `.lomo/state/` prefix (any version).
     pub const STATE_PREFIX: &str = ".lomo/state/";
     /// `.lomo/state/v2` — the DAG state tree.
     pub const STATE_V2: &str = ".lomo/state/v2";
-    /// `.lomo/state/v2/heads/`.
-    pub const STATE_V2_HEADS_PREFIX: &str = ".lomo/state/v2/heads/";
-    /// `.lomo/state/v2/objects/`.
-    pub const STATE_V2_OBJECTS_PREFIX: &str = ".lomo/state/v2/objects/";
     /// `.trash/` prefix (recoverable trash records).
     pub const TRASH_PREFIX: &str = ".trash/";
     /// `.trash` — the trash record tree.
@@ -144,16 +144,14 @@ pub mod relative {
     pub const SQLITE_ROOT_PREFIX: &str = ".lomo-sqlite";
     /// `.lomo-remote/` prefix — foreign remote-control trees.
     pub const REMOTE_PREFIX: &str = ".lomo-remote/";
-    /// `/.lomo-remote/` — a nested foreign control tree inside a synced subtree.
-    pub const REMOTE_NESTED: &str = "/.lomo-remote/";
 }
 
 /// Physical arrangement of user-owned Markdown and attachments.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum WorkspaceLayoutMode {
-    /// Preserve the paths already in use by a legacy library.
+    /// Store daily journals in the selected root and let the host mount attachment folders.
     FlatLegacy,
-    /// Place daily journals under years and new attachments under months.
+    /// Store daily journals in YYYY/note and attachments in YYYY/media.
     Sharded,
 }
 
@@ -237,11 +235,15 @@ pub struct WorkspaceLayout {
 impl WorkspaceLayout {
     /// Resolves layout paths for `workspace_root`, reading the migration head when present.
     ///
-    /// A missing or unreadable head selects `V1`, matching the pre-migration workspace shape.
-    #[must_use]
-    pub fn for_workspace(workspace_root: &Path) -> Self {
-        let layout = read_layout_version(workspace_root).unwrap_or(LomoLayoutVersion::V1);
-        Self::for_workspace_with_layout(workspace_root, layout)
+    /// A missing head selects `V1`, matching the pre-migration workspace shape.
+    ///
+    /// # Errors
+    /// A damaged or unreadable marker cannot authorize writes to the original layout.
+    pub fn for_workspace(workspace_root: &Path) -> Result<Self, lomo_core::LomoError> {
+        Ok(Self::for_workspace_with_layout(
+            workspace_root,
+            read_layout_version(workspace_root)?,
+        ))
     }
 
     /// Resolves layout paths for an explicit layout version (tests / migration staging).
@@ -404,7 +406,8 @@ impl SessionLayout {
 ///
 /// Storage/encode failures. Never deletes user Markdown/media.
 pub fn write_layout_head_v2(workspace_root: &Path) -> Result<(), lomo_core::LomoError> {
-    let path = WorkspaceLayout::for_workspace(workspace_root).layout_head;
+    let path = WorkspaceLayout::for_workspace_with_layout(workspace_root, LomoLayoutVersion::V2)
+        .layout_head;
     let body = LayoutHeadBody {
         layout: LomoLayoutVersion::V2,
     };
@@ -424,29 +427,42 @@ pub fn write_layout_head_v2(workspace_root: &Path) -> Result<(), lomo_core::Lomo
     )
 }
 
-fn read_layout_version(workspace_root: &Path) -> Result<LomoLayoutVersion, lomo_core::LomoError> {
-    let path = WorkspaceLayout::for_workspace_with_layout(workspace_root, LomoLayoutVersion::V1)
-        .layout_head;
-    if !path.exists() {
-        return Ok(LomoLayoutVersion::V1);
+pub(crate) fn read_layout_version(
+    workspace_root: &Path,
+) -> Result<LomoLayoutVersion, lomo_core::LomoError> {
+    match fs::read(workspace_root.join(relative::LAYOUT_HEAD)) {
+        Ok(bytes) => LomoLayoutVersion::decode_head(&bytes),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(LomoLayoutVersion::V1),
+        Err(error) => Err(storage("layout_head_read_failed", &error.to_string())),
     }
-    let record = read_record(&path)?;
-    if record.payload.kind != LomoRecordKind::LayoutHead {
-        return Err(corruption(
-            "layout_head_kind_mismatch",
-            "layout head path does not contain a LayoutHead record",
-        ));
-    }
-    let body: LayoutHeadBody = serde_json::from_str(&record.payload.body_json).map_err(|err| {
-        corruption(
-            "layout_head_payload_invalid",
-            &format!("cannot decode layout head: {err}"),
-        )
-    })?;
-    Ok(body.layout)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+impl LomoLayoutVersion {
+    /// Reads the canonical version marker from either a platform document or a local file.
+    ///
+    /// # Errors
+    /// Rejects incomplete records, foreign identities and unknown layout versions.
+    pub fn decode_head(bytes: &[u8]) -> Result<Self, lomo_core::LomoError> {
+        let payload = decode_record(bytes)?.payload;
+        if payload.kind != LomoRecordKind::LayoutHead || payload.record_id != "layout" {
+            return Err(lomo_core::LomoError::from_platform_boundary(
+                lomo_core::ErrorCategory::Corruption,
+                "invalid_workspace_layout",
+                lomo_core::RetryDisposition::Never,
+                None,
+                None,
+                "layout head does not contain its canonical record",
+            )
+            .unwrap_or_else(|error| error));
+        }
+        let body: LayoutHeadBody = serde_json::from_str(&payload.body_json)
+            .map_err(|error| validation("unsupported_workspace_layout", &error.to_string()))?;
+        Ok(body.layout)
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct LayoutHeadBody {
     layout: LomoLayoutVersion,
 }

@@ -1,8 +1,7 @@
 package com.lomo.app.feature.memo
 
 import com.lomo.app.feature.main.MemoUiImageContentResolver
-import com.lomo.app.feature.main.buildImageMapDependencySignatureForPaths
-import com.lomo.app.feature.main.hasDedicatedImageRoot
+import com.lomo.app.feature.main.imageDependencies
 import com.lomo.app.provider.MediaLocations
 import com.lomo.domain.model.MediaClass
 import com.lomo.domain.model.MemoRevision
@@ -61,18 +60,19 @@ internal class MemoVersionHistoryUiMapper(
                     existing.rootPath == rootPath &&
                     existing.imagePath == imagePath
                 ) {
-                    val cachedSignature =
-                        buildImageMapDependencySignatureForPaths(
+                    val currentLocations =
+                        imageDependencies(
                             imagePaths = existing.imagePaths,
                             imageMap = imageMap,
-                            dedicatedRoot = hasDedicatedImageRoot(rootPath, imagePath),
+                            rootPath = rootPath,
+                            imagePath = imagePath,
                         )
-                    if (cachedSignature == existing.imageDependencySignature) {
+                    if (currentLocations == existing.imageLocations) {
                         return@map existing.model
                     }
                 }
 
-                val displayContent = revision.memoContent.ifBlank { revision.summary }
+                val displayContent = revision.memoContent
                 // behavior-contract: loop-io-ok: history page is bounded; each body renders alone
                 val sourcePreview =
                     try {
@@ -90,11 +90,12 @@ internal class MemoVersionHistoryUiMapper(
 
                         is MemoVersionPreview.Unavailable -> emptySet()
                     }
-                val imageSignature =
-                    buildImageMapDependencySignatureForPaths(
+                val locations =
+                    imageDependencies(
                         imagePaths = imagePaths,
                         imageMap = imageMap,
-                        dedicatedRoot = hasDedicatedImageRoot(rootPath, imagePath),
+                        rootPath = rootPath,
+                        imagePath = imagePath,
                     )
                 val preview =
                     when (sourcePreview) {
@@ -121,7 +122,7 @@ internal class MemoVersionHistoryUiMapper(
                             rootPath = rootPath,
                             imagePath = imagePath,
                             imagePaths = imagePaths,
-                            imageDependencySignature = imageSignature,
+                            imageLocations = locations,
                             model = model,
                         )
                 }
@@ -150,6 +151,6 @@ private data class CachedMemoVersionHistoryUiModel(
     val rootPath: String?,
     val imagePath: String?,
     val imagePaths: Set<String>,
-    val imageDependencySignature: String,
+    val imageLocations: Map<String, String>,
     val model: MemoVersionHistoryUiModel,
 )

@@ -8,30 +8,6 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.test.runTest
 
-/*
- * Test Change Justification:
- * Reason category: API reshaped to satisfy an activated platform lint contract.
- * Old behavior/assertion being replaced: a shared suspend consumer took the progress flow and
- * onProgress/onCommit/onCancel callbacks.
- * Why old assertion is no longer correct: androidx NoCollectCallFound requires the
- * PredictiveBackHandler lambda itself to collect its event flow, so the shared unit is now a
- * transformer and each caller collects, then commits after normal completion.
- * Coverage preserved by: the same three scenarios (completion, cancellation restore, invalid
- * progress) asserted through collect-then-commit, the exact shape every caller now uses.
- * Why this is not fitting the test to the implementation: preview values, the destination and the
- * propagated failure remain the observable outcomes; only the call shape changed.
- *
- * Behavior Contract:
- * Capability: predictive back previews without premature navigation; owner: ui-components; P1.
- * Scenarios:
- * Given progress events, when the gesture completes, then the destination changes exactly once.
- * Given cancellation, when collection stops, then the preview restores and the destination stays.
- * Given an invalid progress value, when read at the boundary, then it is rejected before commit.
- * Observable outcomes: preview values, destination and propagated failure.
- * TDD proof: exercise this contract with the shared progress transformer and both cancellation
- * paths; RED before the transformer existed, GREEN after.
- * Excludes: Android gesture dispatch and device rendering.
- */
 class PredictiveBackGestureTest : UiComponentsFunSpec() {
     init {
         test("given a completed gesture when collecting progress then navigation commits after the preview") {

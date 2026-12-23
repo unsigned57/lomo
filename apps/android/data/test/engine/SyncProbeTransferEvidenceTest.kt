@@ -5,18 +5,6 @@ import com.lomo.data.testing.DataFunSpec
 import io.kotest.assertions.throwables.shouldThrow
 import io.kotest.matchers.shouldBe
 
-/*
- * Behavior Contract:
- * Capability: require nonempty verified transfer evidence for device sync probes; data diagnostic; P1.
- * Scenarios:
- * - Given a populated corpus and completed upload/idle cycles, when validated, then uploads are counted.
- * - Given an empty snapshot, missing cycle, held transfer, or zero uploads, when validated, then evidence is rejected.
- * Observable outcomes: upload count or explicit diagnostic exception.
- * TDD proof: before-device-perf.json reports success with localEntryCount=0 and no PUT requests;
- * sync-red.log reproduces the empty-snapshot cause; sync-green.log fixes the session boundary.
- * Evidence: target/lomo/reports/manual/media-toolbar-search/.
- * Excludes: network implementation, credentials and download/import behavior.
- */
 class SyncProbeTransferEvidenceTest : DataFunSpec() {
     init {
         test("given uploaded and idle cycles when verified then real upload work is counted") {

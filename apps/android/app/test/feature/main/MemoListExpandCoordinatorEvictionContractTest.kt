@@ -19,43 +19,6 @@ import io.kotest.matchers.types.shouldBeInstanceOf
 import kotlinx.collections.immutable.persistentListOf
 import kotlinx.coroutines.test.runTest
 
-/*
- * Behavior Contract:
- * - Unit under test: MemoListExpandCoordinator eviction and revision binding.
- * - Owning layer: app.
- * - Priority tier: P0.
- * - Capability: a still-requested expanded row is never evicted into a spinner-only void; the
- *   request key binds content revision, not updatedAt; failed entries for collapsed rows are
- *   released rather than retained.
- *
- * Scenarios:
- * - Given an over-budget expanded row still requested, when eviction runs, then it does not drop
- *   into a spinner-only void.
- * - Given content changed under an identical observed revision, when re-requested, then a fresh
- *   snapshot republishes.
- * - Given a failed expansion for a collapsed row, when publish runs, then the failure is released
- *   instead of retained in states.
- *
- * Observable outcomes: published states map contents, snapshot freshness, failure retention.
- *
- * TDD proof:
- * - Each arm fails RED against the bare id→model cache described in the audit note; GREEN under
- *   the revision-bound, eviction-aware coordinator.
- *
- * Excludes:
- * - Compose effects and pixel rendering of loading/failure affordances.
- *
- * Test Change Justification:
- * Reason category: Mechanical formatting and import alignment for MemoListExpandCoordinatorEvictionContract.
- * Old behavior/assertion being replaced: None; existing scenario bodies and expected results are retained.
- * Why old assertion is no longer correct: Existing assertions remain correct. Layout, imports, and equivalent
- * fixture declaration syntax do not change their behavior.
- * Coverage preserved by: The existing scenarios, including an over-budget expanded row that is still
- * requested must not drop into a spinner-only void; content changed under an identical observed revision
- * republishes a fresh snapshot.
- * Why this is not fitting the test to the implementation: No expected result is relaxed or replaced; the
- * original behavior locks remain executable.
- */
 class MemoListExpandCoordinatorEvictionContractTest :
     FunSpec({
 

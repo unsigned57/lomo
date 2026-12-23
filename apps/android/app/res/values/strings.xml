@@ -20,14 +20,6 @@
     <string name="settings_home_hero_syncing">Syncing…</string>
     <string name="settings_home_hero_never_synced">Not synced yet</string>
     <string name="settings_home_hero_sync_now">Sync now</string>
-    <string name="settings_home_hero_tip_title">Tip</string>
-    <string name="settings_home_hero_tip_next">Next tip</string>
-    <string name="settings_home_hero_tip_dismiss">Dismiss tips</string>
-    <string name="settings_home_tip_1">Set up Git, WebDAV, or S3 sync to keep every memo backed up automatically</string>
-    <string name="settings_home_tip_2">Turn on Sync Inbox to collect notes shared from other apps</string>
-    <string name="settings_home_tip_3">Memo snapshots keep recent versions you can restore at any time</string>
-    <string name="settings_home_tip_4">App lock and haptic feedback live under Interaction &amp; Security</string>
-    <string name="settings_home_tip_5">Pick date and time formats under Storage &amp; Formats</string>
     <string name="settings_home_storage_section_title">Storage</string>
     <string name="settings_home_preferences_section_title">Preferences</string>
     <string name="settings_home_more_section_title">More</string>
@@ -39,12 +31,35 @@
     <string name="settings_group_formats">Formats</string>
     <string name="settings_memo_directory">Memo Directory</string>
     <string name="settings_not_set">Not set</string>
+    <string name="workspace_opening">Opening workspace…</string>
     <string name="settings_storage_switching_workspace">Switching workspace…</string>
     <string name="settings_storage_scanning_workspace">Indexing workspace…</string>
     <string name="settings_storage_applying_directory">Applying folder…</string>
-    <string name="settings_storage_index_failed">Workspace selected; indexing failed</string>
-    <string name="settings_image_storage">Image Storage</string>
-    <string name="settings_voice_storage">Voice Storage</string>
+    <string name="settings_storage_index_failed">Indexing failed (%1$s)</string>
+    <string name="settings_storage_open_failed">Workspace unavailable (%1$s)</string>
+    <string name="workspace_layout_flat">Custom folders</string>
+    <string name="workspace_layout_dated">Yearly folders</string>
+    <string name="workspace_layout_flat_short">Choose separate folders for notes, photos and videos, and audio.</string>
+    <string name="workspace_layout_dated_short">Save notes in note/ and attachments in media/ under each year.</string>
+    <string name="workspace_layout_apply">Apply</string>
+    <string name="workspace_layout_empty">You can switch freely until the first note or attachment is saved.</string>
+    <string name="workspace_layout_recommended">This folder has many files. Yearly folders can make browsing faster. Review the move before you confirm.</string>
+    <string name="workspace_layout_review">Choose yearly folders to review which files will move.</string>
+    <string name="workspace_layout_locked_hint">This workspace already uses yearly folders and cannot switch back.</string>
+    <string name="workspace_layout_migrating">Organizing files…</string>
+    <string name="workspace_layout_migrate_sheet_title">Organize by year?</string>
+    <string name="workspace_layout_migrate_counts">Found %1$d daily notes and %2$d media files in the original folders.</string>
+    <string name="workspace_layout_migrate_phase_scanning">Scanning workspace files…</string>
+    <string name="workspace_layout_migrate_phase_planning">Planning moves (%1$d/%2$d)…</string>
+    <string name="workspace_layout_migrate_phase_copying_media">Organizing media (%1$d/%2$d)…</string>
+    <string name="workspace_layout_migrate_phase_updating_notes">Updating note links (%1$d/%2$d)…</string>
+    <string name="workspace_layout_migrate_phase_cleaning_up">Cleaning up old files (%1$d/%2$d)…</string>
+    <string name="workspace_layout_migrate_phase_rebuilding">Refreshing workspace index…</string>
+    <string name="workspace_layout_migrate_done">Files organized by year.</string>
+    <string name="settings_unset_directory">Stop using this folder without deleting files</string>
+    <string name="workspace_layout_wait">Available after the memo folder is indexed</string>
+    <string name="settings_image_storage">Photos and videos</string>
+    <string name="settings_voice_storage">Audio folder</string>
     <string name="settings_sync_inbox_enabled">Sync inbox folder</string>
     <string name="settings_sync_inbox_enabled_subtitle">Review incoming markdown, images, and audio from this folder before applying changes</string>
     <string name="settings_sync_inbox_directory">Sync inbox directory</string>
@@ -56,9 +71,7 @@
     <string name="workspace_mirror_title">Transfer workspace</string>
     <string name="workspace_mirror_subtitle">Copy your workspace to another device on the same network</string>
     <string name="workspace_mirror_instructions">On the new device, choose Receive next to the old device. Then choose Send on the old device. If the connection drops, repeat these steps to resume.</string>
-    <string name="workspace_mirror_enable_lan">Enable LAN sharing in Sync and Backup to find your other device.</string>
-    <string name="workspace_mirror_permission">Allow local network access</string>
-    <string name="workspace_mirror_discovering">Looking for devices on your local network…</string>
+    <string name="workspace_mirror_enable_lan">Enable LAN Share in Sync &amp; Backup to find your other device.</string>
     <string name="workspace_mirror_pair">Pair device</string>
     <string name="workspace_mirror_receive">Receive</string>
     <string name="workspace_mirror_send">Send</string>
@@ -73,26 +86,30 @@
     <string name="settings_migration_archive_compress_text">Compress notes and history (Zstandard)</string>
     <string name="settings_migration_export_notes_subtitle">Save notes, attachments, trash and history as annual volumes in a new folder</string>
     <string name="settings_migration_import_notes">Restore workspace backup</string>
-    <string name="settings_migration_import_notes_subtitle">Choose the backup folder containing manifest.ndjson.</string>
+    <string name="settings_migration_import_notes_subtitle">Restore notes, attachments, trash and history from a backup folder</string>
     <string name="settings_migration_restore_title">Restore workspace</string>
-    <string name="settings_migration_restore_confirmation">Direct workspaces are replaced after verification. In folders selected with Android’s picker, missing files are added and differing files stop the restore. Version history is restored after verification.</string>
+    <string name="settings_migration_restore_confirmation">After verification, direct workspaces are replaced with the backup. In system-picked folders, missing files are restored and conflicting files stop the restore. Version history is restored after verification.</string>
     <string name="settings_migration_backup_files">Backed up %1$d workspace files.</string>
     <string name="settings_migration_restore_files">Restored %1$d workspace files.</string>
     <string name="settings_migration_legacy_zip">Import a legacy ZIP backup</string>
-    <string name="settings_migration_incremental_title">Back up with sealed years</string>
+    <string name="settings_migration_legacy_zip_subtitle">Restore notes and attachments from an older ZIP archive</string>
+    <string name="settings_migration_incremental_title">Incremental backup</string>
+    <string name="settings_migration_incremental_subtitle">Reuse sealed years from a previous backup to save time</string>
     <string name="settings_migration_incremental_years">Sealed years</string>
-    <string name="settings_migration_incremental_years_help">Enter years from the previous backup, separated by commas. These years keep their previously backed up versions.</string>
+    <string name="settings_migration_incremental_years_help">Enter unchanged years separated by commas. These years use the previous backup. Later edits, additions and deletions are excluded.</string>
+    <string name="settings_migration_incremental_years_error">Enter valid years separated by commas, e.g. 2023, 2024</string>
     <string name="settings_migration_incremental_destination">Choose destination</string>
-    <string name="workspace_layout_title">Workspace layout</string>
-    <string name="workspace_layout_subtitle">Organize large workspaces into dated folders</string>
-    <string name="workspace_layout_recommended">Migration recommended for this workspace</string>
-    <string name="workspace_layout_checking">Checking the workspace layout…</string>
-    <string name="workspace_layout_migrating">Moving files and updating attachment links…</string>
-    <string name="workspace_layout_sharded">This workspace already uses dated folders.</string>
-    <string name="workspace_layout_legacy">The workspace has %1$d daily files and %2$d images in legacy folders. Migration moves them into dated folders.</string>
-    <string name="workspace_layout_large">The workspace has %1$d daily files and %2$d images in legacy folders. Migration is recommended for this workspace.</string>
-    <string name="workspace_layout_failed">Could not update the workspace layout. %1$s</string>
-    <string name="workspace_layout_migrate">Migrate workspace</string>
+    <string name="settings_migration_running_backup">Backing up workspace…</string>
+    <string name="settings_migration_running_restore">Restoring workspace backup…</string>
+    <string name="settings_migration_running_export_settings">Exporting settings…</string>
+    <string name="settings_migration_running_import_settings">Importing settings…</string>
+    <string name="workspace_layout_title">Storage mode</string>
+    <string name="workspace_layout_checking">Checking folders…</string>
+    <string name="workspace_layout_sharded">Move older notes and attachments into the yearly note/ and media/ folders and update their links.</string>
+    <string name="workspace_layout_consolidate">Organize older files</string>
+    <string name="workspace_layout_legacy">Lomo will move notes and attachments into yearly folders and update their links. External folders stay untouched and will no longer be used. You cannot switch back after this move.</string>
+    <string name="workspace_layout_failed_generic">Could not update the storage mode. Please try again.</string>
+    <string name="workspace_layout_migrate">Organize files</string>
     <string name="settings_migration_export_settings">Export settings file</string>
     <string name="settings_migration_export_settings_subtitle">Save app and sync settings as a password-encrypted file</string>
     <string name="settings_migration_import_settings">Import settings file</string>
@@ -270,7 +287,7 @@
     <string name="failure_workspace_probe">Checking folder access timed out. Try selecting the folder again.</string>
     <string name="failure_workspace_loading">The storage provider is still listing the folder. Try again when it finishes.</string>
     <string name="failure_workspace_name_conflict">A folder contains multiple files with the same name. Rename or remove duplicates and retry.</string>
-    <string name="failure_media_root_unavailable">The selected image or voice folder is unavailable. Reselect it or follow the notes folder.</string>
+    <string name="failure_media_root_unavailable">The selected media folder is unavailable. Choose it again.</string>
     <string name="failure_workspace_time_zone">Lomo could not use the device time zone. Check your system time zone settings.</string>
     <string name="failure_workspace_date_format">Choose a supported file date format in storage settings, then retry.</string>
     <string name="failure_workspace_memo_date">A note has an invalid date or time. Check the workspace files and retry.</string>
@@ -390,7 +407,6 @@
     <string name="shortcut_start_recording_long_label">Start recording audio</string>
     
     <!-- Share -->
-    <string name="copied_to_clipboard">Copied to clipboard</string>
     <string name="share_lan_title">Share via LAN</string>
     <string name="share_nearby_devices">Nearby Devices</string>
     <plurals name="share_devices_count">
@@ -404,8 +420,12 @@
     <string name="share_status_sent">Sent to %1$s</string>
     <string name="share_searching_devices">Searching for nearby devices…</string>
     <string name="share_searching_hint">Make sure both devices are on the same WiFi</string>
-    <string name="share_searching_probe_backoff_hint">Still scanning nearby addresses; this can take longer on hotspot networks.</string>
-    <string name="share_searching_degraded_route_hint">Local route is degraded; keep both devices awake and on the same hotspot.</string>
+    <string name="share_discovery_start_failed">Failed to start device discovery</string>
+    <string name="share_registration_failed">Failed to register this device for LAN sharing</string>
+    <string name="share_content_unavailable">Share content is unavailable. Please reopen the share page.</string>
+    <string name="share_disabled_in_settings">LAN sharing is disabled in settings.</string>
+    <string name="share_device_name_failed">Failed to update the device name</string>
+    <string name="share_reset_failed">Failed to reset the transfer</string>
     <string name="share_permission_required_title">Local network permission required</string>
     <string name="share_permission_required_hint">Allow local network access to discover nearby devices on this WiFi.</string>
     <string name="share_open_settings">Open settings</string>
@@ -442,17 +462,9 @@
     <string name="share_error_storage_failed">Storage error during transfer</string>
     <string name="share_error_transfer_cancelled">Transfer cancelled</string>
     <string name="share_error_unknown">Unknown error</string>
-    <string name="share_error_invalid_attachment_size">Invalid image/audio size</string>
     <string name="share_error_attachment_too_large">Attachment is too large</string>
     <string name="share_error_attachment_resolve_failed">Cannot resolve attachment file path</string>
     <string name="share_error_unsupported_attachment_type">Unsupported attachment type</string>
-    <string name="share_error_device_unreachable">Target device is unreachable</string>
-    <string name="share_incoming_title">Incoming memo</string>
-    <string name="share_incoming_from">From: %1$s</string>
-    <plurals name="share_incoming_attachments_count">
-        <item quantity="one">%1$d attachment</item>
-        <item quantity="other">%1$d attachments</item>
-    </plurals>
 
     <!-- Settings Keys (New) -->
     <string name="settings_language">Language</string>
@@ -493,7 +505,6 @@
     <string name="cd_menu">Menu</string>
     <string name="cd_collapse_sidebar">Collapse sidebar</string>
     <string name="cd_expand_sidebar">Expand sidebar</string>
-    <string name="cd_close">Close</string>
     <string name="cd_image_viewer_fullscreen">Fullscreen image</string>
     <string name="cd_search">Search</string>
     <string name="cd_filter">Filter</string>
@@ -505,9 +516,6 @@
     <string name="main_filter_sort_updated_time">Update time</string>
     <string name="main_filter_sort_direction_ascending">Ascending</string>
     <string name="main_filter_sort_direction_descending">Descending</string>
-    <string name="main_filter_section_sort">Sort by</string>
-    <string name="main_filter_section_content">Content</string>
-    <string name="main_filter_content_flag_label">%1$s · %2$s</string>
     <string name="main_filter_section_time_range">Date range</string>
     <string name="main_filter_start_date">Start date</string>
     <string name="main_filter_end_date">End date</string>
@@ -524,7 +532,33 @@
     <string name="search_filter_open">Filter results</string>
     <string name="search_filter_active_cd">Filter applied</string>
     <string name="cd_memo_editor_take_photo">Take Photo</string>
-    <string name="cd_memo_editor_add_image">Add Image</string>
+    <string name="cd_memo_editor_add_image">Add photos or videos</string>
+    <string name="memo_record_video">Record video</string>
+    <string name="memo_capture_failed">Unable to save camera capture</string>
+    <string name="memo_pause_video">Pause video</string>
+    <string name="memo_video_fullscreen">Fullscreen</string>
+    <string name="memo_video_exit_fullscreen">Exit fullscreen</string>
+    <string name="memo_play_video">Play video</string>
+    <string name="memo_video_failed">Unable to play this video</string>
+    <string name="memo_video_mute">Mute</string>
+    <string name="memo_video_unmute">Unmute</string>
+    <string name="memo_video_loop">Loop playback</string>
+    <string name="memo_video_speed">Playback speed</string>
+    <string name="memo_video_position">Video position</string>
+    <string name="memo_video_opening">Opening video…</string>
+    <string name="memo_video_speed_label">%1$sx</string>
+    <string name="memo_video_speed_fast_forward">2x speed</string>
+    <string name="memo_video_seek_backward">Rewind 10 seconds</string>
+    <string name="memo_video_seek_forward">Forward 10 seconds</string>
+    <string name="memo_video_seek_backward_badge">-10s</string>
+    <string name="memo_video_seek_forward_badge">+10s</string>
+    <string name="memo_video_lock">Lock controls</string>
+    <string name="memo_video_unlock">Unlock controls</string>
+    <string name="memo_video_rotate">Rotate screen</string>
+    <string name="memo_video_fit">Fit to screen</string>
+    <string name="memo_video_fill">Fill screen</string>
+    <string name="memo_video_brightness">Brightness</string>
+    <string name="memo_video_volume">Volume</string>
     <string name="cd_memo_editor_add_voice_memo">Voice Memo</string>
     <string name="cd_memo_editor_add_tag">Add Tag</string>
     <string name="cd_memo_editor_backfill_memo">Backfill Memo</string>
@@ -577,6 +611,30 @@
     <string name="trash_empty_desc">Deleted memos will appear here</string>
     <string name="trash_clear_confirm_title">Clear trash?</string>
     <string name="trash_clear_confirm_message">This will permanently delete all memos in trash.</string>
+    <string name="reference_empty_recent">No other notes to reference yet</string>
+    <string name="reference_search">Link a note</string>
+    <string name="reference_create">Quote</string>
+    <string name="reference_no_matches">No matching notes</string>
+    <string name="reference_failed">Could not load the reference. Please try again.</string>
+    <plurals name="reference_backlinks">
+        <item quantity="one">%1$d backlink</item>
+        <item quantity="other">%1$d backlinks</item>
+    </plurals>
+    <string name="reference_backlinks_empty">No notes link here yet</string>
+    <string name="reference_original">Original note</string>
+    <string name="reference_choices">This link matches several notes. Choose one to open.</string>
+    <string name="reference_missing">Original note not found</string>
+    <string name="reference_recent_memos">Recent notes</string>
+    <string name="reference_search_results">Matching notes</string>
+    <string name="reference_insert_link">Insert link</string>
+    <string name="reference_insert_quote">Quote text</string>
+    <string name="reference_loading">Loading references…</string>
+    <string name="reference_choices_title">Matching notes</string>
+    <string name="reference_missing_item">This note is unavailable.</string>
+    <string name="reference_search_more">Search all</string>
+    <string name="reference_picker_hint">Find a note to link…</string>
+    <string name="reference_quoting_label">Quoted from %1$s</string>
+    <string name="reference_remove_quote">Remove quote</string>
     <string name="action_copy">Copy</string>
     <string name="action_share_menu">Share</string>
     <string name="action_share">Share as image</string>
@@ -592,13 +650,11 @@
     <string name="action_delete_permanently">Delete Permanently</string>
     <string name="clipboard_label_memo">memo</string>
     <string name="cd_clear_trash">Clear trash</string>
-    <string name="cd_scroll_to_top">Scroll to top</string>
     <string name="error_unknown">Unknown error</string>
     <string name="memo_copy_failed">Could not copy the complete memo</string>
     <string name="main_list_focus_memo_missing">This memo is no longer in the list</string>
 
     <!-- FAB -->
-    <string name="fab_new_memo">New Memo</string>
     <string name="memo_auto_saved">Saved as memo</string>
 
     <!-- Update Dialog -->
@@ -643,7 +699,6 @@
     <string name="update_progress_installing">Opening the Android installer…</string>
     <string name="update_progress_completed">The installer is ready.</string>
     <string name="update_download_failed_generic">The update download failed.</string>
-    <string name="debug_update_simulation_failed">Simulated update failure for debug testing.</string>
     <string name="app_lock_action_retry">Retry unlock</string>
     <string name="app_lock_gate_title">Unlock Lomo</string>
     <string name="app_lock_gate_subtitle">Authentication is required before entering the app.</string>
@@ -681,11 +736,17 @@
     <string name="git_media_sync_s3">S3</string>
     <string name="git_media_sync_running">Syncing attachments with %1$s…</string>
     <string name="git_media_sync_completed">Attachments synced with %1$s</string>
-    <string name="git_media_sync_conflicts">%1$d attachment conflicts</string>
-    <string name="git_media_sync_needs_config">Complete your %1$s settings and credentials.</string>
-    <string name="git_media_sync_failed">Attachment sync failed. %1$s</string>
+    <plurals name="git_media_sync_conflicts">
+        <item quantity="one">%1$d attachment conflict</item>
+        <item quantity="other">%1$d attachment conflicts</item>
+    </plurals>
+    <string name="git_media_sync_needs_config">Complete your %1$s settings and credentials</string>
+    <string name="git_media_sync_failed_generic">Attachment sync failed</string>
+    <string name="git_media_sync_update_failed">Could not save attachment sync setting</string>
     <string name="git_media_conflict_title">Attachment conflicts</string>
+    <string name="git_media_conflict_subtitle">Review and resolve attachment sync conflicts</string>
     <string name="git_media_conflict_loading">Reading attachment conflicts…</string>
+    <string name="git_media_conflict_load_failed">Could not read attachment conflicts. Please try again.</string>
     <string name="git_media_conflict_empty">There are no unresolved attachment conflicts on this page.</string>
     <string name="git_media_conflict_apply">Your choices apply during the next sync.</string>
     <string name="git_media_conflict_keep_local">Keep this device</string>
@@ -742,10 +803,6 @@
     <string name="settings_git_reset_repo_confirm_message">This will delete the local .git directory. Your memo files will not be affected, but you will need to re-initialize sync.</string>
     <string name="action_reset">Reset</string>
     <string name="settings_git_sync_conflict_summary">Sync conflict detected. Remote changes were kept.</string>
-    <string name="settings_git_conflict_dialog_title">Resolve Git Sync Conflict</string>
-    <string name="settings_git_conflict_dialog_message">%1$s\n\nChoose one:\n• Keep Local Version: force push local commits to remote.\n• Use Remote Version: reset local branch to remote history.\nUnpushed local commits may be discarded depending on your choice.</string>
-    <string name="settings_git_conflict_use_remote">Use Remote Version</string>
-    <string name="settings_git_conflict_keep_local">Keep Local Version</string>
     <string name="settings_git_sync_on_refresh">Sync on Refresh</string>
     <string name="settings_git_sync_on_refresh_subtitle">Trigger git sync when pulling to refresh</string>
 
@@ -987,8 +1044,6 @@
     <string name="sync_center_error">Error: %1$s</string>
     <string name="sync_center_idle_title">No sync session</string>
     <string name="sync_center_idle_prompt">Open Sync Center with a workspace to load session and conflicts.</string>
-    <string name="sync_center_settings_entry_title">Sync Center</string>
-    <string name="sync_center_settings_entry_subtitle">Configuration, session, conflicts, and recovery (dark shell until cutover)</string>
 
     <string name="widget_snapshot_unavailable">Open Lomo to refresh this widget.</string>
     <string name="widget_redacted_preview">Unlock Lomo to view this memo.</string>
@@ -1001,7 +1056,6 @@
     <string name="review_sort_past">Review past</string>
     <string name="review_sort_random">Completely random</string>
     <string name="review_invalid_dates">Start date must not be later than end date</string>
-    <string name="review_apply_options">Apply and restart review</string>
     <string name="review_no_matches_title">No matching memos</string>
     <string name="review_no_matches_desc">Adjust the review filters to include more memos</string>
 

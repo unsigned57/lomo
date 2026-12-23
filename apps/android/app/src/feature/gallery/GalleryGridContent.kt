@@ -15,21 +15,29 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
+import coil3.compose.AsyncImagePainter
 import coil3.compose.rememberConstraintsSizeResolver
 import com.lomo.app.benchmark.BenchmarkAnchorContract
 import com.lomo.app.feature.image.lomoSizedImageRequest
+import com.lomo.app.presentation.markdown.MemoVideoPoster
+import com.lomo.app.util.isVideoAttachment
 import com.lomo.domain.model.ImagePreviewTier
 import com.lomo.ui.benchmark.benchmarkAnchor
 import com.lomo.ui.component.image.RetainedAsyncImage
@@ -50,7 +58,7 @@ fun GalleryGridContent(
     onItemAccess: (Int) -> Unit,
     aspectByMemoId: ImmutableMap<String, Float>,
     contentPadding: PaddingValues,
-    onCellClick: (memoId: String, imageIndex: Int) -> Unit,
+    onCellClick: (GallerySelection) -> Unit,
     onShowMenu: (GalleryUiItem) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -61,10 +69,12 @@ fun GalleryGridContent(
             planPagedGalleryMosaic(memos, aspectByMemoId)
         }
     val cellContext =
-        remember(memoById, onCellClick, onShowMenu) {
+        remember(memoById, memoIndexById, onCellClick, onShowMenu) {
             GalleryMosaicCellContext(
                 memoById = memoById,
-                onCellClick = onCellClick,
+                onCellClick = { id, image ->
+                    onCellClick(GallerySelection(id, memoIndexById.getValue(id), image))
+                },
                 onShowMenu = onShowMenu,
             )
         }
@@ -214,6 +224,11 @@ private fun GalleryGridCell(
         }
     }
 
+    val primaryPlaceholderColor =
+        item.primaryImageGeometry?.placeholderArgb?.let(::Color)
+            ?: MaterialTheme.colorScheme.surfaceContainerHigh
+    val fallbackContainerColor = MaterialTheme.colorScheme.surfaceContainerHigh
+
     Box(
         modifier =
         modifier
@@ -221,7 +236,6 @@ private fun GalleryGridCell(
             // harness resolves a settled clickable cell directly.
             .benchmarkAnchor(BenchmarkAnchorContract.galleryCell(item.memoId))
             .clip(GALLERY_GRID_CELL_SHAPE)
-            .background(item.primaryImageGeometry?.placeholderArgb?.let { Color(it) } ?: Color.Transparent)
             .combinedClickable(
                 onClick = {
                     onCellClick(
@@ -235,19 +249,13 @@ private fun GalleryGridCell(
                 },
             ),
     ) {
-        if (thumbHashBitmap != null) {
-            Image(
-                bitmap = thumbHashBitmap,
-                contentDescription = null,
-                contentScale = ContentScale.Crop,
-                modifier = Modifier.fillMaxSize(),
-            )
-        }
         if (imageUrls.size == 1) {
             GalleryGridImage(
                 memoId = item.memoId,
                 imageUrl = layout.firstImageUrl,
                 imageIndex = 0,
+                placeholderColor = primaryPlaceholderColor,
+                thumbHashBitmap = thumbHashBitmap,
             )
         } else {
             HorizontalPager(
@@ -259,6 +267,8 @@ private fun GalleryGridCell(
                     memoId = item.memoId,
                     imageUrl = imageUrls[page],
                     imageIndex = page,
+                    placeholderColor = if (page == 0) primaryPlaceholderColor else fallbackContainerColor,
+                    thumbHashBitmap = if (page == 0) thumbHashBitmap else null,
                 )
             }
         }
@@ -295,28 +305,59 @@ private fun galleryMosaicSpanSize(cellSize: Int, spacingPx: Int, span: Int): Int
 }
 
 @Composable
-private fun GalleryGridImage(memoId: String, imageUrl: String, imageIndex: Int) {
+private fun GalleryGridImage(
+    memoId: String,
+    imageUrl: String,
+    imageIndex: Int,
+    placeholderColor: Color,
+    thumbHashBitmap: ImageBitmap?,
+) {
+    if (imageUrl.isVideoAttachment()) {
+        MemoVideoPoster(imageUrl, Modifier.fillMaxSize())
+        return
+    }
     val sizeResolver = rememberConstraintsSizeResolver()
     val context = LocalContext.current
+    var isLoaded by remember(imageUrl) { mutableStateOf(false) }
     val model = remember(imageUrl, context, sizeResolver) {
         lomoSizedImageRequest(context, imageUrl) {
             size(sizeResolver)
             imagePreviewTier(ImagePreviewTier.Grid)
         }
     }
-    RetainedAsyncImage(
-        model = model,
-        contentDescription = null,
-        contentScale = ContentScale.Crop,
+    Box(
         modifier =
         Modifier
             .fillMaxSize()
-            .then(sizeResolver)
-            .rememberGallerySharedElementModifier(
-                memoId = memoId,
-                imageIndex = imageIndex,
-            ),
-    )
+            .then(if (isLoaded) Modifier else Modifier.background(placeholderColor)),
+    ) {
+        if (!isLoaded && thumbHashBitmap != null) {
+            Image(
+                bitmap = thumbHashBitmap,
+                contentDescription = null,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize(),
+            )
+        }
+        RetainedAsyncImage(
+            model = model,
+            contentDescription = null,
+            contentScale = ContentScale.Crop,
+            onState = { state ->
+                if (state is AsyncImagePainter.State.Success) {
+                    isLoaded = true
+                }
+            },
+            modifier =
+            Modifier
+                .fillMaxSize()
+                .then(sizeResolver)
+                .rememberGallerySharedElementModifier(
+                    memoId = memoId,
+                    imageIndex = imageIndex,
+                ),
+        )
+    }
 }
 
 @Composable

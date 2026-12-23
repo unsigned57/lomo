@@ -1,6 +1,11 @@
 package com.lomo.ui.component.common
 
 import androidx.compose.foundation.lazy.LazyListLayoutInfo
+import kotlin.math.roundToInt
+
+private const val SCROLLABLE_SPAN_EPSILON = 1e-4f
+private const val DRAG_ANCHOR_EPSILON = 1e-4f
+private const val BOTTOM_EDGE_EPSILON = 1e-3f
 
 internal data class LazyListScrollbarVisibleItem(val index: Int, val offset: Int, val size: Int)
 
@@ -8,56 +13,134 @@ internal data class LazyListScrollbarSnapshot(
     val totalItemsCount: Int,
     val viewportStartOffset: Int,
     val viewportEndOffset: Int,
+    val beforeContentPadding: Int = 0,
+    val afterContentPadding: Int = 0,
+    val mainAxisItemSpacing: Int = 0,
     val canScrollBackward: Boolean,
     val canScrollForward: Boolean,
     val visibleItems: List<LazyListScrollbarVisibleItem>,
 )
 
-internal data class LazyListScrollbarMetrics(
+internal data class LazyListScrollbarDragAnchor(
     val totalItemsCount: Int,
-    val scrollTargetItemsCount: Int = totalItemsCount,
-    val viewportSizePx: Int,
-    val effectiveVisibleSpan: Float,
-    val scrollFraction: Float,
-    val firstVisibleItemSizePx: Int = 0,
+    val anchorFraction: Float,
+    val anchorTopProgress: Float,
+    val maxTopProgress: Float,
 ) {
-    fun targetForFraction(fraction: Float): LazyListScrollTarget {
-        if (totalItemsCount <= 0) {
+    fun targetForFraction(
+        fraction: Float,
+        scrollTargetItemsCount: Int = totalItemsCount,
+        currentMetrics: LazyListScrollbarMetrics? = null,
+    ): LazyListScrollTarget {
+        if (totalItemsCount <= 0 || scrollTargetItemsCount <= 0) {
             return LazyListScrollTarget(index = 0, scrollOffsetPx = 0)
         }
         val safeFraction = fraction.coerceIn(0f, 1f)
-        val maxScrollableIndex =
-            (totalItemsCount.toFloat() - effectiveVisibleSpan.coerceAtLeast(1f)).coerceAtLeast(1f)
-        val targetContinuousIndex = safeFraction * maxScrollableIndex
-        val targetIndex = targetContinuousIndex.toInt().coerceIn(0, totalItemsCount - 1)
-        val intraFraction = (targetContinuousIndex - targetIndex).coerceIn(0f, 1f)
-        val intraOffsetPx =
-            if (firstVisibleItemSizePx > 0) {
-                (intraFraction * firstVisibleItemSizePx).toInt().coerceAtLeast(0)
-            } else {
-                0
-            }
-        return clampTargetToMaterializedItems(
-            LazyListScrollTarget(
-                index = targetIndex,
-                scrollOffsetPx = intraOffsetPx,
-            ),
-        )
-    }
-
-    private fun clampTargetToMaterializedItems(target: LazyListScrollTarget): LazyListScrollTarget {
-        if (scrollTargetItemsCount <= 0) {
+        if (safeFraction <= DRAG_ANCHOR_EPSILON) {
             return LazyListScrollTarget(index = 0, scrollOffsetPx = 0)
         }
         val maxTargetIndex =
             (scrollTargetItemsCount - 1)
-                .coerceAtMost((totalItemsCount - 1).coerceAtLeast(0))
+                .coerceAtMost(totalItemsCount - 1)
                 .coerceAtLeast(0)
-        return if (target.index <= maxTargetIndex) {
-            target
-        } else {
-            LazyListScrollTarget(index = maxTargetIndex, scrollOffsetPx = 0)
+        if (safeFraction >= 1f - BOTTOM_EDGE_EPSILON && scrollTargetItemsCount >= totalItemsCount) {
+            return resolveBottomEdgeTarget(
+                lastIndex = totalItemsCount - 1,
+                currentMetrics = currentMetrics,
+            )
         }
+
+        val targetContinuousIndex =
+            interpolateContinuousIndex(safeFraction)
+                .coerceIn(0f, (totalItemsCount.toFloat() - DRAG_ANCHOR_EPSILON).coerceAtLeast(0f))
+        val rawTargetIndex = targetContinuousIndex.toInt().coerceIn(0, totalItemsCount - 1)
+        if (rawTargetIndex > maxTargetIndex) {
+            return LazyListScrollTarget(index = maxTargetIndex, scrollOffsetPx = 0)
+        }
+        val intraFraction = (targetContinuousIndex - rawTargetIndex).coerceIn(0f, 1f)
+        val targetStridePx = currentMetrics?.visibleItemStridePx(rawTargetIndex)
+        val intraOffsetPx =
+            if (targetStridePx != null && targetStridePx > 0) {
+                (intraFraction * targetStridePx)
+                    .roundToInt()
+                    .coerceIn(0, (targetStridePx - 1).coerceAtLeast(0))
+            } else {
+                0
+            }
+        return LazyListScrollTarget(index = rawTargetIndex, scrollOffsetPx = intraOffsetPx)
+    }
+
+    private fun interpolateContinuousIndex(safeFraction: Float): Float = if (safeFraction <= anchorFraction) {
+        if (anchorFraction <= DRAG_ANCHOR_EPSILON) {
+            0f
+        } else {
+            (safeFraction / anchorFraction) * anchorTopProgress
+        }
+    } else {
+        val remainingFraction = 1f - anchorFraction
+        if (remainingFraction <= DRAG_ANCHOR_EPSILON) {
+            maxTopProgress
+        } else {
+            anchorTopProgress +
+                ((safeFraction - anchorFraction) / remainingFraction) *
+                (maxTopProgress - anchorTopProgress)
+        }
+    }
+
+    private fun resolveBottomEdgeTarget(
+        lastIndex: Int,
+        currentMetrics: LazyListScrollbarMetrics?,
+    ): LazyListScrollTarget {
+        val lastItemSizePx = currentMetrics?.visibleItemSizePx(lastIndex)
+        val bottomOffsetPx =
+            if (lastItemSizePx != null && currentMetrics.viewportSizePx > 0) {
+                (lastItemSizePx - currentMetrics.viewportSizePx).coerceAtLeast(0)
+            } else {
+                0
+            }
+        return LazyListScrollTarget(index = lastIndex, scrollOffsetPx = bottomOffsetPx)
+    }
+}
+
+internal data class LazyListScrollbarMetrics(
+    val totalItemsCount: Int,
+    val scrollTargetItemsCount: Int = totalItemsCount,
+    val viewportSizePx: Int,
+    val firstProgress: Float = 0f,
+    val effectiveVisibleSpan: Float,
+    val scrollFraction: Float,
+    val mainAxisItemSpacing: Int = 0,
+    val visibleItems: List<LazyListScrollbarVisibleItem> = emptyList(),
+) {
+    fun createDragAnchor(): LazyListScrollbarDragAnchor {
+        val maxContinuousTop = (totalItemsCount.toFloat() - DRAG_ANCHOR_EPSILON).coerceAtLeast(0f)
+        val estimatedEndTop =
+            (totalItemsCount.toFloat() - effectiveVisibleSpan.coerceAtLeast(0f))
+                .coerceIn(0f, maxContinuousTop)
+        val safeAnchorTop = firstProgress.coerceIn(0f, maxContinuousTop)
+        return LazyListScrollbarDragAnchor(
+            totalItemsCount = totalItemsCount,
+            anchorFraction = scrollFraction.coerceIn(0f, 1f),
+            anchorTopProgress = safeAnchorTop,
+            maxTopProgress = maxOf(safeAnchorTop, estimatedEndTop),
+        )
+    }
+
+    fun targetForFraction(fraction: Float): LazyListScrollTarget = createDragAnchor().targetForFraction(
+        fraction = fraction,
+        scrollTargetItemsCount = scrollTargetItemsCount,
+        currentMetrics = this,
+    )
+
+    internal fun visibleItemSizePx(index: Int): Int? {
+        val item = visibleItems.firstOrNull { it.index == index } ?: return null
+        return item.size.takeIf { it > 0 }
+    }
+
+    internal fun visibleItemStridePx(index: Int): Int? {
+        val size = visibleItemSizePx(index) ?: return null
+        val trailingSpacing = if (index < totalItemsCount - 1) mainAxisItemSpacing.coerceAtLeast(0) else 0
+        return (size + trailingSpacing).coerceAtLeast(1)
     }
 }
 
@@ -72,9 +155,9 @@ internal class LazyListScrollbarEstimator {
                 snapshotTotalItemsCount = snapshot.totalItemsCount,
                 totalItemsCountOverride = totalItemsCountOverride,
             )
-        val viewportSize =
+        val rawViewportSize =
             (snapshot.viewportEndOffset - snapshot.viewportStartOffset).coerceAtLeast(0)
-        if (snapshot.visibleItems.isEmpty() || viewportSize <= 0 || totalItemsCount <= 0) {
+        if (snapshot.visibleItems.isEmpty() || rawViewportSize <= 0 || totalItemsCount <= 0) {
             return null
         }
         val canScrollForward = snapshot.canScrollForward || totalItemsCount > snapshot.totalItemsCount
@@ -82,33 +165,50 @@ internal class LazyListScrollbarEstimator {
             return null
         }
 
-        val firstVisible = snapshot.visibleItems.first()
-        val firstVisibleItemScrollOffsetPx =
-            (snapshot.viewportStartOffset - firstVisible.offset).coerceAtLeast(0)
-        val firstVisibleItemSizePx = firstVisible.size.coerceAtLeast(1)
-        val intraFirst =
-            (firstVisibleItemScrollOffsetPx.toFloat() / firstVisibleItemSizePx.toFloat()).coerceIn(0f, 0.999f)
-        val firstProgress = firstVisible.index.coerceAtLeast(0).toFloat() + intraFirst
+        val contentBounds = resolveContentBounds(snapshot)
+        val contentViewportSize = (contentBounds.endOffset - contentBounds.startOffset).coerceAtLeast(1)
+        val itemSpacing = snapshot.mainAxisItemSpacing.coerceAtLeast(0)
 
-        val lastVisible = snapshot.visibleItems.last()
-        val lastVisibleItemVisiblePx =
-            (snapshot.viewportEndOffset - lastVisible.offset).coerceIn(0, lastVisible.size)
-        val lastVisibleItemSizePx = lastVisible.size.coerceAtLeast(1)
-        val intraLast =
-            (lastVisibleItemVisiblePx.toFloat() / lastVisibleItemSizePx.toFloat()).coerceIn(0f, 1f)
-        val lastProgress = lastVisible.index.coerceAtLeast(0).toFloat() + intraLast
+        val firstVisible =
+            findFirstContentItem(
+                visibleItems = snapshot.visibleItems,
+                contentStartOffset = contentBounds.startOffset,
+                totalItemsCount = totalItemsCount,
+                itemSpacing = itemSpacing,
+            )
+        val firstStridePx = resolveItemStridePx(firstVisible, totalItemsCount, itemSpacing)
+        val firstScrolledPx = (contentBounds.startOffset - firstVisible.offset).coerceIn(0, firstStridePx)
+        val firstProgress =
+            firstVisible.index.coerceAtLeast(0).toFloat() +
+                firstScrolledPx.toFloat() / firstStridePx.toFloat()
 
-        val effectiveSpan = (lastProgress - firstProgress).coerceAtLeast(1f)
-        val maxScrollableIndex =
-            (totalItemsCount.toFloat() - effectiveSpan).coerceAtLeast(1f)
+        val lastVisible =
+            findLastContentItem(
+                visibleItems = snapshot.visibleItems,
+                contentEndOffset = contentBounds.endOffset,
+            )
+        val lastStridePx = resolveItemStridePx(lastVisible, totalItemsCount, itemSpacing)
+        val lastVisiblePx = (contentBounds.endOffset - lastVisible.offset).coerceIn(0, lastStridePx)
+        val lastProgress =
+            lastVisible.index.coerceAtLeast(0).toFloat() +
+                lastVisiblePx.toFloat() / lastStridePx.toFloat()
 
-        val rawFraction = (firstProgress / maxScrollableIndex).coerceIn(0f, 1f)
+        val itemsAbove = firstProgress.coerceAtLeast(0f)
+        val itemsBelow = (totalItemsCount.toFloat() - lastProgress).coerceAtLeast(0f)
+        val scrollableSpan = itemsAbove + itemsBelow
+        val rawFraction =
+            if (scrollableSpan <= SCROLLABLE_SPAN_EPSILON) {
+                if (!snapshot.canScrollBackward) 0f else 1f
+            } else {
+                (itemsAbove / scrollableSpan).coerceIn(0f, 1f)
+            }
         val boundaryFraction =
             resolveLazyListThumbFractionAtBoundaries(
                 rawFraction = rawFraction,
                 canScrollBackward = snapshot.canScrollBackward,
                 canScrollForward = canScrollForward,
             )
+        val effectiveSpan = (lastProgress - firstProgress).coerceAtLeast(0f)
 
         return LazyListScrollbarMetrics(
             totalItemsCount = totalItemsCount,
@@ -117,13 +217,54 @@ internal class LazyListScrollbarEstimator {
                 totalItemsCount = totalItemsCount,
                 scrollTargetItemsCountOverride = scrollTargetItemsCountOverride,
             ),
-            viewportSizePx = viewportSize,
+            viewportSizePx = contentViewportSize,
+            firstProgress = firstProgress,
             effectiveVisibleSpan = effectiveSpan,
             scrollFraction = boundaryFraction,
-            firstVisibleItemSizePx = firstVisibleItemSizePx,
+            mainAxisItemSpacing = itemSpacing,
+            visibleItems = snapshot.visibleItems,
         )
     }
 }
+
+private data class ContentViewportBounds(val startOffset: Int, val endOffset: Int)
+
+private fun resolveContentBounds(snapshot: LazyListScrollbarSnapshot): ContentViewportBounds {
+    val beforePadding = snapshot.beforeContentPadding.coerceAtLeast(0)
+    val afterPadding = snapshot.afterContentPadding.coerceAtLeast(0)
+    val candidateStart = snapshot.viewportStartOffset + beforePadding
+    val candidateEnd = snapshot.viewportEndOffset - afterPadding
+    return if (candidateEnd > candidateStart) {
+        ContentViewportBounds(startOffset = candidateStart, endOffset = candidateEnd)
+    } else {
+        ContentViewportBounds(startOffset = snapshot.viewportStartOffset, endOffset = snapshot.viewportEndOffset)
+    }
+}
+
+private fun resolveItemStridePx(item: LazyListScrollbarVisibleItem, totalItemsCount: Int, itemSpacing: Int): Int {
+    val trailingSpacing = if (item.index < totalItemsCount - 1) itemSpacing else 0
+    return (item.size + trailingSpacing).coerceAtLeast(1)
+}
+
+private fun findFirstContentItem(
+    visibleItems: List<LazyListScrollbarVisibleItem>,
+    contentStartOffset: Int,
+    totalItemsCount: Int,
+    itemSpacing: Int,
+): LazyListScrollbarVisibleItem = visibleItems.firstOrNull { item ->
+    item.size > 0 && item.offset + resolveItemStridePx(item, totalItemsCount, itemSpacing) > contentStartOffset
+} ?: visibleItems.firstOrNull { item ->
+    item.offset + resolveItemStridePx(item, totalItemsCount, itemSpacing) > contentStartOffset
+} ?: visibleItems.last()
+
+private fun findLastContentItem(
+    visibleItems: List<LazyListScrollbarVisibleItem>,
+    contentEndOffset: Int,
+): LazyListScrollbarVisibleItem = visibleItems.lastOrNull { item ->
+    item.size > 0 && item.offset < contentEndOffset
+} ?: visibleItems.lastOrNull { item ->
+    item.offset < contentEndOffset
+} ?: visibleItems.first()
 
 private fun resolveEffectiveTotalItemsCount(snapshotTotalItemsCount: Int, totalItemsCountOverride: Int?): Int = maxOf(
     snapshotTotalItemsCount.coerceAtLeast(0),
@@ -142,6 +283,9 @@ internal fun LazyListLayoutInfo.toLazyListScrollbarSnapshot(
     totalItemsCount = totalItemsCount,
     viewportStartOffset = viewportStartOffset,
     viewportEndOffset = viewportEndOffset,
+    beforeContentPadding = beforeContentPadding,
+    afterContentPadding = afterContentPadding,
+    mainAxisItemSpacing = mainAxisItemSpacing,
     canScrollBackward = canScrollBackward,
     canScrollForward = canScrollForward,
     visibleItems =

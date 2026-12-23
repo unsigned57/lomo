@@ -1,86 +1,55 @@
 package com.lomo.data.engine
 
 import com.lomo.data.testing.DataFunSpec
+import com.lomo.data.testing.workspaceTest
+import com.lomo.nativebridge.SafDocCacheHandle
 import io.kotest.matchers.shouldBe
 
 class DocumentListingCacheTest : DataFunSpec() {
     init {
-        test("large directory hints evict older L1 listings while persisting into L2 handleStore") {
-            val l2 = InMemorySafDocumentHandleStore()
-            val cache = DocumentListingCache(handleStore = l2)
-            val files = (1..2_200).associate { index ->
-                "$index.jpg" to "${"id/".repeat(330)}/$index"
-            }
-            cache.rememberCompleteListing("tree", "old", files)
-            cache.rememberCompleteListing("tree", "recent", files)
-
-            cache.snapshot("tree", "old") shouldBe null
-            cache.snapshot("tree", "recent")?.get("1.jpg") shouldBe files["1.jpg"]
-            // Even after L1 eviction, L2 serves the handle.
-            cache.lookupChild("tree", "old", "1.jpg") shouldBe files["1.jpg"]
-
-            // Stale child invalidation removes from L2 and clears L1 parent.
-            cache.invalidateChild("tree", "recent", "1.jpg", files["1.jpg"])
-            cache.snapshot("tree", "recent") shouldBe null
-            cache.lookupChild("tree", "recent", "1.jpg") shouldBe null
-
-            cache.clear()
-            l2.get("tree", "old", "1.jpg") shouldBe null
-        }
-
-        test("many small directories evict the least recently used hint") {
+        test("before a database is mounted, the retained working set is bounded by 128 directories") {
             val cache = DocumentListingCache()
-            repeat(128) { index ->
-                cache.rememberCompleteListing("tree", "$index", mapOf("photo.jpg" to "photo-$index"))
+            val folders = (1..180).map { "folder-$it" }
+            for (folder in folders) {
+                cache.observe(folder, listOf(SafCachedChild("photo.jpg", "id-$folder")))
             }
-            cache.snapshot("tree", "0")?.get("photo.jpg") shouldBe "photo-0"
 
-            cache.rememberCompleteListing("tree", "new", mapOf("photo.jpg" to "photo-new"))
+            val available = folders.count { cache.lookupChild(TREE, it, "photo.jpg") is ChildLookup.Found }
+            (available in 1..128) shouldBe true
+            cache.lookupChild(TREE, folders.last(), "photo.jpg") shouldBe ChildLookup.Found("id-${folders.last()}")
+        }
 
-            cache.snapshot("tree", "1") shouldBe null
-            cache.snapshot("tree", "0")?.get("photo.jpg") shouldBe "photo-0"
-            cache.snapshot("tree", "new")?.get("photo.jpg") shouldBe "photo-new"
+        test(
+            "two listings of over four MiB each cannot both stay resident and a mounted cache can still recover them",
+        ) {
+            val rows = (1..2_200).map { SafCachedChild("$it.jpg", "id/".repeat(330) + it) }
+            val folders = listOf("first", "second")
+            val unbound = DocumentListingCache()
+            folders.forEach { unbound.observe(it, rows) }
+            val retained = folders.count { unbound.lookupChild(TREE, it, "1.jpg") is ChildLookup.Found }
+            (retained <= 1) shouldBe true
+            workspaceTest { root ->
+                NativeSafDocumentHandleStore(SafDocCacheHandle.open(root.absolutePath)).use { store ->
+                    val cache = DocumentListingCache(store)
+                    folders.forEach { cache.observe(it, rows) }
+                    val first = rows.first()
+                    for (folder in folders) {
+                        cache.lookupChild(TREE, folder, first.displayName) shouldBe ChildLookup.Found(first.documentId)
+                    }
+                    cache.invalidateChild(TREE, "first", first.displayName, first.documentId)
+                    cache.lookupChild(TREE, "first", first.displayName) shouldBe ChildLookup.Unknown
+                    cache.clear()
+                    cache.lookupChild(TREE, "second", first.displayName) shouldBe ChildLookup.Unknown
+                }
+            }
         }
     }
 }
 
-internal class InMemorySafDocumentHandleStore : SafDocumentHandleStore {
-    private val map = linkedMapOf<Triple<String, String, String>, SafCachedChild>()
-
-    @Synchronized
-    override fun get(treeUri: String, parentDocId: String, displayName: String): SafCachedChild? =
-        map[Triple(treeUri, parentDocId, displayName)]
-
-    @Synchronized
-    override fun upsertBatch(treeUri: String, parentDocId: String, children: List<SafCachedChild>) {
-        for (child in children) {
-            map[Triple(treeUri, parentDocId, child.displayName)] = child
-        }
-    }
-
-    @Synchronized
-    override fun deleteEntry(treeUri: String, parentDocId: String, displayName: String) {
-        map.remove(Triple(treeUri, parentDocId, displayName))
-    }
-
-    @Synchronized
-    override fun deleteSubtree(treeUri: String, documentId: String) {
-        val it = map.entries.iterator()
-        while (it.hasNext()) {
-            val (key, value) = it.next()
-            if (key.first == treeUri && (key.second == documentId || value.documentId == documentId)) {
-                it.remove()
-            }
-        }
-    }
-
-    @Synchronized
-    override fun clearTree(treeUri: String) {
-        val it = map.keys.iterator()
-        while (it.hasNext()) {
-            if (it.next().first == treeUri) it.remove()
-        }
-    }
-
-    override fun close() = Unit
+private fun DocumentListingCache.observe(folder: String, files: List<SafCachedChild>) {
+    val listing = beginCompleteListing(TREE, folder, folder)
+    files.forEach(listing::record)
+    listing.finish()
 }
+
+private const val TREE = "content://provider/tree/library"

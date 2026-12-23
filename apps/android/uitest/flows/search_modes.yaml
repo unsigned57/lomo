@@ -1,0 +1,61 @@
+# Pinyin matching, combined filters and clearing filters must keep the same query.
+appId: com.lomo.app
+---
+- runFlow: setup_workspace.yaml
+- evalScript: ${output.run = String(Date.now())}
+- runFlow: common/new_memo.yaml
+- tapOn:
+    id: "benchmark_input_editor"
+- setClipboard: "八达岭长城 ${output.run}"
+- pasteText
+- hideKeyboard
+- tapOn:
+    id: "benchmark_input_submit"
+- assertVisible: "八达岭长城 ${output.run}"
+- runFlow: common/new_memo.yaml
+- tapOn:
+    id: "benchmark_input_editor"
+- setClipboard: "- [ ] 八达岭长城 游记 ${output.run}"
+- pasteText
+- hideKeyboard
+- tapOn:
+    id: "benchmark_input_submit"
+- assertVisible: "(?s).*八达岭长城 游记 ${output.run}.*"
+- tapOn:
+    id: "benchmark_main_search_button"
+- assertVisible: "Type to search"
+- assertVisible: "Exact"
+- assertVisible: "Fuzzy search"
+- inputText: "bdlcc"
+- assertVisible: "No results found"
+- assertNotVisible: "八达岭长城 ${output.run}"
+- assertNotVisible: "Exact"
+- tapOn: "Switch to fuzzy search"
+- assertVisible: "八达岭长城 ${output.run}"
+- assertVisible: "bdlcc"
+- assertVisible: "(?s).*八达岭长城 游记 ${output.run}.*"
+- takeScreenshot: pinyin-search-result
+- tapOn: "Filter results"
+- tapOn: "Todo"
+- assertVisible: "Has"
+- back
+- assertVisible: "Filter applied"
+- assertVisible: "(?s).*八达岭长城 游记 ${output.run}.*"
+- assertNotVisible: "八达岭长城 ${output.run}"
+- tapOn: "Filter applied"
+- tapOn: "Attachment"
+- back
+- assertVisible: "No results found"
+- assertVisible: "bdlcc"
+- tapOn: "Clear"
+- assertVisible: "(?s).*八达岭长城 游记 ${output.run}.*"
+- assertVisible: "八达岭长城 ${output.run}"
+- assertVisible: "bdlcc"
+- tapOn:
+    id: "benchmark_search_clear"
+- tapOn:
+    id: "benchmark_search_input"
+- tapOn: "Exact"
+- inputText: "bdlcc"
+- assertVisible: "No results found"
+- assertNotVisible: "八达岭长城 ${output.run}"

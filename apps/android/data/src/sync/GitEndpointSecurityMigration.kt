@@ -28,57 +28,26 @@ internal class GitEndpointSecurityMigration(
 ) {
     suspend fun migrateIfNeeded() {
         val remote = dataStore.gitRemoteUrl.first()?.trim().orEmpty()
-        if (remote.isEmpty()) {
-            return
-        }
-        when (val parsed = LegacyGitUserinfoEndpoint.parse(remote)) {
-            null -> Unit
-            is LegacyGitUserinfoEndpoint.Trusted -> migrateTrusted(remote, parsed)
-            LegacyGitUserinfoEndpoint.Untrusted -> refuseUntrusted(remote)
-        }
-    }
-
-    private suspend fun migrateTrusted(remote: String, parsed: LegacyGitUserinfoEndpoint.Trusted) {
-        // Credentials land first: a crash between writes leaves the poisoned URL in place,
-        // so the next pass re-extracts instead of losing the secret.
-        parsed.password?.let { credentialRepository.writeSecret(CredentialField.GIT_TOKEN, it) }
-        parsed.username?.let { credentialRepository.writeSecret(CredentialField.GIT_USERNAME, it) }
-        dataStore.updateGitRemoteUrl(parsed.sanitizedUrl)
-        purgePoisonedSurfaces()
-        Timber.w(
-            "Git remote userinfo migrated to credential store (url=%s)",
-            redactUserinfo(remote),
-        )
-    }
-
-    private suspend fun refuseUntrusted(remote: String) {
-        dataStore.updateGitRemoteUrl(null)
-        purgePoisonedSurfaces()
-        Timber.w(
-            "Git remote dropped: untrusted legacy endpoint needs reconfiguration (url=%s)",
-            redactUserinfo(remote),
-        )
-    }
-
-    private suspend fun purgePoisonedSurfaces() {
+        val endpoint = LegacyGitUserinfoEndpoint.parse(remote) ?: return
+        // The old URL is also the retry marker. Retire old work before changing any identity
+        // and commit the sanitized URL last, after both credentials have been secured.
         identityReset.resetIdentityScopedSyncState()
-    }
+        when (endpoint) {
+            is LegacyGitUserinfoEndpoint.Trusted -> {
+                credentialRepository.writeSecrets(
+                    buildMap {
+                        endpoint.password?.let { put(CredentialField.GIT_TOKEN, it) }
+                        endpoint.username?.let { put(CredentialField.GIT_USERNAME, it) }
+                    },
+                )
+                dataStore.updateGitRemoteUrl(endpoint.sanitizedUrl)
+                Timber.w("Git remote userinfo migrated to credential store")
+            }
 
-    private companion object {
-        private fun redactUserinfo(url: String): String {
-            val schemeEnd = url.indexOf("://")
-            if (schemeEnd < 0) {
-                return "<redacted>"
+            LegacyGitUserinfoEndpoint.Untrusted -> {
+                dataStore.updateGitRemoteUrl(null)
+                Timber.w("Untrusted legacy Git endpoint removed. Reconfiguration required.")
             }
-            val authorityStart = schemeEnd + 3
-            val authorityEnd =
-                url.indexOf('/', authorityStart).takeIf { it >= 0 } ?: url.length
-            val authority = url.substring(authorityStart, authorityEnd)
-            val at = authority.lastIndexOf('@')
-            if (at < 0) {
-                return url
-            }
-            return url.substring(0, authorityStart) + "***@" + url.substring(authorityEnd)
         }
     }
 }

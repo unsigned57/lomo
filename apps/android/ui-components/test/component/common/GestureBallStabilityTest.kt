@@ -4,18 +4,6 @@ import com.lomo.domain.model.QuickBallGesture
 import com.lomo.ui.testing.UiComponentsFunSpec
 import io.kotest.matchers.shouldBe
 
-/*
- * Behavior Contract:
- * Capability: stable directional feedback near the swipe threshold; owning layer: ui-components; priority: P1.
- * Scenarios:
- * - Given an armed swipe, when a finger jitters below the activation threshold, then it stays armed.
- * - Given an armed swipe, when returned near the center, then release cancels the action.
- * Observable outcomes: candidate and release gesture, including canceled release.
- * TDD proof: RED /tmp/lomo-ui-red.stdout: the armed UP candidate became null at 23px.
- * GREEN: ./kotlin test --include-module=app --include-module=domain --include-module=ui-components;
- * /tmp/lomo-ui-green.stdout, all 1799 tests passed across the four module targets.
- * Excludes: Android touch dispatch, rendered spring frames and physical haptics.
- */
 class GestureBallStabilityTest : UiComponentsFunSpec() {
     init {
         test("given an armed swipe when jitter crosses the activation edge then feedback stays stable") {

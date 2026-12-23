@@ -3,7 +3,7 @@
 //! Import stages a complete generation before activation and rejects invalid paths,
 //! duplicate entries, compression bombs, corrupt contents and unsupported versions.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -162,10 +162,10 @@ fn extract_entry_to_staging(
 
 fn load_and_verify_manifest(
     staging_root: &Path,
-    extracted_paths: &[String],
+    mut unlisted: HashSet<String>,
 ) -> Result<ArchiveManifestV2, LomoError> {
     let manifest_path = staging_root.join(ARCHIVE_MANIFEST_ENTRY);
-    if !manifest_path.is_file() {
+    if !unlisted.remove(ARCHIVE_MANIFEST_ENTRY) {
         return Err(validation(
             "unsupported_archive_version",
             "archive is missing ArchiveManifestV2 (old Kotlin ZIP rejected)",
@@ -195,34 +195,26 @@ fn load_and_verify_manifest(
         if entry.path == ARCHIVE_MANIFEST_ENTRY {
             continue;
         }
-        let path = staging_root.join(&entry.path);
-        if !path.is_file() {
+        let name = reject_zip_path(&entry.path)?;
+        if !unlisted.remove(&name) {
             return Err(corruption(
                 "archive_manifest_missing_file",
                 "manifest lists a path that was not extracted",
             ));
         }
-        let (digest, size) = stream_sha256_and_size(&path)?;
+        let (digest, size) = stream_sha256_and_size(&staging_root.join(name))?;
         if size != entry.size || digest != entry.digest {
             return Err(corruption(
                 "archive_entry_checksum_mismatch",
                 "extracted entry digest or size does not match manifest",
             ));
         }
-        reject_zip_path(&entry.path)?;
     }
-
-    let listed: BTreeSet<_> = manifest.entries.iter().map(|e| e.path.as_str()).collect();
-    for name in extracted_paths {
-        if name == ARCHIVE_MANIFEST_ENTRY {
-            continue;
-        }
-        if !listed.contains(name.as_str()) {
-            return Err(validation(
-                "archive_unlisted_entry",
-                "archive contains a file not listed in ArchiveManifestV2",
-            ));
-        }
+    if !unlisted.is_empty() {
+        return Err(validation(
+            "archive_unlisted_entry",
+            "archive contains a file not listed in ArchiveManifestV2",
+        ));
     }
     Ok(manifest)
 }
@@ -495,22 +487,44 @@ pub fn archive_inspect(
     archive_path: &Path,
     staging_root: &Path,
 ) -> Result<ArchiveInspectResult, LomoError> {
-    if staging_root.exists() {
-        return Err(validation(
-            "archive_staging_exists",
-            "staging root must not already exist",
-        ));
-    }
-    // Dup names must be rejected before ZipArchive collapses central records (last-wins IndexMap).
+    // Check the raw directory before ZipArchive collapses duplicate names.
     reject_duplicate_central_directory_names(archive_path)?;
-
-    fs::create_dir_all(staging_root).map_err(|error| {
+    let create_failed = |error| {
         storage(
             "archive_staging_create_failed",
             &format!("cannot create staging root: {error}"),
         )
+    };
+    if let Some(parent) = staging_root.parent() {
+        fs::create_dir_all(parent).map_err(create_failed)?;
+    }
+    // Only the successful creator owns this directory and may remove it.
+    fs::create_dir(staging_root).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::AlreadyExists {
+            validation(
+                "archive_staging_exists",
+                "staging root must not already exist",
+            )
+        } else {
+            create_failed(error)
+        }
     })?;
+    let result = extract_archive(archive_path, staging_root);
+    if let Err(error) = &result {
+        fs::remove_dir_all(staging_root).map_err(|cleanup| {
+            storage(
+                "archive_staging_cleanup_failed",
+                &format!("inspection failed ({error}); cannot remove staging: {cleanup}"),
+            )
+        })?;
+    }
+    result
+}
 
+fn extract_archive(
+    archive_path: &Path,
+    staging_root: &Path,
+) -> Result<ArchiveInspectResult, LomoError> {
     let file = File::open(archive_path).map_err(|error| {
         storage(
             "archive_open_failed",
@@ -524,8 +538,7 @@ pub fn archive_inspect(
         )
     })?;
 
-    let mut seen = BTreeSet::new();
-    let mut extracted_paths = Vec::new();
+    let mut extracted = HashSet::new();
     for index in 0..zip.len() {
         let mut entry = zip.by_index(index).map_err(|error| {
             corruption(
@@ -542,47 +555,20 @@ pub fn archive_inspect(
                 &format!("cannot decode zip entry {index} name: {error}"),
             )
         })?)?;
-        if !seen.insert(name.clone()) {
-            // Fail closed without leaving a half-extracted staging tree as a success path.
-            drop(fs::remove_dir_all(staging_root));
+        let destination = staging_root.join(&name);
+        if !extracted.insert(name) {
             return Err(validation(
                 "archive_duplicate_entry",
                 "archive contains duplicate entry paths",
             ));
         }
-        if let Err(error) = check_entry_budget(entry.compressed_size(), entry.size()) {
-            drop(fs::remove_dir_all(staging_root));
-            return Err(error);
-        }
-        if let Err(error) = extract_entry_to_staging(&mut entry, &staging_root.join(&name)) {
-            drop(fs::remove_dir_all(staging_root));
-            return Err(error);
-        }
-        extracted_paths.push(name);
+        check_entry_budget(entry.compressed_size(), entry.size())?;
+        extract_entry_to_staging(&mut entry, &destination)?;
     }
-
-    match load_and_verify_manifest(staging_root, &extracted_paths) {
-        Ok(manifest) => Ok(ArchiveInspectResult {
-            manifest,
-            staging_root: staging_root.to_path_buf(),
-        }),
-        Err(error) => {
-            drop(fs::remove_dir_all(staging_root));
-            Err(error)
-        }
-    }
-}
-
-/// Imports by inspecting into staging (alias for inspect for call-site clarity).
-///
-/// # Errors
-///
-/// Same as [`archive_inspect`].
-pub fn archive_import(
-    archive_path: &Path,
-    staging_root: &Path,
-) -> Result<ArchiveInspectResult, LomoError> {
-    archive_inspect(archive_path, staging_root)
+    Ok(ArchiveInspectResult {
+        manifest: load_and_verify_manifest(staging_root, extracted)?,
+        staging_root: staging_root.to_path_buf(),
+    })
 }
 
 /// Atomically activates a fully green staging workspace as the new live root.

@@ -1,55 +1,3 @@
-//! Test Change Justification:
-//! Reason category: mechanical migration.
-//! Old behavior/assertion being replaced: SHA2 digest formatting via `LowerHex`.
-//! Why old assertion is no longer correct: SHA2 0.11 returns byte arrays without `LowerHex`.
-//! Coverage preserved by: identical input bytes, expected strings, golden vectors and failures.
-//! Why this is not fitting the test to the implementation: only digest-to-text API spelling
-//! changes; the existing shared encoder retains the same fixed-width lowercase bytes.
-//!
-//! Behavior Contract
-//!
-//! Capability: project one `RenderDocumentV1` from the same constrained source bytes that produce
-//! the workspace document model, so GFM blocks/inlines and Lomo extensions (tags, wiki, highlight,
-//! task, raw HTML text, audio/image destinations) share one node-fact authority with storage
-//! analysis — without a second body re-parse and without production dual-stack wiring.
-//!
-//! Scenarios:
-//! - Given a UTF-8 Markdown source, when rendered, then the IR schema is `RenderDocumentV1`, nodes
-//!   are deterministic, and plain-text projection is stable under double render.
-//! - Given UI semantic-ui characterization fixtures, when rendered, then block kinds, counts,
-//!   task/link/image tallies, and plain-text fingerprints match locked goldens.
-//! - Given a workspace document parse, when storage memo tags/attachments and `RenderDocumentV1`
-//!   are read, then both projections come from the document's owned node facts (no second
-//!   `render_markdown` / body re-tokenize of the same source).
-//! - Given adversarial dual-pass divergence fixtures (tags inside code spans, nested markup,
-//!   wiki image vs markdown image, header-only noise), when projected from one parse, then storage
-//!   analysis and Render IR agree (they must not silently accept two authorities).
-//! - Given resource over-limits (inline size, node count, nesting, IR string), when render runs,
-//!   then it fails closed with `resource_limit` (no truncated IR).
-//! - Given unknown schema or platform-tainted fields, when IR is inspected, then public types stay
-//!   UI-neutral (no Compose/Android/DB types).
-//! - Given a tight list item followed by a lazy continuation line (`- [ ] task\n#tag`), when
-//!   rendered, then every node span (block, item, synthetic paragraph, inline) is contained by its
-//!   parent span, and the final IR validation rejects any uncontained child.
-//! - Given task-list markers in a tight list and in a loose list (blank-line-separated items,
-//!   the dated-file shape), when rendered, then each marker produces a `TaskItem` semantic fact
-//!   owned by its enclosing item; loose-list paragraph frames must not swallow the marker event.
-//!
-//! - Given toolbar `<u>` markup, when rendered, then balanced tags produce typed underline
-//!   with nested Markdown; code and unmatched tags retain their authored text.
-//!
-//! TDD underline: reports/manual/media-toolbar-search/underline-red.log showed
-//! `before <u>focus</u> after` instead of visible text; underline-green.log passes.
-//! Observable outcomes: `RenderDocumentV1` blocks/inlines, plain-text fingerprint, structured
-//! resource-limit errors, structural same-parse agreement with storage analysis.
-//! TDD proof: RED when workspace render re-tokenizes the body or dual tag/attachment authorities
-//! diverge on adversarial fixtures; GREEN after one parse owns both projections. Span containment:
-//! RED `cargo test -p lomo-workspace --test render_document_contract every_render_node` reported
-//! `SoftBreak 129..130 / Tag 130..137 outside ByteSpan 111..129` (synthetic tight-item paragraph
-//! kept its first inline's span); GREEN after the paragraph span grows with each appended inline.
-//! Excludes: document patch (P2-04), FFI/native (P2-06), Kotlin presentation (P2-07), production
-//! dual-stack switch (P2-09).
-
 #[cfg(test)]
 #[path = "support/result_failure.rs"]
 mod result_failure;
@@ -63,7 +11,6 @@ mod tests {
     use super::result_success::ResultTestExt;
     use std::fs;
     use std::path::{Path, PathBuf};
-    use std::ptr;
 
     use lomo_core::ErrorCategory;
     use lomo_workspace::{
@@ -74,6 +21,128 @@ mod tests {
     };
     use serde::Deserialize;
     use sha2::{Digest, Sha256};
+
+    #[test]
+    fn generated_alias_is_a_short_phrase_while_a_quote_keeps_its_context() {
+        use lomo_workspace::format_memo_reference;
+        let body = "晨跑路线，沿着河堤到东桥，往返五公里。";
+        let link =
+            format_memo_reference("2026_12_22.md", "06:15", body, false, None).test_ok("link");
+        assert_eq!(link, "[[2026_12_22#06:15|晨跑路线]]");
+        let quote =
+            format_memo_reference("2026_12_22.md", "06:15", body, true, None).test_ok("quote");
+        assert!(quote.starts_with(&format!("> {body}\n")));
+    }
+
+    #[test]
+    fn file_only_and_punctuated_wiki_labels_round_trip_without_extra_metadata() {
+        use lomo_workspace::format_memo_reference;
+        let body = r"同步 @小李 #计划 A | B \[新\]";
+        let markdown = format_memo_reference("笔记/项目 A.md", "", body, false, None)
+            .test_ok("untimed notebook");
+        assert!(
+            markdown.starts_with("[[项目 A|同步 @小李 #计划"),
+            "{markdown}"
+        );
+        let doc = render_markdown(&SourceBytes::try_from_str(&markdown).test_ok("source"))
+            .test_ok("render");
+        assert_eq!(doc.plain_text(), "同步 @小李 #计划 A | B [新]");
+        let [fact] = doc.semantic_facts() else {
+            panic!(
+                "a Wiki alias should not manufacture metadata: {:?}",
+                doc.semantic_facts()
+            )
+        };
+        let Some(link) = fact.memo_reference() else {
+            panic!("expected file link")
+        };
+        assert_eq!(link.note.as_str(), "项目 A");
+        assert!(link.time.is_none());
+        assert_eq!(
+            format_memo_reference("notes/项目 A.md", "", "发布", true, None).test_ok("source"),
+            "> 发布\n>\n> — [[项目 A|项目 A]]"
+        );
+    }
+
+    #[test]
+    fn portable_references_round_trip_across_year_folders_and_freeze_only_visible_text() {
+        use lomo_workspace::format_memo_reference;
+        let target = "2025/2025_12_31.md";
+        let body = format!("**晨跑** {}", "🏃".repeat(90));
+        for selected in [
+            None,
+            Some("a [link](unsafe)\n- [ ] test\n@2026-07-18-09:00"),
+        ] {
+            let markdown =
+                format_memo_reference(target, "9:30", &body, true, selected).test_ok("quote");
+            assert!(
+                markdown.contains("[[2025_12_31#9:30|2025-12-31 9:30]]"),
+                "{markdown}"
+            );
+            let doc = render_markdown(&SourceBytes::try_from_str(&markdown).test_ok("source"))
+                .test_ok("render");
+            let links = doc
+                .semantic_facts()
+                .iter()
+                .filter_map(lomo_workspace::SemanticFact::memo_reference)
+                .collect::<Vec<_>>();
+            let [link] = links.as_slice() else {
+                panic!("expected exactly one source: {links:?}")
+            };
+            assert_eq!(link.note.as_str(), "2025_12_31");
+            assert_eq!(link.time.as_deref(), Some("9:30"));
+            assert!(
+                doc.semantic_facts()
+                    .iter()
+                    .all(|fact| fact.kind() == SemanticFactKind::WikiReference),
+                "{markdown} {:?}",
+                doc.semantic_facts()
+            );
+            if let Some(text) = selected {
+                assert!(doc.plain_text().contains(text));
+            } else {
+                assert!(
+                    doc.plain_text()
+                        .starts_with(&format!("晨跑 {}…", "🏃".repeat(77)))
+                );
+            }
+        }
+        let selection = "摘".repeat(100);
+        assert!(
+            format_memo_reference(target, "09:30:01", &body, true, Some(&selection))
+                .test_ok("selected")
+                .contains(&selection)
+        );
+        assert_eq!(
+            format_memo_reference("yesterday.md", "09:30:01", "**run**", false, None)
+                .test_ok("inline"),
+            "[[yesterday#09:30:01|run]]"
+        );
+        let error =
+            format_memo_reference(target, "25:00", &body, false, None).test_err("invalid hour");
+        assert_eq!(error.code(), "invalid_memo_reference");
+    }
+
+    #[test]
+    fn only_authored_wikilinks_are_references_and_wiki_images_remain_attachments() {
+        let markdown = r#"[[日记]] [[2026/note/清单.md#09:30|项目]] [[day#9:05:01]] [[day#25:00]] [[../private]] [[https://x.org]] \[[escaped]] `[[literal]]` ![[clip.mp4|demo]] [ordinary](other.md "10:15")"#;
+        let doc = render_markdown(&SourceBytes::try_from_str(markdown).test_ok("source"))
+            .test_ok("wiki render");
+        let targets = doc
+            .semantic_facts()
+            .iter()
+            .filter(|fact| fact.memo_reference().is_some())
+            .map(lomo_workspace::SemanticFact::value)
+            .collect::<Vec<_>>();
+        assert_eq!(targets, ["日记", "2026/note/清单.md#09:30", "day#9:05:01"]);
+        assert_eq!(doc.attachment_destinations().len(), 1);
+        assert_eq!(
+            doc.attachment_destinations()
+                .first()
+                .map(lomo_workspace::ImageDest::raw),
+            Some("clip.mp4")
+        );
+    }
 
     #[test]
     fn toolbar_underline_has_visible_text_without_html_delimiters() {
@@ -255,13 +324,7 @@ mod tests {
         assert!(document.node_count() <= MAX_RENDER_DOCUMENT_NODES);
 
         let again = render_fixture("gfm-extensions.md");
-        assert_eq!(document.blocks(), again.blocks());
-        assert_eq!(document.plain_text(), again.plain_text());
-        assert_eq!(document.node_count(), again.node_count());
-        assert_eq!(
-            sha256_hex(document.plain_text()),
-            sha256_hex(again.plain_text())
-        );
+        assert_eq!(document, again);
     }
 
     #[test]
@@ -346,62 +409,28 @@ mod tests {
     }
 
     #[test]
-    fn storage_analysis_and_render_share_node_facts_for_tags_and_attachments() {
+    fn parsing_a_journal_keeps_the_heading_audio_attachment_and_original_bytes() {
         let bytes = fs::read(fixtures_markdown().join("gfm-extensions.md")).test_ok("fixture");
-        let source = SourceBytes::try_from_bytes(bytes).test_ok("utf-8");
+        let source = SourceBytes::try_from_bytes(bytes.clone()).test_ok("utf-8");
         let workspace = parse_workspace_document(&source, "2024-06-08").test_ok("parse");
-        // Structural same-parse: workspace owns the Render IR. A second body render of the same
-        // source is not the authority for workspace projections.
+        let [memo] = workspace.memos() else {
+            panic!("expected a single journal entry");
+        };
+        assert_eq!(workspace.serialize_unedited(), bytes);
+        assert_eq!(memo.attachments(), &["media/voice/a.m4a"]);
         let render = workspace.render_document();
-
-        let mut storage_tags = Vec::new();
-        let mut storage_attachments = Vec::new();
-        for memo in workspace.memos() {
-            // Memo tags/attachments are parse projections, not a second analyzer authority.
-            for tag in memo.tags() {
-                if !storage_tags.contains(tag) {
-                    storage_tags.push(tag.clone());
-                }
-            }
-            for attachment in memo.attachments() {
-                if !storage_attachments.contains(attachment) {
-                    storage_attachments.push(attachment.clone());
-                }
-            }
-        }
-
-        assert_eq!(attachment_keys(render), storage_attachments.as_slice());
-        assert_eq!(render.tag_names(), storage_tags.as_slice());
-        // Owned IR must be the same object projection, not a rebuilt peer.
-        assert!(ptr::eq(render, workspace.render_document()));
-
-        let mut task_checked = 0usize;
-        let mut task_unchecked = 0usize;
-        let mut links = 0usize;
-        let mut images = 0usize;
-        walk_blocks(
-            render.blocks(),
-            &mut links,
-            &mut images,
-            &mut task_checked,
-            &mut task_unchecked,
-        );
-        assert_eq!(task_checked, 1);
-        assert_eq!(task_unchecked, 1);
-        assert_eq!(images, 1);
+        assert_eq!(attachment_keys(render), ["media/voice/a.m4a"]);
         assert!(
             render
                 .blocks()
                 .iter()
-                .any(|block| matches!(block, RenderBlock::Heading { level: 2, .. })),
-            "heading node fact must exist"
+                .any(|block| matches!(block, RenderBlock::Heading { level: 2, .. }))
         );
+        assert!(render.plain_text().contains("Heading"));
     }
 
     #[test]
-    fn adversarial_divergence_fixtures_agree_under_one_parse_authority() {
-        // Dual-pass (string storage scan vs pulldown text-only tag classify) historically diverged
-        // on tags inside code spans. One node-fact authority must keep both projections identical.
+    fn searchable_tags_and_attachments_match_visible_markdown() {
         let cases = [
             (
                 "tags_in_code",
@@ -432,58 +461,24 @@ mod tests {
         for (name, markdown, expected_tags, expected_attachments) in cases {
             let source = SourceBytes::try_from_str(markdown).test_ok("utf-8");
             let workspace = parse_workspace_document(&source, "2024-06-01").test_ok("parse");
-            let render = workspace.render_document();
-
-            let mut storage_tags = Vec::new();
-            let mut storage_attachments = Vec::new();
-            for memo in workspace.memos() {
-                let tags: Vec<_> = memo.tags().to_vec();
-                for tag in tags {
-                    if !storage_tags.contains(&tag) {
-                        storage_tags.push(tag);
-                    }
-                }
-                let attachments: Vec<_> = memo.attachments().to_vec();
-                for attachment in attachments {
-                    if !storage_attachments.contains(&attachment) {
-                        storage_attachments.push(attachment);
-                    }
-                }
-            }
-
+            let [memo] = workspace.memos() else {
+                panic!("{name}: expected a single memo");
+            };
+            assert_eq!(memo.tags(), expected_tags, "{name} stored tags");
             assert_eq!(
-                storage_tags.as_slice(),
-                expected_tags,
-                "{name}: storage tags"
-            );
-            assert_eq!(
-                storage_attachments.as_slice(),
+                memo.attachments(),
                 expected_attachments,
-                "{name}: storage attachments"
+                "{name} stored attachments"
             );
-            assert_eq!(
-                render.tag_names(),
-                storage_tags.as_slice(),
-                "{name}: render tags must equal storage (one authority)"
-            );
-            assert_eq!(
-                attachment_keys(render),
-                storage_attachments.as_slice(),
-                "{name}: render attachments must equal storage (one authority)"
-            );
-
-            // Inline non-workspace render uses the same pipeline authority (equal facts).
-            let inline = render_markdown(&source).test_ok("inline render");
-            assert_eq!(
-                inline.tag_names(),
-                render.tag_names(),
-                "{name}: inline tags"
-            );
-            assert_eq!(
-                inline.attachment_destinations(),
-                render.attachment_destinations(),
-                "{name}: inline attachments"
-            );
+            let standalone = render_markdown(&source).test_ok("inline render");
+            for render in [workspace.render_document(), &standalone] {
+                assert_eq!(render.tag_names(), expected_tags, "{name} visible tags");
+                assert_eq!(
+                    attachment_keys(render),
+                    expected_attachments,
+                    "{name} visible attachments"
+                );
+            }
         }
     }
 

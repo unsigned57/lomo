@@ -11,7 +11,7 @@ data class WorkspaceMount(
     val location: StorageLocation?,
     val authority: WorkspaceAuthority?,
     val freshness: ProjectionFreshness,
-    /** Independent attachment roots installed with this generation. A missing override follows the notes tree. */
+    /** Only enabled attachment roots are published with this generation. */
     val attachments: WorkspaceAttachmentDirectories = WorkspaceAttachmentDirectories(),
 ) {
     val admitsProjectionReads: Boolean
@@ -42,4 +42,12 @@ data class WorkspaceMount(
     }
 }
 
-data class WorkspaceAttachmentDirectories(val images: StorageLocation? = null, val recordings: StorageLocation? = null)
+data class WorkspaceAttachmentDirectories(
+    val images: StorageLocation? = null,
+    val recordings: StorageLocation? = null,
+    val yearly: Boolean = false,
+) {
+    init {
+        require(!yearly || (images != null && images == recordings))
+    }
+}

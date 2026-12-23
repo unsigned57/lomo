@@ -4,11 +4,11 @@ import com.lomo.domain.model.DerivedIndexRebuildSummary
 import com.lomo.domain.model.RecoveryDiagnosticReport
 import com.lomo.domain.model.StorageLocation
 import com.lomo.domain.repository.EngineReadinessRepository
-import com.lomo.domain.usecase.RefreshMemosUseCase
 import com.lomo.domain.usecase.SwitchRootStorageUseCase
+import com.lomo.domain.usecase.SyncAndRebuildUseCase
 
 class MainWorkspaceCoordinator(
-    private val refreshMemosUseCase: RefreshMemosUseCase,
+    private val syncAndRebuildUseCase: SyncAndRebuildUseCase,
     private val switchRootStorageUseCase: SwitchRootStorageUseCase,
     private val engineReadinessRepository: EngineReadinessRepository,
 ) {
@@ -26,7 +26,7 @@ class MainWorkspaceCoordinator(
     suspend fun requestEngineStart(): com.lomo.domain.model.EngineReadiness =
         engineReadinessRepository.requestEngineStart()
 
-    suspend fun switchRootAndRefresh(path: String) {
+    suspend fun openWorkspace(path: String) {
         switchRootStorageUseCase.updateRootLocation(StorageLocation(path))
     }
 
@@ -36,17 +36,6 @@ class MainWorkspaceCoordinator(
         engineReadinessRepository.createRecoveryDiagnosticReport()
 
     suspend fun refreshMemos() {
-        refreshMemosUseCase()
-    }
-
-    /**
-     * Recovery retry is the same transition as a settings switch and a cold restore.
-     *
-     * Activating the engine directly here would skip candidate probing, the mutation barrier and
-     * the rebuild/rollback policy, which is how a third activation workflow drifted from the other
-     * two.
-     */
-    suspend fun retryEngineOpen(rootPath: String) {
-        switchRootStorageUseCase.updateRootLocation(StorageLocation(rootPath))
+        syncAndRebuildUseCase()
     }
 }

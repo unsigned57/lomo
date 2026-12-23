@@ -7,11 +7,11 @@ import com.lomo.data.engine.isValidWorkspacePath
 import com.lomo.data.engine.media.MediaPort
 import com.lomo.data.engine.media.MediaPromotePlan
 import com.lomo.data.engine.media.MediaSourceKind
+import com.lomo.data.engine.media.MediaStageOwnerKind
 import com.lomo.data.engine.media.MediaStageRootProvider
 import com.lomo.data.engine.media.MediaSweepDraftGuard
 import com.lomo.data.engine.media.PendingMediaStageRegistry
 import com.lomo.data.source.MediaStorageSelection
-import com.lomo.data.source.WorkspaceConfigSource
 import com.lomo.domain.model.DraftId
 import com.lomo.domain.model.DraftMediaReconciliation
 import com.lomo.domain.model.DraftStagedMediaRef
@@ -27,7 +27,6 @@ import com.lomo.domain.repository.MediaRepository
 import com.lomo.domain.repository.MemoCreateDraftRepository
 import com.lomo.domain.repository.MemoEditDraftRepository
 import com.lomo.domain.repository.WorkspaceMutationLease
-import com.lomo.domain.usecase.DefaultDispatcherProvider
 import com.lomo.domain.usecase.DispatcherProvider
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -54,7 +53,7 @@ import java.nio.file.Files
  *
  * D4 import/recording law: importImage and finalizeVoiceCapture = stage+verify only.
  * Staged facts are held in [PendingMediaStageRegistry] until memo save promotes under
- * the same operation-id via `StoreMemoCommand.pendingPromotes`; there is no standalone
+ * the same operation-id via `create or update`; there is no standalone
  * workspace promote on production import, inbox, or recording paths.
  *
  * D8: sync recorders never observe staged media. Committed upsert is emitted only after
@@ -63,12 +62,10 @@ import java.nio.file.Files
  * Identity/digest/mime/stage/orphan live in Rust. Kotlin never invents filenames from content hashes.
  * Magic validation is sole Rust stage authority (no Kotlin pre-filter dual owner).
  *
- * Delete law (D6): removeImage / removeVoiceCapture never treat host `File.delete` as permanent
- * authority for committed media. Draft discard of staged keys drops stage only.
+ * Draft discard releases claims in the stage ledger. Committed media belongs to the orphan sweep.
  */
 data class MediaEdgeRepositoryDependencies(
     val context: Context,
-    val workspaceConfigSource: WorkspaceConfigSource,
     val indexImages: suspend (MediaStorageSelection) -> ImageLocationIndex,
     val mediaPort: MediaPort,
     /** Engine-installed workspace; committed media facts are scoped to it. */
@@ -90,7 +87,7 @@ class MediaEdgeRepository
 constructor(
     dependencies: MediaEdgeRepositoryDependencies,
     private val pendingStages: PendingMediaStageRegistry,
-    private val dispatcherProvider: DispatcherProvider = DefaultDispatcherProvider(),
+    private val dispatcherProvider: DispatcherProvider = DispatcherProvider.Default,
     limits: MediaEdgeRepositoryLimits = MediaEdgeRepositoryLimits(),
 ) : MediaRepository,
     CommittedMediaLocationSink {
@@ -155,6 +152,7 @@ constructor(
 
     override suspend fun importImage(source: StorageLocation, draftId: DraftId): StorageLocation = mediaWrite {
         val mediaRoot = stageRoot.requireRoot()
+        checkNotNull(workspaceMount.value.attachments.images) { "Select an image directory" }
         val stagePrep = prepareStageSource(source.raw)
         val stageSourcePath = stagePrep.path
         val cleanupTemp = stagePrep.cleanupTemp
@@ -167,13 +165,10 @@ constructor(
                     humanNameHint = stagePrep.humanHint,
                 )
             // Durable draft lease: the importing draft owns the staged bytes until submit/discard.
-            val destinationName = staged.suggestedFinalRelativePath.substringAfterLast('/')
-            val record = pendingStages.record(
-                staged.copy(
-                    suggestedFinalRelativePath = "images/$destinationName",
-                ),
-                draftId,
-            )
+            if (!staged.mime.startsWith("video/") && !staged.mime.startsWith("image/")) {
+                throw IOException("Expected an image or video, received ${staged.mime}")
+            }
+            val record = pendingStages.record(staged, draftId)
             val finalRelative =
                 record.suggestedFinalRelativePath.ifBlank {
                     error("Rust stage must return suggestedFinalRelativePath")
@@ -197,22 +192,6 @@ constructor(
             if (cleanupTemp) {
                 Files.deleteIfExists(File(stageSourcePath).toPath())
             }
-        }
-    }
-
-    override suspend fun removeImage(entryId: MediaEntryId, draftId: DraftId) {
-        mediaWrite {
-            val key = entryId.raw
-            // Draft discard: release exactly this draft's claim. Shared bytes another holder still
-            // leases survive; the ledger deletes bytes only when the last claim is gone.
-            val released = pendingStages.releaseDraftDestination(draftId, key)
-            if (released != null) {
-                updateCommittedEntries { current ->
-                    current - MediaEntryId(key) - MediaEntryId(released)
-                }
-                return@mediaWrite
-            }
-            // A committed link in a discarded draft does not confer deletion authority.
         }
     }
 
@@ -248,7 +227,7 @@ constructor(
 
     private fun loadImageInventory(request: MediaInventoryRequest): Flow<ImageLocationSnapshot> = flow {
         val selection = request.directories
-        if (selection.workspaceLocation == null && selection.imageLocation == null) {
+        if (selection.imageLocation == null) {
             emit(ImageLocationSnapshot.Ready(emptyMap()))
             return@flow
         }
@@ -345,6 +324,7 @@ constructor(
     }
 
     override suspend fun allocateVoiceCaptureTarget(entryId: MediaEntryId): StorageLocation = mediaWrite {
+        checkNotNull(workspaceMount.value.attachments.recordings) { "Select a recording directory" }
         val root = stageRoot.requireRoot()
         val extension =
             entryId.raw
@@ -361,6 +341,7 @@ constructor(
         draftId: DraftId,
     ): StorageLocation = mediaWrite {
         val mediaRoot = stageRoot.requireRoot()
+        checkNotNull(workspaceMount.value.attachments.recordings) { "Select a recording directory" }
         val recordingPath = absoluteFilesystemPath(recordingLocation.raw)
         val staged =
             mediaPort.finalizeRecording(
@@ -368,14 +349,7 @@ constructor(
                 recordingPath = recordingPath,
                 humanNameHint = humanNameHint.ifBlank { "voice.m4a" },
             )
-        // D4: hold the draft's staged facts for memo save promote. No promote. No sync journal.
-        val destinationName = staged.suggestedFinalRelativePath.substringAfterLast('/')
-        val record = pendingStages.record(
-            staged.copy(
-                suggestedFinalRelativePath = "voice/$destinationName",
-            ),
-            draftId,
-        )
+        val record = pendingStages.record(staged, draftId)
         val finalRelative =
             record.suggestedFinalRelativePath.ifBlank {
                 error("Rust finalizeRecording must return suggestedFinalRelativePath")
@@ -391,7 +365,6 @@ constructor(
         mediaWrite {
             // D4/D6: removeVoiceCapture is draft/cancel only (unpromoted allocate or finalize stage).
             // Never journal sync delete here — uncommitted capture names must not look committed.
-            // Committed media delete uses removeImage / orphan sweep after memo-bound promote.
             pendingStages.releaseDraftDestination(draftId, entryId.raw)
             // Delete exactly the bound capture target. A fuzzy name match could destroy a sibling
             // recording, so only the target the session actually wrote is removed.
@@ -482,7 +455,9 @@ constructor(
     private fun releaseDraftFromStageLedger(draftId: DraftId) {
         val released = pendingStages.releaseDraft(draftId)
         if (released.isNotEmpty()) {
-            val releasedKeys = released.mapTo(mutableSetOf()) { MediaEntryId(it.suggestedFinalRelativePath) }
+            val releasedKeys = released.filterNot { record ->
+                record.leases.any { it.ownerKind == MediaStageOwnerKind.Draft && it.ownerId != draftId.value }
+            }.mapTo(mutableSetOf()) { MediaEntryId(it.suggestedFinalRelativePath) }
             committedMedia.update { current ->
                 val removed = current.previews.intersect(releasedKeys)
                 current.copy(entries = current.entries - removed, previews = current.previews - removed)
@@ -510,11 +485,16 @@ constructor(
         val trimmed = raw.trim()
         when {
             trimmed.startsWith("content:", ignoreCase = true) -> {
-                val hint =
-                    trimmed
-                        .substringAfterLast('/')
-                        .substringBefore('?')
-                        .ifBlank { "import.bin" }
+                val name = trimmed.substringAfterLast('/').substringBefore('?').ifBlank { "import" }
+                val hint = if ('.' in name) {
+                    name
+                } else {
+                    when (context.contentResolver.getType(trimmed.toUri())) {
+                        "video/mp4", "video/x-m4v" -> "$name.mp4"
+                        "video/quicktime" -> "$name.mov"
+                        else -> name
+                    }
+                }
                 val temp =
                     copyStreamToPrivateTemp(
                         openSourceStream(trimmed),
@@ -691,13 +671,13 @@ private data class CommittedMediaLocations(
 }
 
 private fun MediaStorageSelection.needsInventoryLoad(): Boolean {
-    if (imageLocation != null) return true
+    if (!yearly) return true
     val workspace = workspaceLocation?.trim().orEmpty()
     return workspace.isNotEmpty() && !workspace.startsWith("content:", ignoreCase = true)
 }
 
 /** Cache provenance is the installed native generation; ordinary projection revisions do not change bindings. */
-private data class MediaInventoryGeneration(val workspaceId: String, val generation: Long)
+private data class MediaInventoryGeneration(val workspaceId: String, val generation: Long, val yearly: Boolean)
 
 private data class MediaInventoryRequest(
     val directories: MediaStorageSelection,
@@ -705,10 +685,10 @@ private data class MediaInventoryRequest(
 )
 
 private fun WorkspaceMount.mediaGeneration(): MediaInventoryGeneration? =
-    authority?.let { MediaInventoryGeneration(it.workspaceId, it.generation) }
+    authority?.let { MediaInventoryGeneration(it.workspaceId, it.generation, attachments.yearly) }
 
 private fun WorkspaceMount.mediaInventoryRequest(): MediaInventoryRequest = MediaInventoryRequest(
-    directories = MediaStorageSelection(location?.raw, attachments.images?.raw),
+    directories = MediaStorageSelection(location?.raw, attachments.images?.raw, attachments.yearly),
     generation = mediaGeneration(),
 )
 

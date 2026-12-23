@@ -84,15 +84,13 @@ internal fun buildSampleWidgetRenderSnapshot(
         tasks =
         listOf(
             WidgetGlanceTaskItem(
-                memoId = "preview_task_memo_1",
-                lineIndex = 0,
+                key = WidgetTaskKey("preview_task_memo_1", 0, 1L, "sample-source"),
                 done = true,
                 text = strings.taskFirst,
                 dateKey = todayDateKey,
             ),
             WidgetGlanceTaskItem(
-                memoId = "preview_task_memo_2",
-                lineIndex = 1,
+                key = WidgetTaskKey("preview_task_memo_2", 1, 1L, "sample-source"),
                 done = false,
                 text = strings.taskSecond,
                 dateKey = todayDateKey,

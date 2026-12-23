@@ -1,36 +1,5 @@
 package com.lomo.detektrules
 
-/*
- * Behavior Contract:
- * - Unit under test: UiComponentDesignTokenUsage Detekt rule.
- * - Owning layer: quality/detekt-rules
- * - Priority tier: P1
- * - Capability: keep shared Compose components on semantic design tokens instead of local visual constants.
- *
- * Scenarios:
- * - Given ui-components production component code creates a static RoundedCornerShape or alpha ramp locally,
- *   when Detekt runs, then the rule reports the bypass.
- * - Given a component token file centralizes the same primitives, when Detekt runs, then the rule allows it.
- * - Given component code derives shape or alpha from runtime state, when Detekt runs, then the rule does not
- *   block dynamic interaction state.
- *
- * Observable outcomes:
- * - Registered rule presence, finding count, and finding message content for component source fixtures.
- *
- * TDD proof:
- * - RED: this test fails before the fix because UiComponentDesignTokenUsage is not registered.
- *
- * Excludes:
- * - Full Toolchain static-analysis task wiring, type resolution, rendering output, and app-feature token policy.
-
- * Test Change Justification:
- * - Reason category: mechanical layout path update.
- * - Old behavior/assertion being replaced: fixture relativePath strings used maven-like or com/lomo-rooted source paths.
- * - Why old assertion is no longer correct: product modules omit the common package root on disk under Amper src/test roots.
- * - Coverage preserved by: same Detekt finding contracts and assertion messages.
- * - Why this is not fitting the test to the implementation: only path fixtures changed; rule behavior is unchanged.
-*/
-
 import dev.detekt.api.Config
 import dev.detekt.api.Rule
 import dev.detekt.api.RuleName

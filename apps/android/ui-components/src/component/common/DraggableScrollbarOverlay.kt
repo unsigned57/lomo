@@ -39,7 +39,8 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.input.pointer.PointerInputChange
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.input.pointer.positionChange
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Dp
@@ -49,19 +50,35 @@ import com.lomo.ui.util.AppHapticFeedback
 import com.lomo.ui.util.LocalAppHapticFeedback
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
+import kotlin.math.abs
 import kotlin.math.roundToInt
+
+private const val THUMB_OFFSET_SETTLE_EPSILON_PX = 0.5f
+
+private data class ThumbOffsetCommand(val targetPx: Float, val snap: Boolean)
 
 @Composable
 internal fun rememberScrollbarThumbOffset(
     targetOffsetPx: () -> Float,
     animationSpec: AnimationSpec<Float>,
+    snapToTarget: () -> Boolean = { false },
 ): State<Float> {
     // Seed a restored position immediately; only the effect subscribes to subsequent targets.
     val animation = remember { Animatable(Snapshot.withoutReadObservation(targetOffsetPx)) }
     val currentTarget by rememberUpdatedState(targetOffsetPx)
+    val currentSnap by rememberUpdatedState(snapToTarget)
     LaunchedEffect(animation, animationSpec) {
-        snapshotFlow { currentTarget() }.collectLatest { target ->
-            animation.animateTo(target, animationSpec)
+        snapshotFlow {
+            ThumbOffsetCommand(
+                targetPx = currentTarget(),
+                snap = currentSnap(),
+            )
+        }.collectLatest { command ->
+            if (command.snap || abs(animation.value - command.targetPx) <= THUMB_OFFSET_SETTLE_EPSILON_PX) {
+                animation.snapTo(command.targetPx)
+            } else {
+                animation.animateTo(command.targetPx, animationSpec)
+            }
         }
     }
     return animation.asState()
@@ -107,9 +124,12 @@ internal fun BoxScope.DraggableScrollbarOverlay(
     onThumbFractionChanged: (Float) -> Unit,
     onDragStateChanged: (Boolean) -> Unit,
 ) {
-    val motionScheme = LocalLomoMotion.current.component
+    val lomoMotion = LocalLomoMotion.current
+    val componentMotion = lomoMotion.component
+    val layoutMotion = lomoMotion.layout
     var trackHeightPx by remember { mutableFloatStateOf(0f) }
     var draggedThumbOffsetPx by remember { mutableFloatStateOf(0f) }
+    var trackCoordinates by remember { mutableStateOf<LayoutCoordinates?>(null) }
     val visualState =
         resolveScrollbarThumbVisualState(
             isThumbDragged = isThumbDragged,
@@ -131,33 +151,41 @@ internal fun BoxScope.DraggableScrollbarOverlay(
                 bottom = DraggableScrollbarTokens.TrackPadding,
                 end = DraggableScrollbarTokens.EndPadding,
             ),
-        enter = draggableScrollbarFadeInTransition(motionScheme),
-        exit = draggableScrollbarFadeOutTransition(motionScheme),
+        enter = draggableScrollbarFadeInTransition(componentMotion),
+        exit = draggableScrollbarFadeOutTransition(componentMotion),
     ) {
         val resolvedThumbExtentPx = thumbExtentPx.coerceIn(0f, trackHeightPx)
-        val targetOffsetPx = {
+        val directOffsetPx = {
             resolveScrollbarThumbMetrics(
                 trackExtentPx = trackHeightPx,
                 thumbExtentPx = thumbExtentPx,
                 scrollFraction = thumbFraction(),
             ).thumbOffsetPx
         }
-        val animatedSettledOffsetPx by rememberScrollbarThumbOffset(
-            targetOffsetPx = targetOffsetPx,
-            animationSpec = motionScheme.fastSpatialSpec(),
+        // Keep the settled animatable synchronized with direct scroll/drag motion so drag release
+        // glides from the finger's exact offset with a non-overshooting layout spring.
+        val settledOffsetPx by rememberScrollbarThumbOffset(
+            targetOffsetPx = {
+                if (isThumbDragged) draggedThumbOffsetPx else directOffsetPx()
+            },
+            animationSpec = layoutMotion.fastSpatialSpec(),
+            snapToTarget = { isThumbDragged || isScrollInProgress },
         )
-        // Read each animation sample in draw/layout so thumb motion does not recompose the overlay.
+        // Read offsets in draw/layout so scroll motion never recomposes the overlay or host.
         val displayedThumbOffsetPx = {
             resolveDisplayedThumbOffsetPx(
                 isThumbDragged = isThumbDragged,
+                isScrollInProgress = isScrollInProgress,
                 draggedThumbOffsetPx = draggedThumbOffsetPx,
-                settledThumbOffsetPx = animatedSettledOffsetPx,
+                directThumbOffsetPx = directOffsetPx(),
+                settledThumbOffsetPx = settledOffsetPx,
             )
         }
         Box(
             modifier =
             Modifier.draggableScrollbarTrackModifier(
                 onTrackHeightChanged = { trackHeightPx = it },
+                onTrackCoordinatesChanged = { trackCoordinates = it },
             ),
         ) {
             Canvas(modifier = Modifier.matchParentSize()) {
@@ -180,6 +208,7 @@ internal fun BoxScope.DraggableScrollbarOverlay(
                         .align(Alignment.TopEnd)
                         .draggableScrollbarThumbDragModifier(
                             thumbOffsetPx = displayedThumbOffsetPx,
+                            trackCoordinates = { trackCoordinates },
                             trackHeightPx = trackHeightPx,
                             thumbExtentPx = resolvedThumbExtentPx,
                             onDraggedThumbOffsetChanged = { draggedThumbOffsetPx = it },
@@ -193,15 +222,19 @@ internal fun BoxScope.DraggableScrollbarOverlay(
     }
 }
 
-private fun Modifier.draggableScrollbarTrackModifier(onTrackHeightChanged: (Float) -> Unit): Modifier = this
+private fun Modifier.draggableScrollbarTrackModifier(
+    onTrackHeightChanged: (Float) -> Unit,
+    onTrackCoordinatesChanged: (LayoutCoordinates) -> Unit,
+): Modifier = this
     .fillMaxHeight()
     .width(DraggableScrollbarTokens.TouchTargetWidth)
-    .systemGestureExclusion()
+    .onGloballyPositioned(onTrackCoordinatesChanged)
     .onSizeChanged { size -> onTrackHeightChanged(size.height.toFloat()) }
 
 @Composable
 private fun Modifier.draggableScrollbarThumbDragModifier(
     thumbOffsetPx: () -> Float,
+    trackCoordinates: () -> LayoutCoordinates?,
     trackHeightPx: Float,
     thumbExtentPx: Float,
     onDraggedThumbOffsetChanged: (Float) -> Unit,
@@ -210,7 +243,10 @@ private fun Modifier.draggableScrollbarThumbDragModifier(
     haptics: AppHapticFeedback,
 ): Modifier {
     val thumbHeight = with(LocalDensity.current) { thumbExtentPx.toDp() }
+    var thumbCoordinates by remember { mutableStateOf<LayoutCoordinates?>(null) }
     val thumbOffsetRef = rememberUpdatedState(thumbOffsetPx)
+    val trackCoordsRef = rememberUpdatedState(trackCoordinates)
+    val thumbCoordsRef = rememberUpdatedState(thumbCoordinates)
     val trackHeightRef = rememberUpdatedState(trackHeightPx)
     val thumbExtentRef = rememberUpdatedState(thumbExtentPx)
     val onDraggedThumbOffsetChangedRef = rememberUpdatedState(onDraggedThumbOffsetChanged)
@@ -221,50 +257,61 @@ private fun Modifier.draggableScrollbarThumbDragModifier(
         .offset { IntOffset(x = 0, y = thumbOffsetRef.value().roundToInt()) }
         .width(DraggableScrollbarTokens.TouchTargetWidth)
         .height(thumbHeight)
+        .systemGestureExclusion()
+        .onGloballyPositioned { thumbCoordinates = it }
         .pointerInput(Unit) {
             awaitEachGesture {
                 val down = awaitFirstDown(requireUnconsumed = true)
                 val trackPx = trackHeightRef.value
                 val thumbPx = thumbExtentRef.value
                 if (trackPx <= 0f) return@awaitEachGesture
+                val initialThumbOffset = thumbOffsetRef.value()
+                val pressTrackY =
+                    resolveTrackLocalY(
+                        trackCoordinates = trackCoordsRef.value(),
+                        thumbCoordinates = thumbCoordsRef.value,
+                        localPosition = down.position,
+                        fallbackThumbOffsetPx = initialThumbOffset,
+                    )
                 var currentOffset =
                     resolveThumbDragStartOffsetFromPress(
-                        pressY = thumbOffsetRef.value() + down.position.y,
-                        currentThumbOffsetPx = thumbOffsetRef.value(),
+                        pressY = pressTrackY,
+                        currentThumbOffsetPx = initialThumbOffset,
                         thumbExtentPx = thumbPx,
                         trackHeightPx = trackPx,
                     ) ?: return@awaitEachGesture
+                val grabOffsetInThumb = (pressTrackY - currentOffset).coerceIn(0f, thumbPx)
                 down.consume()
                 hapticsRef.value.longPress()
-                onDragStateChangedRef.value(true)
                 onDraggedThumbOffsetChangedRef.value(currentOffset)
-                onThumbFractionChangedRef.value(
-                    mapDraggedThumbOffsetToFraction(
-                        draggedThumbOffsetPx = currentOffset,
-                        trackExtentPx = trackPx,
-                        thumbExtentPx = thumbPx,
-                    ),
-                )
+                onDragStateChangedRef.value(true)
                 try {
                     var keepDragging = true
                     while (keepDragging) {
                         val event = awaitPointerEvent()
                         val change: PointerInputChange? =
                             event.changes.firstOrNull { it.id == down.id }
-                        if (change == null) {
+                        if (change == null || !change.pressed) {
                             keepDragging = false
-                        } else if (change.pressed) {
-                            val dy = change.positionChange().y
-                            if (dy != 0f) {
-                                val activeTrack = trackHeightRef.value
-                                val activeThumb = thumbExtentRef.value
-                                currentOffset =
-                                    resolveDraggedThumbOffsetPx(
-                                        currentOffsetPx = currentOffset,
-                                        dragAmount = dy,
-                                        trackHeightPx = activeTrack,
-                                        thumbExtentPx = activeThumb,
-                                    )
+                        } else {
+                            val activeTrack = trackHeightRef.value
+                            val activeThumb = thumbExtentRef.value
+                            val pointerTrackY =
+                                resolveTrackLocalY(
+                                    trackCoordinates = trackCoordsRef.value(),
+                                    thumbCoordinates = thumbCoordsRef.value,
+                                    localPosition = change.position,
+                                    fallbackThumbOffsetPx = currentOffset,
+                                )
+                            val nextOffset =
+                                resolveThumbDragOffsetFromTrackPointer(
+                                    pointerTrackY = pointerTrackY,
+                                    grabOffsetInThumbPx = grabOffsetInThumb,
+                                    trackHeightPx = activeTrack,
+                                    thumbExtentPx = activeThumb,
+                                )
+                            if (nextOffset != currentOffset) {
+                                currentOffset = nextOffset
                                 onDraggedThumbOffsetChangedRef.value(currentOffset)
                                 onThumbFractionChangedRef.value(
                                     mapDraggedThumbOffsetToFraction(
@@ -274,8 +321,6 @@ private fun Modifier.draggableScrollbarThumbDragModifier(
                                     ),
                                 )
                             }
-                        } else {
-                            keepDragging = false
                         }
                         change?.consume()
                     }
@@ -284,6 +329,17 @@ private fun Modifier.draggableScrollbarThumbDragModifier(
                 }
             }
         }
+}
+
+private fun resolveTrackLocalY(
+    trackCoordinates: LayoutCoordinates?,
+    thumbCoordinates: LayoutCoordinates?,
+    localPosition: Offset,
+    fallbackThumbOffsetPx: Float,
+): Float = if (trackCoordinates?.isAttached == true && thumbCoordinates?.isAttached == true) {
+    trackCoordinates.localPositionOf(thumbCoordinates, localPosition).y
+} else {
+    fallbackThumbOffsetPx + localPosition.y
 }
 
 @Composable
@@ -315,14 +371,3 @@ private fun draggableScrollbarFadeOutTransition(motionScheme: MotionScheme) = fa
     animationSpec =
     motionScheme.defaultEffectsSpec(),
 )
-
-private fun resolveDraggedThumbOffsetPx(
-    currentOffsetPx: Float,
-    dragAmount: Float,
-    trackHeightPx: Float,
-    thumbExtentPx: Float,
-): Float {
-    val resolvedThumbExtent = thumbExtentPx.coerceIn(0f, trackHeightPx)
-    val draggableExtent = (trackHeightPx - resolvedThumbExtent).coerceAtLeast(1f)
-    return (currentOffsetPx + dragAmount).coerceIn(0f, draggableExtent)
-}

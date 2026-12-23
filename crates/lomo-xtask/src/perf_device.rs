@@ -52,10 +52,10 @@
 //!   the device, a seeded `file://` bare Git remote lands in app-private files, and the
 //!   `sync_cycle` probe drives the production `RemoteSyncRepository` (`probeBackend` →
 //!   `runCycle` `applyRemote=true` → `cycleStatus`) per backend. Fixture per-route request
-//!   counters and the durable `cycle_state.rec` record land in `planes.sync`; `run-as`
+//!   counters and the durable cycle status land in `planes.sync`; `run-as`
 //!   reverse teardown always runs. `.lomo/sync` is fenced to one remote identity triple, so
-//!   each backend leg first resets it (declared `syncStateReset` — the device-side
-//!   disconnect) and every cycle is a real `first_takeover`, never fence-mismatch noise.
+//!   the app probe resets private state per backend (declared `syncStateReset` — the device-side
+//!   disconnect) before measuring first takeover and a follow-up cycle.
 //!   LAN stays `emulator_limited` (multicast is isolated
 //!   on the emulator); TLS stays a declared restriction (non-Play image + CA injection
 //!   required — the HTTP tier is honest, not simulated).
@@ -1695,7 +1695,7 @@ impl DeviceRun<'_> {
     /// `.lomo/sync/v1` is a single durable tree fenced to one identity triple
     /// (`WorkspaceGenerationId` + `RemoteDatasetId` + `RemoteIdentityDigest`): a second backend on
     /// the same workspace fails closed `sync_identity_mismatch`, exactly like a user who
-    /// reconfigured the remote. Each leg therefore resets that tree first — the device-side
+    /// reconfigured the remote. The app probe resets its private tree per leg — the device-side
     /// equivalent of the app's disconnect — so every backend measures a real first cycle
     /// instead of re-reporting the durable fence. The reset is declared per leg as
     /// `syncStateReset` and never touches user documents.
@@ -1715,10 +1715,6 @@ impl DeviceRun<'_> {
             v
         };
 
-        if let Err(error) = self.reset_sync_state(&workspace) {
-            self.failures
-                .push(format!("sync/webdav-state-reset: {error:#}"));
-        }
         let webdav = self.sync_backend(
             fixture,
             "webdav",
@@ -1731,10 +1727,6 @@ impl DeviceRun<'_> {
         );
         backends.insert("webdav".to_owned(), webdav);
 
-        if let Err(error) = self.reset_sync_state(&workspace) {
-            self.failures
-                .push(format!("sync/s3-state-reset: {error:#}"));
-        }
         let s3 = self.sync_backend(
             fixture,
             "s3",
@@ -1752,10 +1744,6 @@ impl DeviceRun<'_> {
 
         let git = match self.stage_git_remote() {
             Ok((endpoint, head)) => {
-                if let Err(error) = self.reset_sync_state(&workspace) {
-                    self.failures
-                        .push(format!("sync/git-state-reset: {error:#}"));
-                }
                 let mut block = self.sync_backend(
                     fixture,
                     "git",
@@ -1827,6 +1815,8 @@ impl DeviceRun<'_> {
         let mut block = match outcome {
             Ok(probe) => {
                 let mut block = probe;
+                // Only a completed probe certifies the app-side reset.
+                set_json_field(&mut block, "syncStateReset", json!(true));
                 set_json_field(&mut block, "status", json!("ok"));
                 block
             }
@@ -1842,19 +1832,7 @@ impl DeviceRun<'_> {
         };
         set_json_field(&mut block, "backend", json!(backend));
         set_json_field(&mut block, "fixture_requests", delta);
-        // Each leg ran on a freshly-reset `.lomo/sync` fence — declare it so a reader never
-        // mistakes `sessionKind:first_takeover` per backend for durable-state reuse.
-        set_json_field(&mut block, "syncStateReset", json!(true));
         block
-    }
-
-    /// Clears the durable `.lomo/sync` tree so the next `sync_cycle` leg measures a real
-    /// first cycle against its own remote identity — the device-side equivalent of the
-    /// app's disconnect before reconfiguring a different backend on one workspace.
-    fn reset_sync_state(&self, workspace: &str) -> Result<()> {
-        self.run_as_script(&format!("rm -rf '{workspace}/.lomo/sync'"))
-            .context("sync state reset failed")?;
-        Ok(())
     }
 
     /// Host-seeds a bare git remote with real commits, then lands it in app-private files

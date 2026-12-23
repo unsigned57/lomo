@@ -61,20 +61,9 @@ data class Memo(
      * projection (tests and non-store surfaces).
      */
     val projectedCharCount: Long? = null,
+    val backlinkCount: Int = 0,
     /** Preloaded owner-rendered IR for bounded previews, or [MemoPreviewRenderState.OnDemand]. */
     val previewRenderState: MemoPreviewRenderState = MemoPreviewRenderState.OnDemand,
 ) {
-    /**
-     * Domain-facing alias for raw source text persisted for this memo.
-     */
-    val sourceSnapshot: String
-        get() = rawContent
-
-    /**
-     * Domain-facing alias for the day partition key used to group memo entries.
-     */
-    val dayBucketKey: String
-        get() = dateKey
-
     fun displayTimestamp(): String = if (timePart.isNotBlank()) "$dateKey $timePart" else dateKey
 }

@@ -5,6 +5,7 @@ import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -29,6 +30,12 @@ internal fun InputEditorFooter(
     haptic: AppHapticFeedback,
 ) {
     Column(modifier = Modifier.fillMaxWidth()) {
+        val picker = presentation.slots.picker
+        if (chrome.formattingInteractive && picker is InputSheetPicker.Suggestions) {
+            Box(Modifier.weight(1f, fill = false)) {
+                picker.content()
+            }
+        }
         InputEditorTagSelector(
             availableTags = presentation.availableTags,
             showTagSelector = presentation.showTagSelector && chrome.formattingInteractive,
@@ -38,7 +45,8 @@ internal fun InputEditorFooter(
         InputEditorToolbar(
             state =
             InputEditorToolbarState(
-                isSubmitEnabled = presentation.inputValue.text.isNotBlank(),
+                isSubmitEnabled =
+                presentation.inputValue.text.isNotBlank() || presentation.surface.canSubmitWhenTextBlank,
                 enabled = chrome.formattingInteractive,
                 tools = toolbarTools,
                 benchmarkSubmitTag = benchmarkSubmitTag,

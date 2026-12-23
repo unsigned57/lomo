@@ -12,35 +12,6 @@ import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.test.runTest
 import java.time.LocalDate
 
-/*
- * Behavior Contract:
- * - Unit under test: DailyReviewSessionRepositoryImpl
- * - Owning layer: data
- * - Priority tier: P0
- * - Capability: read and persist the daily review session atomically from datastore flows.
- *
- * Scenarios:
- * - Given an invalid stored date, when getSession runs, then the result is null.
- * - Given a valid date and missing page index, when getSession runs, then pageIndex is 0.
- * - Given a session value, when saveSession runs, then date, seed, and pageIndex are written together.
- *
- * Observable outcomes:
- * - null vs DailyReviewSession fields, recorded datastore update payload.
- *
- * TDD proof:
- * - Fails before the fix when session fields are read via multiple sequential first() calls and can
- *   observe torn state.
- *
- * Test Change Justification:
- * Reason category: persist user-selected review options with the daily session.
- * Old behavior/assertion being replaced: three-field session write fixture.
- * Why old assertion is no longer correct: restoring a page requires the same filters and order.
- * Coverage preserved by: atomic date/seed/page assertions plus options round-trip and invalid-state tests.
- * Why this is not fitting the test to the implementation: asserts restored query identity, not codec bytes.
- *
- * Excludes:
- * - DataStore file I/O internals and date parsing outside the repository boundary.
- */
 class DailyReviewSessionRepositoryImplTest : DataFunSpec() {
     init {
         test("getSession returns null when date is invalid") {

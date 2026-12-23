@@ -1,66 +1,7 @@
-// adversarial-audit: the ffi-contract reachability gate must reject exports whose
-// only "consumer" is a root the detekt rule emits unconditionally (override of a non-`com.lomo.`
-// member on a never-instantiated class, or an unwired generated-callback implementation), and
-// the syn surface scan must see every attribute form BoltFFI honours.
-//
-// Probes replay the exact graph shapes `ResolvedCallGraphRule` emits into
-// `contract_violations`; a RED result means the gate accepts the evasion shape.
-// Live-facts evidence (reports/detekt/symbols, 2026-09 audit): domain roots already
-// include `CalendarHeatmapThresholds.{equals,hashCode,toString}` and data roots include
-// `*.close` overrides of `AutoCloseable`; `LomoEngine.close`/`shutdown` reachability bottoms
-// out on the `BoltFfiNativeEnginePort.close` override root alone.
-//
-// The real `tests/policy/ffi.rs` is included verbatim via `#[path]` so the probes exercise
-// shipped gate code, not a copy. The crate-root `Violation`/`source_files` items satisfy the
-// two `super::` references that file makes into its sibling `policy` module.
-#![cfg(test)]
-
-use std::path::{Path, PathBuf};
-
-#[derive(Debug)]
-struct Violation {
-    #[expect(dead_code, reason = "fields mirror the real policy Violation payload")]
-    rule: &'static str,
-    #[expect(dead_code, reason = "fields mirror the real policy Violation payload")]
-    subject: String,
-    #[expect(dead_code, reason = "fields mirror the real policy Violation payload")]
-    detail: String,
-}
-
-impl Violation {
-    fn new(rule: &'static str, subject: &str, detail: String) -> Self {
-        Self {
-            rule,
-            subject: subject.to_owned(),
-            detail,
-        }
-    }
-}
-
-/// Fail-closed stand-in for `policy::source_files`; the adversarial probes below exercise
-/// `exports`/`contract_violations` only, so any accidental inventory call must not pass.
-fn source_files(_root: &Path, _prefix: &str) -> Result<Vec<PathBuf>, String> {
-    Err("adversarial shim: source inventory is out of scope for these probes".to_owned())
-}
-
-#[expect(
-    dead_code,
-    reason = "the included policy file ships the full gate surface; probes call a subset"
-)]
-#[path = "policy/ffi.rs"]
-mod ffi;
-
-#[expect(
-    clippy::expect_used,
-    reason = "adversarial fixtures fail closed with explicit diagnostics"
-)]
 mod tests {
-    use super::ffi::{Export, ResolvedGraph, contract_violations, exports};
+    use crate::ffi_contracts::surface;
+    use crate::policy::ffi::{ResolvedGraph, contract_violations};
     use std::collections::BTreeSet;
-
-    fn surface(source: &str) -> BTreeSet<Export> {
-        exports(source).expect("fixture parses")
-    }
 
     /// `ResolvedCallGraphRule.visitNamedFunction` roots `id` whenever any overridden base is
     /// outside `com.lomo.` — that covers `kotlin.Any.toString/equals/hashCode`,

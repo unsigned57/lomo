@@ -6,7 +6,7 @@ import com.lomo.app.testing.fakes.FakeAppConfigRepository
 import com.lomo.app.testing.fakes.FakeCustomFontStore
 import com.lomo.domain.model.CustomFontVariationResolver
 import com.lomo.domain.model.FontPreference
-import com.lomo.domain.usecase.SingleDispatcherProvider
+import com.lomo.domain.usecase.DispatcherProvider
 import io.kotest.matchers.collections.shouldContainExactly
 import io.kotest.matchers.shouldBe
 import io.kotest.matchers.shouldNotBe
@@ -18,38 +18,6 @@ import java.io.File
 import java.nio.file.Files
 import kotlin.math.roundToInt
 
-/*
- * Behavior Contract:
- * - Production scope: apps/android/app/src/feature/preferences/CustomFontHost.kt
- * - Production scope: apps/android/app/src/feature/preferences/AppPreferencesState.kt
- * - Unit under test: CustomFontHost variable-axis font resolution and AppPreferencesState flow mapping.
- * - Owning layer: app feature/preferences.
- * - Priority tier: P1.
- * - Capability: resolve declared OpenType variable-font axes and UserImported axis overrides into
- *   distinct multi-weight FontFamily requests and lightweight preview requests with axis-aware cache keys.
- *
- * Scenarios:
- * - Given a variable font with wght and ital axes, when familyOrNull resolves UserImported
- *   overrides, then FontLoadRequest carries resolved variationSettings and StandardWeightSlots.
- * - Given updated axis overrides on the same font file, when familyOrNull runs again, then the
- *   loader is re-invoked with the new axis settings while identical overrides hit the cache.
- * - Given live slider preview adjustments, when familyForPreview runs, then PreviewWeightSlots are
- *   requested so preview generation avoids building all ten weight slots.
- * - Given UserImported with axis overrides, when observeAppPreferences resolves state, then
- *   Compose FontFamily receives active axes.
- *
- * Observable outcomes: captured FontLoadRequest payloads, cache hit counts, and
- * AppPreferencesState customFontFamily.
- *
- * TDD proof:
- * - RED: `./kotlin test --include-module=app --include-classes=com.lomo.app.feature.preferences.CustomFontHostVariationTest`
- *   fails compilation until FontLoadRequest, familyForPreview,
- *   and UserImported axis propagation are added to CustomFontHost.
- * - GREEN: same command passes with all four scenarios green.
- *
- * Excludes: real Android Typeface/FontVariation.Settings native rasterization (abstracted behind
- * FontFamilyLoader fake).
- */
 class CustomFontHostVariationTest : AppFunSpec() {
     init {
         test(
@@ -64,7 +32,7 @@ class CustomFontHostVariationTest : AppFunSpec() {
                     val capturedRequests = mutableListOf<FontLoadRequest>()
                     val host = CustomFontHost(
                         customFontStore = store,
-                        dispatcherProvider = SingleDispatcherProvider(Dispatchers.Unconfined),
+                        dispatcherProvider = DispatcherProvider(Dispatchers.Unconfined),
                         loader = FontFamilyLoader { request ->
                             capturedRequests += request
                             FontFamily.SansSerif
@@ -104,7 +72,7 @@ class CustomFontHostVariationTest : AppFunSpec() {
                     var loadCount = 0
                     val host = CustomFontHost(
                         customFontStore = store,
-                        dispatcherProvider = SingleDispatcherProvider(Dispatchers.Unconfined),
+                        dispatcherProvider = DispatcherProvider(Dispatchers.Unconfined),
                         loader = FontFamilyLoader { request ->
                             loadCount++
                             if ((request.variationSettings["wght"] ?: 0f) >= 600f) {
@@ -145,7 +113,7 @@ class CustomFontHostVariationTest : AppFunSpec() {
                     val capturedRequests = mutableListOf<FontLoadRequest>()
                     val host = CustomFontHost(
                         customFontStore = store,
-                        dispatcherProvider = SingleDispatcherProvider(Dispatchers.Unconfined),
+                        dispatcherProvider = DispatcherProvider(Dispatchers.Unconfined),
                         loader = FontFamilyLoader { request ->
                             capturedRequests += request
                             FontFamily.Monospace
@@ -179,7 +147,7 @@ class CustomFontHostVariationTest : AppFunSpec() {
                     val capturedRequests = mutableListOf<FontLoadRequest>()
                     val host = CustomFontHost(
                         customFontStore = store,
-                        dispatcherProvider = SingleDispatcherProvider(Dispatchers.Unconfined),
+                        dispatcherProvider = DispatcherProvider(Dispatchers.Unconfined),
                         loader = FontFamilyLoader { request ->
                             capturedRequests += request
                             FontFamily.Serif
@@ -195,7 +163,6 @@ class CustomFontHostVariationTest : AppFunSpec() {
                     }
 
                     val state = repo.observeAppPreferences(
-                        store,
                         host,
                     ).first { it.customFontFamily == FontFamily.Serif }
 

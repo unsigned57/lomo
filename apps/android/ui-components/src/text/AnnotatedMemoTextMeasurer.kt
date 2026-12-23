@@ -2,6 +2,7 @@ package com.lomo.ui.text
 
 import android.graphics.Typeface
 import android.text.TextPaint
+import androidx.compose.runtime.referentialEqualityPolicy
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextStyle
@@ -31,7 +32,12 @@ internal class AnnotatedMemoTextMeasurer(
         )
 
     override fun measureText(text: String, start: Int, end: Int): Float {
-        if (runs.isEmpty() || start >= end || text != annotatedText.text) {
+        // Only the original text owns the spans. A separately measured ellipsis uses the base paint.
+        if (runs.isEmpty() || start >= end || !referentialEqualityPolicy<String>().equivalent(
+                text,
+                annotatedText.text,
+            )
+        ) {
             return basePaint.measureText(text, start, end)
         }
         var totalWidth = 0f

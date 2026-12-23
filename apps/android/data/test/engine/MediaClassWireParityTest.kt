@@ -9,42 +9,6 @@ import io.kotest.assertions.throwables.shouldThrow
 import io.kotest.matchers.collections.shouldContainExactly
 import io.kotest.matchers.shouldBe
 
-/*
- * Behavior Contract:
- * - Unit under test: MediaClass wire→domain parity at the render boundary.
- * - Owning layer: data
- * - Priority tier: P1
- * - Capability: every native MediaClass variant maps verbatim to the domain vocabulary; an image
- *   node missing its owner class fails the render boundary instead of being reclassified.
- *
- * Scenarios:
- * - Given the native enum, when enumerated against the domain enum, then names and order match —
- *   the mapping is total with no Kotlin-side reclassification.
- * - Given each native variant, when mapped, then the matching domain variant is produced.
- * - Given an IMAGE render node without mediaClass, when the document crosses the boundary, then
- *   the boundary fails with render_image_media_class_missing.
- * - Given an unknown wire value, when decoded, then fromValue throws — no silent classification.
- *
- * Observable outcomes:
- * - Enum parity, per-variant mapping, and the boundary failure code.
- *
- * TDD proof:
- * - RED before P-24: the wire carried no MediaClass and Kotlin classified by string prefixes.
- *
- * Excludes:
- * - JNI classifier calls (covered by lomo-workspace tests) and Compose rendering.
- *
- * Test Change Justification:
- * Reason category: Mechanical formatting and import alignment for MediaClassWireParity.
- * Old behavior/assertion being replaced: None; existing scenario bodies and expected results are retained.
- * Why old assertion is no longer correct: Existing assertions remain correct. Layout, imports, and equivalent
- * fixture declaration syntax do not change their behavior.
- * Coverage preserved by: The existing scenarios, including given the wire enum when enumerated against the
- * domain enum then names and order match; given each wire variant when mapped then the matching domain
- * variant is produced.
- * Why this is not fitting the test to the implementation: No expected result is relaxed or replaced; the
- * original behavior locks remain executable.
- */
 class MediaClassWireParityTest : DataFunSpec() {
     init {
         test("given the wire enum when enumerated against the domain enum then names and order match") {

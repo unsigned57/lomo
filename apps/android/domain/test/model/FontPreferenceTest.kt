@@ -4,43 +4,6 @@ import com.lomo.domain.testing.DomainFunSpec
 import io.kotest.matchers.shouldBe
 import io.kotest.matchers.types.shouldBeInstanceOf
 
-/*
- * Behavior Contract:
- * - Unit under test: FontPreference sealed model + storage value round-trip.
- * - Owning layer: domain
- * - Priority tier: P1
- * - Capability: FontPreference is the single source of truth for the typeface family the app
- *   renders text in, including optional OpenType variable-axis overrides. Persistence is a
- *   stable opaque string consumed by the data layer.
- *
- * Scenarios:
- * - Given each FontPreference variant (including UserImported with axis overrides), when serialised
- *   then deserialised, then the original value is recovered canonically.
- * - Given a null or blank storage value, when parsed, then default() (SystemDefault) is returned.
- * - Given a corrupt storage value (path separators, invalid axis tags, non-finite axis floats),
- *   when parsed, then default() is returned — guards against directory traversal and bad configs.
- *
- * Observable outcomes:
- * - FontPreference.fromStorageValue / FontPreference.storageValue parity.
- *
- * TDD proof:
- * - New axis-override scenarios fail before FontPreference.UserImported supports axisOverrides.
- *
- * Production scope: apps/android/domain/src/model/FontPreference.kt
- *
- * Excludes:
- * - File system operations (covered by CustomFontStoreImplTest in data layer).
- *
- * Test Change Justification:
- * - Reason category: Feature extension for variable-font axis overrides inside FontPreference.
- * - Old behavior/assertion being replaced: existing assertions only exercised bare custom ids.
- * - Why old assertion is no longer correct: UserImported now optionally carries variable axis
- *   overrides that serialize/deserialize alongside the font id.
- * - Coverage preserved by: all existing SystemDefault, bare UserImported, blank, unknown-prefix,
- *   and path-traversal assertions remain verbatim.
- * - Why this is not fitting the test to the implementation: tests assert the storage round-trip
- *   and malformed-input rejection contract required by SettingsCatalog and FontPreferencesRepository.
- */
 class FontPreferenceTest : DomainFunSpec() {
     init {
         test("SystemDefault round-trip is identity") {

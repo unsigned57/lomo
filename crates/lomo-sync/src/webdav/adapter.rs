@@ -1,90 +1,43 @@
 //! `RemoteSyncPort` implementation for `WebDAV` (protocol adapter only).
 
-use std::collections::{BTreeMap, BTreeSet};
+use crate::PublishObjectSource;
+use std::collections::BTreeSet;
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
 
-use sha2::{Digest, Sha256};
 use url::Url;
 
-use crate::error::{resource_limit, storage, validation};
+use crate::error::{resource_limit, validation};
 use crate::limits::{
-    MAX_ACTION_PAGE_ITEMS, MAX_WEBDAV_OBJECT_BYTES, MAX_WEBDAV_SNAPSHOT_ENTRIES,
-    MAX_WEBDAV_TRAVERSAL_DEPTH,
+    MAX_ACTION_PAGE_ITEMS, MAX_WEBDAV_SNAPSHOT_ENTRIES, MAX_WEBDAV_TRAVERSAL_DEPTH,
 };
 use crate::pipeline::{
-    BatchAtomicity, ContentDigest, PathPublishStatus, PreparedRemoteBatch, ProviderNeutralIntent,
-    PublishReceipt, RemoteDigestFact, RemotePathEntry, RemoteSnapshot, RemoteValidator, SyncPath,
-    VerifiedRemoteState, VerifyExpectation, VerifyStatus,
+    BatchAtomicity, ContentDigest, PathPublishStatus, PreparedRemoteBatch, PublishReceipt,
+    RemoteDigestFact, RemotePathEntry, RemoteSnapshot, RemoteValidator, SyncPath,
+    VerifiedRemoteState, VerifyExpectation,
 };
 use crate::ports::{
     RemoteCapabilities, RemoteListingEvidence, RemoteListingStream, RemotePageVisitor,
     RemoteResolvedObject, RemoteSyncPort,
 };
+use crate::remote_object::{self, Download};
 use crate::webdav::endpoint::{WebDavCredentials, WebDavEndpoint};
 use crate::webdav::multistatus::{MultistatusResource, visit_multistatus};
 use crate::webdav::transport::WebDavTransport;
 use lomo_core::LomoError;
 
-/// Supplies object bytes for `EnsurePresent` publishes (path → digest map known to the planner).
-///
-/// Production will resolve digests via store/workspace; hermetic tests supply a map.
-pub trait WebDavObjectSource {
-    /// Loads full object bytes for a workspace-relative path that the planner intends to publish.
-    ///
-    /// # Errors
-    ///
-    /// Validation when the path is unknown or bytes are unavailable.
-    fn load_bytes(
-        &self,
-        path: &SyncPath,
-        expected_digest: &ContentDigest,
-    ) -> Result<Vec<u8>, LomoError>;
-}
-
-/// In-memory object source for hermetic contracts.
-#[derive(Clone, Debug, Default)]
-pub struct MapObjectSource {
-    pub objects: BTreeMap<String, Vec<u8>>,
-}
-
-impl WebDavObjectSource for MapObjectSource {
-    fn load_bytes(
-        &self,
-        path: &SyncPath,
-        expected_digest: &ContentDigest,
-    ) -> Result<Vec<u8>, LomoError> {
-        let bytes = self.objects.get(path.as_str()).ok_or_else(|| {
-            validation(
-                "webdav_object_source_missing",
-                "webdav object source has no bytes for the ensure-present path",
-            )
-        })?;
-        let digest = lomo_core::hex_encode(&Sha256::digest(bytes));
-        if digest != expected_digest.as_str() {
-            return Err(validation(
-                "webdav_object_source_digest_mismatch",
-                "webdav object source digest does not match the ensure-present intent",
-            ));
-        }
-        Ok(bytes.clone())
-    }
-}
-
 /// `WebDAV` remote adapter implementing the public [`RemoteSyncPort`].
-pub struct WebDavAdapter<S: WebDavObjectSource> {
+pub struct WebDavAdapter<S: PublishObjectSource> {
     transport: WebDavTransport,
     objects: S,
-    /// When set, force snapshot completeness to Incomplete after listing (test injection).
-    force_incomplete: bool,
     /// Memoized capability probe for this adapter instance (one probe per cycle).
     capabilities: Mutex<Option<RemoteCapabilities>>,
 }
 
-impl<S: WebDavObjectSource> WebDavAdapter<S> {
-    /// Constructs an adapter for dark-host tests and future composition (not production DI).
+impl<S: PublishObjectSource> WebDavAdapter<S> {
+    /// Connects the remote transport to its local object source.
     ///
     /// # Errors
     ///
@@ -100,16 +53,8 @@ impl<S: WebDavObjectSource> WebDavAdapter<S> {
         Ok(Self {
             transport,
             objects,
-            force_incomplete: false,
             capabilities: Mutex::new(None),
         })
-    }
-
-    /// Test-only: mark the next snapshot incomplete regardless of traversal outcome.
-    #[must_use]
-    pub const fn with_force_incomplete(mut self, force: bool) -> Self {
-        self.force_incomplete = force;
-        self
     }
 
     /// Read-only capability probe (`OPTIONS` + `PROPFIND` Depth=0).
@@ -131,7 +76,7 @@ impl<S: WebDavObjectSource> WebDavAdapter<S> {
     ) -> Result<RemoteListingEvidence, LomoError> {
         let mut current_page: Vec<RemotePathEntry> = Vec::new();
         let mut total_entries = 0usize;
-        let mut incomplete = self.force_incomplete;
+        let mut incomplete = false;
         self.collect_into_pages(
             root,
             0,
@@ -395,137 +340,38 @@ impl<S: WebDavObjectSource> WebDavAdapter<S> {
     }
 
     /// Observes the current validator for one path without downloading the body.
-    fn observe_validator(&self, path: &SyncPath) -> Result<ObservedRemote, LomoError> {
+    fn observe_validator(&self, path: &SyncPath) -> Result<Option<RemoteValidator>, LomoError> {
         let url = self.transport.endpoint().resolve_path(path.as_str())?;
         match self.transport.propfind(&url, 0) {
             Ok(body) => {
-                let mut observed = ObservedRemote::Missing;
+                let mut observed = None;
                 visit_multistatus(
                     self.transport.endpoint(),
                     BufReader::new(body),
                     |resource| {
                         if resource.relative_path == path.as_str() {
-                            observed = ObservedRemote::Present {
-                                etag: resource.etag,
-                            };
+                            observed = Some(etag_validator(resource.etag.as_deref()));
                         }
                         Ok(())
                     },
                 )?;
                 Ok(observed)
             }
-            Err(error) if error.code() == "webdav_not_found" => Ok(ObservedRemote::Missing),
-            Err(error) => Err(error),
-        }
-    }
-
-    /// Streams one remote object into a temp file and returns body + computed digest + `ETag`.
-    fn fetch_object(&self, path: &SyncPath) -> Result<Option<FetchedObject>, LomoError> {
-        let url = self.transport.endpoint().resolve_path(path.as_str())?;
-        match self.transport.get_to_temp(&url) {
-            Ok((temp_path, etag, digest_hex)) => {
-                let bytes = lomo_core::read_bounded(&temp_path, MAX_WEBDAV_OBJECT_BYTES as u64)
-                    .map_err(|error| {
-                        let _removed: Result<(), std::io::Error> = std::fs::remove_file(&temp_path);
-                        match error {
-                            lomo_core::BoundedReadError::ExceedsLimit { .. } => resource_limit(
-                                "webdav_object_too_large",
-                                "webdav object body exceeds the 32 MiB object bound",
-                            ),
-                            lomo_core::BoundedReadError::Io(error) => storage(
-                                "webdav_object_read_failed",
-                                &format!("failed to read webdav object body: {error}"),
-                            ),
-                        }
-                    })?;
-                let _removed: Result<(), std::io::Error> = std::fs::remove_file(&temp_path);
-                Ok(Some((bytes, ContentDigest::parse(&digest_hex)?, etag)))
-            }
             Err(error) if error.code() == "webdav_not_found" => Ok(None),
             Err(error) => Err(error),
         }
     }
 
-    /// Token-first verify: when `expected_token` still matches the observed strong `ETag`, the
-    /// publish receipt + validator equality are the postcondition — no body re-read. Otherwise
-    /// the object is streamed once and its digest compared to the expectation.
-    fn verify_expectation(&self, expectation: &VerifyExpectation) -> VerifyStatus {
-        let path = &expectation.path;
-        let observed = match self.observe_validator(path) {
-            Ok(observed) => observed,
-            Err(error) => {
-                return VerifyStatus::Failed {
-                    path: path.clone(),
-                    code: error.code().to_owned(),
-                };
-            }
-        };
-        let ObservedRemote::Present {
-            etag: observed_etag,
-        } = observed
-        else {
-            return match expectation.expected_digest {
-                Some(_) => VerifyStatus::Failed {
-                    path: path.clone(),
-                    code: "verify_expected_present_missing".to_owned(),
-                },
-                None => VerifyStatus::AbsentVerified { path: path.clone() },
-            };
-        };
-        let Some(expected_digest) = expectation.expected_digest.as_ref() else {
-            // Expected absent but still present.
-            return VerifyStatus::Failed {
-                path: path.clone(),
-                code: "verify_expected_absent_present".to_owned(),
-            };
-        };
-        let observed_strong = observed_etag
-            .as_deref()
-            .filter(|etag| !etag.starts_with("W/"));
-        if expectation.expected_token.as_deref().is_some()
-            && expectation.expected_token.as_deref() == observed_strong
-        {
-            return VerifyStatus::Verified {
-                path: path.clone(),
-                digest: expected_digest.clone(),
-                remote_token: observed_etag.unwrap_or_else(String::new),
-            };
-        }
-        // Token absent/weak/changed: only then stream the body and compare digests.
-        match self.fetch_object(path) {
-            Ok(Some((_bytes, digest, etag))) if digest.as_str() == expected_digest.as_str() => {
-                VerifyStatus::Verified {
-                    path: path.clone(),
-                    digest,
-                    remote_token: etag.unwrap_or_else(String::new),
-                }
-            }
-            Ok(Some(_)) => VerifyStatus::Failed {
-                path: path.clone(),
-                code: "verify_digest_mismatch".to_owned(),
-            },
-            Ok(None) => VerifyStatus::Failed {
-                path: path.clone(),
-                code: "verify_expected_present_missing".to_owned(),
-            },
-            Err(error) => VerifyStatus::Failed {
-                path: path.clone(),
-                code: error.code().to_owned(),
-            },
+    /// Streams one remote object into a temp file and returns body + computed digest + `ETag`.
+    fn fetch_object(&self, path: &SyncPath) -> Result<Option<Download>, LomoError> {
+        let url = self.transport.endpoint().resolve_path(path.as_str())?;
+        match self.transport.get_to_temp(&url) {
+            Ok(download) => Ok(Some(download)),
+            Err(error) if error.code() == "webdav_not_found" => Ok(None),
+            Err(error) => Err(error),
         }
     }
 }
-
-/// Outcome of a metadata validator probe (`PROPFIND` depth-0 on the object URL).
-enum ObservedRemote {
-    /// The path is absent remotely.
-    Missing,
-    /// The path exists; carries the observed `ETag` when the server returned one.
-    Present { etag: Option<String> },
-}
-
-/// A fetched remote object: body bytes, the digest computed while streaming, and the `ETag`.
-type FetchedObject = (Vec<u8>, ContentDigest, Option<String>);
 
 /// Types a `WebDAV` `ETag` header into the validator lattice: `W/"…"` weak validators can never
 /// drive conditional writes.
@@ -537,7 +383,7 @@ fn etag_validator(etag: Option<&str>) -> RemoteValidator {
     }
 }
 
-impl<S: WebDavObjectSource> WebDavAdapter<S> {
+impl<S: PublishObjectSource> WebDavAdapter<S> {
     fn discover_partitions(
         &self,
         prefixes: &[&str],
@@ -569,7 +415,7 @@ impl<S: WebDavObjectSource> WebDavAdapter<S> {
     }
 }
 
-impl<S: WebDavObjectSource> RemoteSyncPort for WebDavAdapter<S> {
+impl<S: PublishObjectSource> RemoteSyncPort for WebDavAdapter<S> {
     fn list_remote(&self) -> Result<RemoteSnapshot, LomoError> {
         let listing = RemoteListingStream::collect(|visit| {
             self.visit_pages_under(
@@ -600,7 +446,7 @@ impl<S: WebDavObjectSource> RemoteSyncPort for WebDavAdapter<S> {
     }
 
     fn discover_remote_media_partitions(&self) -> Result<Vec<crate::SyncPartition>, LomoError> {
-        self.discover_partitions(&["images/", "voice/", "media/"])
+        self.discover_partitions(&["", "images/", "voice/", "media/"])
     }
 
     fn list_remote_partition_pages(
@@ -645,58 +491,30 @@ impl<S: WebDavObjectSource> RemoteSyncPort for WebDavAdapter<S> {
         // Capability edge enforcement: conditional intents are refused when the probed
         // remote cannot honour them — never rely on server leniency mid-batch.
         crate::pipeline::require_remote_capabilities(&batch.intents, self.remote_capabilities()?)?;
-        let mut path_results = Vec::with_capacity(batch.intents.len());
-        // Only successful parent observations in this publish are reusable. A later batch
-        // re-observes parents; failures never seed the set and every PUT retains its CAS.
+        // Reuse parent checks only within this batch. Every PUT still carries its precondition.
         let mut observed_parents = BTreeSet::new();
-        for intent in &batch.intents {
-            match intent {
-                ProviderNeutralIntent::EnsurePresent {
-                    path,
-                    digest,
-                    expected_remote_token,
-                } => {
-                    let status = self.publish_ensure_present(
-                        path,
-                        digest,
-                        expected_remote_token.as_deref(),
-                        &mut observed_parents,
-                    );
-                    path_results.push((path.clone(), status));
-                }
-                ProviderNeutralIntent::EnsureAbsent {
-                    path,
-                    expected_remote_token,
-                } => {
-                    let status = self.publish_ensure_absent(path, expected_remote_token);
-                    path_results.push((path.clone(), status));
-                }
-                ProviderNeutralIntent::PullPresent { path, .. }
-                | ProviderNeutralIntent::OpenConflict { path, .. }
-                | ProviderNeutralIntent::ReportUnrecognized { path }
-                | ProviderNeutralIntent::Hold { path, .. } => {
-                    path_results.push((path.clone(), PathPublishStatus::Skipped));
-                }
-            }
-        }
-        Ok(PublishReceipt { path_results })
+        Ok(remote_object::publish_paths(
+            batch,
+            |path, digest, token| {
+                self.publish_ensure_present(path, digest, token, &mut observed_parents)
+            },
+            |path, token| self.publish_ensure_absent(path, token),
+        ))
     }
 
     fn verify(&self, expectations: &[VerifyExpectation]) -> Result<VerifiedRemoteState, LomoError> {
-        let results = expectations
-            .iter()
-            .map(|expectation| self.verify_expectation(expectation))
-            .collect();
-        Ok(VerifiedRemoteState { results })
+        Ok(remote_object::verify_objects(
+            expectations,
+            |path| self.observe_validator(path),
+            |path| self.fetch_object(path),
+        ))
     }
 
     fn resolve_remote_object(
         &self,
         path: &SyncPath,
     ) -> Result<Option<RemoteResolvedObject>, LomoError> {
-        Ok(self
-            .fetch_object(path)?
-            .map(|(body, digest, _etag)| RemoteResolvedObject { digest, body }))
+        remote_object::resolve_body(self.fetch_object(path)?, "webdav")
     }
 
     fn load_object(
@@ -704,97 +522,8 @@ impl<S: WebDavObjectSource> RemoteSyncPort for WebDavAdapter<S> {
         path: &SyncPath,
         expected_digest: &ContentDigest,
     ) -> Result<Option<Vec<u8>>, LomoError> {
-        match self.fetch_object(path)? {
-            Some((bytes, digest, _etag)) => {
-                if digest.as_str() != expected_digest.as_str() {
-                    return Err(validation(
-                        "webdav_object_digest_mismatch",
-                        "webdav object digest does not match the conflict candidate digest",
-                    ));
-                }
-                Ok(Some(bytes))
-            }
-            None => Ok(None),
-        }
+        remote_object::conflict_body(self.resolve_remote_object(path)?, expected_digest, "webdav")
     }
-}
-
-/// Convenience constructor using a filesystem temp directory path.
-///
-/// # Errors
-///
-/// Endpoint / credential / transport construction errors.
-pub fn connect_map_source(
-    endpoint_url: &str,
-    username: &str,
-    password: &str,
-    temp_dir: &Path,
-    objects: MapObjectSource,
-    timeout: Duration,
-) -> Result<WebDavAdapter<MapObjectSource>, LomoError> {
-    let endpoint = WebDavEndpoint::parse(endpoint_url)?;
-    let credentials = WebDavCredentials::new(username, password)?;
-    WebDavAdapter::connect(endpoint, credentials, temp_dir, objects, timeout)
-}
-
-/// Production object source: loads user file bytes from the Direct workspace filesystem.
-///
-/// Digest is verified against the intent before publish. Never invents bodies; missing path fails closed.
-#[derive(Clone, Debug)]
-pub struct WorkspaceFileObjectSource {
-    workspace_root: PathBuf,
-}
-
-impl WorkspaceFileObjectSource {
-    /// Builds a workspace-rooted object source.
-    #[must_use]
-    pub fn new(workspace_root: impl Into<PathBuf>) -> Self {
-        Self {
-            workspace_root: workspace_root.into(),
-        }
-    }
-}
-
-impl WebDavObjectSource for WorkspaceFileObjectSource {
-    fn load_bytes(
-        &self,
-        path: &SyncPath,
-        expected_digest: &ContentDigest,
-    ) -> Result<Vec<u8>, LomoError> {
-        load_workspace_file_bytes(&self.workspace_root, path, expected_digest)
-    }
-}
-
-fn load_workspace_file_bytes(
-    workspace_root: &Path,
-    path: &SyncPath,
-    expected_digest: &ContentDigest,
-) -> Result<Vec<u8>, LomoError> {
-    let absolute = workspace_root.join(path.as_str());
-    let bytes =
-        lomo_core::read_bounded(&absolute, MAX_WEBDAV_OBJECT_BYTES as u64).map_err(|error| {
-            match error {
-                lomo_core::BoundedReadError::ExceedsLimit { .. } => resource_limit(
-                    "workspace_object_source_too_large",
-                    "workspace object source exceeds the 32 MiB object bound",
-                ),
-                lomo_core::BoundedReadError::Io(err) => validation(
-                    "workspace_object_source_missing",
-                    &format!(
-                        "workspace object source cannot read {}: {err}",
-                        path.as_str()
-                    ),
-                ),
-            }
-        })?;
-    let digest = lomo_core::hex_encode(&Sha256::digest(&bytes));
-    if digest != expected_digest.as_str() {
-        return Err(validation(
-            "workspace_object_source_digest_mismatch",
-            "workspace object source digest does not match the ensure-present intent",
-        ));
-    }
-    Ok(bytes)
 }
 
 /// Connects a production `WebDAV` adapter over workspace file object source.
@@ -802,14 +531,14 @@ fn load_workspace_file_bytes(
 /// # Errors
 ///
 /// Endpoint / credential / transport construction errors.
-pub fn connect_workspace_webdav(
+pub fn connect_workspace_webdav<S: PublishObjectSource>(
     endpoint_url: &str,
     username: &str,
     password: &str,
     temp_dir: &Path,
-    objects: WorkspaceFileObjectSource,
+    objects: S,
     timeout: Duration,
-) -> Result<WebDavAdapter<WorkspaceFileObjectSource>, LomoError> {
+) -> Result<WebDavAdapter<S>, LomoError> {
     let endpoint = WebDavEndpoint::parse(endpoint_url)?;
     let credentials = WebDavCredentials::new(username, password)?;
     WebDavAdapter::connect(endpoint, credentials, temp_dir, objects, timeout)

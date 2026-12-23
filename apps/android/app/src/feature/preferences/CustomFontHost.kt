@@ -10,7 +10,6 @@ import com.lomo.domain.model.FontPreference
 import com.lomo.domain.model.FontVariationAxis
 import com.lomo.domain.model.OpenTypeVariableFontParser
 import com.lomo.domain.repository.CustomFontStore
-import com.lomo.domain.usecase.DefaultDispatcherProvider
 import com.lomo.domain.usecase.DispatcherProvider
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -113,7 +112,7 @@ class PlatformFontFamilyLoader : FontFamilyLoader {
  */
 class CustomFontHost(
     private val customFontStore: CustomFontStore,
-    private val dispatcherProvider: DispatcherProvider = DefaultDispatcherProvider(),
+    private val dispatcherProvider: DispatcherProvider = DispatcherProvider.Default,
     private val loader: FontFamilyLoader = PlatformFontFamilyLoader(),
 ) {
     private data class FontIdentity(val path: String, val lastModified: Long, val sizeBytes: Long)

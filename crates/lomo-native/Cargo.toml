@@ -32,12 +32,6 @@ aws-lc-rs.workspace = true
 sha2.workspace = true
 git2.workspace = true
 tempfile.workspace = true
-lomo-workspace = { path = "../lomo-workspace" }
-lomo-media = { path = "../lomo-media" }
-lomo-sync = { path = "../lomo-sync" }
-lomo-git = { path = "../lomo-git" }
-lomo-lan = { path = "../lomo-lan" }
-lomo-core = { path = "../lomo-core" }
 
 [lints]
 workspace = true

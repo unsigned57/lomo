@@ -38,7 +38,10 @@ comment cannot change it.
    forwarding layer for the same action. When merging or refactoring an interface, delete the old
    entry in the same change; a name alone cannot prove the data flow is correct.
 6. An edit submission takes its CAS baseline from the edit session, and must not re-read the latest
-   version before saving to replace the version the user saw.
+   version before saving to replace the version the user saw. Validate stale edits, deletes,
+   task clicks and restores through a second writer. Reopen the workspace to verify that
+   a rejected operation preserved the winning revision, including a change back to the
+   original text. Test retries with the original operation ID.
 7. Engine-session mount views (readiness, location, authority, freshness) are slices of one
    `WorkspaceMount` publication, driven by a single publish point. A consumer that needs cross-field
    coherence collects `mount`. Recovery can expose a retained projection for reads from the same
@@ -56,7 +59,6 @@ comment cannot change it.
 | `PagingDataCachedIn` | `uncached-paging-ok`, private intermediate values only | Checks the cache on the return chain, not a method name in a comment |
 | `NoWriteOnlyStateFlow` | `write-only-flow-ok` | Checks real read references, not comments or strings |
 | `NoCollaboratorDefaultArg` | `collaborator-default-ok` | Do not create an independent Bus/Registry/Coordinator inside a default argument |
-| `NoInSituRevisionBypass` | `in-situ-read-ok` | Do not bypass the session CAS by re-reading in situ |
 | `NoMutableStatePayload` | `mutable-payload-ok` | A state payload reaching the UI is an immutable snapshot; a ViewModel must not hold a mutable container or mutable holder type |
 | `NoWriteInFlowDerivation` | `derivation-write-ok` | A flow-producing derivation is a pure projection; a write hidden inside it turns observation into mutation. Sink-terminated subscriptions are the legal event path |
 | `NoInferredMutableStatePayload` | `mutable-payload-ok` | Resolved cross-file check of the same immutable-payload invariant on public flow signatures |

@@ -15,54 +15,6 @@ import java.nio.file.Files
 import kotlin.io.path.createDirectories
 import kotlin.io.path.writeText
 
-/*
- * Behavior Contract:
- * - Unit under test: NoMutableStatePayload, NoWriteInFlowDerivation, NoInferredMutableStatePayload
- * - Owning layer: quality (UDF payload immutability & read-path purity, quality/udf-contract.md)
- * - Priority tier: P0
- *
- * Capability:
- * - A type reaching the UI through a screen-state machine is an immutable snapshot: data-class *State
- *   payloads, flow-referenced *State classes and ViewModel-held state holder types never carry a var
- *   member, a mutable container, or Compose mutable state. Writes to a Mutable*Flow/Channel backing
- *   may only happen on the action path — a write hidden inside a flow-producing derivation (the
- *   chain is not terminated by a sink such as collect/launchIn) turns observation into mutation and
- *   is forbidden.
- *
- * Scenarios:
- * - Given a data class *State payload with a var/mutable container/mutableStateOf member, when
- *   linted, then the mutable member is reported.
- * - Given a non-data *State class referenced as a flow payload in-file, when linted, then mutable
- *   members are reported; without a flow reference the UI-local holder stays legal.
- * - Given a ViewModel property holding a mutable container or an in-file mutable holder type, when
- *   linted, then the exposed write capability is reported.
- * - Given a backing-flow write inside a derivation lambda whose chain is not consumed by a sink,
- *   when linted, then the read-path mutation is reported; the same write inside a sink-terminated
- *   subscription or a member function stays legal.
- * - Given a mutable-payload-ok or derivation-write-ok marker, when linted, then the finding is skipped.
- * - Given the same shapes outside /app/src/, when linted, then the rules stay silent.
- *
- * Observable outcomes:
- * - Registered rule presence, finding counts and finding message content for app/src fixtures.
- *
- * TDD proof:
- * - Fails before the rules exist because mutable payload members and derivation-path writes
- *   produce no finding.
- *
- * Excludes:
- * - Cross-file payload resolution (NoInferredMutableStatePayload, verified by the full-mode gate),
- *   event surfaces (SingleEventStreamRules) and machine multiplicity (ViewModelSingleStateFlow).
- *
- * Test Change Justification:
- * Reason category: Mechanical formatting and import alignment for StatePayloadImmutabilityRules.
- * Old behavior/assertion being replaced: None; existing scenario bodies and expected results are retained.
- * Why old assertion is no longer correct: Existing assertions remain correct. Layout, imports, and equivalent
- * fixture declaration syntax do not change their behavior.
- * Coverage preserved by: The existing scenarios, including registers payload immutability and derivation-
- * write rules in rule set; NoMutableStatePayload: flags data class *State with var constructor member.
- * Why this is not fitting the test to the implementation: No expected result is relaxed or replaced; the
- * original behavior locks remain executable.
- */
 class StatePayloadImmutabilityRulesTest :
     FunSpec({
         test("registers payload immutability and derivation-write rules in rule set") {

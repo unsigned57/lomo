@@ -4,11 +4,10 @@ import androidx.compose.runtime.Immutable
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.lomo.app.feature.common.AppConfigUiCoordinator
-import com.lomo.app.feature.common.appWhileSubscribed
+import com.lomo.app.feature.common.statisticsSharing
 import com.lomo.domain.model.MemoTagCount
-import com.lomo.domain.usecase.DefaultDispatcherProvider
 import com.lomo.domain.usecase.DispatcherProvider
-import com.lomo.domain.usecase.ObserveSidebarStatisticsUseCase
+import com.lomo.domain.usecase.MemoStatisticsUseCase
 import com.lomo.ui.component.navigation.SidebarStats
 import com.lomo.ui.component.navigation.SidebarTag
 import kotlinx.collections.immutable.ImmutableList
@@ -25,10 +24,10 @@ import kotlinx.coroutines.launch
 import java.time.LocalDate
 
 class SidebarViewModel(
-    observeSidebarStatisticsUseCase: ObserveSidebarStatisticsUseCase,
+    statistics: MemoStatisticsUseCase,
     private val stateHolder: MainSidebarStateHolder,
     private val appConfigCoordinator: AppConfigUiCoordinator,
-    dispatcherProvider: DispatcherProvider = DefaultDispatcherProvider(),
+    dispatcherProvider: DispatcherProvider = DispatcherProvider.Default,
 ) : ViewModel() {
     @Immutable
     data class SidebarUiState(
@@ -42,26 +41,26 @@ class SidebarViewModel(
 
     val sidebarUiState: StateFlow<SidebarUiState> =
         combine(
-            observeSidebarStatisticsUseCase(),
+            statistics.sidebar(),
             appConfigCoordinator.sidebarTagOrder(),
-        ) { statistics, tagOrder ->
+        ) { summary, tagOrder ->
             SidebarUiState(
                 stats =
                 SidebarStats(
-                    memoCount = statistics.memoCount,
-                    tagCount = statistics.tagCounts.size,
-                    dayCount = statistics.memoCountByDate.size,
+                    memoCount = summary.memoCount,
+                    tagCount = summary.tagCounts.size,
+                    dayCount = summary.memoCountByDate.size,
                 ),
-                memoCountByDate = statistics.memoCountByDate.toImmutableMap(),
+                memoCountByDate = summary.memoCountByDate.toImmutableMap(),
                 tags =
-                statistics.tagCounts
+                summary.tagCounts
                     .sortedWith(compareByDescending<MemoTagCount> { it.count }.thenBy { it.name })
                     .map { tagCount -> SidebarTag(name = tagCount.name, count = tagCount.count) }
                     .toImmutableList(),
                 rootTagOrder = tagOrder.toImmutableList(),
             )
         }.flowOn(dispatcherProvider.default)
-            .stateIn(viewModelScope, appWhileSubscribed(), SidebarUiState())
+            .stateIn(viewModelScope, statisticsSharing, SidebarUiState())
 
     fun onSearch(query: String) {
         stateHolder.updateSearchQuery(query)

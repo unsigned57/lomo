@@ -8,6 +8,7 @@ import com.lomo.app.feature.common.newMemoOperationId
 import com.lomo.domain.model.DraftId
 import com.lomo.domain.model.Memo
 import com.lomo.domain.model.MemoCreateAttempt
+import com.lomo.domain.model.MemoEditSession
 import com.lomo.domain.model.MemoOperationId
 import com.lomo.domain.model.MemoUpdateAttempt
 import com.lomo.ui.component.input.InputSheetOwnerSubmission
@@ -221,8 +222,7 @@ internal class MemoEditorCommitCoordinator(
     private val scope: CoroutineScope,
     private val createMemo: suspend (MemoCreateAttempt, onAccepted: (memoId: String) -> Unit) -> Memo,
     private val updateMemo: suspend (MemoUpdateAttempt) -> Unit,
-    private val onCreateCommitted: () -> Unit,
-    private val onUpdateCommitted: () -> Unit,
+    private val onCreateCommitted: suspend () -> Unit,
     private val onStarted: () -> Unit,
     private val onFailure: (Exception) -> Unit,
 ) {
@@ -236,9 +236,8 @@ internal class MemoEditorCommitCoordinator(
      * instead of guessing which row the write produced.
      */
     private val _committedCreate = MutableStateFlow<CommittedCreate?>(null)
-    val committedCreate: StateFlow<CommittedCreate?> = _committedCreate.asStateFlow()
 
-    data class CommittedCreate(val submissionId: MemoEditorSubmissionId, val memo: Memo)
+    private data class CommittedCreate(val submissionId: MemoEditorSubmissionId, val memo: Memo)
 
     fun committedMemo(submissionId: MemoEditorSubmissionId): Memo? =
         _committedCreate.value?.takeIf { it.submissionId == submissionId }?.memo
@@ -262,7 +261,6 @@ internal class MemoEditorCommitCoordinator(
         onStarted()
         stateMachine.launch(scope, submissionId, onFailure) { previous ->
             updateMemo(attempts.update(session, newContent, previous))
-            onUpdateCommitted()
         }
     }
 

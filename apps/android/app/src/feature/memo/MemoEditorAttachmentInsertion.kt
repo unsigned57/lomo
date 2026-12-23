@@ -2,6 +2,7 @@ package com.lomo.app.feature.memo
 
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
+import com.lomo.app.util.isVideoAttachment
 import com.lomo.ui.component.input.InputEditorDisplayMode
 
 fun MemoEditorController.appendMarkdownBlock(markdown: String) {
@@ -68,7 +69,10 @@ private fun buildMarkdownBlockInsertionValue(value: TextFieldValue, markdown: St
 
 fun MemoEditorController.appendImagesMarkdown(paths: List<String>) {
     if (paths.isEmpty()) return
-    val markdown = paths.joinToString("\n") { path -> "![image]($path)" }
+    val markdown = paths.joinToString("\n") { path ->
+        val label = if (path.isVideoAttachment()) "video" else "image"
+        "![$label]($path)"
+    }
     appendMarkdownBlock(markdown = markdown)
 }
 

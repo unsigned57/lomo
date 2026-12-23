@@ -295,9 +295,8 @@ fn run() -> Result<()> {
             measure(&executor, &mut samples, "update", || {
                 Ok(session.update_memo(UpdateMemoRequest {
                     operation_id: OperationId::parse(&format!("update-{sample}"))?,
-                    memo_id: created.memo_id.clone(),
+                    version: lomo_application::MemoVersion::try_from(&created.commit_result)?,
                     content: "updated #bench".into(),
-                    expected_document_fingerprint: created.commit_result.file_fingerprint,
                     pending_promotes: Vec::new(),
                 })?)
             })?;

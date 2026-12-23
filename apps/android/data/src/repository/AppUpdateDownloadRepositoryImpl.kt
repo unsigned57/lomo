@@ -7,7 +7,6 @@ import com.lomo.domain.model.AppUpdateInstallPhase
 import com.lomo.domain.model.AppUpdateInstallState
 import com.lomo.domain.model.AppUpdateInstallerOutcome
 import com.lomo.domain.repository.AppUpdateDownloadRepository
-import com.lomo.domain.usecase.DefaultDispatcherProvider
 import com.lomo.domain.usecase.DispatcherProvider
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
@@ -30,7 +29,7 @@ class AppUpdateDownloadRepositoryImpl internal constructor(
         JsonFileAppUpdateInstallAttemptStore(File(context.filesDir, "update-install/attempt.json")),
     private val installerLauncher: AppUpdateInstallerLauncher =
         FileProviderAppUpdateInstallerLauncher(context, resources),
-    private val dispatcherProvider: DispatcherProvider = DefaultDispatcherProvider(),
+    private val dispatcherProvider: DispatcherProvider = DispatcherProvider.Default,
 ) : AppUpdateDownloadRepository {
     @Volatile
     // behavior-contract: stateful-var-ok: this is process-owned resource/lease/job handle, not a query cache

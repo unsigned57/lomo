@@ -1,415 +1,163 @@
-/*
- * Behavior Contract:
- * - Unit under test: MemoCollectionActions
- * - Owning layer: app
- * - Priority tier: P1
- * - Capability: handle memo actions like delete, restore, deletePermanently, and clearTrash, safeguarding against crashes and reporting mapping failures cleanly.
- *
- * Scenarios:
- * - Given delete action, when mapToUiModel throws exception, then exception is caught and reported to errors.
- * - Given restore action, when mapToUiModel throws exception, then exception is caught and reported to errors.
- * - Given deletePermanently action, when mapToUiModel throws exception, then exception is caught and reported to errors.
- * - Given clearTrash action, when the batch fails, then its failure is reported without mapping rows.
- * - Given a committed restore, when the mutation lands, then onCommitted fires once with the memo.
- * - Given a failing restore, when the capability throws, then onCommitted never fires.
- * - Given an editor update, when the durable mutation is pending, then submit awaits it and reports
- *   success only after the collection capability has committed the new content.
- *
- * Observable outcomes:
- * - Errors state is updated with mapping failure without throwing an exception to the caller thread.
- *
- * TDD proof:
- * - Fails with unhandled exception on the caller thread before the fix when mapToUiModel throws.
- *
- * Test Change Justification:
- * Reason category: requested collection clear behavior change.
- * Old behavior/assertion being replaced: clearing trash mapped every row for an exit animation.
- * Why old assertion is no longer correct: bulk clear must not depend on row rendering or loaded pages.
- * Coverage preserved by: batch failures still reach the visible error state; item mapping failures remain tested.
- * Why this is not fitting the test to the implementation: the capability must run even if a row cannot render.
- *
- * Excludes:
- * - DB operations, UI rendering.
- *
- * Test Change Justification:
- * - Reason category: dead UI self-patch channel removed (audit-04 RF4).
- * - Old behavior/assertion being replaced: editor submit observed an `onMemoContentReplaced`
- *   callback that accumulated into an unread `visibleContentReplacements` flow.
- * - Why old assertion is no longer correct: that flow had zero collectors; list content is
- *   rebuilt from projection invalidation, so the durable capability is the observable commit.
- * - Coverage preserved by: submit still waits for the pending mutation and reports success
- *   only after `updateMemo` has accepted the new content.
- * - Why this is not fitting the test to the implementation: the user-visible outcome remains
- *   "submit returns true after the write finishes", not a parallel UI patch map.
- */
-
 package com.lomo.app.feature.common
 
-import com.lomo.app.feature.main.MemoUiModel
+import android.net.Uri
 import com.lomo.app.feature.memo.MemoEditorSubmissionId
 import com.lomo.app.testing.AppFunSpec
+import com.lomo.app.testing.MemoCollectionFixture
+import com.lomo.app.testing.collectionMemo
 import com.lomo.app.testing.fakes.FakeEngineDiagnosticsRecorder
+import com.lomo.app.testing.fakes.FakeMediaRepository
+import com.lomo.app.testing.fakes.FakeMemoMutationRepository
 import com.lomo.app.testing.verifiedEditSession
-import com.lomo.domain.model.Memo
-import com.lomo.ui.component.common.ExitAnimationRegistry
+import com.lomo.domain.model.DraftId
+import com.lomo.domain.model.MemoUpdateAttempt
+import com.lomo.domain.model.StorageLocation
+import com.lomo.domain.model.markdown.MarkdownSourceSpan
+import com.lomo.domain.repository.MediaRepository
+import com.lomo.domain.repository.MemoMutationRepository
 import io.kotest.matchers.shouldBe
+import io.mockk.every
+import io.mockk.mockk
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
-import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class MemoCollectionActionsTest : AppFunSpec() {
+    private val fixture = MemoCollectionFixture()
+    private val memo = collectionMemo("memo", "- [ ] task")
+
     init {
-        test("given delete is called, when mapToUiModel throws, then exception is caught and reported to errors") {
+        test("failure to display a row leaves it in place and never starts its removal") {
             runTest {
-                val registry = ExitAnimationRegistry<MemoUiModel>()
-                val errorMessage = MutableStateFlow<String?>(null)
-                val errors = MemoCollectionErrors(errorMessage, FakeEngineDiagnosticsRecorder())
-                val capabilities = MemoCollectionCapabilities.DeletableTodo(
-                    deleteMemo = { _, _ -> },
-                    toggleTodo = { _, _ -> "updated" },
-                )
-                val actions = MemoCollectionActions(
-                    exitAnimationRegistry = registry,
-                    errors = errors,
-                    draftId = com.lomo.domain.model.DraftId("draft-test"),
-                    capabilities = capabilities,
-                    scope = this,
-                    mapToUiModel = { throw RuntimeException("markdown render error") },
-                )
-
-                val memo = Memo(
-                    id = "memo_1",
-                    timestamp = 1000L,
-                    content = "Hello",
-                    rawContent = "Hello",
-                    dateKey = "2026_06_24",
-                )
-
-                actions.delete(memo, null)
+                val actions = MemoCollectionActions(FakeEngineDiagnosticsRecorder(), backgroundScope) {
+                    error("markdown render error")
+                }
+                var removed = false
+                actions.removeRow(memo, null, "Failed to delete memo") { _, _ -> removed = true }
                 runCurrent()
-                errorMessage.value shouldBe "Failed to delete memo: markdown render error"
+                removed shouldBe false
+                actions.exitAnimationRegistry.entries.value.isEmpty() shouldBe true
+                actions.errorMessage.value shouldBe "Failed to delete memo: markdown render error"
             }
         }
 
-        test("given restore is called, when mapToUiModel throws, then exception is caught and reported to errors") {
+        test("delete failure rolls back the exit, dismissing the error allows a successful retry") {
             runTest {
-                val registry = ExitAnimationRegistry<MemoUiModel>()
-                val errorMessage = MutableStateFlow<String?>(null)
-                val errors = MemoCollectionErrors(errorMessage, FakeEngineDiagnosticsRecorder())
-                val capabilities = MemoCollectionCapabilities.Trash(
-                    restoreMemo = { _, _ -> },
-                    deletePermanently = { _, _ -> },
-                    clearTrash = { _ -> },
-                )
-                val actions = MemoCollectionActions(
-                    exitAnimationRegistry = registry,
-                    errors = errors,
-                    draftId = com.lomo.domain.model.DraftId("draft-test"),
-                    capabilities = capabilities,
-                    scope = this,
-                    mapToUiModel = { throw RuntimeException("markdown render error") },
-                )
-
-                val memo = Memo(
-                    id = "memo_1",
-                    timestamp = 1000L,
-                    content = "Hello",
-                    rawContent = "Hello",
-                    dateKey = "2026_06_24",
-                )
-
-                actions.restore(memo, null)
+                fixture.store.setActiveMemos(listOf(memo))
+                fixture.store.deleteMemoFailure = IllegalStateException("delete failed")
+                val list = collection()
+                list.deleteMemo(memo, null)
                 runCurrent()
-                errorMessage.value shouldBe "Failed to restore memo: markdown render error"
+                list.actions.errorMessage.value shouldBe "Failed to delete memo: delete failed"
+                list.actions.exitAnimationRegistry.entries.value.isEmpty() shouldBe true
+                fixture.store.currentActiveMemos() shouldBe listOf(memo)
+                list.actions.clearError()
+                fixture.store.deleteMemoFailure = null
+                list.deleteMemo(memo, null)
+                runCurrent()
+                list.actions.errorMessage.value shouldBe null
+                fixture.store.currentActiveMemos() shouldBe emptyList()
+                fixture.store.currentDeletedMemos() shouldBe listOf(memo.copy(isDeleted = true))
             }
         }
 
-        test(
-            "given deletePermanently is called, when mapToUiModel throws, then exception is caught and reported to errors",
-        ) {
+        test("a rejected checkbox edit preserves the row and reports the problem") {
             runTest {
-                val registry = ExitAnimationRegistry<MemoUiModel>()
-                val errorMessage = MutableStateFlow<String?>(null)
-                val errors = MemoCollectionErrors(errorMessage, FakeEngineDiagnosticsRecorder())
-                val capabilities = MemoCollectionCapabilities.Trash(
-                    restoreMemo = { _, _ -> },
-                    deletePermanently = { _, _ -> },
-                    clearTrash = { _ -> },
-                )
-                val actions = MemoCollectionActions(
-                    exitAnimationRegistry = registry,
-                    errors = errors,
-                    draftId = com.lomo.domain.model.DraftId("draft-test"),
-                    capabilities = capabilities,
-                    scope = this,
-                    mapToUiModel = { throw RuntimeException("markdown render error") },
-                )
-
-                val memo = Memo(
-                    id = "memo_1",
-                    timestamp = 1000L,
-                    content = "Hello",
-                    rawContent = "Hello",
-                    dateKey = "2026_06_24",
-                )
-
-                actions.deletePermanently(memo, null)
+                fixture.store.setActiveMemos(listOf(memo))
+                fixture.tasks.onToggle = { error("database lock") }
+                val list = collection()
+                list.toggleTodo(memo, MarkdownSourceSpan(2u, 5u))
                 runCurrent()
-                errorMessage.value shouldBe "Failed to delete memo: markdown render error"
+                fixture.store.currentActiveMemos().single() shouldBe memo
+                list.actions.errorMessage.value shouldBe "Failed to update todo: database lock"
             }
         }
 
-        test("given clearTrash fails then its error is reported without mapping any row") {
+        test("editor acknowledgement waits for a durable write and reports a rejected edit") {
             runTest {
-                val registry = ExitAnimationRegistry<MemoUiModel>()
-                val errorMessage = MutableStateFlow<String?>(null)
-                val errors = MemoCollectionErrors(errorMessage, FakeEngineDiagnosticsRecorder())
-                val capabilities = MemoCollectionCapabilities.Trash(
-                    restoreMemo = { _, _ -> },
-                    deletePermanently = { _, _ -> },
-                    clearTrash = { _ -> throw IllegalStateException("batch rejected") },
-                )
-                val actions = MemoCollectionActions(
-                    exitAnimationRegistry = registry,
-                    errors = errors,
-                    draftId = com.lomo.domain.model.DraftId("draft-test"),
-                    capabilities = capabilities,
-                    scope = this,
-                    mapToUiModel = { throw RuntimeException("markdown render error") },
-                )
-
-                actions.clearTrash()
-                runCurrent()
-                errorMessage.value shouldBe "Failed to clear trash: batch rejected"
-            }
-        }
-
-        test("given delete is called on Trash collection, then error is reported") {
-            runTest {
-                val registry = ExitAnimationRegistry<MemoUiModel>()
-                val errorMessage = MutableStateFlow<String?>(null)
-                val errors = MemoCollectionErrors(errorMessage, FakeEngineDiagnosticsRecorder())
-                val capabilities = MemoCollectionCapabilities.Trash(
-                    restoreMemo = { _, _ -> },
-                    deletePermanently = { _, _ -> },
-                    clearTrash = { _ -> },
-                )
-                val actions = MemoCollectionActions(
-                    exitAnimationRegistry = registry,
-                    errors = errors,
-                    draftId = com.lomo.domain.model.DraftId("draft-test"),
-                    capabilities = capabilities,
-                    scope = this,
-                    mapToUiModel = {
-                        MemoUiModel(
-                            memo = it,
-                            processedContent = "Hello",
-                            renderDocument = com.lomo.app.testing.fakes.emptyRenderDocument(),
-                            tags = kotlinx.collections.immutable.persistentListOf(),
-                        )
-                    },
-                )
-
-                val memo = Memo(
-                    id = "memo_1",
-                    timestamp = 1000L,
-                    content = "Hello",
-                    rawContent = "Hello",
-                    dateKey = "2026_06_24",
-                )
-
-                actions.delete(memo, null)
-                runCurrent()
-                errorMessage.value shouldBe
-                    "Failed to delete memo: Cannot delete memo in Trash. Use restore or deletePermanently instead."
-            }
-        }
-
-        test("given restore commits, then onCommitted fires exactly once with the restored memo") {
-            runTest {
-                val registry = ExitAnimationRegistry<MemoUiModel>()
-                val errorMessage = MutableStateFlow<String?>(null)
-                val errors = MemoCollectionErrors(errorMessage, FakeEngineDiagnosticsRecorder())
-                var committedMemoId: String? = null
-                val capabilities = MemoCollectionCapabilities.Trash(
-                    restoreMemo = { memo, _ -> committedMemoId = memo.id },
-                    deletePermanently = { _, _ -> },
-                    clearTrash = { _ -> },
-                )
-                val actions = MemoCollectionActions(
-                    exitAnimationRegistry = registry,
-                    errors = errors,
-                    draftId = com.lomo.domain.model.DraftId("draft-test"),
-                    capabilities = capabilities,
-                    scope = this,
-                    mapToUiModel = {
-                        MemoUiModel(
-                            memo = it,
-                            processedContent = "Hello",
-                            renderDocument = com.lomo.app.testing.fakes.emptyRenderDocument(),
-                            tags = kotlinx.collections.immutable.persistentListOf(),
-                        )
-                    },
-                )
-
-                val memo = Memo(
-                    id = "memo_restored",
-                    timestamp = 1000L,
-                    content = "Hello",
-                    rawContent = "Hello",
-                    dateKey = "2026_06_24",
-                )
-                val observed = mutableListOf<Memo>()
-
-                actions.restore(memo, null) { restored -> observed += restored }
-                runCurrent()
-
-                observed.map { it.id } shouldBe listOf("memo_restored")
-                committedMemoId shouldBe "memo_restored"
-                errorMessage.value shouldBe null
-            }
-        }
-
-        test("given restore capability throws, then onCommitted never fires and the error is reported") {
-            runTest {
-                val registry = ExitAnimationRegistry<MemoUiModel>()
-                val errorMessage = MutableStateFlow<String?>(null)
-                val errors = MemoCollectionErrors(errorMessage, FakeEngineDiagnosticsRecorder())
-                val capabilities = MemoCollectionCapabilities.Trash(
-                    restoreMemo = { _, _ -> throw RuntimeException("restore boom") },
-                    deletePermanently = { _, _ -> },
-                    clearTrash = { _ -> },
-                )
-                val actions = MemoCollectionActions(
-                    exitAnimationRegistry = registry,
-                    errors = errors,
-                    draftId = com.lomo.domain.model.DraftId("draft-test"),
-                    capabilities = capabilities,
-                    scope = this,
-                    mapToUiModel = {
-                        MemoUiModel(
-                            memo = it,
-                            processedContent = "Hello",
-                            renderDocument = com.lomo.app.testing.fakes.emptyRenderDocument(),
-                            tags = kotlinx.collections.immutable.persistentListOf(),
-                        )
-                    },
-                )
-
-                val memo = Memo(
-                    id = "memo_restored",
-                    timestamp = 1000L,
-                    content = "Hello",
-                    rawContent = "Hello",
-                    dateKey = "2026_06_24",
-                )
-                var observed = 0
-
-                actions.restore(memo, null) { observed += 1 }
-                runCurrent()
-
-                observed shouldBe 0
-                errorMessage.value shouldBe "Failed to restore memo: restore boom"
-            }
-        }
-
-        test("given restore is called on non-Trash collection, then error is reported") {
-            runTest {
-                val registry = ExitAnimationRegistry<MemoUiModel>()
-                val errorMessage = MutableStateFlow<String?>(null)
-                val errors = MemoCollectionErrors(errorMessage, FakeEngineDiagnosticsRecorder())
-                val capabilities = MemoCollectionCapabilities.DeletableTodo(
-                    deleteMemo = { _, _ -> },
-                    toggleTodo = { _, _ -> "updated" },
-                )
-                val actions = MemoCollectionActions(
-                    exitAnimationRegistry = registry,
-                    errors = errors,
-                    draftId = com.lomo.domain.model.DraftId("draft-test"),
-                    capabilities = capabilities,
-                    scope = this,
-                    mapToUiModel = {
-                        MemoUiModel(
-                            memo = it,
-                            processedContent = "Hello",
-                            renderDocument = com.lomo.app.testing.fakes.emptyRenderDocument(),
-                            tags = kotlinx.collections.immutable.persistentListOf(),
-                        )
-                    },
-                )
-
-                val memo = Memo(
-                    id = "memo_1",
-                    timestamp = 1000L,
-                    content = "Hello",
-                    rawContent = "Hello",
-                    dateKey = "2026_06_24",
-                )
-
-                actions.restore(memo, null)
-                runCurrent()
-                errorMessage.value shouldBe "Failed to restore memo: Cannot restore memo. Collection is not Trash."
-            }
-        }
-
-        test("editor update awaits durable mutation before acknowledging commit") {
-            runTest {
+                fixture.store.setActiveMemos(listOf(memo))
                 val gate = CompletableDeferred<Unit>()
-                val errorMessage = MutableStateFlow<String?>(null)
-                val memo =
-                    Memo(
-                        id = "memo-submit",
-                        timestamp = 1_000L,
-                        content = "old",
-                        rawContent = "old",
-                        dateKey = "2026_08_09",
-                        contentRevision = 1L,
-                        fileFingerprint = "source-fingerprint",
-                    )
-                var committedContent: String? = null
-                val actions =
-                    MemoCollectionActions(
-                        exitAnimationRegistry = ExitAnimationRegistry(),
-                        errors = MemoCollectionErrors(errorMessage, FakeEngineDiagnosticsRecorder()),
-                        draftId = com.lomo.domain.model.DraftId("draft-test"),
-                        capabilities =
-                        MemoCollectionCapabilities.Editable(
-                            deleteMemo = { _, _ -> },
-                            updateMemo = { attempt ->
-                                val content = attempt.content
-                                gate.await()
-                                committedContent = content
-                            },
-                            toggleTodo = { _, _ -> "updated" },
-                            saveImage = { _, _ -> error("not used") },
-                            loadEditableMemo = { error("not used") },
-                        ),
-                        scope = this,
-                        mapToUiModel = { error("not used") },
-                    )
-
-                val result =
-                    async {
-                        actions.submitMemoUpdate(
-                            MemoEditorSubmissionId(20L),
-                            memo.verifiedEditSession(),
-                            "committed",
-                        )
+                val writes = FakeMemoMutationRepository(fixture.store)
+                val delayed = object : MemoMutationRepository by writes {
+                    override suspend fun updateMemo(attempt: MemoUpdateAttempt) {
+                        gate.await()
+                        writes.updateMemo(attempt)
                     }
+                }
+                val list = collection(mutations = delayed)
+                val result = async {
+                    list.submitMemoUpdate(MemoEditorSubmissionId(20L), memo.verifiedEditSession(), "committed")
+                }
                 runCurrent()
-
                 result.isCompleted shouldBe false
-                committedContent shouldBe null
-
+                fixture.store.currentActiveMemos() shouldBe listOf(memo)
                 gate.complete(Unit)
                 result.await() shouldBe true
-                committedContent shouldBe "committed"
-                errorMessage.value shouldBe null
+                val saved = fixture.store.currentActiveMemos().single()
+                saved.content shouldBe "committed"
+                fixture.store.updateMemoFailure = IllegalStateException("update failed")
+                list.submitMemoUpdate(
+                    MemoEditorSubmissionId(21L),
+                    saved.verifiedEditSession(),
+                    "rejected",
+                ) shouldBe false
+                fixture.store.currentActiveMemos().single() shouldBe saved
+                list.actions.errorMessage.value shouldBe "Failed to update memo: update failed"
+            }
+        }
+
+        test("image import preserves order and keeps the completed part of a failed selection") {
+            runTest {
+                val lease = DraftId("editor-draft")
+                val inventory = FakeMediaRepository()
+                val media = object : MediaRepository by inventory {
+                    override suspend fun importImage(source: StorageLocation, draftId: DraftId): StorageLocation {
+                        check(draftId == lease)
+                        return when (source.raw) {
+                            "content://photos/one" -> StorageLocation("images/a.png")
+                            "content://photos/two" -> StorageLocation("images/b.png")
+                            else -> error("cache sync failed")
+                        }
+                    }
+                }
+                val list = collection(media = media)
+                fun uri(name: String): Uri {
+                    val value = mockk<Uri>()
+                    every { value.toString() } returns "content://photos/$name"
+                    return value
+                }
+                val saved = mutableListOf<List<String>>()
+                var failures = 0
+                val first = uri("one")
+                val second = uri("two")
+                list.saveImages(listOf(first, second), lease, saved::add) { failures++ }
+                runCurrent()
+                saved shouldBe listOf(listOf("images/a.png", "images/b.png"))
+                failures shouldBe 0
+                list.actions.errorMessage.value shouldBe null
+                list.saveImages(listOf(second, uri("missing"), first), lease, saved::add) { failures++ }
+                runCurrent()
+                saved shouldBe listOf(listOf("images/a.png", "images/b.png"), listOf("images/b.png"))
+                inventory.inventoryScans shouldBe 0
+                failures shouldBe 1
+                list.actions.errorMessage.value shouldBe "Failed to save image: cache sync failed"
             }
         }
     }
+
+    private fun TestScope.collection(
+        mutations: MemoMutationRepository = FakeMemoMutationRepository(fixture.store),
+        media: MediaRepository = FakeMediaRepository(),
+    ) = EditableMemoCollection(
+        fixture.start(this, StandardTestDispatcher(testScheduler)) {
+            single<MemoMutationRepository> { mutations }
+            single<MediaRepository> { media }
+        }.get(),
+        backgroundScope,
+    )
 }

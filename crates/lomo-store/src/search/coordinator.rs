@@ -39,6 +39,7 @@ use super::schema::{
 
 const WRITER_HEAP_BYTES: usize = 15_000_000;
 const REBUILD_WRITER_HEAP_BYTES: usize = 64_000_000;
+const MAX_SEARCH_THREADS: usize = 4;
 const MERGE_MIN_NUM_SEGMENTS: usize = 4;
 const CHANGELOG_COMPACTION_THRESHOLD: u64 = 1_024;
 const SNAPSHOT_ALIGN_ATTEMPTS: usize = 3;
@@ -184,12 +185,6 @@ impl SearchCoordinator {
     #[must_use]
     pub fn has_pending_changelog_compaction(&self) -> bool {
         self.compaction_pending.load(Ordering::Acquire)
-    }
-
-    /// Drops any retained mmap'd Tantivy index/reader handles to release working-set RSS.
-    /// The next search or warmup transparently reopens the index from disk.
-    pub fn evict_loaded(&self) {
-        self.write_loaded(None);
     }
 
     /// Compacts consumed `search_changelog` entries using a writable `Store` connection when a
@@ -705,13 +700,13 @@ impl SearchCoordinator {
         let Ok(dir) = MmapDirectory::open(&gen_dir) else {
             return Ok(None);
         };
-        let Ok(index) = Index::open(dir) else {
+        let Ok(mut index) = Index::open(dir) else {
             return Ok(None);
         };
         if index.schema() != self.schema {
             return Ok(None);
         }
-        register_tokenizers(&index);
+        configure_search_reader(&mut index)?;
         let Ok(reader) = index
             .reader_builder()
             .reload_policy(ReloadPolicy::Manual)
@@ -929,8 +924,7 @@ impl SearchCoordinator {
                 )
             })?;
         register_tokenizers(&index);
-        let rebuild_threads =
-            std::thread::available_parallelism().map_or(1, |parallelism| parallelism.get().min(4));
+        let rebuild_threads = search_parallelism()?;
         let writer = create_parallel_writer(&index, rebuild_threads, REBUILD_WRITER_HEAP_BYTES)?;
 
         stream_all_indexable_rows(connection, |row| {
@@ -1011,13 +1005,13 @@ impl SearchCoordinator {
                 ),
             )
         })?;
-        let index = Index::open(dir).map_err(|error| {
+        let mut index = Index::open(dir).map_err(|error| {
             storage(
                 "tantivy_index_open_failed",
                 &format!("cannot open committed Tantivy index: {error}"),
             )
         })?;
-        register_tokenizers(&index);
+        configure_search_reader(&mut index)?;
         let reader = index
             .reader_builder()
             .reload_policy(ReloadPolicy::Manual)
@@ -1061,6 +1055,39 @@ impl SearchCoordinator {
             }
         }
     }
+}
+
+fn search_parallelism() -> Result<usize, lomo_core::LomoError> {
+    std::thread::available_parallelism()
+        .map(|workers| workers.get().min(MAX_SEARCH_THREADS))
+        .map_err(|error| storage("search_parallelism_failed", &error.to_string()))
+}
+
+fn configure_search_reader(index: &mut Index) -> Result<(), lomo_core::LomoError> {
+    // Share a bounded executor across all open generations. A single segment cannot
+    // benefit from fan-out and can run inline without allocating worker stacks.
+    static EXECUTOR: Mutex<Option<tantivy::Executor>> = Mutex::new(None);
+    register_tokenizers(index);
+    let segments = index
+        .searchable_segment_metas()
+        .map_err(|error| storage("tantivy_segments_failed", &error.to_string()))?;
+    let workers = search_parallelism()?;
+    if segments.len() > 1 && workers > 1 {
+        let mut pool = EXECUTOR
+            .lock()
+            .map_err(|error| storage("tantivy_executor_lock", &error.to_string()))?;
+        let executor = if let Some(executor) = pool.as_ref() {
+            executor.clone()
+        } else {
+            let executor = tantivy::Executor::multi_thread(workers, "lomo-search-")
+                .map_err(|error| storage("tantivy_executor_failed", &error.to_string()))?;
+            *pool = Some(executor.clone());
+            executor
+        };
+        drop(pool);
+        index.set_executor(executor);
+    }
+    Ok(())
 }
 
 fn generation_dir(workspace_root: &Path, generation: &str) -> PathBuf {

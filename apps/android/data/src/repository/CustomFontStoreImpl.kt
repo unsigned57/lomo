@@ -8,7 +8,6 @@ import com.lomo.domain.model.CustomFontRejection
 import com.lomo.domain.model.CustomFontSource
 import com.lomo.domain.model.OpenTypeVariableFontParser
 import com.lomo.domain.repository.CustomFontStore
-import com.lomo.domain.usecase.DefaultDispatcherProvider
 import com.lomo.domain.usecase.DispatcherProvider
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -61,7 +60,7 @@ internal constructor(
 ) : CustomFontStore {
     constructor(
         context: Context,
-        dispatcherProvider: DispatcherProvider = DefaultDispatcherProvider(),
+        dispatcherProvider: DispatcherProvider = DispatcherProvider.Default,
     ) : this(
         fontDir = File(context.filesDir, CUSTOM_FONT_DIR_NAME),
         fontFileValidator = PlatformFontFileValidator(),

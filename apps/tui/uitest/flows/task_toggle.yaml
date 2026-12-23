@@ -1,0 +1,37 @@
+steps:
+  - expect: First-run setup
+  - key: enter
+  - expect: Write a thought
+  - send: n
+  - expect: New memo
+  - send: "- [ ] Tidy the shelf"
+  - key: ctrl+s
+  - expect: 1 total
+  - send: ":"
+  - expect: Type to filter
+  - send: Todo
+  - expect: Todo
+  - key: enter
+  - expect: "□ Tidy the shelf"
+  - snap: open
+  - key: enter
+  - expect: "✓ Tidy the shelf"
+  - snap: completed
+  - key: esc
+  - expect: All memos
+  - expect: "✓ Tidy the shelf"
+  - send: "."
+  - expect: History
+  - send: History
+  - key: enter
+  - expect: Enter restores
+  - expect: "- [ ] Tidy the shelf"
+  - key: down
+  - key: enter
+  - expect: Replace the current body
+  - expect: "- [ ] Tidy the shelf"
+  - key: enter
+  - expect: "□ Tidy the shelf"
+  - snap: restored
+  - key: q
+  - expect_exit: true

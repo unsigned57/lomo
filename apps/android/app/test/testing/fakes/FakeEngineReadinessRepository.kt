@@ -6,6 +6,7 @@ import com.lomo.domain.model.ProjectionFreshness
 import com.lomo.domain.model.RecoveryDiagnosticReport
 import com.lomo.domain.model.RecoveryWorkspaceKind
 import com.lomo.domain.model.StorageLocation
+import com.lomo.domain.model.WorkspaceAttachmentDirectories
 import com.lomo.domain.model.WorkspaceAuthority
 import com.lomo.domain.model.WorkspaceMount
 import com.lomo.domain.model.canRebuildDerivedIndex
@@ -57,6 +58,10 @@ class FakeEngineReadinessRepository(initial: EngineReadiness = EngineReadiness.R
     fun publish(value: EngineReadiness) {
         _readiness.value = value
         republishMount()
+    }
+
+    fun publishAttachments(directories: WorkspaceAttachmentDirectories) {
+        _mount.value = _mount.value.copy(attachments = directories)
     }
 
     fun publishProjectionFreshness(value: ProjectionFreshness) {

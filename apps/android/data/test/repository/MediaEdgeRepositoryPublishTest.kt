@@ -6,15 +6,15 @@ import android.net.Uri
 import app.cash.turbine.test
 import com.lomo.data.engine.media.MediaPort
 import com.lomo.data.engine.media.MediaPromotePlan
+import com.lomo.data.engine.media.MediaSourceKind
 import com.lomo.data.engine.media.MediaStageLease
 import com.lomo.data.engine.media.MediaStageOwnerKind
 import com.lomo.data.engine.media.MediaStageRecord
 import com.lomo.data.engine.media.MediaStagedFacts
 import com.lomo.data.engine.media.PendingMediaStageRegistry
+import com.lomo.data.source.MediaStorageDataSource
 import com.lomo.data.source.MediaStorageSelection
-import com.lomo.data.source.StorageRootType
 import com.lomo.data.testing.DataFunSpec
-import com.lomo.data.testing.fakes.FakeFileDataSource
 import com.lomo.domain.model.DraftId
 import com.lomo.domain.model.EngineReadiness
 import com.lomo.domain.model.ImageLocationIndex
@@ -52,55 +52,6 @@ import java.io.IOException
 import java.io.InputStream
 import kotlin.io.path.createTempDirectory
 
-/*
- * Behavior Contract:
- * TDD proof (new receipt): target/lomo/reports/manual/directory-selection/receipt-red.log
- * times out after a successful new-file commit; verification-green.log covers immediate receipt publication,
- * no scan on projection-revision changes and rejection of receipts from a replaced binding generation.
- * Test Change Justification:
- * Reason category: verified media cache provenance.
- * Old behavior/assertion being replaced: fixtures supplied only the installed workspace path.
- * Why old assertion is no longer correct: attachment rebinds keep the same path but replace its native generation.
- * Coverage preserved by: prior root-scoping assertions remain; the fixture now publishes a coherent WorkspaceMount.
- * Why this is not fitting the test to the implementation: native commit receipts outrank older directory snapshots
- * only while their workspace binding remains installed.
- * Capability: Image-directory changes replace configured bare-name locations while commit receipts preserve qualified workspace content identities scoped to the workspace that committed them.
- * Owning layer / priority: MediaEdgeRepository; data platform adapter; P1.
- * Scenarios:
- * - Given engine activation before preferences commit, when images are observed, then only the installed workspace supplies locations.
- * - Given spaces or URI delimiters in image/recording paths, when displayed or finalized, then the URI round-trips to the exact file.
- * - Given an image-directory switch, when the map is observed, then new-directory entries appear and old bare entries disappear without an application restart.
- * - Given committed Direct or SAF media, when a receipt publishes, then its exact qualified path and digest replace the staging preview.
- * - Given a missing final location, when published, then no location is fabricated.
- * - Given commit receipts published under one workspace, when the engine installs another workspace, then those qualified entries are not served there and return once the committing workspace is active again.
- * Observable outcomes: returned locations, emitted paging/map state, retained identities and surfaced errors.
- * TDD proof: target/lomo/reports/manual/media-toolbar-search/media-red.log: configured photo.png was missing; GREEN media-green.log: 7/7; media-uri-red.log rejects unescaped manifest and recording URIs.
- * TDD proof (installed root): target/lomo/reports/manual/directory-layout/workspace-binding-red.log times out because the second workspace still reads the first root; data-green.log verifies the explicit installed-root input.
- * TDD proof (workspace scope): target/lomo/reports/manual/media-workspace-scope/red.log: a receipt published under workspace A was still served while workspace B was installed and A's manifest hints were offered to B's walk (2 failed / 7 passed); green.log: 9/9.
- * TDD proof (failure recovery): target/lomo/reports/manual/directory-selection/data-red.log:
- * Expected item but found Error(IOException); verification-green.log covers failure-as-state and recovery.
- * Test Change Justification:
- * Reason category: explicit inventory loading protocol.
- * Old behavior/assertion being replaced: raw map emissions carried no loading or failure state.
- * Why old assertion is no longer correct: unavailable provider observations must be explicit and recoverable.
- * Coverage preserved by: all existing entry/location assertions observe Ready entries; the new failure scenario
- * observes Loading, Unavailable and Ready on the same subscription without filtering failures.
- * Why this is not fitting the test to the implementation: the reported release crash requires a recoverable
- * failure result instead of a terminated application-scoped observer.
- * Excludes: physical device timing, Compose pixel styling and remote provider behavior.
- * Test Change Justification:
- * Reason category: user-selected media directories now govern memo-bound promotion.
- * Old behavior/assertion being replaced: finalized recordings always targeted media/ in the notes tree.
- * Why old assertion is no longer correct: the voice namespace must resolve through the selected voice grant.
- * Coverage preserved by: exact decoded capture URI, staged lease identity and final logical recording path.
- * Why this is not fitting the test to the implementation: the destination category follows the settings contract, not a private helper.
-
- * Reason category: regression coverage and platform fixture correction.
- * Old behavior/assertion being replaced: no existing result assertions are removed or weakened.
- * Why old assertion is no longer correct: All existing assertions are retained; the fixture additionally accepts a stateful configuration source to exercise directory switching and the engine-installed workspace as a StateFlow so workspace scoping can be exercised; its Direct root derives from that same workspace, mirroring production wiring.
- * Coverage preserved by: every existing scenario plus the explicit directory/query regressions.
- * Why this is not fitting the test to the implementation: expected results follow selected-directory identity and normalized-query behavior.
- */
 class MediaEdgeRepositoryPublishTest : DataFunSpec() {
     init {
         test("an on-demand image lookup publishes a revoked SAF grant to the existing observer") {
@@ -113,7 +64,7 @@ class MediaEdgeRepositoryPublishTest : DataFunSpec() {
                     var revoked = false
                     val repository = mediaEdgeRepository(
                         stage,
-                        activeMount = MutableStateFlow(imageMount(selection)),
+                        activeMount = MutableStateFlow(yearlyMount(selection)),
                         committedLocation = { path ->
                             if (revoked) throw SecurityException("tree grant revoked")
                             image.takeIf { path == key.raw }
@@ -146,13 +97,13 @@ class MediaEdgeRepositoryPublishTest : DataFunSpec() {
                 val stage = createTempDirectory("lomo-saf-media-alias-").toFile()
                 try {
                     val tree = StorageLocation("content://provider/tree/notes")
-                    val nested = MediaEntryId("media/photos/shared.png")
-                    val unique = MediaEntryId("media/photos/unique.png")
+                    val nested = MediaEntryId("2026/media/shared.png")
+                    val unique = MediaEntryId("2026/media/unique.png")
                     val chosen = MediaEntryId("shared.png")
                     val nestedLocation = "content://provider/document/nested"
                     val uniqueLocation = "content://provider/document/unique"
                     val rootLocation = StorageLocation("content://provider/document/root")
-                    val source = FakeFileDataSource().apply {
+                    val source = ImageInventory().apply {
                         workspaceImageLocations[tree.raw] = mapOf(
                             nested.raw to nestedLocation,
                             unique.raw to uniqueLocation,
@@ -160,8 +111,8 @@ class MediaEdgeRepositoryPublishTest : DataFunSpec() {
                     }
                     val repository = mediaEdgeRepository(
                         stage,
-                        fileDataSource = source,
-                        activeMount = MutableStateFlow(imageMount(tree)),
+                        mediaStorage = source,
+                        activeMount = MutableStateFlow(yearlyMount(tree)),
                         committedLocation = { path ->
                             when (path) {
                                 chosen.raw -> rootLocation
@@ -196,6 +147,50 @@ class MediaEdgeRepositoryPublishTest : DataFunSpec() {
                 } finally {
                     stage.deleteRecursively()
                 }
+            }
+        }
+
+        test("a picker video with a numeric URI receives an MP4 hint and keeps its draft media path") {
+            val cache = createTempDirectory("lomo-video-").toFile()
+            mockkStatic(Uri::class)
+            try {
+                val source = StorageLocation("content://picker/media/42")
+                val uri = mockk<Uri>()
+                val context = mockk<Context>()
+                val resolver = mockk<ContentResolver>()
+                every { Uri.parse(source.raw) } returns uri
+                every { context.cacheDir } returns cache
+                every { context.contentResolver } returns resolver
+                every { resolver.getType(uri) } returns "video/mp4"
+                every { resolver.openInputStream(uri) } returns ByteArrayInputStream(byteArrayOf(1, 2, 3))
+                val draft = DraftId("video-draft")
+                val port = mockk<MediaPort>()
+                val staged = stagedFacts("b".repeat(64)).copy(
+                    mime = "video/mp4",
+                    stagingPath = File(cache, "staged").absolutePath,
+                    humanNameHint = "42.mp4",
+                    suggestedFinalRelativePath = "media/42.mp4",
+                )
+                every {
+                    port.stageMedia(
+                        cache.absolutePath,
+                        MediaSourceKind.StagedTemp,
+                        match { it.endsWith(".mp4") },
+                        "42.mp4",
+                    )
+                } returns staged
+                every { port.recordStageLease(staged, MediaStageOwnerKind.Draft, draft.value) } returns
+                    MediaStageRecord(
+                        "clip", staged.digest, staged.size, staged.mime, staged.stagingPath,
+                        staged.humanNameHint, staged.suggestedFinalRelativePath,
+                        listOf(MediaStageLease("clip", MediaStageOwnerKind.Draft, draft.value)), true,
+                    )
+                val repository = mediaEdgeRepository(cache, mediaPort = port, context = context)
+                repository.importImage(source, draft) shouldBe StorageLocation("media/42.mp4")
+                checkNotNull(cache.list()).toList() shouldBe emptyList()
+            } finally {
+                unmockkStatic(Uri::class)
+                cache.deleteRecursively()
             }
         }
 
@@ -240,13 +235,12 @@ class MediaEdgeRepositoryPublishTest : DataFunSpec() {
             runTest {
                 val workspace = createTempDirectory("lomo-image-receipt-").toFile()
                 try {
-                    val source = FakeFileDataSource()
                     val mounted = MutableStateFlow(
                         imageMount(StorageLocation(workspace.path), image = "/selected-images"),
                     )
                     val committed = File(workspace, "images/a.png")
                     var scans = 0
-                    val storage = object : com.lomo.data.source.MediaStorageDataSource {
+                    val storage = object : MediaStorageDataSource {
                         override suspend fun visitImageFiles(
                             selection: MediaStorageSelection,
                             visit: (String, String) -> Unit,
@@ -256,7 +250,6 @@ class MediaEdgeRepositoryPublishTest : DataFunSpec() {
                     }
                     val repository = mediaEdgeRepository(
                         workspace,
-                        fileDataSource = source,
                         mediaStorage = storage,
                         activeMount = mounted,
                     )
@@ -289,8 +282,8 @@ class MediaEdgeRepositoryPublishTest : DataFunSpec() {
                 try {
                     val root = StorageLocation(workspace.path)
                     val mounted = MutableStateFlow(imageMount(root, image = "/old-images"))
-                    val source = FakeFileDataSource()
-                    val repository = mediaEdgeRepository(workspace, fileDataSource = source, activeMount = mounted)
+                    val source = ImageInventory()
+                    val repository = mediaEdgeRepository(workspace, mediaStorage = source, activeMount = mounted)
                     repository.readyImageLocations().test {
                         awaitItem() shouldBe emptyMap()
                         File(workspace, "images/old.png").apply {
@@ -318,11 +311,10 @@ class MediaEdgeRepositoryPublishTest : DataFunSpec() {
             runTest {
                 val workspace = createTempDirectory("lomo-image-retry-").toFile()
                 try {
-                    val source = FakeFileDataSource()
                     val root = StorageLocation(workspace.path)
                     val mounted = MutableStateFlow(imageMount(root, image = "/images"))
                     var unavailable = true
-                    val storage = object : com.lomo.data.source.MediaStorageDataSource {
+                    val storage = object : MediaStorageDataSource {
                         override suspend fun visitImageFiles(
                             selection: MediaStorageSelection,
                             visit: (String, String) -> Unit,
@@ -333,7 +325,6 @@ class MediaEdgeRepositoryPublishTest : DataFunSpec() {
                     }
                     val repository = mediaEdgeRepository(
                         workspace,
-                        fileDataSource = source,
                         mediaStorage = storage,
                         activeMount = mounted,
                     )
@@ -358,13 +349,12 @@ class MediaEdgeRepositoryPublishTest : DataFunSpec() {
             runTest {
                 val workspace = createTempDirectory("lomo-image-cancel-").toFile()
                 try {
-                    val source = FakeFileDataSource()
                     val root = StorageLocation(workspace.path)
                     val mounted = MutableStateFlow(imageMount(root, image = "/old"))
                     val entered = CompletableDeferred<Unit>()
                     val cancelled = CompletableDeferred<Unit>()
                     val oldListing = CompletableDeferred<List<Pair<String, String>>>()
-                    val storage = object : com.lomo.data.source.MediaStorageDataSource {
+                    val storage = object : MediaStorageDataSource {
                         override suspend fun visitImageFiles(
                             selection: MediaStorageSelection,
                             visit: (String, String) -> Unit,
@@ -383,7 +373,6 @@ class MediaEdgeRepositoryPublishTest : DataFunSpec() {
                     }
                     val repository = mediaEdgeRepository(
                         workspace,
-                        fileDataSource = source,
                         mediaStorage = storage,
                         activeMount = mounted,
                     )
@@ -409,11 +398,11 @@ class MediaEdgeRepositoryPublishTest : DataFunSpec() {
             runTest {
                 val workspace = createTempDirectory("lomo-image-recovery-").toFile()
                 try {
-                    val source = FakeFileDataSource()
+                    val source = ImageInventory()
                     val root = StorageLocation(workspace.path)
                     val mounted = MutableStateFlow(imageMount(root, image = "/images/first"))
                     var failure: java.io.IOException? = null
-                    val storage = object : com.lomo.data.source.MediaStorageDataSource {
+                    val storage = object : MediaStorageDataSource {
                         override suspend fun visitImageFiles(
                             selection: MediaStorageSelection,
                             visit: (String, String) -> Unit,
@@ -424,7 +413,6 @@ class MediaEdgeRepositoryPublishTest : DataFunSpec() {
                     }
                     val repository = mediaEdgeRepository(
                         workspace,
-                        fileDataSource = source,
                         mediaStorage = storage,
                         activeMount = mounted,
                     )
@@ -460,8 +448,7 @@ class MediaEdgeRepositoryPublishTest : DataFunSpec() {
                 try {
                     val first = StorageLocation("content://provider/tree/first")
                     val second = StorageLocation("content://provider/tree/second")
-                    val source = FakeFileDataSource()
-                    source.setRoot(StorageRootType.MAIN, first.raw)
+                    val source = ImageInventory()
                     source.workspaceImageLocations[first.raw] = mapOf(
                         "media/a.png" to "content://provider/document/first-a",
                     )
@@ -469,12 +456,11 @@ class MediaEdgeRepositoryPublishTest : DataFunSpec() {
                         "media/b.png" to "content://provider/document/second-b",
                     )
                     val installed = MutableStateFlow(imageMount(first, image = first.raw))
-                    val repository = mediaEdgeRepository(stage, fileDataSource = source, activeMount = installed)
+                    val repository = mediaEdgeRepository(stage, mediaStorage = source, activeMount = installed)
                     repository.readyImageLocations().test {
                         awaitItem().keys shouldBe setOf(MediaEntryId("media/a.png"))
                         installed.value = imageMount(second, image = second.raw)
                         awaitItem().keys shouldBe setOf(MediaEntryId("media/b.png"))
-                        source.getRootFlow(StorageRootType.MAIN).first() shouldBe first.raw
                         cancelAndIgnoreRemainingEvents()
                     }
                 } finally {
@@ -506,43 +492,6 @@ class MediaEdgeRepositoryPublishTest : DataFunSpec() {
             }
         }
 
-        test(
-            "given a recording path containing URI syntax when allocated and finalized then its exact filesystem target survives",
-        ) {
-            val workspace = createTempDirectory(prefix = "lomo voice ").toFile()
-            try {
-                val file = File(workspace, "take #1.m4a").apply { writeBytes(byteArrayOf(1)) }
-                val port = mockk<MediaPort>()
-                val draft = DraftId("draft-uri")
-                val staged = stagedFacts("a".repeat(64)).copy(
-                    stagingPath = file.absolutePath,
-                    mime = "audio/mp4",
-                    humanNameHint = file.name,
-                    suggestedFinalRelativePath = "media/take.m4a",
-                )
-                every { port.allocateRecordingTarget(workspace.absolutePath, "m4a") } returns file.absolutePath
-                every { port.finalizeRecording(workspace.absolutePath, file.absolutePath, file.name) } returns staged
-                every {
-                    port.recordStageLease(
-                        staged.copy(suggestedFinalRelativePath = "voice/take.m4a"),
-                        MediaStageOwnerKind.Draft,
-                        draft.value,
-                    )
-                } returns
-                    MediaStageRecord(
-                        "artifact-uri", staged.digest, staged.size, staged.mime, staged.stagingPath,
-                        staged.humanNameHint, "voice/take.m4a",
-                        listOf(MediaStageLease("artifact-uri", MediaStageOwnerKind.Draft, draft.value)), true,
-                    )
-                val repository = mediaEdgeRepository(workspace, mediaPort = port)
-                val target = repository.allocateVoiceCaptureTarget(MediaEntryId(file.name))
-                java.net.URI(target.raw).path shouldBe file.absolutePath
-                repository.finalizeVoiceCapture(target, file.name, draft) shouldBe StorageLocation("voice/take.m4a")
-            } finally {
-                workspace.deleteRecursively()
-            }
-        }
-
         test("given a commit path containing URI syntax when published then its URI decodes to the exact file") {
             val workspace = createTempDirectory(prefix = "lomo media ").toFile()
             try {
@@ -571,11 +520,11 @@ class MediaEdgeRepositoryPublishTest : DataFunSpec() {
             runTest {
                 val workspace = createTempDirectory(prefix = "lomo-media-roots-").toFile()
                 try {
-                    val source = FakeFileDataSource()
+                    val source = ImageInventory()
                     val root = StorageLocation(workspace.path)
                     val mounted = MutableStateFlow(imageMount(root, image = "/images/old"))
                     source.imageLocations["photo.png"] = "file:///images/old/photo.png"
-                    val repository = mediaEdgeRepository(workspace, fileDataSource = source, activeMount = mounted)
+                    val repository = mediaEdgeRepository(workspace, mediaStorage = source, activeMount = mounted)
                     repository.readyImageLocations().test {
                         awaitItem()[MediaEntryId("photo.png")]?.location?.raw shouldBe "file:///images/old/photo.png"
                         source.imageLocations.clear()
@@ -694,7 +643,6 @@ class MediaEdgeRepositoryPublishTest : DataFunSpec() {
                         dependencies =
                         MediaEdgeRepositoryDependencies(
                             context = mockk(),
-                            workspaceConfigSource = FakeFileDataSource(),
                             indexImages = { error("location reads are not exercised") },
                             mediaPort = NoOpMediaPort(),
                             workspaceMount = mountFlow,
@@ -731,34 +679,27 @@ class MediaEdgeRepositoryPublishTest : DataFunSpec() {
         }
 
         test(
-            "given direct workspace without configured image directory when observing locations then nested media subtree populates inventory",
+            "given yearly workspace when observing locations then nested media subtree populates inventory",
         ) {
             runTest {
                 val workspace = createTempDirectory(prefix = "lomo-direct-inventory-").toFile()
                 try {
-                    val nested = File(workspace, "media/photos").apply { mkdirs() }
+                    val nested = File(workspace, "2026/media").apply { mkdirs() }
                     val nestedFile = File(nested, "pic.png").apply { writeBytes(byteArrayOf(1, 2, 3)) }
-                    val source = FakeFileDataSource().apply {
+                    val source = ImageInventory().apply {
                         workspaceImageLocations[workspace.path] = mapOf(
-                            "media/photos/pic.png" to nestedFile.toPath().toUri().toASCIIString(),
+                            "2026/media/pic.png" to nestedFile.toPath().toUri().toASCIIString(),
                         )
-                    }
-                    val storage = object : com.lomo.data.source.MediaStorageDataSource {
-                        override suspend fun visitImageFiles(
-                            selection: MediaStorageSelection,
-                            visit: (String, String) -> Unit,
-                        ) = source.visitImageFiles(selection, visit)
                     }
                     val repository = mediaEdgeRepository(
                         workspace,
-                        fileDataSource = source,
-                        mediaStorage = storage,
-                        activeMount = MutableStateFlow(imageMount(StorageLocation(workspace.path), image = null)),
+                        mediaStorage = source,
+                        activeMount = MutableStateFlow(yearlyMount(StorageLocation(workspace.path))),
                     )
 
                     val entries = repository.readyImageLocations().first()
-                    entries.keys shouldBe setOf(MediaEntryId("media/photos/pic.png"))
-                    entries.getValue(MediaEntryId("media/photos/pic.png")).location.raw shouldBe
+                    entries.keys shouldBe setOf(MediaEntryId("2026/media/pic.png"))
+                    entries.getValue(MediaEntryId("2026/media/pic.png")).location.raw shouldBe
                         nestedFile.toPath().toUri().toASCIIString()
                 } finally {
                     workspace.deleteRecursively()
@@ -767,18 +708,18 @@ class MediaEdgeRepositoryPublishTest : DataFunSpec() {
         }
 
         test(
-            "given direct workspace without configured image directory when nested media is deleted externally " +
+            "given yearly workspace when nested media is deleted externally " +
                 "then refreshImageLocations clears it",
         ) {
             runTest {
                 val workspace = createTempDirectory(prefix = "lomo-direct-refresh-").toFile()
                 try {
-                    val nested = File(workspace, "media/photos").apply { mkdirs() }
+                    val nested = File(workspace, "2026/media").apply { mkdirs() }
                     val nestedFile = File(nested, "pic.png").apply { writeBytes(byteArrayOf(1, 2, 3)) }
                     var inventory: Map<String, String> = mapOf(
-                        "media/photos/pic.png" to nestedFile.toPath().toUri().toASCIIString(),
+                        "2026/media/pic.png" to nestedFile.toPath().toUri().toASCIIString(),
                     )
-                    val storage = object : com.lomo.data.source.MediaStorageDataSource {
+                    val storage = object : MediaStorageDataSource {
                         override suspend fun visitImageFiles(
                             selection: MediaStorageSelection,
                             visit: (String, String) -> Unit,
@@ -787,13 +728,13 @@ class MediaEdgeRepositoryPublishTest : DataFunSpec() {
                     val repository = mediaEdgeRepository(
                         workspace,
                         mediaStorage = storage,
-                        activeMount = MutableStateFlow(imageMount(StorageLocation(workspace.path), image = null)),
+                        activeMount = MutableStateFlow(yearlyMount(StorageLocation(workspace.path))),
                     )
 
                     repository.observeImageLocations().test {
                         awaitItem() shouldBe ImageLocationSnapshot.Loading
                         val initialReady = awaitItem().shouldBeInstanceOf<ImageLocationSnapshot.Ready>()
-                        initialReady.observedEntries().keys shouldBe setOf(MediaEntryId("media/photos/pic.png"))
+                        initialReady.observedEntries().keys shouldBe setOf(MediaEntryId("2026/media/pic.png"))
 
                         nestedFile.delete() shouldBe true
                         inventory = emptyMap()
@@ -818,15 +759,15 @@ class MediaEdgeRepositoryPublishTest : DataFunSpec() {
             File(workspace, path).takeIf { it.isFile }?.let { StorageLocation(it.toPath().toUri().toASCIIString()) }
         },
         directRoot: String? = workspace.absolutePath,
-        fileDataSource: FakeFileDataSource = FakeFileDataSource(),
-        activeMount: StateFlow<WorkspaceMount> = MutableStateFlow(imageMount(directRoot?.let(::StorageLocation))),
-        mediaStorage: com.lomo.data.source.MediaStorageDataSource = fileDataSource,
+        activeMount: StateFlow<WorkspaceMount> = MutableStateFlow(
+            directRoot?.let { yearlyMount(StorageLocation(it)) } ?: imageMount(null),
+        ),
+        mediaStorage: MediaStorageDataSource = ImageInventory(),
         context: Context = mockk(),
     ): MediaEdgeRepository = MediaEdgeRepository(
         dependencies =
         MediaEdgeRepositoryDependencies(
             context = context,
-            workspaceConfigSource = fileDataSource,
             indexImages = { selection ->
                 val entries = buildMap {
                     mediaStorage.visitImageFiles(selection) { path, location ->
@@ -875,6 +816,10 @@ class MediaEdgeRepositoryPublishTest : DataFunSpec() {
 private fun com.lomo.domain.repository.MediaRepository.readyImageLocations() =
     observeImageLocations().filterIsInstance<ImageLocationSnapshot.Ready>().map { it.observedEntries() }
 
+private fun yearlyMount(root: StorageLocation) = imageMount(root).copy(
+    attachments = WorkspaceAttachmentDirectories(root, root, yearly = true),
+)
+
 private fun imageMount(location: StorageLocation?, generation: Long = 1, image: String? = null): WorkspaceMount =
     WorkspaceMount(
         readiness = if (location == null) EngineReadiness.AwaitingWorkspaceSelection else EngineReadiness.Ready,
@@ -892,3 +837,12 @@ private class TestMediaLocationIndex(val entries: Map<MediaEntryId, MediaImageDe
 
 private fun ImageLocationSnapshot.Ready.observedEntries(): Map<MediaEntryId, MediaImageDescriptor> =
     (index as? TestMediaLocationIndex)?.entries.orEmpty() + entries
+
+private class ImageInventory : MediaStorageDataSource {
+    val imageLocations = mutableMapOf<String, String>()
+    val workspaceImageLocations = mutableMapOf<String, Map<String, String>>()
+
+    override suspend fun visitImageFiles(selection: MediaStorageSelection, visit: (String, String) -> Unit) {
+        (workspaceImageLocations[selection.workspaceLocation] ?: imageLocations).forEach(visit)
+    }
+}

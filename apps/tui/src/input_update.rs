@@ -402,15 +402,15 @@ fn accept_confirm(model: &mut AppModel, confirmation: Confirmation) -> Effect {
             let req = model.request(PendingKind::Mutation);
             Effect::Delete {
                 req,
-                id: memo.id.clone(),
-                fingerprint: memo.fingerprint.clone(),
+                version: memo.version(),
             }
         }
         Confirmation::DeleteForever(memo) => {
             let req = model.request(PendingKind::Mutation);
-            Effect::DeleteForever {
+            Effect::ChangeTrash {
                 req,
-                id: memo.id.clone(),
+                version: memo.version(),
+                action: lomo_application::TrashAction::PermanentDelete,
             }
         }
         Confirmation::EmptyTrash { .. } => {
@@ -419,14 +419,20 @@ fn accept_confirm(model: &mut AppModel, confirmation: Confirmation) -> Effect {
         }
         Confirmation::Restore(memo) => {
             let req = model.request(PendingKind::Mutation);
-            Effect::Restore {
+            Effect::ChangeTrash {
                 req,
-                id: memo.id.clone(),
+                version: memo.version(),
+                action: lomo_application::TrashAction::Restore,
             }
         }
-        Confirmation::RestoreRevision { id, revision, .. } => {
+        Confirmation::RestoreRevision { version, row } => {
             let req = model.request(PendingKind::Mutation);
-            Effect::RestoreRevision { req, id, revision }
+            Effect::RestoreRevision {
+                req,
+                version,
+                revision: row.revision,
+                record_id: row.record_id,
+            }
         }
         Confirmation::DiscardDraft { .. } => {
             // Cancel the in-flight submission's landing intent before the
@@ -542,22 +548,24 @@ fn accept_picker(model: &mut AppModel, mut picker: crate::model::Picker) -> Opti
             }
         };
     }
-    if let crate::model::PickerKind::History { id, revisions } = &picker.kind
-        && let Command::RestoreRevision(revision) = command
+    if let crate::model::PickerKind::History(history) = &picker.kind
+        && let Command::RestoreRevision(record_id) = command
     {
         // The entry's row names the revision the dialog restores — carry its
         // stamp and preview so the confirm can show exactly what `y` lands.
-        let Some(row) = revisions.iter().find(|row| row.revision == revision) else {
+        let Some(row) = history
+            .revisions
+            .iter()
+            .find(|row| row.record_id == record_id)
+        else {
             // A restore command for a revision the picker no longer lists is
             // stale: refuse instead of asking a question about nothing.
             model.set_status(Refusal::NoMatches.text());
             return None;
         };
         model.input = InputMode::Confirm(Confirmation::RestoreRevision {
-            id: id.clone(),
-            revision: row.revision,
-            stamp: row.stamp.clone(),
-            preview: row.preview.clone(),
+            version: history.version.clone(),
+            row: row.clone(),
         });
         return None;
     }

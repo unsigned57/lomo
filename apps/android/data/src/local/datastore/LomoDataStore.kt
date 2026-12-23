@@ -7,19 +7,20 @@ import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStoreFile
+import com.lomo.data.security.DefaultCredentialRepository
 import com.lomo.data.util.PreferenceKeys
-import com.lomo.data.webdav.WebDavCredentialStore
 import com.lomo.domain.model.AppPreferenceSnapshotField
-import com.lomo.domain.model.QuickBallAction
-import com.lomo.domain.model.QuickBallGesture
 import com.lomo.domain.model.SettingDescriptor
 import com.lomo.domain.model.SettingValue
 import com.lomo.domain.model.SettingsCatalog
+import com.lomo.domain.model.StorageArea
+import com.lomo.domain.model.StorageAreaUpdate
 import com.lomo.domain.model.StorageLocation
 import com.lomo.domain.model.StorageTimestampFormats
 import com.lomo.domain.model.SyncBackendType
@@ -29,6 +30,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
@@ -42,7 +44,7 @@ internal const val LOMO_DATA_STORE_TAG = "LomoDataStore"
  * `preferencesDataStore` delegate) because the corruption handler needs the file location to
  * quarantine evidence — the delegate's handler argument cannot see a Context.
  */
-private object LomoAppDataStoreHolder {
+internal object LomoAppDataStoreHolder {
     @Volatile
     private var instance: DataStore<Preferences>? = null
 
@@ -71,7 +73,7 @@ private object LomoAppDataStoreHolder {
                                     // access instead of waiting for a settings-screen read.
                                     LegacyWebDavUsernameDrainMigration(
                                         credentialStoreFactory = {
-                                            WebDavCredentialStore(context.applicationContext)
+                                            DefaultCredentialRepository(context.applicationContext)
                                         },
                                     ),
                                     // P-28: one-shot drain of the lomo_reminder_prefs
@@ -98,18 +100,13 @@ private object LomoAppDataStoreHolder {
     private fun Context.preferencesFile() = applicationContext.preferencesDataStoreFile(PreferenceKeys.PREFS_NAME)
 }
 
-interface LomoRootLocationStore {
-    val rootUri: Flow<String?>
-    val rootDirectory: Flow<String?>
-
-    suspend fun updateRootUri(uri: String?)
-
-    suspend fun updateRootDirectory(path: String?)
-
-    suspend fun getRootDirectoryOnce(): String?
-}
-
 interface LomoWorkspaceRootTransitionStore {
+    fun observeLocation(area: StorageArea): Flow<StorageLocation?>
+
+    suspend fun updateLocation(update: StorageAreaUpdate)
+
+    suspend fun activeDirectoryLocations(): Set<String>
+
     suspend fun prepareRootTransition(
         previous: StorageLocation?,
         candidate: StorageLocation,
@@ -127,27 +124,6 @@ interface LomoWorkspaceRootTransitionStore {
     suspend fun recoverRootLocation(): StorageLocation?
 }
 
-interface LomoMediaLocationStore {
-    val imageUri: Flow<String?>
-    val imageDirectory: Flow<String?>
-    val voiceUri: Flow<String?>
-    val voiceDirectory: Flow<String?>
-    val syncInboxUri: Flow<String?>
-    val syncInboxDirectory: Flow<String?>
-
-    suspend fun updateImageUri(uri: String?)
-
-    suspend fun updateImageDirectory(path: String?)
-
-    suspend fun updateVoiceUri(uri: String?)
-
-    suspend fun updateVoiceDirectory(path: String?)
-
-    suspend fun updateSyncInboxUri(uri: String?)
-
-    suspend fun updateSyncInboxDirectory(path: String?)
-}
-
 interface LomoStorageFormatStore {
     val storageFilenameFormat: Flow<String>
     val storageTimestampFormat: Flow<String>
@@ -155,66 +131,6 @@ interface LomoStorageFormatStore {
     suspend fun updateStorageFilenameFormat(format: String)
 
     suspend fun updateStorageTimestampFormat(format: String)
-}
-
-interface LomoDisplayPreferencesStore {
-    val themeMode: Flow<String>
-    val calendarHeatmapThresholds: Flow<String>
-    val colorSource: Flow<String>
-    val pureBlackDark: Flow<Boolean>
-
-    val contrastLevel: Flow<String>
-    val fontPreference: Flow<String>
-    val colorHistory: Flow<String>
-
-    suspend fun updatePureBlackDark(enabled: Boolean)
-
-    suspend fun updateThemeMode(mode: String)
-
-    suspend fun updateCalendarHeatmapThresholds(thresholds: String)
-
-    suspend fun updateColorSource(source: String)
-
-    suspend fun updateContrastLevel(level: String)
-
-    suspend fun updateFontPreference(preference: String)
-
-    suspend fun addColorToHistory(argb: Int)
-}
-
-interface LomoQuickBallPreferencesStore {
-    val quickBallConfig: Flow<String>
-
-    suspend fun updateQuickBallAction(gesture: QuickBallGesture, action: QuickBallAction)
-
-    suspend fun resetQuickBallConfig()
-}
-
-interface LomoInteractionPreferencesStore {
-    val hapticFeedbackEnabled: Flow<Boolean>
-    val showInputHints: Flow<Boolean>
-    val doubleTapEditEnabled: Flow<Boolean>
-    val freeTextCopyEnabled: Flow<Boolean>
-    val autoOpenInputOnForeground: Flow<Boolean>
-    val inputToolbarToolOrder: Flow<String>
-    val quickSaveOnBackEnabled: Flow<Boolean>
-    val scrollbarEnabled: Flow<Boolean>
-
-    suspend fun updateHapticFeedbackEnabled(enabled: Boolean)
-
-    suspend fun updateShowInputHints(enabled: Boolean)
-
-    suspend fun updateDoubleTapEditEnabled(enabled: Boolean)
-
-    suspend fun updateFreeTextCopyEnabled(enabled: Boolean)
-
-    suspend fun updateAutoOpenInputOnForeground(enabled: Boolean)
-
-    suspend fun updateInputToolbarToolOrder(order: String)
-
-    suspend fun updateQuickSaveOnBackEnabled(enabled: Boolean)
-
-    suspend fun updateScrollbarEnabled(enabled: Boolean)
 }
 
 interface LomoSidebarTagOrderStore {
@@ -239,22 +155,9 @@ interface LomoAppSecurityStore {
 interface LomoLanSharePreferencesStore {
     val lanShareEnabled: Flow<Boolean>
     val lanShareDeviceName: Flow<String?>
-    val shareCardShowTime: Flow<Boolean>
-    val shareCardShowBrand: Flow<Boolean>
-    val shareCardSignatureText: Flow<String>
-    val syncInboxEnabled: Flow<Boolean>
-
     suspend fun updateLanShareEnabled(enabled: Boolean)
 
     suspend fun updateLanShareDeviceName(name: String?)
-
-    suspend fun updateShareCardShowTime(enabled: Boolean)
-
-    suspend fun updateShareCardShowBrand(enabled: Boolean)
-
-    suspend fun updateShareCardSignatureText(text: String)
-
-    suspend fun updateSyncInboxEnabled(enabled: Boolean)
 }
 
 interface LomoDailyReviewSessionStore {
@@ -321,9 +224,7 @@ interface LomoGitIdentityStore {
 
     suspend fun updateGitBranch(branch: String)
 
-    suspend fun updateGitAuthorName(name: String)
-
-    suspend fun updateGitAuthorEmail(email: String)
+    suspend fun updateGitAuthor(name: String, email: String)
 }
 
 interface LomoWebDavConnectionStore {
@@ -441,18 +342,6 @@ interface LomoMemoEditDraftStore {
     suspend fun updateMemoEditDraft(payload: String?)
 }
 
-interface LomoTypographyPreferencesStore {
-    val fontSizeScale: Flow<Float>
-    val lineHeightScale: Flow<Float>
-    val letterSpacingScale: Flow<Float>
-    val paragraphSpacingScale: Flow<Float>
-
-    suspend fun updateFontSizeScale(scale: Float)
-    suspend fun updateLineHeightScale(scale: Float)
-    suspend fun updateLetterSpacingScale(scale: Float)
-    suspend fun updateParagraphSpacingScale(scale: Float)
-}
-
 internal data class LomoOrdinarySettingsRestoreTransaction(
     val catalogValues: Map<SettingDescriptor, SettingValue>,
     val stringValues: Map<Preferences.Key<String>, String>,
@@ -464,14 +353,9 @@ internal data class LomoOrdinarySettingsRestoreTransaction(
 /**
  * DataStore-backed settings shell. The API remains stable while implementation is split by concern.
  */
-class LomoDataStore private constructor(private val dataStore: DataStore<Preferences>) :
-    LomoRootLocationStore by RootLocationStoreImpl(dataStore),
+class LomoDataStore internal constructor(private val dataStore: DataStore<Preferences>) :
     LomoWorkspaceRootTransitionStore by WorkspaceRootTransitionStoreImpl(dataStore),
-    LomoMediaLocationStore by MediaLocationStoreImpl(dataStore),
     LomoStorageFormatStore by StorageFormatStoreImpl(dataStore),
-    LomoDisplayPreferencesStore by DisplayPreferencesStoreImpl(dataStore),
-    LomoInteractionPreferencesStore by InteractionPreferencesStoreImpl(dataStore),
-    LomoQuickBallPreferencesStore by QuickBallPreferencesStoreImpl(dataStore),
     LomoSidebarTagOrderStore by SidebarTagOrderStoreImpl(dataStore),
     LomoAppSecurityStore by AppSecurityStoreImpl(dataStore),
     LomoLanSharePreferencesStore by LanSharePreferencesStoreImpl(dataStore),
@@ -486,55 +370,31 @@ class LomoDataStore private constructor(private val dataStore: DataStore<Prefere
     LomoS3ConnectionStore by S3ConnectionStoreImpl(dataStore),
     LomoS3ScheduleStore by S3ScheduleStoreImpl(dataStore),
     LomoCreateDraftStore by CreateDraftStoreImpl(dataStore),
-    LomoMemoEditDraftStore by MemoEditDraftStoreImpl(dataStore),
-    LomoTypographyPreferencesStore by TypographyPreferencesStoreImpl(dataStore) {
-    constructor(
-        context: Context,
-        dispatcher: CoroutineDispatcher,
-    ) : this(LomoAppDataStoreHolder.instance(context, dispatcher))
+    LomoMemoEditDraftStore by MemoEditDraftStoreImpl(dataStore) {
+    internal val appPreferences = AppPreferencesStore(dataStore)
 
-    internal val gitMediaSyncProvider = dataStore.stringFlow(
-        key = LomoDataStoreKeys.GIT_MEDIA_SYNC_PROVIDER,
-        flowName = "git_media_sync_provider",
-        default = "Disabled",
-    )
+    internal val syncInboxEnabled = StoredSettings.syncInboxEnabled.observe(dataStore)
+
+    internal val gitMediaSyncProvider = StoredSettings.gitMediaSyncProvider.observe(dataStore)
+
+    /** A failed read leaves scheduled work untouched. An explicit disabled selection cancels it. */
+    internal suspend fun syncPreferences(): Preferences? = dataStore.firstValue<Preferences?>(
+        "sync settings",
+        null,
+    ) { it }
 
     internal suspend fun setGitMediaSyncProvider(provider: String) {
         dataStore.editPreferences { this[LomoDataStoreKeys.GIT_MEDIA_SYNC_PROVIDER] = provider }
     }
 
-    fun settingValueFlow(descriptor: SettingDescriptor): Flow<SettingValue> =
-        when (val defaultValue = descriptor.defaultValue) {
-            is SettingValue.Bool ->
-                dataStore
-                    .booleanFlow(
-                        key = booleanPreferencesKey(descriptor.storageKey),
-                        flowName = descriptor.id,
-                        default = defaultValue.value,
-                    ).map(SettingValue::Bool)
+    /** All fields in a snapshot must come from the same committed DataStore revision. */
+    internal fun catalogValues(descriptors: List<SettingDescriptor>): Flow<Map<SettingDescriptor, SettingValue>> =
+        dataStore.data
+            .catchOnlyIOException("appPreferences", emptyPreferences())
+            .map { preferences -> descriptors.associateWith { preferences.readSetting(it) } }
+            .distinctUntilChanged()
 
-            is SettingValue.Decimal ->
-                dataStore
-                    .floatFlow(
-                        key = floatPreferencesKey(descriptor.storageKey),
-                        flowName = descriptor.id,
-                        default = defaultValue.value,
-                    ).map(SettingValue::Decimal)
-
-            is SettingValue.Text ->
-                dataStore
-                    .stringFlow(
-                        key = stringPreferencesKey(descriptor.storageKey),
-                        flowName = descriptor.id,
-                        default = defaultValue.value,
-                    ).map(SettingValue::Text)
-        }
-
-    suspend fun updateSettingValues(valuesByDescriptor: Map<SettingDescriptor, SettingValue>) {
-        dataStore.editPreferences {
-            putCatalogSettings(valuesByDescriptor)
-        }
-    }
+    internal suspend fun readPreferences(): Preferences = dataStore.data.first()
 
     internal suspend fun restoreOrdinarySettings(transaction: LomoOrdinarySettingsRestoreTransaction) {
         dataStore.editPreferences {
@@ -786,11 +646,17 @@ internal object LomoDataStoreKeys {
  * whether it names [type]. An unrecognized stored value parses to [SyncBackendType.UNKNOWN] and
  * therefore reports `false` for every real backend without rewriting the record.
  */
-internal fun DataStore<Preferences>.backendEnabledFlow(type: SyncBackendType): Flow<Boolean> = stringFlow(
-    key = LomoDataStoreKeys.SYNC_BACKEND_TYPE,
-    flowName = "${type.storageValue()}SyncEnabled",
-    default = PreferenceKeys.Defaults.SYNC_BACKEND_TYPE,
-).map { SyncBackendType.fromStorageValue(it) == type }
+internal fun Preferences.readSetting(descriptor: SettingDescriptor): SettingValue {
+    val key = descriptor.storageKey
+    return when (val default = descriptor.defaultValue) {
+        is SettingValue.Bool -> this[booleanPreferencesKey(key)]?.let(SettingValue::Bool) ?: default
+        is SettingValue.Decimal -> this[floatPreferencesKey(key)]?.let(SettingValue::Decimal) ?: default
+        is SettingValue.Text -> this[stringPreferencesKey(key)]?.let(SettingValue::Text) ?: default
+    }
+}
+
+internal fun DataStore<Preferences>.backendEnabledFlow(type: SyncBackendType): Flow<Boolean> =
+    StoredSettings.syncBackendType.observe(this).map { SyncBackendType.fromStorageValue(it) == type }
 
 internal fun DataStore<Preferences>.nullableStringFlow(key: Preferences.Key<String>, flowName: String): Flow<String?> =
     data
@@ -809,38 +675,10 @@ internal fun DataStore<Preferences>.stringFlow(
         .catchOnlyIOException(flowName, fallback)
 }
 
-internal fun DataStore<Preferences>.booleanFlow(
-    key: Preferences.Key<Boolean>,
-    flowName: String,
-    default: Boolean,
-): Flow<Boolean> = data
-    .map { prefs -> prefs[key] ?: default }
-    .catchOnlyIOException(flowName, default)
-
 internal fun DataStore<Preferences>.longFlow(key: Preferences.Key<Long>, flowName: String, default: Long): Flow<Long> =
     data
         .map { prefs -> prefs[key] ?: default }
         .catchOnlyIOException(flowName, default)
-
-internal fun DataStore<Preferences>.intFlow(
-    key: Preferences.Key<Int>,
-    flowName: String,
-    default: Int,
-    normalize: (Int) -> Int = { it },
-): Flow<Int> {
-    val fallback = normalize(default)
-    return data
-        .map { prefs -> normalize(prefs[key] ?: default) }
-        .catchOnlyIOException(flowName, fallback)
-}
-
-internal fun DataStore<Preferences>.floatFlow(
-    key: Preferences.Key<Float>,
-    flowName: String,
-    default: Float,
-): Flow<Float> = data
-    .map { prefs -> prefs[key] ?: default }
-    .catchOnlyIOException(flowName, default)
 
 internal suspend fun <T> DataStore<Preferences>.firstValue(
     flowName: String,

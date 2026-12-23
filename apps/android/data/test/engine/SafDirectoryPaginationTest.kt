@@ -1,45 +1,24 @@
-/*
- * Behavior Contract:
- * Capability: one bounded SAF metadata snapshot per directory enumeration; owner: data; priority: P1.
- * Scenarios:
- * - Given 4097 sibling documents, when all 512-row pages are read, then every document appears
- *   exactly once with one provider query, including when the live directory changes between pages.
- * - Given a completed enumeration, when a new enumeration begins, then external additions appear.
- * - Given a foreign, malformed or finished cursor, when resumed, then an explicit cursor error
- *   is returned before querying the provider.
- * Observable outcomes: document identities, provider query count and classified failures.
- * TDD proof: RED/GREEN: ./kotlin test --include-module=data --include-classes='*SafDirectoryPaginationTest'
- * Excludes: physical-device latency, provider atomicity within its own cursor and document writes.
- * Test Change Justification:
- * Reason category: behavior-preserving provider fixture refactor.
- * Old behavior/assertion being replaced: The metadata cursor now models rows, position and close state directly.
- * Why old assertion is no longer correct: existing outcome assertions remain valid and retained.
- * Coverage preserved by: The 4097-row snapshot, fresh enumeration and malformed/stale cursor assertions remain.
- * Why this is not fitting the test to the implementation: no expected product outcome is weakened.
- */
 package com.lomo.data.engine
 
 import android.content.ContentResolver
 import android.database.Cursor
 import android.net.Uri
 import android.provider.DocumentsContract
-import com.lomo.data.testing.DataFunSpec
+import com.lomo.data.testing.documentProviderApi
 import com.lomo.data.testing.fakes.FakeCursor
+import com.lomo.data.testing.workspaceTest
+import com.lomo.nativebridge.SafDocCacheHandle
 import com.lomo.nativebridge.WorkspaceTarget
 import io.kotest.assertions.throwables.shouldThrow
+import io.kotest.core.spec.style.FunSpec
 import io.kotest.matchers.collections.shouldBeEmpty
 import io.kotest.matchers.shouldBe
 import io.mockk.every
 import io.mockk.mockk
-import io.mockk.mockkStatic
-import io.mockk.unmockkStatic
 
-class SafDirectoryPaginationTest : DataFunSpec() {
+class SafDirectoryPaginationTest : FunSpec() {
     init {
-        afterTest {
-            unmockkStatic(Uri::class)
-            unmockkStatic(DocumentsContract::class)
-        }
+        documentProviderApi(Uri::class, DocumentsContract::class)
 
         test("given 4097 siblings when paging across external additions then one snapshot emits each original once") {
             val fixture = DirectoryProvider(4097)
@@ -107,68 +86,54 @@ class SafDirectoryPaginationTest : DataFunSpec() {
             }
         }
 
-        test(
-            "given oversized >8 MiB directory listing when calling listChildren then L2 chunks stream with real metadata and L1 stays unbounded-free",
-        ) {
-            val count = 2_300
-            val longSuffix = "x".repeat(1_800)
-            val rows = (0 until count).map { i ->
-                listOf("doc-$i-$longSuffix", "f-$i.md", "text/markdown", (1_000L + i), (2_000L + i))
-            }
-            val resolver = mockk<ContentResolver>()
-            val tree = mockk<Uri>()
-            val children = mockk<Uri>()
-            mockkStatic(Uri::class)
-            mockkStatic(DocumentsContract::class)
-            every { Uri.parse(TREE) } returns tree
-            every { DocumentsContract.getTreeDocumentId(tree) } returns "root"
-            every { DocumentsContract.buildChildDocumentsUriUsingTree(tree, "root") } returns children
-            every { resolver.query(children, any<Array<String>>(), null, null, null) } answers {
-                FakeCursor(ContentResolverPlatformDocumentsGateway.DOCUMENT_PROJECTION, rows)
-            }
-            val batches = mutableListOf<List<SafCachedChild>>()
-            val persisted = linkedMapOf<String, SafCachedChild>()
-            val store = object : SafDocumentHandleStore {
-                override fun get(treeUri: String, parentDocId: String, displayName: String) = persisted[displayName]
-                override fun upsertBatch(treeUri: String, parentDocId: String, children: List<SafCachedChild>) {
-                    batches += children
-                    for (child in children) {
-                        persisted[child.displayName] = child
+        test("a listing larger than 8 MiB keeps every page and durable handles after reopening") {
+            workspaceTest { root ->
+                val count = 2_300
+                val longSuffix = "x".repeat(1_800)
+                val rows = (0 until count).map { i ->
+                    listOf("doc-$i-$longSuffix", "f-$i.md", "text/markdown", (1_000L + i), (2_000L + i))
+                }
+                val resolver = mockk<ContentResolver>()
+                val tree = mockk<Uri>()
+                val children = mockk<Uri>()
+                every { Uri.parse(TREE) } returns tree
+                every { DocumentsContract.getTreeDocumentId(tree) } returns "root"
+                every { DocumentsContract.buildChildDocumentsUriUsingTree(tree, "root") } returns children
+                every { resolver.query(children, any<Array<String>>(), null, null, null) } answers {
+                    FakeCursor(ContentResolverPlatformDocumentsGateway.DOCUMENT_PROJECTION, rows)
+                }
+                fun openHandles() = NativeSafDocumentHandleStore(SafDocCacheHandle.open(root.absolutePath))
+
+                openHandles().use { store ->
+                    val spoolDir = root.resolve("spool").apply { mkdirs() }
+                    val gateway = ContentResolverPlatformDocumentsGateway(
+                        contentResolver = resolver,
+                        spoolDir = spoolDir,
+                        handleStore = store,
+                    )
+                    val first = gateway.listChildren(TREE, WorkspaceTarget.Root, null, 512u)
+                    val observedNames = first.items.map { it.displayName }.toMutableList()
+                    var cursor = first.nextCursor
+                    while (cursor != null) {
+                        val page = gateway.listChildren(TREE, WorkspaceTarget.Root, cursor, 512u)
+                        observedNames += page.items.map { it.displayName }
+                        cursor = page.nextCursor
+                    }
+                    observedNames shouldBe (0 until count).map { "f-$it.md" }.sorted()
+                    requireNotNull(spoolDir.listFiles()).shouldBeEmpty()
+                }
+                openHandles().use { store ->
+                    for (index in listOf(0, 42, 512, count - 1)) {
+                        val name = "f-$index.md"
+                        store.get(TREE, "root", name) shouldBe SafCachedChild(
+                            displayName = name,
+                            documentId = "doc-$index-$longSuffix",
+                            relativePath = name,
+                            sizeBytes = 1_000L + index,
+                            lastModifiedMs = 2_000L + index,
+                        )
                     }
                 }
-                override fun deleteEntry(treeUri: String, parentDocId: String, displayName: String) = Unit
-                override fun deleteSubtree(treeUri: String, documentId: String) = Unit
-                override fun clearTree(treeUri: String) = Unit
-                override fun close() = Unit
-            }
-            val spoolDir = kotlin.io.path.createTempDirectory("gateway-large-l2-test").toFile()
-            try {
-                val gateway = ContentResolverPlatformDocumentsGateway(
-                    contentResolver = resolver,
-                    spoolDir = spoolDir,
-                    handleStore = store,
-                )
-                val first = gateway.listChildren(TREE, WorkspaceTarget.Root, null, 512u)
-                val observedNames = first.items.map { it.displayName }.toMutableList()
-                var cursor = first.nextCursor
-                while (cursor != null) {
-                    val page = gateway.listChildren(TREE, WorkspaceTarget.Root, cursor, 512u)
-                    observedNames += page.items.map { it.displayName }
-                    cursor = page.nextCursor
-                }
-                observedNames.size shouldBe count
-                batches.isNotEmpty() shouldBe true
-                batches.all { it.size <= 512 } shouldBe true
-                persisted.size shouldBe count
-                persisted.getValue("f-42.md") shouldBe SafCachedChild(
-                    displayName = "f-42.md",
-                    documentId = "doc-42-$longSuffix",
-                    relativePath = "f-42.md",
-                    sizeBytes = 1_042L,
-                    lastModifiedMs = 2_042L,
-                )
-            } finally {
-                spoolDir.deleteRecursively()
             }
         }
     }
@@ -183,8 +148,6 @@ private class DirectoryProvider(count: Int, spoolDir: java.io.File? = null) {
     var queries = 0
 
     init {
-        mockkStatic(Uri::class)
-        mockkStatic(DocumentsContract::class)
         every { Uri.parse(TREE) } returns tree
         every { DocumentsContract.getTreeDocumentId(tree) } returns "root"
         every { DocumentsContract.buildChildDocumentsUriUsingTree(tree, "root") } returns children

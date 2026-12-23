@@ -11,19 +11,6 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 
-/*
- * Behavior Contract:
- * Capability: reveal an engine-accepted memo before durable I/O settles; owner: app; P1.
- * Scenarios:
- * - Given acceptance and a suspended write, when the viewport is ready, then entry starts immediately;
- *   a second submission remains excluded until durability settles.
- * - Given a started entry, when the write fails or the owner is cancelled, then no entry survives.
- * - Given a suspended viewport, when the write fails, then that reveal is cancelled and a retry works.
- * Observable outcomes: active/held memo identities, viewport cancellation and admission of retries.
- * TDD proof: acceptance-red.log and acceptance-green.log under target/lomo/reports/manual/instant-feed/.
- * Production scope: apps/android/app/src/feature/main/NewMemoCreationCoordinator.kt
- * Excludes: Rust transaction correctness, JNI and physical frame timing.
- */
 @OptIn(ExperimentalCoroutinesApi::class)
 class AcceptedMemoPresentationTest :
     FunSpec({

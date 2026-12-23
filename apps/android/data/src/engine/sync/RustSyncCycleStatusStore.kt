@@ -34,7 +34,7 @@ import kotlinx.coroutines.isActive
  * and [RemoteSyncRepository.cycleStatus] are retried only when the active root actually changed.
  */
 class RustSyncCycleStatusStore(
-    private val remoteSync: RemoteSyncRepository,
+    private val remoteSync: SyncStatusReader,
     private val workspaceRoot: WorkspaceFilesystemRoot,
     private val scope: CoroutineScope,
     private val dispatcher: CoroutineDispatcher = Dispatchers.IO,

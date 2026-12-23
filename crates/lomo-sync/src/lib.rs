@@ -8,7 +8,7 @@
 //!
 //! Sole production remote-sync business owner. `WebDAV` / S3 adapters live here; Git adapter
 //! (`lomo-git`) is constructed at the native composition edge and plugged in via
-//! [`run_composed_sync_cycle_with_remote_port`] (avoids crate cycles with `git2`).
+//! [`run_composed_sync_cycle_with_ports`] (avoids crate cycles with `git2`).
 
 #![deny(unsafe_code)]
 
@@ -24,8 +24,8 @@ mod partition;
 mod pipeline;
 mod ports;
 mod recovery;
+mod remote_object;
 mod s3;
-mod temp_path;
 mod webdav;
 mod xml;
 
@@ -34,15 +34,12 @@ pub use conflict::{
     ConflictPage, ConflictPathRecord, ConflictPathStatus, ConflictResolution,
     ConflictResolveResult, ConflictSession, ConflictSessionPresence, ConflictSessionState,
     ResolvedLocalPullMutation, advance_baseline_after_local_pull, apply_resolved_conflicts_remote,
-    baseline_must_hold_for_path, clear_conflict_session, collect_resolved_local_pull_mutations,
-    collect_resolved_present_bodies, conflict_artifacts_dir, conflict_path_from_open,
-    decode_conflict_session_bytes, encode_conflict_session, is_markdown_sync_path,
-    list_sync_conflicts, load_conflict_bodies_for_open_intents,
-    load_conflict_bodies_for_open_pages, materialize_conflicts_from_intent_pages,
-    materialize_conflicts_from_plan, may_advance_baseline_for_path, merge_conflicts_into_session,
-    read_conflict_artifact, read_conflict_session, read_conflict_session_state,
-    resolve_sync_conflicts, validate_merged_markdown_body, write_conflict_artifact,
-    write_conflict_session,
+    baseline_must_hold_for_path, collect_resolved_local_pull_mutations,
+    collect_resolved_present_bodies, conflict_path_from_open, is_markdown_sync_path,
+    list_sync_conflicts, load_conflict_bodies_for_open_intents, materialize_conflicts_from_plan,
+    may_advance_baseline_for_path, merge_conflicts_into_session, read_conflict_artifact,
+    read_conflict_session, read_conflict_session_state, resolve_sync_conflicts,
+    validate_merged_markdown_body, write_conflict_artifact, write_conflict_session,
 };
 pub use conflict_suggest::{
     ConflictSuggestion, ConflictSuggestionChoice, suggest_conflict_resolution,
@@ -65,57 +62,53 @@ pub use error::{
     resource_limit as sync_resource_limit, storage as sync_storage, validation as sync_validation,
 };
 pub use limits::{
-    BASELINE_SHARD_COUNT, MAX_ACTION_PAGE_ITEMS, MAX_CONFLICT_ARTIFACT_BYTES,
-    MAX_CONFLICT_PAGE_ITEMS, MAX_DURABLE_RECORD_BYTES, MAX_S3_LIST_BODY_BYTES,
-    MAX_S3_MULTIPART_PARTS, MAX_S3_OBJECT_BYTES, MAX_S3_SNAPSHOT_ENTRIES, MAX_SYNC_PATH_BYTES,
-    MAX_WEBDAV_OBJECT_BYTES, MAX_WEBDAV_SNAPSHOT_ENTRIES, MAX_WEBDAV_TRAVERSAL_DEPTH,
-    MAX_WHOLE_BATCH_INTENTS, S3_MULTIPART_PART_BYTES, SCALE_HOST_PATH_COUNT, SYNC_DURABLE_SCHEMA,
+    MAX_ACTION_PAGE_ITEMS, MAX_CONFLICT_ARTIFACT_BYTES, MAX_CONFLICT_PAGE_ITEMS,
+    MAX_DURABLE_RECORD_BYTES, MAX_REMOTE_OBJECT_BYTES, MAX_S3_LIST_BODY_BYTES,
+    MAX_S3_SNAPSHOT_ENTRIES, MAX_SYNC_PATH_BYTES, MAX_WEBDAV_SNAPSHOT_ENTRIES,
+    MAX_WEBDAV_TRAVERSAL_DEPTH, MAX_WHOLE_BATCH_INTENTS, S3_MULTIPART_PART_BYTES,
+    SCALE_HOST_PATH_COUNT, SYNC_DURABLE_SCHEMA,
 };
 pub use machine::{
     IntentPages, StreamingPlanOutcome, StreamingSyncCycleResult, SyncBackendConfig,
     SyncBackendKind, SyncCyclePlanSummary, SyncCycleResult, apply_with_verify,
-    connect_sync_remote_port, first_takeover_preflight, inspect_sync_cycle_plan,
-    inspect_sync_cycle_plan_with_ports, migration_preflight, plan_intents, plan_intents_streaming,
+    connect_sync_remote_port, first_takeover_preflight, inspect_sync_cycle_plan_with_ports,
+    migration_preflight, plan_intents, plan_intents_streaming,
     plan_intents_streaming_with_atomicity, plan_intents_with_atomicity,
-    reject_if_migration_class_emitted_delete, run_composed_flat_sync_cycle,
-    run_composed_partitioned_sync_cycle, run_composed_sync_cycle,
-    run_composed_sync_cycle_with_local_port, run_composed_sync_cycle_with_ports,
-    run_composed_sync_cycle_with_remote_port, run_sync_cycle, run_sync_cycle_streaming,
+    reject_if_migration_class_emitted_delete, run_composed_partitioned_sync_cycle,
+    run_composed_sync_cycle_with_local_port, run_composed_sync_cycle_with_ports, run_sync_cycle,
+    run_sync_cycle_streaming,
 };
 pub use media_scope::{MediaSyncPort, is_sync_media_directory, is_sync_media_path};
 pub use pipeline::{
-    BatchAtomicity, ContentDigest, HoldReason, PathPublishStatus, PipelineStage,
-    PreparedRemoteBatch, ProviderNeutralIntent, PublishReceipt, RemoteDigestFact, RemotePathEntry,
+    BatchAtomicity, ContentDigest, HoldReason, PathPublishStatus, PreparedRemoteBatch,
+    ProviderNeutralIntent, PublishReceipt, RemoteDigestFact, RemotePathEntry,
     RemotePublishContract, RemoteSnapshot, RemoteValidator, SnapshotCompleteness, SyncPath,
     VerifiedRemoteState, VerifyExpectation, VerifyStatus, is_owned_sync_user_path,
 };
 pub use ports::{
-    DiskLocalSnapshotPort, FakeLocalPort, FakePublishedBody, FakeRemotePort, LocalPathEntry,
-    LocalSnapshot, LocalSyncPort, MapRemoteObjectSource, PartitionLocalPort, RemoteListingEvidence,
-    RemoteListingStream, RemotePageVisitor, RemoteResolvedObject, RemoteSyncPort,
-    StoreLocalSnapshotPort,
+    DiskLocalSnapshotPort, LocalPathEntry, LocalSnapshot, LocalSyncPort, MapRemoteObjectSource,
+    PartitionLocalPort, RemoteListingEvidence, RemoteListingStream, RemotePageVisitor,
+    RemoteResolvedObject, RemoteSyncPort,
 };
 pub use recovery::{
     DeleteVersusEdit, RecoverDeleteRequest, SyncDiagnosticEntry, SyncDiagnosticError,
     SyncDiagnosticExport, SyncRequestTelemetry, UserDeleteContext, UserDeleteGate,
     UserDeleteRequest, assert_fence_for_revival, build_default_diagnostic_export,
-    classify_delete_versus_edit, path_is_sync_control, plan_delete_versus_edit_intent,
+    classify_delete_versus_edit, plan_delete_versus_edit_intent,
     record_user_delete_tombstone_first, recover_pending_delete_intent, reset_sync_control_tree,
     tombstone_authoritative_for_fence, user_delete_gate_for_path, write_diagnostic_export,
 };
+pub use remote_object::{PublishObjectSource, WorkspaceFileObjectSource};
 pub use s3::{
-    EMPTY_PAYLOAD_SHA256, MapS3ConnectParams, MapS3ObjectSource, MultipartConfirmedPart,
-    MultipartSession, RcloneCryptConfig, RcloneFilenameEncoding, RcloneFilenameEncryption,
-    RcloneKeyMaterial, S3Adapter, S3AddressingStyle, S3Credentials, S3Endpoint, S3ObjectSource,
-    S3Transport, WorkspaceFileObjectSource as S3WorkspaceFileObjectSource,
-    aws_published_sigv4_example_matches, connect_map_s3_source, connect_workspace_s3,
-    decrypt_filename_path, decrypt_payload, encrypt_filename_path, encrypt_payload,
-    map_s3_http_status,
+    EMPTY_PAYLOAD_SHA256, MultipartConfirmedPart, MultipartSession, RcloneCryptConfig,
+    RcloneFilenameEncoding, RcloneFilenameEncryption, RcloneKeyMaterial, S3Adapter,
+    S3AddressingStyle, S3Credentials, S3Endpoint, S3Transport, aws_published_sigv4_example_matches,
+    connect_workspace_s3, decrypt_filename_path, decrypt_payload, encrypt_filename_path,
+    encrypt_payload, map_s3_http_status,
 };
 pub use webdav::{
-    MapObjectSource, RemoteCapabilities, WebDavAdapter, WebDavCredentials, WebDavEndpoint,
-    WebDavObjectSource, WorkspaceFileObjectSource as WebDavWorkspaceFileObjectSource,
-    connect_map_source, connect_workspace_webdav, is_same_origin, map_http_status,
+    RemoteCapabilities, WebDavAdapter, WebDavCredentials, WebDavEndpoint, connect_workspace_webdav,
+    is_same_origin, map_http_status,
 };
 
 use lomo_core::{ErrorCategory, LomoError};

@@ -5,35 +5,22 @@ import com.lomo.data.engine.sync.RemoteSyncCycleRequest
 import com.lomo.data.engine.sync.RemoteSyncCycleStatus
 import com.lomo.data.engine.sync.RemoteSyncRepository
 import com.lomo.data.engine.sync.RemoteSyncRetryDisposition
-import com.lomo.data.engine.sync.RemoteSyncRetryHint
 import com.lomo.domain.model.GitMediaSyncProvider
 import kotlinx.coroutines.flow.first
 import timber.log.Timber
 
-/**
- * Production [RustSyncWorkExecutor] over [RemoteSyncRepository] (P5-13 hollow-cycle close).
- *
- * Work unit (sole production surface — not empty-port inspect):
- * 1. Fail closed on blank workspace / blank backend kind / blank required lease id.
- * 2. When [RustSyncWorkRequest.secretLeaseId] is present, probe the opaque lease (never plaintext).
- * 3. Call the Rust-owned composed cycle surface (`runCycle` → `sync_run_cycle`) with non-secret
- *    backend config + lease id. Full plan/apply/publish remains in Rust.
- * 4. Read the durable cycle record (`cycleStatus`) after execution — the record is the
- *    authoritative outcome; a `cancelled` terminal overrides the in-flight return/failure.
- *
- * Disposition mapping has **no** fixed three-retry budget.
- */
+/** The durable terminal record takes precedence over the immediate native result. */
 internal class RemoteSyncRustWorkExecutor(
     private val remoteSync: RemoteSyncRepository,
     private val gitMedia: GitMediaSyncCompanion? = null,
 ) : RustSyncWorkExecutor {
-    override suspend fun run(request: RustSyncWorkRequest): RemoteSyncRetryHint {
+    override suspend fun run(request: RustSyncWorkRequest): RemoteSyncRetryDisposition {
         validateRequest(request)?.let { return it }
         val gitOptions = if (request.backendKind == "git") gitMedia?.run { provider.first() } else null
 
         if (request.coldAudit && request.backendKind == "git") {
             return gitOptions?.let { gitMedia?.runCycle(request.workspaceRoot, it, coldAudit = true) }
-                ?: RemoteSyncRetryHint(RemoteSyncRetryDisposition.AfterUserAction)
+                ?: RemoteSyncRetryDisposition.AfterUserAction
         }
 
         val leaseId = request.secretLeaseId
@@ -43,28 +30,28 @@ internal class RemoteSyncRustWorkExecutor(
 
         val primary = executeCycle(request, gitOptions == GitMediaSyncProvider.GitSmallMedia)
         val media = gitOptions?.let { gitMedia?.runCycle(request.workspaceRoot, it, coldAudit = false) }
-        return if (media?.disposition == RemoteSyncRetryDisposition.Transient) media else primary
+        return if (media == RemoteSyncRetryDisposition.Transient) media else primary
     }
 
-    private fun validateRequest(request: RustSyncWorkRequest): RemoteSyncRetryHint? {
+    private fun validateRequest(request: RustSyncWorkRequest): RemoteSyncRetryDisposition? {
         val workspaceRoot = request.workspaceRoot.trim()
         if (workspaceRoot.isEmpty()) {
             Timber.e("%s blank workspace root", WORKER_UNIT)
-            return neverHint()
+            return RemoteSyncRetryDisposition.Never
         }
         val backendKind = request.backendKind.trim()
         if (backendKind.isEmpty()) {
             Timber.e("%s blank backend kind", WORKER_UNIT)
-            return neverHint()
+            return RemoteSyncRetryDisposition.Never
         }
         return null
     }
 
-    private fun probeLease(leaseId: String): RemoteSyncRetryHint? {
+    private fun probeLease(leaseId: String): RemoteSyncRetryDisposition? {
         val trimmedLease = leaseId.trim()
         if (trimmedLease.isEmpty()) {
             Timber.e("%s blank secret lease id", WORKER_UNIT)
-            return neverHint()
+            return RemoteSyncRetryDisposition.Never
         }
         return try {
             // Presence check only — probe returns length, never secret bytes.
@@ -78,11 +65,11 @@ internal class RemoteSyncRustWorkExecutor(
                 failure.code,
                 failure.retryDisposition,
             )
-            hintFromBoundaryFailure(failure)
+            RemoteSyncRetryDisposition.fromWire(failure.retryDisposition)
         }
     }
 
-    private fun executeCycle(request: RustSyncWorkRequest, gitSmallMedia: Boolean): RemoteSyncRetryHint {
+    private fun executeCycle(request: RustSyncWorkRequest, gitSmallMedia: Boolean): RemoteSyncRetryDisposition {
         val summary =
             try {
                 remoteSync.runCycle(
@@ -115,8 +102,8 @@ internal class RemoteSyncRustWorkExecutor(
                 // The durable record is authoritative: a cancelled terminal outranks the
                 // in-flight failure surface (e.g. cancel observed between apply pages).
                 return when (durableTerminal(request)?.phase) {
-                    RemoteSyncCycleStatus.PHASE_CANCELLED -> neverHint()
-                    else -> hintFromBoundaryFailure(failure)
+                    RemoteSyncCycleStatus.PHASE_CANCELLED -> RemoteSyncRetryDisposition.Never
+                    else -> RemoteSyncRetryDisposition.fromWire(failure.retryDisposition)
                 }
             }
         // Post-execution durable read: the terminal record owns the real outcome. Prefer its
@@ -125,7 +112,7 @@ internal class RemoteSyncRustWorkExecutor(
         val disposition =
             terminal?.run { retryDisposition.takeIf(String::isNotBlank) }
                 ?: summary.retryDisposition
-        return hintFromDisposition(RemoteSyncRetryDisposition.fromWire(disposition))
+        return RemoteSyncRetryDisposition.fromWire(disposition)
     }
 
     /** Terminal durable record read; `null` when unreadable or still running. */
@@ -144,21 +131,6 @@ internal class RemoteSyncRustWorkExecutor(
         // durable in Rust; an unreadable projection degrades to the summary disposition.
         null
     }
-
-    /**
-     * Maps a structured boundary failure's disposition **name** into a hint.
-     * Unknown / blank names fail closed as [RemoteSyncRetryDisposition.Never].
-     *
-     * Same policy as [RemoteSyncRetryDisposition.fromWire] so worker body and work unit
-     * agree without inventing a second retry budget.
-     */
-    private fun hintFromBoundaryFailure(failure: RemoteSyncBoundaryFailure): RemoteSyncRetryHint =
-        hintFromDisposition(RemoteSyncRetryDisposition.fromWire(failure.retryDisposition))
-
-    private fun hintFromDisposition(disposition: RemoteSyncRetryDisposition): RemoteSyncRetryHint =
-        RemoteSyncRetryHint(disposition = disposition)
-
-    private fun neverHint(): RemoteSyncRetryHint = RemoteSyncRetryHint(disposition = RemoteSyncRetryDisposition.Never)
 
     companion object {
         private const val WORKER_UNIT: String = "RemoteSyncRustWorkExecutor"

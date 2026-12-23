@@ -1,34 +1,5 @@
 package com.lomo.ui.component.menu
 
-/*
- * Behavior Contract:
- * - Unit under test: RadialOverlayVisibilityState, runRadialOverlayTransition
- * - Owning layer: ui-components
- * - Priority tier: P1
- * - Production scope: tests radial sub-action overlay lifecycle state and frame-clocked exit
- *   transition mechanics in JVM unit tests without Robolectric Popup window hosting.
- * - Capability: Dismissing the radial sub-action overlay animates spatial and effect properties
- *   smoothly back to rest before teardown, blocking duplicate dismisses or item taps while exiting.
- *
- * Scenarios:
- * - Given an open overlay group, when dismissal is requested, then activeGroup stays mounted,
- *   targetVisible becomes false, canInteract becomes false, and a second dismiss request is ignored
- *   until completeDismiss runs.
- * - Given an in-flight dismiss whose completion token is captured, when another group opens before
- *   the token completes, then the stale completion does not tear down the new active group.
- * - Given settled spatial/effect values at 1f under normal duration scale, when transitioning to
- *   visible = false across frame ticks, then both values animate gradually through intermediate
- *   fractions before reaching 0f and invoking onDismissSettled once at the end.
- * - Given an in-flight reveal interrupted mid-flight by visible = false, when frame ticks advance,
- *   then spatialProgress reverses smoothly from its mid-flight value down to 0f before settling.
- * - Given animator duration scale 0f, when transitioning to visible = false, then both values settle
- *   at 0f and invoke onDismissSettled once without stalling.
- * Observable outcomes: mounted group, interaction state, animation fractions, and settlement count.
- * TDD proof: original RED execution is not recorded in this snapshot; verify the existing scenarios
- * with `./kotlin test --include-module=ui-components --include-classes='com.lomo.ui.component.menu.RadialOverlayExitAnimationTest'`.
- * Excludes: Popup window hosting, Android frame delivery, and rendered blur appearance.
- */
-
 import androidx.compose.animation.core.Animatable
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.runtime.BroadcastFrameClock

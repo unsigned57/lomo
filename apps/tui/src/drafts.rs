@@ -383,16 +383,29 @@ pub fn write_draft(path: &Path, content: &str) -> Result<(), TuiError> {
 /// Atomic durable write shared by drafts and `config.toml` installs: fsync the
 /// temp file, rename over the target, fsync the directory.
 pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), TuiError> {
+    atomic_write_with(path, |file| Ok(file.write_all(bytes)?))
+}
+
+pub(crate) fn atomic_write_with(
+    path: &Path,
+    write: impl FnOnce(&mut fs::File) -> Result<(), TuiError>,
+) -> Result<(), TuiError> {
     let parent = path
         .parent()
-        .ok_or_else(|| TuiError::config("draft path has no parent"))?;
+        .ok_or_else(|| TuiError::config("private path has no parent"))?;
     private_directory(parent)?;
     let operation = mint_operation_id()?;
     let temp = path.with_extension(format!("{}.tmp", operation.as_str()));
     let mut file = private_file_options().open(&temp)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    fs::rename(&temp, path)?;
+    let result = write(&mut file).and_then(|()| {
+        file.sync_all()?;
+        drop(file);
+        Ok(fs::rename(&temp, path)?)
+    });
+    if let Err(error) = result {
+        fs::remove_file(&temp)?;
+        return Err(error);
+    }
     sync_dir(parent)?;
     Ok(())
 }

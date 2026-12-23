@@ -14,6 +14,5 @@ val dataModules: List<Module> = listOf(
     memoRepositoryModule,
     recordingModule,
     reminderModule,
-    storageDataSourceModule,
     syncDataModule,
 )

@@ -2,14 +2,11 @@ package com.lomo.app.util
 
 import android.app.Activity
 import android.content.ClipData
-import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
-import android.widget.Toast
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.text.font.FontFamily
 import androidx.core.content.FileProvider
-import com.lomo.app.R
 import com.lomo.app.feature.common.AppConfigStateProvider
 import com.lomo.domain.model.ColorSource
 import com.lomo.domain.model.ContrastLevel
@@ -126,26 +123,6 @@ class ShareUtils(
         context.startActivity(Intent.createChooser(sendIntent, null))
     }
 
-    fun copyToClipboard(context: Context, content: String, showToast: Boolean = true) {
-        val clipboardManager = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-        val clip = ClipData.newPlainText(context.getString(R.string.clipboard_label_memo), content)
-        clipboardManager.setPrimaryClip(clip)
-
-        if (showToast) {
-            Toast
-                .makeText(
-                    context,
-                    context.getString(R.string.copied_to_clipboard),
-                    Toast.LENGTH_SHORT,
-                ).show()
-        }
-    }
-
-    fun shareMemoAsMarkdown(context: Context, content: String, fileName: String) {
-        // Markdown shares currently reuse the plain-text path until a dedicated FileProvider flow is introduced.
-        shareMemoText(context, content, fileName)
-    }
-
     private suspend fun createShareImageUri(
         context: Context,
         content: String,
@@ -174,25 +151,7 @@ class ShareUtils(
                     resolvedImagePaths = config.resolvedImagePaths,
                 ),
             )
-        val filePath =
-            try {
-                withContext(dispatcherProvider.io) {
-                    persistShareImageUseCase(
-                        fileNamePrefix = "memo_share",
-                    ) { output ->
-                        requireSuccessfulPngEncode(
-                            bitmap.compress(
-                                android.graphics.Bitmap.CompressFormat.PNG,
-                                PNG_COMPRESS_QUALITY,
-                                output,
-                            ),
-                        )
-                    }
-                }
-            } finally {
-                bitmap.recycle()
-            }
-
+        val filePath = persistShareImageUseCase.memo(BitmapPngSource(bitmap, dispatcherProvider))
         val file = File(filePath)
         return withContext(dispatcherProvider.default) {
             FileProvider.getUriForFile(
@@ -201,10 +160,6 @@ class ShareUtils(
                 file,
             )
         }
-    }
-
-    private companion object {
-        const val PNG_COMPRESS_QUALITY = 100
     }
 }
 

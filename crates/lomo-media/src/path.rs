@@ -88,12 +88,11 @@ pub fn sharded_media_path(
     source: &Path,
     relative_name: &str,
     year: i32,
-    month: u8,
 ) -> Result<MediaRelativePath, LomoError> {
-    if !(1..=9999).contains(&year) || !(1..=12).contains(&month) {
+    if !(1..=9999).contains(&year) {
         return Err(validation(
             "invalid_media_partition",
-            "expected a valid year and month",
+            "expected a valid year",
         ));
     }
     let name = Path::new(relative_name);
@@ -102,19 +101,9 @@ pub fn sharded_media_path(
         .and_then(|extension| extension.to_str())
         .map(str::to_ascii_lowercase)
         .ok_or_else(|| validation("invalid_media_filename", "missing media extension"))?;
-    let namespace = match crate::classify_extension(&extension) {
-        Some(crate::ExtensionClass::Mime(mime)) if mime.as_str().starts_with("image/") => {
-            lomo_workspace::IMAGES_ROOT_NAME
-        }
-        Some(crate::ExtensionClass::Mime(_)) => lomo_workspace::VOICE_ROOT_NAME,
-        Some(crate::ExtensionClass::Video) => lomo_workspace::MEDIA_ROOT_NAME,
-        None => {
-            return Err(validation(
-                "invalid_media_filename",
-                "unsupported media extension",
-            ));
-        }
-    };
+    crate::classify_extension(&extension)
+        .ok_or_else(|| validation("invalid_media_filename", "unsupported media extension"))?;
+    let namespace = lomo_workspace::MEDIA_ROOT_NAME;
     let stem = name
         .file_stem()
         .and_then(|stem| stem.to_str())
@@ -143,7 +132,5 @@ pub fn sharded_media_path(
             "media digest is shorter than eight characters",
         )
     })?;
-    MediaRelativePath::parse(&format!(
-        "{namespace}/{year:04}-{month:02}/{safe}_{short}.{extension}"
-    ))
+    MediaRelativePath::parse(&format!("{year:04}/{namespace}/{safe}_{short}.{extension}"))
 }

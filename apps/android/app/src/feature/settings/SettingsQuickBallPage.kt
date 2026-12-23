@@ -78,11 +78,7 @@ import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-internal fun QuickBallSettingsPage(
-    config: QuickBallConfig,
-    feature: SettingsInteractionFeatureViewModel,
-    onBack: () -> Unit,
-) {
+internal fun QuickBallSettingsPage(config: QuickBallConfig, feature: SettingsInteractionActions, onBack: () -> Unit) {
     var editingGesture by remember { mutableStateOf<QuickBallGesture?>(null) }
     var confirmReset by remember { mutableStateOf(false) }
     var saving by remember { mutableStateOf(false) }

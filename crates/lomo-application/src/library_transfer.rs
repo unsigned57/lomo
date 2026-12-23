@@ -146,9 +146,21 @@ impl WorkspaceSession {
         let io = self.io();
         match tree {
             LibraryTree::Full => {
-                io.visit_workspace_files((), lomo_archive::includes_directory, collect)?;
+                io.visit_workspace_files(
+                    lomo_core::ListingView::Workspace,
+                    (),
+                    lomo_archive::includes_directory,
+                    collect,
+                )?;
             }
-            LibraryTree::RootFiles => io.visit_workspace_files((), |_| false, collect)?,
+            LibraryTree::RootFiles => {
+                io.visit_workspace_files(
+                    lomo_core::ListingView::Workspace,
+                    (),
+                    |_| false,
+                    collect,
+                )?;
+            }
             LibraryTree::Subtree(root) => match io.inspect(root)? {
                 Some(entry) if entry.kind() == DocumentKind::Directory => {
                     io.visit_workspace_subtree(

@@ -13,8 +13,6 @@ import kotlinx.coroutines.flow.Flow
 interface MediaRepository {
     suspend fun importImage(source: StorageLocation, draftId: DraftId): StorageLocation
 
-    suspend fun removeImage(entryId: MediaEntryId, draftId: DraftId)
-
     /** Loading failures are values; a later selection or refresh can recover the same subscription. */
     fun observeImageLocations(): Flow<ImageLocationSnapshot>
 

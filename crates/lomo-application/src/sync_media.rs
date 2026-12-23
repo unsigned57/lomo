@@ -1,7 +1,7 @@
 //! Publishes explicitly resolved binary candidates through the workspace capability.
 
 use lomo_core::{DocumentKind, LomoError, RelativeWorkspacePath, Sha256Digest};
-use lomo_workspace::{IMAGES_ROOT_NAME, MEDIA_ROOT_NAME, VOICE_ROOT_NAME};
+
 use sha2::{Digest, Sha256};
 
 use crate::{
@@ -21,13 +21,12 @@ impl WorkspaceSession {
         remote_digest: &str,
         contents: &[u8],
     ) -> Result<(), LomoError> {
-        if !matches!(
-            path.as_str().split_once('/'),
-            Some((IMAGES_ROOT_NAME | MEDIA_ROOT_NAME | VOICE_ROOT_NAME, _))
-        ) || path
-            .as_str()
-            .split('/')
-            .any(|segment| segment.starts_with('.'))
+        if !path.as_str().contains('/')
+            || !crate::types::is_attachment_namespace(path.as_str())
+            || path
+                .as_str()
+                .split('/')
+                .any(|segment| segment.starts_with('.'))
         {
             return Err(validation(
                 "sync_attachment_path_invalid",

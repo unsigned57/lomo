@@ -101,7 +101,7 @@ const fn is_ignorable_header_separator(ch: char) -> bool {
 /// Matches `H:mm`, `HH:mm`, `H:mm:ss`, or `HH:mm:ss` at the start of `input`.
 ///
 /// Returns the byte end index of the matched time token.
-fn match_supported_time(input: &str) -> Option<usize> {
+pub(crate) fn match_supported_time(input: &str) -> Option<usize> {
     let bytes = input.as_bytes();
     let mut index = 0usize;
     let hour_start = index;

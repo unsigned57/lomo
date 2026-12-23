@@ -23,35 +23,6 @@ import kotlinx.coroutines.test.runTest
 import java.io.File
 import java.nio.file.Files
 
-/*
- * Behavior Contract:
- * - Unit under test: AppUpdateDownloadRepositoryImpl
- * - Owning layer: data
- * - Priority tier: P1
- * - Capability: app update download orchestration uses a lifecycle-owned HTTP downloader that can recover after Android background cleanup closes the transport.
- *
- * Scenarios:
- * - Given install permission is granted and a downloader is injected, when update download starts, then the injected downloader receives the release URL and writes the target APK.
- * - Given the injected downloader emits progress, when repository states are collected, then progress is surfaced before downloaded APK verification.
- * - Given APK verification rejects the downloaded file, when post-download states are emitted, then installer launch is skipped.
- * - Given the update HTTP transport is closed after a download, when the same repository path downloads later, then it uses a rebuilt live client and still emits the expected states.
- *
- * Observable outcomes:
- * - Downloader input URL, downloaded file bytes observed by the verifier, rebuilt client request paths, and emitted AppUpdateInstallState sequence.
- *
- * TDD proof:
- * - Fails before the fix because an owner-created singleton downloader captures one raw HttpClient; after lifecycle close the repository path still uses the permanently closed client instead of a rebuilt client.
- *
- * Excludes:
- * - Ktor byte streaming behavior, PackageManager archive parsing, FileProvider URI generation, and package-installer UI.
- *
- * Test Change Justification:
- * - Reason category: Data layer module gained app update install persistence, migration archive staging workspace, settings preference repos, and strengthened sync conflict store contracts.
- * - Old behavior/assertion being replaced: previous data layer tests relied on older repository contracts and store implementations before these modules were restructured.
- * - Why old assertion is no longer correct: new modules introduce typed credential reads, positional memo identities, and staged migration/restore plans that change observable data behavior.
- * - Coverage preserved by: all existing repository scenarios retained; new scenarios added for install persistence, staging workspace, preference repos, and conflict store contracts.
- * - Why this is not fitting the test to the implementation: tests verify observable repository store outcomes, not internal implementation details.
- */
 class AppUpdateDownloadRepositoryHttpClientLifecycleTest : DataFunSpec() {
     init {
         test("given injected downloader when download starts then repository uses the seam before apk verification") {

@@ -17,12 +17,63 @@ use std::fs;
 use std::path::Path;
 
 use lomo_store::{
-    SafProjectionMutation, SafProjectionMutationKind, ScannedMemoProjection, Store,
+    DocumentPublication, RebuildResult, SafProjectionMutation, SafProjectionMutationKind,
+    SafProjectionRebuild, ScannedHistoryProjection, ScannedMemoProjection, Store,
     fingerprint_content, project_reminder_references, run_rebuild,
 };
 use lomo_workspace::{
     MemoIdentity, TrashRecordCreate, TrashRecordV1, encode_trash_record, trash_record_relative_path,
 };
+
+/// Seed a short provider listing through the same paged API as a workspace scan.
+///
+/// # Errors
+/// Returns any scan or publication error.
+pub fn scan_page(
+    root: &Path,
+    rows: &[ScannedMemoProjection],
+) -> Result<RebuildResult, lomo_core::LomoError> {
+    let mut scan = SafProjectionRebuild::begin(root)?;
+    scan.append_page(rows)?;
+    scan.finish()
+}
+
+pub const fn state_change(mutation: SafProjectionMutation) -> DocumentPublication {
+    DocumentPublication {
+        mutation,
+        history: None,
+    }
+}
+
+/// The fixture supplies a real history object, including its own stable ID and timestamp.
+pub fn content_change(
+    operation: &str,
+    kind: SafProjectionMutationKind,
+    revision: u64,
+    before: Option<String>,
+    memo: ScannedMemoProjection,
+) -> DocumentPublication {
+    DocumentPublication {
+        history: Some(ScannedHistoryProjection {
+            memo_id: memo.memo_id.clone(),
+            record_id: operation.to_owned(),
+            revision,
+            created_at_ms: memo.chronology_epoch_ms,
+            content: memo.body.clone(),
+            file_fingerprint: memo.file_fingerprint.clone(),
+        }),
+        mutation: SafProjectionMutation {
+            operation_id: operation.to_owned(),
+            kind,
+            expected_revision: revision.checked_sub(1).expect("revision starts at one"),
+            expected_fingerprint: before,
+            memo_id: memo.memo_id.clone(),
+            projection: Some(memo),
+            trashed_at_ms: None,
+            batch_targets: Vec::new(),
+        },
+    }
+}
 
 pub fn seed_memo(root: &Path, memo: &str, content: &str, tags: &[&str]) {
     let dir = root.join("memos");
@@ -78,7 +129,7 @@ pub fn publish_pin(store: &mut Store, memo_id: &str, operation_id: &str) {
         .expect("projection")
         .expect("memo");
     store
-        .commit_saf_projection_mutation(&SafProjectionMutation {
+        .publish_document(&state_change(SafProjectionMutation {
             operation_id: operation_id.to_owned(),
             kind: SafProjectionMutationKind::Pin,
             memo_id: memo_id.to_owned(),
@@ -87,7 +138,7 @@ pub fn publish_pin(store: &mut Store, memo_id: &str, operation_id: &str) {
             projection: None,
             trashed_at_ms: None,
             batch_targets: Vec::new(),
-        })
+        }))
         .expect("pin publication");
 }
 
@@ -107,7 +158,7 @@ pub fn publish_trash(store: &mut Store, memo_id: &str, operation_id: &str) {
         reminders: snap.summary.reminders.clone(),
     };
     store
-        .commit_saf_projection_mutation(&SafProjectionMutation {
+        .publish_document(&state_change(SafProjectionMutation {
             operation_id: operation_id.to_owned(),
             kind: SafProjectionMutationKind::Delete,
             memo_id: memo_id.to_owned(),
@@ -116,7 +167,7 @@ pub fn publish_trash(store: &mut Store, memo_id: &str, operation_id: &str) {
             projection: Some(projection),
             trashed_at_ms: Some(1_700_000_000_001),
             batch_targets: Vec::new(),
-        })
+        }))
         .expect("trash publication");
 }
 

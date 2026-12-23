@@ -30,33 +30,27 @@ class PendingMediaStageRegistry(private val mediaPort: MediaPort, private val st
      * Records already transferred to the same operation are included, so a retried submit keeps
      * the identical frozen plans instead of losing them.
      */
-    fun plansForOperation(operationId: String, draftId: DraftId): List<MediaPromotePlan> {
+    fun plansForOperation(operationId: String, draftId: DraftId): List<MediaPromotePlan> =
+        transfer(operationId, MediaStageOwnerKind.Draft, draftId.value)
+
+    private fun transfer(operationId: String, owner: MediaStageOwnerKind, id: String): List<MediaPromotePlan> {
         require(operationId.isNotBlank()) { "media promote operationId must be non-blank" }
         val root = stageRoot()
-        val byArtifact = LinkedHashMap<String, MediaStageRecord>()
-        mediaPort
-            .stageRecordsForOwner(root, MediaStageOwnerKind.Draft, draftId.value)
-            .forEach { byArtifact[it.artifactId] = it }
-        mediaPort
-            .stageRecordsForOwner(root, MediaStageOwnerKind.PendingOperation, operationId)
-            .forEach { byArtifact.putIfAbsent(it.artifactId, it) }
-        // Bytes that vanished under a live lease can never be promoted; fail with the typed
-        // recoverable condition instead of letting the commit report an opaque attachment error.
-        val missing = byArtifact.values.filterNot { it.stagedBytesPresent }
-        if (missing.isNotEmpty()) {
-            throw RecoverableDraftFailure(missing.map { it.suggestedFinalRelativePath })
+        val pending = MediaStageOwnerKind.PendingOperation
+        val claims = mediaPort.stageRecordsForOwner(root, owner, id)
+        val prior = mediaPort.stageRecordsForOwner(root, pending, operationId)
+        val records = (claims + prior).distinctBy(MediaStageRecord::artifactId)
+        if (owner == MediaStageOwnerKind.Draft) {
+            val missing = records.filterNot { it.stagedBytesPresent }
+            if (missing.isNotEmpty()) throw RecoverableDraftFailure(missing.map { it.suggestedFinalRelativePath })
         }
-        return byArtifact.values.map { record ->
+        return records.map { record ->
             mediaPort.transferStageLease(
                 mediaRoot = root,
-                from = MediaStageLease(record.artifactId, MediaStageOwnerKind.Draft, draftId.value),
-                to = MediaStageLease(record.artifactId, MediaStageOwnerKind.PendingOperation, operationId),
+                from = MediaStageLease(record.artifactId, owner, id),
+                to = MediaStageLease(record.artifactId, pending, operationId),
             )
-            MediaPromotePlan(
-                operationId = operationId,
-                staged = record.toStagedFacts(),
-                finalRelativePath = record.suggestedFinalRelativePath,
-            )
+            MediaPromotePlan(operationId, record.toStagedFacts(), record.suggestedFinalRelativePath)
         }
     }
 
@@ -83,56 +77,11 @@ class PendingMediaStageRegistry(private val mediaPort: MediaPort, private val st
      * Mirrors [plansForOperation]: records already transferred to the same operation are included,
      * so a retried resolution keeps the identical frozen plans.
      */
-    fun plansForIncomingOperation(operationId: String, ownerId: String): List<MediaPromotePlan> {
-        require(operationId.isNotBlank()) { "media promote operationId must be non-blank" }
-        val root = stageRoot()
-        val byArtifact = LinkedHashMap<String, MediaStageRecord>()
-        mediaPort
-            .stageRecordsForOwner(root, MediaStageOwnerKind.IncomingTransfer, ownerId)
-            .forEach { byArtifact[it.artifactId] = it }
-        mediaPort
-            .stageRecordsForOwner(root, MediaStageOwnerKind.PendingOperation, operationId)
-            .forEach { byArtifact.putIfAbsent(it.artifactId, it) }
-        return byArtifact.values.map { record ->
-            mediaPort.transferStageLease(
-                mediaRoot = root,
-                from =
-                MediaStageLease(
-                    record.artifactId,
-                    MediaStageOwnerKind.IncomingTransfer,
-                    ownerId,
-                ),
-                to =
-                MediaStageLease(
-                    record.artifactId,
-                    MediaStageOwnerKind.PendingOperation,
-                    operationId,
-                ),
-            )
-            MediaPromotePlan(
-                operationId = operationId,
-                staged = record.toStagedFacts(),
-                finalRelativePath = record.suggestedFinalRelativePath,
-            )
-        }
-    }
+    fun plansForIncomingOperation(operationId: String, ownerId: String): List<MediaPromotePlan> =
+        transfer(operationId, MediaStageOwnerKind.IncomingTransfer, ownerId)
 
-    /** Releases every incoming-transfer claim of one drop (keep-local / discarded import). */
     fun releaseIncoming(ownerId: String) {
-        val root = stageRoot()
-        mediaPort
-            .stageRecordsForOwner(root, MediaStageOwnerKind.IncomingTransfer, ownerId)
-            .forEach { record ->
-                mediaPort.releaseStageLease(
-                    mediaRoot = root,
-                    lease =
-                    MediaStageLease(
-                        record.artifactId,
-                        MediaStageOwnerKind.IncomingTransfer,
-                        ownerId,
-                    ),
-                )
-            }
+        release(MediaStageOwnerKind.IncomingTransfer, ownerId)
     }
 
     /**
@@ -147,14 +96,15 @@ class PendingMediaStageRegistry(private val mediaPort: MediaPort, private val st
      * Releases every lease one draft still owns and returns the released records so callers can
      * evict resolution caches. Staged bytes die only when no other holder still leases them.
      */
-    fun releaseDraft(draftId: DraftId): List<MediaStageRecord> {
+    fun releaseDraft(draftId: DraftId): List<MediaStageRecord> = release(MediaStageOwnerKind.Draft, draftId.value)
+
+    private fun release(owner: MediaStageOwnerKind, id: String): List<MediaStageRecord> {
         val root = stageRoot()
-        val records =
-            mediaPort.stageRecordsForOwner(root, MediaStageOwnerKind.Draft, draftId.value)
+        val records = mediaPort.stageRecordsForOwner(root, owner, id)
         records.forEach { record ->
             mediaPort.releaseStageLease(
                 mediaRoot = root,
-                lease = MediaStageLease(record.artifactId, MediaStageOwnerKind.Draft, draftId.value),
+                lease = MediaStageLease(record.artifactId, owner, id),
             )
         }
         return records
