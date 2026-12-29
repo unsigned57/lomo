@@ -714,7 +714,12 @@ impl RenderBuilder {
                     return Ok(());
                 };
                 self.count_node()?;
-                let inlines = classify_extensions(inlines, self.source_len, &self.link_text_spans)?;
+                // Direct list paragraphs share one classification pass at the end of the item.
+                let inlines = if matches!(self.stack.last(), Some(Frame::Item { .. })) {
+                    inlines
+                } else {
+                    classify_extensions(inlines, self.source_len, &self.link_text_spans)?
+                };
                 self.push_block(RenderBlock::Paragraph {
                     source_span: merge_spans(source_span, end_span, self.source_len)?,
                     inlines,
@@ -779,7 +784,7 @@ impl RenderBuilder {
             TagEnd::Item => {
                 let Some(Frame::Item {
                     checked,
-                    blocks,
+                    mut blocks,
                     source_span,
                     task_span,
                     ..
@@ -787,12 +792,15 @@ impl RenderBuilder {
                 else {
                     return Ok(());
                 };
-                // Tight list items may accumulate bare inlines into synthetic paragraphs without
-                // going through Paragraph end — classify only those deferred paragraphs.
-                // Idempotent on already-classified loose-list paragraphs; required for tight-list
-                // synthetic paragraphs that never saw TagEnd::Paragraph.
-                let blocks =
-                    classify_blocks_extensions(blocks, self.source_len, &self.link_text_spans)?;
+                // Tight lists synthesize paragraphs from bare inlines. Loose lists defer their
+                // direct paragraphs here too. Nested lists, quotes and tables own their children.
+                for block in &mut blocks {
+                    if let RenderBlock::Paragraph { inlines, .. } = block {
+                        let taken = std::mem::take(inlines);
+                        *inlines =
+                            classify_extensions(taken, self.source_len, &self.link_text_spans)?;
+                    }
+                }
                 self.count_node()?;
                 if let Some(Frame::List { items, .. }) = self.stack.last_mut() {
                     items.push(RenderListItem {
@@ -1346,102 +1354,6 @@ fn classify_underline(
         target.extend(children);
     }
     Ok(output)
-}
-
-fn classify_blocks_extensions(
-    blocks: Vec<RenderBlock>,
-    source_len: usize,
-    text_spans: &links::LinkTextSpans,
-) -> Result<Vec<RenderBlock>, LomoError> {
-    let mut out = Vec::with_capacity(blocks.len());
-    for block in blocks {
-        match block {
-            RenderBlock::Paragraph {
-                source_span,
-                inlines,
-            } => out.push(RenderBlock::Paragraph {
-                source_span,
-                inlines: classify_extensions(inlines, source_len, text_spans)?,
-            }),
-            RenderBlock::Heading {
-                source_span,
-                level,
-                inlines,
-            } => out.push(RenderBlock::Heading {
-                source_span,
-                level,
-                inlines: classify_extensions(inlines, source_len, text_spans)?,
-            }),
-            RenderBlock::BlockQuote {
-                source_span,
-                blocks,
-            } => out.push(RenderBlock::BlockQuote {
-                source_span,
-                blocks: classify_blocks_extensions(blocks, source_len, text_spans)?,
-            }),
-            RenderBlock::List {
-                ordered,
-                start,
-                items,
-                source_span,
-            } => {
-                let mut classified_items = Vec::with_capacity(items.len());
-                for item in items {
-                    classified_items.push(RenderListItem {
-                        source_span: item.source_span,
-                        task_span: item.task_span,
-                        checked: item.checked,
-                        blocks: classify_blocks_extensions(item.blocks, source_len, text_spans)?,
-                    });
-                }
-                out.push(RenderBlock::List {
-                    source_span,
-                    ordered,
-                    start,
-                    items: classified_items,
-                });
-            }
-            RenderBlock::Table {
-                source_span,
-                alignments,
-                header,
-                rows,
-            } => {
-                let header = header
-                    .into_iter()
-                    .map(|cell| {
-                        Ok(RenderTableCell {
-                            source_span: cell.source_span,
-                            inlines: classify_extensions(cell.inlines, source_len, text_spans)?,
-                        })
-                    })
-                    .collect::<Result<Vec<_>, LomoError>>()?;
-                let mut classified_rows = Vec::with_capacity(rows.len());
-                for row in rows {
-                    let cells = row
-                        .into_iter()
-                        .map(|cell| {
-                            Ok(RenderTableCell {
-                                source_span: cell.source_span,
-                                inlines: classify_extensions(cell.inlines, source_len, text_spans)?,
-                            })
-                        })
-                        .collect::<Result<Vec<_>, LomoError>>()?;
-                    classified_rows.push(cells);
-                }
-                out.push(RenderBlock::Table {
-                    source_span,
-                    alignments,
-                    header,
-                    rows: classified_rows,
-                });
-            }
-            RenderBlock::CodeBlock { .. }
-            | RenderBlock::ThematicBreak { .. }
-            | RenderBlock::HtmlBlock { .. } => out.push(block),
-        }
-    }
-    Ok(out)
 }
 
 fn merge_adjacent_text(
