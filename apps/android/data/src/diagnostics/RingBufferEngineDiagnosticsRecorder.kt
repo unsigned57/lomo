@@ -38,17 +38,10 @@ class RingBufferEngineDiagnosticsRecorder(
         val stamped = event.withTimestampIfUnset(clock())
         synchronized(lock) {
             if (stamped.isError) {
-                errorEvents.addFirst(stamped)
-                while (errorEvents.size > errorCapacity) {
-                    errorEvents.removeLast()
-                }
+                append(stamped, errorEvents, errorCapacity)
             } else if (infoCapacity > 0) {
-                infoEvents.addFirst(stamped)
-                while (infoEvents.size > infoCapacity) {
-                    infoEvents.removeLast()
-                }
+                append(stamped, infoEvents, infoCapacity)
             }
-            _events.value = mergeNewestFirst()
         }
         val extra = stamped.redactedExtraLines()
         val line =
@@ -64,6 +57,23 @@ class RingBufferEngineDiagnosticsRecorder(
         }
     }
 
+    // Publish under the same lock as clear(). Retention uses arrival order even when the
+    // caller supplies an older timestamp. Equal timestamps keep errors first, newest first.
+    private fun append(event: EngineDiagnosticEvent, partition: ArrayDeque<EngineDiagnosticEvent>, limit: Int) {
+        val evicted = if (partition.size == limit) partition.removeLast() else null
+        partition.addFirst(event)
+        _events.value = buildList(errorEvents.size + infoEvents.size) {
+            addAll(_events.value)
+            if (evicted != null) removeAt(lastIndexOf(evicted))
+            val position = indexOfFirst { event.precedes(it) }
+            if (position < 0) add(event) else add(position, event)
+        }
+    }
+
+    private fun EngineDiagnosticEvent.precedes(other: EngineDiagnosticEvent): Boolean =
+        recordedAtMillis > other.recordedAtMillis ||
+            (recordedAtMillis == other.recordedAtMillis && (isError || !other.isError))
+
     override fun clear() {
         synchronized(lock) {
             errorEvents.clear()
@@ -71,11 +81,6 @@ class RingBufferEngineDiagnosticsRecorder(
             _events.value = emptyList()
         }
     }
-
-    private fun mergeNewestFirst(): List<EngineDiagnosticEvent> = (errorEvents.asSequence() + infoEvents.asSequence())
-        .sortedByDescending { it.recordedAtMillis }
-        .take(capacity)
-        .toList()
 
     private fun EngineDiagnosticEvent.withTimestampIfUnset(nowMillis: Long): EngineDiagnosticEvent {
         if (recordedAtMillis > 0L) return this

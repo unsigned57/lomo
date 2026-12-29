@@ -125,12 +125,10 @@ internal class SafDirectoryPages(spoolDir: File? = null) {
     }
 
     fun clear() {
-        synchronized(lock) {
-            for (entry in pending.values) {
-                entry.release()
-            }
-            pending.clear()
+        val toRelease = synchronized(lock) {
+            pending.values.toList().also { pending.clear() }
         }
+        toRelease.forEach(PagedSafDirectory::release)
         spooler.clearFallback()
     }
 

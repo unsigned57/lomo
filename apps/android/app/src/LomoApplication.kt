@@ -13,7 +13,8 @@ import coil3.serviceLoaderEnabled
 import com.lomo.app.di.ProcessStartupPlan
 import com.lomo.app.di.appProcessModules
 import com.lomo.app.feature.gallery.clearThumbHashCache
-import com.lomo.app.feature.image.ImagePreviewInterceptor
+import com.lomo.app.feature.image.ImagePreviewFetcher
+import com.lomo.app.feature.image.ImagePreviewKeyer
 import com.lomo.app.feature.image.lomoImageDecoderCoroutineContext
 import com.lomo.app.feature.image.lomoImageDiskCache
 import com.lomo.app.feature.image.lomoImageFetcherCoroutineContext
@@ -26,6 +27,7 @@ import com.lomo.domain.repository.EngineReadinessRepository
 import com.lomo.domain.repository.ReminderCoordinator
 import com.lomo.domain.repository.SecuritySessionController
 import com.lomo.domain.repository.SyncPolicyRepository
+import com.lomo.ui.text.clearMemoRenderingCaches
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -98,18 +100,24 @@ class LomoApplication :
                 }
                 .build()
 
-    private val previewInterceptor = ImagePreviewInterceptor(repository = { get() })
+    private val imagePreviewRepository: Lazy<com.lomo.domain.repository.ImagePreviewRepository> = lazy { get() }
+
+    private val imageMemoryCache = lazy { lomoImageMemoryCache(this) }
 
     override fun newImageLoader(context: android.content.Context): ImageLoader = ImageLoader
         .Builder(context)
-        .memoryCache { lomoImageMemoryCache(context) }
-        .components { add(previewInterceptor) }
+        .memoryCache { imageMemoryCache.value }
+        .components {
+            add(ImagePreviewKeyer())
+            add(ImagePreviewFetcher.Factory(imagePreviewRepository))
+            add(coil3.video.VideoFrameDecoder.Factory())
+        }
         .diskCache { lomoImageDiskCache(context.cacheDir) }
         .diskCachePolicy(CachePolicy.ENABLED)
         .fetcherCoroutineContext(lomoImageFetcherCoroutineContext(Dispatchers.IO))
         .decoderCoroutineContext(lomoImageDecoderCoroutineContext(Dispatchers.IO))
-        .crossfade(true)
-        .serviceLoaderEnabled(true)
+        .crossfade(false)
+        .serviceLoaderEnabled(false)
         .build()
 
     /**
@@ -156,8 +164,11 @@ class LomoApplication :
             return
         }
 
-        get<WidgetProjectionBinder>()
         appStartupCoordinator.start()
+        appScope.launch {
+            appStartupCoordinator.awaitFirstFrame()
+            get<WidgetProjectionBinder>()
+        }
 
         ProcessLifecycleOwner.get().lifecycle.addObserver(
             object : DefaultLifecycleObserver {
@@ -228,13 +239,14 @@ class LomoApplication :
     }
 
     override fun onTrimMemory(level: Int) {
-        if (processDuty.ownsNativeEngine) {
-            appShutdownCoordinator.closeForTrimMemory(level) { error ->
-                Timber.w(error, "Failed to close app resources while trimming memory")
-            }
-            if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_BACKGROUND) {
-                SingletonImageLoader.get(this).memoryCache?.clear()
-                clearThumbHashCache()
+        if (processDuty.ownsNativeEngine && level >= android.content.ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) {
+            appScope.launch(Dispatchers.IO) {
+                appShutdownCoordinator.closeForTrimMemory(level) { error ->
+                    Timber.w(error, "Failed to close app resources while trimming memory")
+                }
+                if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_BACKGROUND) {
+                    clearRenderingCaches()
+                }
             }
         }
         super.onTrimMemory(level)
@@ -242,13 +254,20 @@ class LomoApplication :
 
     override fun onLowMemory() {
         if (processDuty.ownsNativeEngine) {
-            appShutdownCoordinator.closeForLowMemory { error ->
-                Timber.w(error, "Failed to close app resources on low memory")
+            appScope.launch(Dispatchers.IO) {
+                appShutdownCoordinator.closeForLowMemory { error ->
+                    Timber.w(error, "Failed to close app resources on low memory")
+                }
+                clearRenderingCaches()
             }
-            SingletonImageLoader.get(this).memoryCache?.clear()
-            clearThumbHashCache()
         }
         super.onLowMemory()
+    }
+
+    private fun clearRenderingCaches() {
+        if (imageMemoryCache.isInitialized()) imageMemoryCache.value.clear()
+        clearThumbHashCache()
+        clearMemoRenderingCaches()
     }
 
     override fun onTerminate() {

@@ -19,7 +19,9 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -89,9 +91,13 @@ internal class WidgetProjectionBinder(
         // process start reconciles whatever stamp the file still carries.
         scope.launch {
             combine(
-                engineReadiness.mount,
+                engineReadiness.mount.map { mount ->
+                    mount.admitsProjectionReads to mount.admittedAuthority?.let { authority ->
+                        authority.workspaceId to authority.generation
+                    }
+                }.distinctUntilChanged(),
                 securitySession.observe(),
-            ) { mount, session -> mount to session }
+            ) { mountKey, session -> mountKey to session }
                 .collectLatest {
                     refreshSnapshot()
                 }

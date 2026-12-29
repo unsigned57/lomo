@@ -84,8 +84,8 @@ internal class ContentResolverPlatformDocumentsGateway(
         }
     }
 
-    fun clearCaches() {
-        state.listings.clear()
+    fun clearCaches(includePersistentHandles: Boolean = false) {
+        state.listings.clear(includePersistent = includePersistentHandles)
         state.pages.clear()
     }
 

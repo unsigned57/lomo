@@ -29,11 +29,12 @@ class StartupMaintenanceUseCaseTest : DomainFunSpec() {
     private val versions = FakeAppVersionRepository("1.0")
 
     init {
-        test("an unchanged install warms images and processes the inbox without rebuilding the library") {
+        test("an unchanged install sweeps orphan media and processes the inbox without rebuilding the library") {
             runTest {
                 maintenance().runDeferredStartupTasks("/workspace", "1.0")
                 inbox.syncRequests shouldBe listOf(UnifiedSyncOperation.PROCESS_PENDING_CHANGES)
-                media.refreshImageLocationsCallCount shouldBe 1
+                media.orphanSweepCallCount shouldBe 1
+                media.refreshImageLocationsCallCount shouldBe 0
                 notes.refreshMemosCallCount shouldBe 0
                 versions.updatedVersions shouldBe emptyList()
             }
@@ -45,16 +46,17 @@ class StartupMaintenanceUseCaseTest : DomainFunSpec() {
                 notes.refreshMemosCallCount shouldBe 0
                 versions.lastAppVersion shouldBe "1.1"
                 inbox.syncRequests shouldBe listOf(UnifiedSyncOperation.PROCESS_PENDING_CHANGES)
-                media.refreshImageLocationsCallCount shouldBe 1
+                media.orphanSweepCallCount shouldBe 1
+                media.refreshImageLocationsCallCount shouldBe 0
             }
         }
 
-        test("inbox processing can finish while images are blocked and its directories must be usable") {
+        test("inbox processing can finish while orphan sweep is blocked and its directories must be usable") {
             runTest {
                 val waiting = CompletableDeferred<Unit>()
                 val release = CompletableDeferred<Unit>()
                 val images = object : MediaRepository by media {
-                    override suspend fun refreshImageLocations() {
+                    override suspend fun runOrphanSweepAtOperationBoundary() {
                         waiting.complete(Unit)
                         release.await()
                     }
@@ -93,7 +95,7 @@ class StartupMaintenanceUseCaseTest : DomainFunSpec() {
                     override suspend fun sync(operation: UnifiedSyncOperation): UnifiedSyncResult = error("offline")
                 }
                 maintenance(incoming = incoming).runDeferredStartupTasks("/workspace", "1.0")
-                media.refreshImageLocationsCallCount shouldBe 1
+                media.orphanSweepCallCount shouldBe 1
                 notes.refreshMemosCallCount shouldBe 0
             }
         }

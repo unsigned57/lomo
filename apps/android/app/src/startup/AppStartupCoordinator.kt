@@ -23,6 +23,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.supervisorScope
@@ -129,7 +130,7 @@ class StartupTheme(
     suspend fun observe(scope: CoroutineScope) {
         applyTheme(appConfigRepository.getThemeMode().first())
         scope.launch {
-            appConfigRepository.getThemeMode().collectLatest { applyTheme(it) }
+            appConfigRepository.getThemeMode().distinctUntilChanged().collectLatest { applyTheme(it) }
         }
     }
 

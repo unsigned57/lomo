@@ -26,9 +26,10 @@ internal class DocumentListingCache(
     private var retainedBytes = 0L
 
     @Synchronized
-    fun clear() {
+    fun clear(includePersistent: Boolean = true) {
         listings.clear()
         retainedBytes = 0L
+        if (!includePersistent) return
         val trees = seenTrees.toList()
         seenTrees.clear()
         trees.forEach { tree -> handleStore.clearTree(tree) }

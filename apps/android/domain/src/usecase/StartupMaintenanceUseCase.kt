@@ -35,7 +35,6 @@ class StartupMaintenanceUseCase(
     }
 
     private suspend fun warmImageCacheOnStartup() {
-        refreshImages()
         try {
             mediaRepository.runOrphanSweepAtOperationBoundary()
         } catch (error: CancellationException) {

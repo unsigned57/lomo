@@ -153,6 +153,13 @@ val engineModule =
         single<WorkspaceLayoutBridge> { get<ManagedEngineSession>() }
         single<com.lomo.domain.repository.MemoReferenceRepository> { get<ManagedEngineSession>() }
         single<DataMemoPreviewCache> { get<ManagedEngineSession>().previewCache }
-        single<MemoryCacheTrimRepository> { DataMemoryCacheTrimRepository(get(), get(), get()) }
+        single<MemoryCacheTrimRepository> {
+            DataMemoryCacheTrimRepository(
+                documents = get(),
+                previewCache = get(),
+                mountedPages = get(),
+                applicationScope = get(named("ApplicationScope")),
+            )
+        }
         single<MarkdownWorkspaceRepository> { get<ManagedEngineSession>() }
     }
