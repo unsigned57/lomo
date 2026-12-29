@@ -9,7 +9,6 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
@@ -17,7 +16,6 @@ import androidx.compose.material3.BasicAlertDialog
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
-import androidx.compose.material3.LinearWavyProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -25,7 +23,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -34,7 +31,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.DialogProperties
 import com.lomo.app.R
 import com.lomo.domain.model.AppUpdateInstallState
-import com.lomo.ui.component.common.ExpressiveLoadingIndicator
+import com.lomo.ui.component.common.ExpressiveContainedLoadingIndicator
 import com.lomo.ui.component.common.LocalLomoHazeState
 import com.lomo.ui.component.common.LomoTextButton
 import com.lomo.ui.icon.LomoIcon
@@ -45,8 +42,6 @@ import dev.chrisbanes.haze.HazeState
 import dev.chrisbanes.haze.blur.HazeBlurStyle
 import dev.chrisbanes.haze.blur.HazeColorEffect
 import dev.chrisbanes.haze.blur.hazeBlur
-import dev.chrisbanes.haze.glass.GlassStyle
-import dev.chrisbanes.haze.glass.hazeGlass
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
 @Composable
@@ -62,7 +57,8 @@ fun LomoAppUpdateProgressDialog(
     state ?: return
     val presentation = state.installState.toUpdateProgressPresentation()
     val hazeState = LocalLomoHazeState.current
-    val hazeSpec = resolveUpdateProgressHazeSpec(MaterialTheme.colorScheme)
+    val colorScheme = MaterialTheme.colorScheme
+    val hazeSpec = remember(colorScheme) { resolveUpdateProgressHazeSpec(colorScheme) }
 
     BasicAlertDialog(
         onDismissRequest = onDismiss,
@@ -78,7 +74,6 @@ fun LomoAppUpdateProgressDialog(
             hazeSpec = hazeSpec,
         ) {
             UpdateProgressDialogCard(
-                hazeState = hazeState,
                 hazeSpec = hazeSpec,
             ) {
                 Column(
@@ -130,16 +125,19 @@ private fun UpdateProgressScrim(
     hazeSpec: UpdateProgressHazeSpec,
     content: @Composable () -> Unit,
 ) {
+    val hazeStyle =
+        remember(hazeSpec.scrimBlurRadius, hazeSpec.scrimTintColor, hazeSpec.scrimFallbackTintColor) {
+            HazeBlurStyle {
+                blurRadius(hazeSpec.scrimBlurRadius)
+                colorEffects(listOf(HazeColorEffect.tint(hazeSpec.scrimTintColor)))
+                fallbackColorEffect(HazeColorEffect.tint(hazeSpec.scrimFallbackTintColor))
+            }
+        }
     val scrimModifier =
         if (hazeState != null) {
             Modifier.hazeBlur(
                 input = HazeInput.Sources(hazeState),
-                style =
-                HazeBlurStyle {
-                    blurRadius(hazeSpec.scrimBlurRadius)
-                    colorEffects(listOf(HazeColorEffect.tint(hazeSpec.scrimTintColor)))
-                    fallbackColorEffect(HazeColorEffect.tint(hazeSpec.scrimFallbackTintColor))
-                },
+                style = hazeStyle,
             )
         } else {
             Modifier.background(hazeSpec.scrimFallbackTintColor)
@@ -157,57 +155,30 @@ private fun UpdateProgressScrim(
 }
 
 @Composable
-private fun UpdateProgressDialogCard(
-    hazeState: HazeState?,
-    hazeSpec: UpdateProgressHazeSpec,
-    content: @Composable () -> Unit,
-) {
-    if (hazeState != null) {
-        val glassStyle =
-            remember(hazeSpec.cardSurfaceColor, hazeSpec.cardGlassTintColor) {
-                GlassStyle.regular.then {
-                    shape(UPDATE_PROGRESS_SHAPE)
-                    backgroundColor(hazeSpec.cardSurfaceColor)
-                    tint(hazeSpec.cardGlassTintColor)
-                }
-            }
-        Surface(
-            modifier =
-            Modifier
-                .fillMaxWidth()
-                .widthIn(max = UPDATE_PROGRESS_MAX_WIDTH)
-                .hazeGlass(input = HazeInput.Sources(hazeState), style = glassStyle),
-            shape = UPDATE_PROGRESS_SHAPE,
-            color = Color.Transparent,
-            contentColor = MaterialTheme.colorScheme.onSurface,
-            content = content,
-        )
-    } else {
-        Surface(
-            modifier =
-            Modifier
-                .fillMaxWidth()
-                .widthIn(max = UPDATE_PROGRESS_MAX_WIDTH),
-            shape = UPDATE_PROGRESS_SHAPE,
-            color = hazeSpec.cardSurfaceColor,
-            contentColor = MaterialTheme.colorScheme.onSurface,
-            tonalElevation = 6.dp,
-            shadowElevation = 6.dp,
-            border = BorderStroke(width = 1.dp, color = hazeSpec.cardFallbackBorderColor),
-            content = content,
-        )
-    }
+private fun UpdateProgressDialogCard(hazeSpec: UpdateProgressHazeSpec, content: @Composable () -> Unit) {
+    Surface(
+        modifier =
+        Modifier
+            .fillMaxWidth()
+            .widthIn(max = UPDATE_PROGRESS_MAX_WIDTH),
+        shape = UPDATE_PROGRESS_SHAPE,
+        color = hazeSpec.cardSurfaceColor,
+        contentColor = MaterialTheme.colorScheme.onSurface,
+        tonalElevation = 6.dp,
+        shadowElevation = 6.dp,
+        border = BorderStroke(width = 1.dp, color = hazeSpec.cardFallbackBorderColor),
+        content = content,
+    )
 }
 
-@OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 private fun UpdateProgressMainVisual(installState: AppUpdateInstallState, presentation: UpdateProgressPresentation) {
     when (installState) {
         AppUpdateInstallState.Idle,
         AppUpdateInstallState.Preparing,
         -> {
-            ExpressiveLoadingIndicator(
-                color = progressAccentColor(presentation.tone),
+            ExpressiveContainedLoadingIndicator(
+                indicatorColor = progressAccentColor(presentation.tone),
             )
         }
 
@@ -225,16 +196,9 @@ private fun UpdateProgressMainVisual(installState: AppUpdateInstallState, presen
                     fontWeight = FontWeight.SemiBold,
                     textAlign = TextAlign.Center,
                 )
-                LinearWavyProgressIndicator(
+                ExpressiveContainedLoadingIndicator(
                     progress = { progress / 100f },
-                    modifier =
-                    Modifier
-                        .fillMaxWidth()
-                        .height(WAVY_PROGRESS_BAR_HEIGHT)
-                        .clip(PROGRESS_BAR_SHAPE),
-                    color = progressAccentColor(presentation.tone),
-                    trackColor = MaterialTheme.colorScheme.surfaceContainerHighest,
-                    gapSize = 0.dp,
+                    indicatorColor = progressAccentColor(presentation.tone),
                 )
             }
         }
@@ -409,6 +373,4 @@ private fun progressSupportingColor(tone: UpdateProgressTone): Color = when (ton
 }
 
 private val UPDATE_PROGRESS_SHAPE = AppShapes.ExtraLarge
-private val PROGRESS_BAR_SHAPE = AppShapes.Full
-private val WAVY_PROGRESS_BAR_HEIGHT = 16.dp
 private val UPDATE_PROGRESS_MAX_WIDTH = 420.dp

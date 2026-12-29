@@ -21,6 +21,7 @@ import com.lomo.domain.repository.AppUpdateRepository
 import com.lomo.domain.repository.AppUpdateTransportLifecycleRepository
 import org.koin.android.ext.koin.androidContext
 import org.koin.core.module.dsl.singleOf
+import org.koin.core.qualifier.named
 import org.koin.dsl.bind
 import org.koin.dsl.module
 import java.io.File
@@ -37,6 +38,7 @@ val appUpdateDataModule = module {
             attemptStore = get(),
             installerLauncher = get(),
             dispatcherProvider = get(),
+            applicationScope = get(named("ApplicationScope")),
         )
     } bind AppUpdateDownloadRepository::class
     singleOf(::AppRuntimeInfoRepositoryImpl) bind AppRuntimeInfoRepository::class

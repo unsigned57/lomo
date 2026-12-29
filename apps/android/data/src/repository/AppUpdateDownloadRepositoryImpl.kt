@@ -9,6 +9,7 @@ import com.lomo.domain.model.AppUpdateInstallerOutcome
 import com.lomo.domain.repository.AppUpdateDownloadRepository
 import com.lomo.domain.usecase.DispatcherProvider
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -16,6 +17,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.FlowCollector
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.launch
 import java.io.File
 import java.io.IOException
 
@@ -30,6 +32,7 @@ class AppUpdateDownloadRepositoryImpl internal constructor(
     private val installerLauncher: AppUpdateInstallerLauncher =
         FileProviderAppUpdateInstallerLauncher(context, resources),
     private val dispatcherProvider: DispatcherProvider = DispatcherProvider.Default,
+    private val applicationScope: CoroutineScope? = null,
 ) : AppUpdateDownloadRepository {
     @Volatile
     // behavior-contract: stateful-var-ok: this is process-owned resource/lease/job handle, not a query cache
@@ -81,20 +84,7 @@ class AppUpdateDownloadRepositoryImpl internal constructor(
                 ),
             )
             emit(AppUpdateInstallState.Preparing)
-            val targetFile =
-                downloadApk(
-                    downloadUrl = downloadUrl,
-                    fileName = updateInfo.apkFileName ?: defaultApkName(updateInfo.version),
-                ) { progress ->
-                    attemptStore.save(
-                        AppUpdateInstallAttempt(
-                            updateInfo = updateInfo,
-                            phase = AppUpdateInstallPhase.Downloading,
-                            progress = progress,
-                        ),
-                    )
-                    emit(AppUpdateInstallState.Downloading(progress))
-                }
+            val targetFile = downloadApkWithThrottledPersistence(updateInfo = updateInfo, downloadUrl = downloadUrl)
             val downloadedPath = targetFile.absolutePath
             // Terminal record — the loop above already emitted measured per-byte progress.
             // behavior-contract: constant-status-ok: Downloaded carries the completed 100%.
@@ -124,8 +114,48 @@ class AppUpdateDownloadRepositoryImpl internal constructor(
 
     override fun cancelCurrentDownload() {
         currentDownloadJob?.cancel()
-        attemptStore.update { existing ->
-            existing?.copy(phase = AppUpdateInstallPhase.Cancelled)
+        val scope = applicationScope
+        if (scope != null) {
+            scope.launch(dispatcherProvider.io) {
+                attemptStore.update { existing ->
+                    existing?.copy(phase = AppUpdateInstallPhase.Cancelled)
+                }
+            }
+        } else {
+            attemptStore.update { existing ->
+                existing?.copy(phase = AppUpdateInstallPhase.Cancelled)
+            }
+        }
+    }
+
+    private suspend fun FlowCollector<AppUpdateInstallState>.downloadApkWithThrottledPersistence(
+        updateInfo: AppUpdateInfo,
+        downloadUrl: String,
+    ): File {
+        var lastPersistedProgress = -1
+        var lastPersistedAtMs = 0L
+        return downloadApk(
+            downloadUrl = downloadUrl,
+            fileName = updateInfo.apkFileName ?: defaultApkName(updateInfo.version),
+        ) { progress ->
+            val nowMs = System.nanoTime() / NANOS_PER_MILLISECOND
+            val shouldPersist =
+                lastPersistedProgress < 0 ||
+                    progress >= 100 ||
+                    progress - lastPersistedProgress >= PROGRESS_PERSIST_MIN_DELTA ||
+                    nowMs - lastPersistedAtMs >= PROGRESS_PERSIST_MIN_INTERVAL_MS
+            if (shouldPersist) {
+                attemptStore.save(
+                    AppUpdateInstallAttempt(
+                        updateInfo = updateInfo,
+                        phase = AppUpdateInstallPhase.Downloading,
+                        progress = progress,
+                    ),
+                )
+                lastPersistedProgress = progress
+                lastPersistedAtMs = nowMs
+            }
+            emit(AppUpdateInstallState.Downloading(progress))
         }
     }
 
@@ -254,6 +284,9 @@ class AppUpdateDownloadRepositoryImpl internal constructor(
 
     private companion object {
         const val UPDATE_DOWNLOAD_DIRECTORY = "updates"
+        const val PROGRESS_PERSIST_MIN_DELTA = 10
+        const val PROGRESS_PERSIST_MIN_INTERVAL_MS = 500L
+        const val NANOS_PER_MILLISECOND = 1_000_000L
     }
 }
 

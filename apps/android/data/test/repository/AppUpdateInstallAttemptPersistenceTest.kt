@@ -211,6 +211,37 @@ class AppUpdateInstallAttemptPersistenceTest : DataFunSpec() {
                 }
             }
         }
+
+        test(
+            "given dense progress callbacks when downloading then all ui states emit while disk saves are throttled",
+        ) {
+            runTest {
+                val cacheDir = Files.createTempDirectory("lomo-update-cache-throttle").toFile()
+                val context = updateContext(cacheDir = cacheDir, canInstall = true)
+                val recordingStore = RecordingAppUpdateInstallAttemptStore()
+                val repository =
+                    repository(
+                        context = context,
+                        stateStore = recordingStore,
+                        downloader = StepProgressDownloader(0..100),
+                        verifier = AcceptingVerifier,
+                    )
+
+                val states = repository.downloadAndInstall(updateInfo()).toList()
+                val emittedDownloading = states.filterIsInstance<AppUpdateInstallState.Downloading>()
+                val persistedDownloading =
+                    recordingStore.savedAttempts.filter { it.phase == AppUpdateInstallPhase.Downloading }
+
+                assertSoftly {
+                    emittedDownloading.map { it.progress } shouldBe (0..100).toList()
+                    (persistedDownloading.size <= 15) shouldBe true
+                    persistedDownloading.first().progress shouldBe 0
+                    persistedDownloading.last().progress shouldBe 100
+                    recordingStore.savedAttempts.any { it.phase == AppUpdateInstallPhase.Downloaded } shouldBe true
+                    recordingStore.savedAttempts.last().phase shouldBe AppUpdateInstallPhase.Completed
+                }
+            }
+        }
     }
 }
 
@@ -241,6 +272,39 @@ private object WritingDownloader : AppUpdateApkDownloader {
 private class ThrowingDownloader(private val failure: Throwable) : AppUpdateApkDownloader {
     override suspend fun download(downloadUrl: String, outputFile: File, onProgress: suspend (Int) -> Unit): Unit =
         throw failure
+}
+
+private class StepProgressDownloader(private val range: IntRange) : AppUpdateApkDownloader {
+    override suspend fun download(downloadUrl: String, outputFile: File, onProgress: suspend (Int) -> Unit) {
+        outputFile.writeText("fake-apk")
+        for (progress in range) {
+            onProgress(progress)
+        }
+    }
+}
+
+private class RecordingAppUpdateInstallAttemptStore : AppUpdateInstallAttemptStore {
+    val savedAttempts = mutableListOf<com.lomo.domain.model.AppUpdateInstallAttempt>()
+    private val flow = kotlinx.coroutines.flow.MutableStateFlow<com.lomo.domain.model.AppUpdateInstallAttempt?>(null)
+
+    override fun observe(): kotlinx.coroutines.flow.Flow<com.lomo.domain.model.AppUpdateInstallAttempt?> = flow
+
+    override suspend fun save(attempt: com.lomo.domain.model.AppUpdateInstallAttempt) {
+        savedAttempts += attempt
+        flow.value = attempt
+    }
+
+    override fun update(
+        transform: (
+            com.lomo.domain.model.AppUpdateInstallAttempt?,
+        ) -> com.lomo.domain.model.AppUpdateInstallAttempt?,
+    ) {
+        val next = transform(flow.value)
+        if (next != null) {
+            savedAttempts += next
+        }
+        flow.value = next
+    }
 }
 
 private object AcceptingVerifier : AppUpdateApkVerifier {

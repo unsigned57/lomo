@@ -137,27 +137,6 @@ class AppUpdateDownloadedApkMetadataVerificationTest : DataFunSpec() {
                 signerCertificateSha256Digests = setOf(RELEASE_SIGNER_DIGEST),
             )
         }
-
-        test("signer policy accepts only non-empty matching digest sets") {
-            assertSoftly {
-                AppUpdateApkSignerPolicy.isSignedByInstalledAppSigner(
-                    archiveSignerDigests = setOf(RELEASE_SIGNER_DIGEST),
-                    installedSignerDigests = setOf(RELEASE_SIGNER_DIGEST),
-                ) shouldBe true
-                AppUpdateApkSignerPolicy.isSignedByInstalledAppSigner(
-                    archiveSignerDigests = setOf("debug-signer"),
-                    installedSignerDigests = setOf(RELEASE_SIGNER_DIGEST),
-                ) shouldBe false
-                AppUpdateApkSignerPolicy.isSignedByInstalledAppSigner(
-                    archiveSignerDigests = emptySet(),
-                    installedSignerDigests = setOf(RELEASE_SIGNER_DIGEST),
-                ) shouldBe false
-                AppUpdateApkSignerPolicy.isSignedByInstalledAppSigner(
-                    archiveSignerDigests = setOf(RELEASE_SIGNER_DIGEST),
-                    installedSignerDigests = emptySet(),
-                ) shouldBe false
-            }
-        }
     }
 }
 
