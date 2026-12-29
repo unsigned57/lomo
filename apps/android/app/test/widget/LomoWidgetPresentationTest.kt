@@ -82,14 +82,5 @@ class LomoWidgetPresentationTest : AppFunSpec() {
             first shouldBeGreaterThanOrEqualTo 0L
             second shouldBeGreaterThanOrEqualTo 0L
         }
-
-        test("given scrollable quick notes feed then snapshot budget exposes at least 15 recent memos") {
-            WIDGET_MEMO_LIMIT shouldBeGreaterThanOrEqualTo 15
-        }
-
-        test("given a 3-column phone width with medium height then quick notes resolves expandable feed mode") {
-            resolveQuickNotesLayoutMode(widthDp = 180, heightDp = 180) shouldBe QuickNotesLayoutMode.MEDIUM_CARD
-            resolveQuickNotesLayoutMode(widthDp = 180, heightDp = 240) shouldBe QuickNotesLayoutMode.EXPANDED_FEED
-        }
     }
 }

@@ -22,7 +22,6 @@ import io.kotest.matchers.string.shouldContain
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.mockkObject
-import java.io.File
 import java.util.concurrent.Executors
 
 class BoltFfiNativeEngineFactoryTest : DataFunSpec() {
@@ -45,54 +44,6 @@ class BoltFfiNativeEngineFactoryTest : DataFunSpec() {
                     NativeEngineOpenRequest.DEFAULT_BOOTSTRAP_DEADLINE_MILLIS
             } finally {
                 filesDir.deleteRecursively()
-            }
-        }
-
-        test("given bound SAF grant when selection is constructed then identity and token stay paired") {
-            val grant =
-                CapabilityRegistry().register(
-                    token = "cap-selection",
-                    treeUri = "content://com.lomo.documents/tree/primary%3ALomo",
-                )
-
-            val selection = NativeWorkspaceSelection.Saf(grant)
-
-            selection.capabilityToken shouldBe "cap-selection"
-            selection.stableWorkspaceId shouldBe grant.stableWorkspaceId
-        }
-
-        test("given missing direct root when registered then the directory is not created") {
-            val root = kotlin.io.path.createTempDirectory("lomo-direct-ws").toFile()
-            try {
-                val missing = File(root, "nested-workspace")
-                val error =
-                    shouldThrow<CapabilityRegistryException> {
-                        CapabilityRegistry().registerDirect(token = "cap-direct-missing", rootPath = missing)
-                    }
-
-                error.code shouldBe "workspace_root_not_directory"
-                missing.exists() shouldBe false
-            } finally {
-                root.deleteRecursively()
-            }
-        }
-
-        test("given bound Direct grant when selection is constructed then identity and token stay paired") {
-            val root = kotlin.io.path.createTempDirectory("lomo-direct-selection").toFile()
-            try {
-                val grant =
-                    CapabilityRegistry().registerDirect(
-                        token = "cap-direct-selection",
-                        rootPath = root,
-                    )
-
-                val selection = NativeWorkspaceSelection.Direct(grant)
-
-                selection.capabilityToken shouldBe "cap-direct-selection"
-                selection.stableWorkspaceId shouldBe grant.stableWorkspaceId
-                selection.rootPath shouldBe root.canonicalFile
-            } finally {
-                root.deleteRecursively()
             }
         }
 

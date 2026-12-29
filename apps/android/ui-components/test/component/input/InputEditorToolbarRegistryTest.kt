@@ -36,6 +36,41 @@ class InputEditorToolbarRegistryTest : UiComponentsFunSpec() {
                 listOf(InputToolbarActionId("memo-special"), InputToolbarActionId("camera"))
         }
 
+        test("given grouped capture tool when resolved then subTools are preserved and legacy leaf ids are dropped") {
+            val capture =
+                contractTool("capture").copy(
+                    subTools = persistentListOf(
+                        contractTool("camera"),
+                        contractTool("record"),
+                        contractTool("video"),
+                    ),
+                )
+            val image = contractTool("image")
+            val registry =
+                InputToolbarRegistry.create(
+                    InputToolbarRegistryState(
+                        tools = persistentListOf(capture, image),
+                    ),
+                )
+
+            val tools =
+                registry.resolveTools(
+                    persistedOrder = listOf("camera", "image", "record", "video", "capture"),
+                )
+
+            tools.map { it.id } shouldContainExactly
+                listOf(
+                    InputToolbarActionId("image"),
+                    InputToolbarActionId("capture"),
+                )
+            tools.first { it.id == InputToolbarActionId("capture") }.subTools.map { it.id } shouldContainExactly
+                listOf(
+                    InputToolbarActionId("camera"),
+                    InputToolbarActionId("record"),
+                    InputToolbarActionId("video"),
+                )
+        }
+
         test("given action metadata when resolved then registry preserves app owned command slots") {
             val actionId = InputToolbarActionId("app-owned-action")
             val tool =
