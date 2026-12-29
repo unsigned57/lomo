@@ -35,12 +35,12 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
-import androidx.compose.ui.platform.LocalLocale
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -72,8 +72,6 @@ import org.jetbrains.compose.resources.stringResource
 import java.util.Locale
 import kotlin.math.abs
 
-private const val AUDIO_TIME_MILLIS_PER_SECOND = 1000L
-private const val AUDIO_TIME_SECONDS_PER_MINUTE = 60L
 private const val AUDIO_SKIP_STEP_MS = 10_000L
 private const val AUDIO_PLAYBACK_PROGRESS_TAG = "audio_playback_progress"
 private const val AUDIO_SPEED_MATCH_EPSILON = 0.05f
@@ -86,7 +84,7 @@ internal fun nextAudioPlaybackSpeed(current: Float): Float {
     return if (index < 0) 1.0f else AUDIO_SPEED_STEPS[(index + 1) % AUDIO_SPEED_STEPS.size]
 }
 
-internal fun formatAudioSpeedToken(speed: Float): String = when {
+private fun formatAudioSpeedToken(speed: Float): String = when {
     abs(speed - speed.toInt()) < AUDIO_SPEED_FORMAT_EPSILON -> speed.toInt().toString()
 
     abs(speed * AUDIO_SPEED_DECIMAL_SCALE - (speed * AUDIO_SPEED_DECIMAL_SCALE).toInt()) < AUDIO_SPEED_FORMAT_EPSILON ->
@@ -113,23 +111,6 @@ fun AudioPlayerCard(relativeFilePath: String, modifier: Modifier = Modifier) {
 
     val isCurrentItem = playbackState.isCurrentItem
     val failed = playbackState.failed
-    val durationMs = playbackState.durationMs
-
-    var isScrubbing by remember(relativeFilePath) { mutableStateOf(false) }
-    var scrubFraction by remember(relativeFilePath) { mutableFloatStateOf(0f) }
-
-    val targetProgress = if (isScrubbing) scrubFraction else playbackState.progress.coerceIn(0f, 1f)
-    val animatedProgress by animateFloatAsState(
-        targetValue = targetProgress,
-        animationSpec = motion.layout.defaultSpatialSpec(),
-        label = "audioPlaybackProgress",
-    )
-    val displayProgress = if (isScrubbing) scrubFraction else animatedProgress.coerceIn(0f, 1f)
-    val displayPositionMs = when {
-        !isCurrentItem -> 0L
-        isScrubbing && durationMs > 0L -> (durationMs * scrubFraction).toLong()
-        else -> playbackState.positionMs
-    }
     val containerColor by animateColorAsState(
         targetValue = AudioPlayerCardTokens.containerColor(
             MaterialTheme.colorScheme,
@@ -149,24 +130,12 @@ fun AudioPlayerCard(relativeFilePath: String, modifier: Modifier = Modifier) {
         AudioPlayerCardBody(
             relativeFilePath = relativeFilePath,
             playbackState = playbackState,
-            displayProgress = displayProgress,
-            displayPositionMs = displayPositionMs,
             playDescription = playDescription,
             pauseDescription = pauseDescription,
             failedDescription = failedDescription,
             onPlayToggle = {
                 haptic.medium()
                 playerManager.play(relativeFilePath)
-            },
-            onScrubStart = { fraction ->
-                isScrubbing = true
-                scrubFraction = fraction
-            },
-            onScrubMove = { fraction -> scrubFraction = fraction },
-            onScrubCommit = { fraction ->
-                isScrubbing = false
-                haptic.medium()
-                playerManager.seekTo((durationMs * fraction).toLong())
             },
             onRewind = {
                 haptic.medium()
@@ -188,15 +157,10 @@ fun AudioPlayerCard(relativeFilePath: String, modifier: Modifier = Modifier) {
 private fun AudioPlayerCardBody(
     relativeFilePath: String,
     playbackState: AudioPlaybackState,
-    displayProgress: Float,
-    displayPositionMs: Long,
     playDescription: String,
     pauseDescription: String,
     failedDescription: String,
     onPlayToggle: () -> Unit,
-    onScrubStart: (Float) -> Unit,
-    onScrubMove: (Float) -> Unit,
-    onScrubCommit: (Float) -> Unit,
     onRewind: () -> Unit,
     onForward: () -> Unit,
     onCycleSpeed: () -> Unit,
@@ -204,7 +168,6 @@ private fun AudioPlayerCardBody(
     val motion = LocalLomoMotion.current
     val isCurrentItem = playbackState.isCurrentItem
     val failed = playbackState.failed
-    val durationMs = playbackState.durationMs
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -227,20 +190,7 @@ private fun AudioPlayerCardBody(
                 onClick = onPlayToggle,
             )
             Spacer(modifier = Modifier.width(AudioPlayerCardTokens.ContentSpacing))
-            InteractiveWavyProgressBar(
-                progress = displayProgress,
-                active = isCurrentItem && durationMs > 0L,
-                animatedWave = isCurrentItem && playbackState.isPlaying,
-                canSeek = isCurrentItem && durationMs > 0L && !failed,
-                onScrubStart = onScrubStart,
-                onScrubMove = onScrubMove,
-                onScrubCommit = onScrubCommit,
-            )
-            Spacer(modifier = Modifier.width(AudioPlayerCardTokens.ContentSpacing))
-            PlaybackTimestamp(
-                positionMs = displayPositionMs,
-                durationMs = if (isCurrentItem) durationMs else 0L,
-            )
+            AudioPlaybackProgress(relativeFilePath, playbackState)
         }
         AnimatedVisibility(
             visible = isCurrentItem && !failed && relativeFilePath.isNotEmpty(),
@@ -355,14 +305,12 @@ private fun rememberAudioPlaybackState(
                     currentUri == relativeFilePath ->
                         combine(
                             playerManager.isPlaying,
-                            playerManager.playbackPosition,
                             playerManager.duration,
                             playerManager.playbackSpeed,
-                        ) { isPlaying, position, duration, speed ->
+                        ) { isPlaying, duration, speed ->
                             AudioPlaybackState(
                                 isCurrentItem = true,
                                 isPlaying = isPlaying,
-                                positionMs = position,
                                 durationMs = duration,
                                 playbackSpeed = speed,
                             )
@@ -424,17 +372,58 @@ private fun PlaybackControlButton(
     }
 }
 
+/** Only the active timeline subscribes to position. Animation samples are read at draw time. */
+@Composable
+private fun RowScope.AudioPlaybackProgress(relativeFilePath: String, playback: AudioPlaybackState) {
+    val player = LocalAudioPlayerManager.current
+    val haptic = LocalAppHapticFeedback.current
+    val active = playback.isCurrentItem && playback.durationMs > 0L
+    val duration = if (active) playback.durationMs else 0L
+    val position = if (active) player.playbackPosition.collectAsStateWithLifecycle().value else 0L
+    var scrubbing by remember(relativeFilePath, active) { mutableStateOf(false) }
+    var fraction by remember(relativeFilePath, active) { mutableFloatStateOf(0f) }
+    val progress = animateFloatAsState(
+        targetValue = if (active) (position.toFloat() / duration).coerceIn(0f, 1f) else 0f,
+        animationSpec = LocalLomoMotion.current.layout.defaultSpatialSpec(),
+        label = "audioPlaybackProgress",
+    )
+    InteractiveWavyProgressBar(
+        progress = { if (scrubbing) fraction else progress.value.coerceIn(0f, 1f) },
+        active = active,
+        animatedWave = playback.isPlaying,
+        canSeek = active && !playback.failed,
+        onScrub = {
+            scrubbing = true
+            fraction = it
+        },
+        onScrubCommit = {
+            scrubbing = false
+            haptic.medium()
+            player.seekTo((duration * it).toLong())
+        },
+    )
+    Spacer(modifier = Modifier.width(AudioPlayerCardTokens.ContentSpacing))
+    val displayPosition = if (scrubbing) (duration * fraction).toLong() else position
+    AudioPlaybackTimestamp(
+        elapsedSeconds = displayPosition / AUDIO_TIME_MILLIS_PER_SECOND,
+        durationMs = duration,
+        modifier = Modifier.widthIn(min = AudioPlayerCardTokens.TimestampMinWidth),
+        textAlign = TextAlign.End,
+    )
+}
+
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 private fun RowScope.InteractiveWavyProgressBar(
-    progress: Float,
+    progress: () -> Float,
     active: Boolean,
     animatedWave: Boolean,
     canSeek: Boolean,
-    onScrubStart: (Float) -> Unit,
-    onScrubMove: (Float) -> Unit,
+    onScrub: (Float) -> Unit,
     onScrubCommit: (Float) -> Unit,
 ) {
+    val scrub by rememberUpdatedState(onScrub)
+    val commit by rememberUpdatedState(onScrubCommit)
     var widthPx by remember { mutableFloatStateOf(1f) }
     var lastFraction by remember { mutableFloatStateOf(0f) }
 
@@ -447,7 +436,7 @@ private fun RowScope.InteractiveWavyProgressBar(
                 if (!canSeek) return@pointerInput
                 detectTapGestures { offset ->
                     val fraction = (offset.x / widthPx).coerceIn(0f, 1f)
-                    onScrubCommit(fraction)
+                    commit(fraction)
                 }
             }
             .pointerInput(canSeek) {
@@ -455,21 +444,21 @@ private fun RowScope.InteractiveWavyProgressBar(
                 detectHorizontalDragGestures(
                     onDragStart = { offset ->
                         lastFraction = (offset.x / widthPx).coerceIn(0f, 1f)
-                        onScrubStart(lastFraction)
+                        scrub(lastFraction)
                     },
                     onHorizontalDrag = { change, _ ->
                         change.consume()
                         lastFraction = (change.position.x / widthPx).coerceIn(0f, 1f)
-                        onScrubMove(lastFraction)
+                        scrub(lastFraction)
                     },
-                    onDragEnd = { onScrubCommit(lastFraction) },
-                    onDragCancel = { onScrubCommit(lastFraction) },
+                    onDragEnd = { commit(lastFraction) },
+                    onDragCancel = { commit(lastFraction) },
                 )
             },
         contentAlignment = Alignment.Center,
     ) {
         LinearWavyProgressIndicator(
-            progress = { progress },
+            progress = progress,
             modifier = Modifier
                 .fillMaxWidth()
                 .height(AudioPlayerCardTokens.ProgressHeight)
@@ -490,37 +479,10 @@ private fun RowScope.InteractiveWavyProgressBar(
     }
 }
 
-@Composable
-private fun PlaybackTimestamp(positionMs: Long, durationMs: Long) {
-    val locale = LocalLocale.current.platformLocale
-    Text(
-        text = "${formatAudioTimestamp(positionMs, locale)} / ${formatAudioTimestamp(durationMs, locale)}",
-        modifier = Modifier.widthIn(min = AudioPlayerCardTokens.TimestampMinWidth),
-        style = MaterialTheme.typography.labelMedium,
-        color = MaterialTheme.colorScheme.onSurfaceVariant,
-        textAlign = TextAlign.End,
-    )
-}
-
-internal fun formatAudioTimestamp(positionMs: Long, locale: Locale): String {
-    val totalSeconds = positionMs.coerceAtLeast(0L) / AUDIO_TIME_MILLIS_PER_SECOND
-    val minutes = totalSeconds / AUDIO_TIME_SECONDS_PER_MINUTE
-    val seconds = totalSeconds % AUDIO_TIME_SECONDS_PER_MINUTE
-    return String.format(locale, "%02d:%02d", minutes, seconds)
-}
-
 private data class AudioPlaybackState(
     val isCurrentItem: Boolean = false,
     val isPlaying: Boolean = false,
     val failed: Boolean = false,
-    val positionMs: Long = 0L,
     val durationMs: Long = 0L,
     val playbackSpeed: Float = 1.0f,
-) {
-    val progress: Float
-        get() = if (isCurrentItem && durationMs > 0L) {
-            positionMs.toFloat() / durationMs.toFloat()
-        } else {
-            0f
-        }
-}
+)

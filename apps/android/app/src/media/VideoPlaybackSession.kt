@@ -1,14 +1,24 @@
 package com.lomo.app.media
 
 import android.content.Context
+import android.media.MediaFormat
+import android.os.Build
+import android.os.Handler
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
+import androidx.media3.common.Format
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.Renderer
+import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
+import androidx.media3.exoplayer.video.MediaCodecVideoRenderer
+import androidx.media3.exoplayer.video.VideoRendererEventListener
 import com.lomo.domain.model.MediaClass
 import com.lomo.domain.repository.MediaSourceResolver
 import com.lomo.domain.usecase.DispatcherProvider
@@ -152,14 +162,14 @@ internal class VideoPlaybackSession(
     }
 
     fun release() {
-        playback.stop()
+        playback.release()
         mounted.clear()
         previews = newPreviews()
         mutableState.value = VideoPlaybackState()
     }
 }
 
-/** Owns the one in-flight source lookup and its Media3 instance. */
+/** Owns the one in-flight source lookup and its reusable Media3 instance. */
 private class VideoPlayer(
     private val context: Context,
     private val resolver: MediaSourceResolver,
@@ -171,9 +181,10 @@ private class VideoPlayer(
     var player: Player? = null
         private set
     private var loadJob: Job? = null
+    private var isActivePlayback = false
 
     fun open(video: ActiveVideo) {
-        clearPlayer()
+        deactivate()
         onWillStartPlayback()
         mutableState.update { it.copy(active = video.copy(phase = VideoPhase.OPENING), temporarySpeed = null) }
         loadJob = scope.launch(dispatchers.main) {
@@ -196,24 +207,33 @@ private class VideoPlayer(
         }
     }
 
-    private fun prepare(uri: String) {
+    @androidx.annotation.OptIn(UnstableApi::class)
+    private fun ensurePlayer(): Player {
+        player?.let { return it }
         val audio = AudioAttributes.Builder()
             .setUsage(C.USAGE_MEDIA)
             .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
             .build()
-        val player = ExoPlayer.Builder(context)
+        val created = ExoPlayer.Builder(context, SdrToneMappingRenderersFactory(context))
             .setAudioAttributes(audio, true)
             .setHandleAudioBecomingNoisy(true)
             .build()
-        this.player = player
-        player.addListener(
+        created.addListener(
             object : Player.Listener {
                 override fun onEvents(player: Player, events: Player.Events) {
                     if (player === this@VideoPlayer.player) publishPlayback(player)
                 }
             },
         )
+        this.player = created
+        return created
+    }
+
+    @androidx.annotation.OptIn(UnstableApi::class)
+    private fun prepare(uri: String) {
+        val player = ensurePlayer()
         val options = mutableState.value
+        isActivePlayback = true
         player.setMediaItem(MediaItem.fromUri(uri.toPlayableMediaUri()))
         player.repeatMode = if (options.isLooping) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF
         player.volume = if (options.isMuted) 0f else 1f
@@ -224,6 +244,8 @@ private class VideoPlayer(
     }
 
     private fun publishPlayback(player: Player) {
+        if (!isActivePlayback) return
+        if (player.playbackState == Player.STATE_IDLE && player.playerError == null) return
         val phase = when {
             player.playerError != null -> VideoPhase.FAILED
             player.playbackState == Player.STATE_ENDED -> VideoPhase.ENDED
@@ -257,19 +279,31 @@ private class VideoPlayer(
     }
 
     private fun releasePlayer() {
+        isActivePlayback = false
         val previous = player
         player = null
         previous?.release()
     }
 
-    private fun clearPlayer() {
+    private fun deactivate() {
+        isActivePlayback = false
         loadJob?.cancel()
         loadJob = null
-        releasePlayer()
+        player?.let { active ->
+            active.stop()
+            active.clearMediaItems()
+        }
     }
 
     fun stop() {
-        clearPlayer()
+        deactivate()
+        mutableState.update { it.copy(active = null, temporarySpeed = null) }
+    }
+
+    fun release() {
+        loadJob?.cancel()
+        loadJob = null
+        releasePlayer()
         mutableState.update { it.copy(active = null, temporarySpeed = null) }
     }
 }
@@ -279,3 +313,58 @@ private inline fun MutableStateFlow<VideoPlaybackState>.updateVideo(transform: (
 }
 
 internal enum class VideoToggleOption { MUTE, LOOP }
+
+@androidx.annotation.OptIn(UnstableApi::class)
+private fun isHdrOrUnspecifiedTransfer(colorTransfer: Int?): Boolean =
+    colorTransfer == null || colorTransfer == C.COLOR_TRANSFER_HLG || colorTransfer == C.COLOR_TRANSFER_ST2084
+
+@androidx.annotation.OptIn(UnstableApi::class)
+private class SdrToneMappingRenderersFactory(context: Context) : DefaultRenderersFactory(context) {
+    override fun buildVideoRenderers(
+        context: Context,
+        extensionRendererMode: Int,
+        mediaCodecSelector: MediaCodecSelector,
+        enableDecoderFallback: Boolean,
+        eventHandler: Handler,
+        eventListener: VideoRendererEventListener,
+        allowedVideoJoiningTimeMs: Long,
+        out: ArrayList<Renderer>,
+    ) {
+        val builder = MediaCodecVideoRenderer.Builder(context)
+            .setCodecAdapterFactory(codecAdapterFactory)
+            .setMediaCodecSelector(mediaCodecSelector)
+            .setAllowedJoiningTimeMs(allowedVideoJoiningTimeMs)
+            .setEnableDecoderFallback(enableDecoderFallback)
+            .setEventHandler(eventHandler)
+            .setEventListener(eventListener)
+            .setMaxDroppedFramesToNotify(MAX_DROPPED_VIDEO_FRAME_COUNT_TO_NOTIFY)
+        out.add(SdrToneMappingVideoRenderer(builder))
+    }
+}
+
+@androidx.annotation.OptIn(UnstableApi::class)
+private class SdrToneMappingVideoRenderer(builder: Builder) : MediaCodecVideoRenderer(builder) {
+    override fun getMediaFormat(
+        format: Format,
+        codecMimeType: String,
+        codecMaxValues: CodecMaxValues,
+        codecOperatingRate: Float,
+        deviceNeedsNoPostProcessWorkaround: Boolean,
+        tunnelingAudioSessionId: Int,
+    ): MediaFormat {
+        val mediaFormat = super.getMediaFormat(
+            format,
+            codecMimeType,
+            codecMaxValues,
+            codecOperatingRate,
+            deviceNeedsNoPostProcessWorkaround,
+            tunnelingAudioSessionId,
+        )
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+            isHdrOrUnspecifiedTransfer(format.colorInfo?.colorTransfer)
+        ) {
+            mediaFormat.setInteger(MediaFormat.KEY_COLOR_TRANSFER_REQUEST, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
+        }
+        return mediaFormat
+    }
+}

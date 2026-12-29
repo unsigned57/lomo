@@ -1,6 +1,8 @@
 package com.lomo.app.presentation.markdown
 
+import android.content.pm.ActivityInfo
 import android.media.AudioManager
+import android.os.Build
 import androidx.activity.compose.LocalActivity
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
@@ -166,6 +168,7 @@ internal fun VideoCanvas(
     if (video.fullscreen) {
         FullscreenImmersiveEffect(landscape = controls.landscape ?: (video.width >= video.height))
     }
+    VideoSdrWindowGuard()
     LaunchedEffect(video.phase) {
         if (video.phase != VideoPhase.PLAYING) controls.visible = true
     }
@@ -184,14 +187,20 @@ internal fun VideoCanvas(
         contentAlignment = Alignment.Center,
     ) {
         if (player != null && video.phase != VideoPhase.FAILED) {
-            ContentFrame(
-                player = player,
-                modifier = Modifier.fillMaxSize().graphicsLayer {
+            val canvasModifier = if (hud.zoomScale != 1f) {
+                Modifier.fillMaxSize().graphicsLayer {
                     scaleX = hud.zoomScale
                     scaleY = hud.zoomScale
-                },
+                }
+            } else {
+                Modifier.fillMaxSize()
+            }
+            ContentFrame(
+                player = player,
+                modifier = canvasModifier,
                 surfaceType = SURFACE_TYPE_SURFACE_VIEW,
                 contentScale = if (controls.fill) ContentScale.Crop else ContentScale.Fit,
+                keepContentOnReset = true,
                 shutter = { VideoCover(cover, ContentScale.Fit) },
             )
         } else {
@@ -218,6 +227,30 @@ internal fun VideoCanvas(
             VideoPlayerChrome(video, state, controls, inGallery = reel != null)
         }
         VideoGestureHudOverlay(hud)
+    }
+}
+
+@Composable
+private fun VideoSdrWindowGuard() {
+    val activity = LocalActivity.current ?: return
+    DisposableEffect(activity) {
+        val window = activity.window
+        val previousColorMode = window.colorMode
+        val previousHdrHeadroom = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
+            window.desiredHdrHeadroom
+        } else {
+            0f
+        }
+        window.colorMode = ActivityInfo.COLOR_MODE_DEFAULT
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
+            window.desiredHdrHeadroom = 1.0f
+        }
+        onDispose {
+            window.colorMode = previousColorMode
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
+                window.desiredHdrHeadroom = previousHdrHeadroom
+            }
+        }
     }
 }
 

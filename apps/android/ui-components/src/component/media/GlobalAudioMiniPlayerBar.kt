@@ -20,10 +20,12 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.State
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalLocale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -50,16 +52,11 @@ import org.jetbrains.compose.resources.stringResource
 fun GlobalAudioMiniPlayerBar(modifier: Modifier = Modifier) {
     val playerManager = LocalAudioPlayerManager.current
     val currentUri by playerManager.currentPlayingUri.collectAsStateWithLifecycle()
-    val isPlaying by playerManager.isPlaying.collectAsStateWithLifecycle()
-    val positionMs by playerManager.playbackPosition.collectAsStateWithLifecycle()
-    val durationMs by playerManager.duration.collectAsStateWithLifecycle()
-    val playbackSpeed by playerManager.playbackSpeed.collectAsStateWithLifecycle()
     val hasVisibleCard by playerManager.hasVisibleActiveCard.collectAsStateWithLifecycle()
     val motion = LocalLomoMotion.current
     val haptic = LocalAppHapticFeedback.current
 
     val visible = currentUri != null && !hasVisibleCard
-    val progress = if (durationMs > 0L) (positionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f) else 0f
 
     AnimatedVisibility(
         visible = visible,
@@ -75,20 +72,12 @@ fun GlobalAudioMiniPlayerBar(modifier: Modifier = Modifier) {
                 vertical = AudioPlayerCardTokens.MiniBarBottomInset,
             ),
     ) {
+        val activeUri = currentUri ?: return@AnimatedVisibility
         GlobalAudioMiniPlayerContent(
-            isPlaying = isPlaying,
-            progress = progress,
-            positionMs = positionMs,
-            durationMs = durationMs,
-            playbackSpeed = playbackSpeed,
+            playerManager = playerManager,
             onTogglePlay = {
-                val activeUri = currentUri ?: return@GlobalAudioMiniPlayerContent
                 haptic.medium()
                 playerManager.play(activeUri)
-            },
-            onCycleSpeed = {
-                haptic.medium()
-                playerManager.setPlaybackSpeed(nextAudioPlaybackSpeed(playbackSpeed))
             },
             onStop = {
                 haptic.medium()
@@ -100,17 +89,15 @@ fun GlobalAudioMiniPlayerBar(modifier: Modifier = Modifier) {
 
 @Composable
 private fun GlobalAudioMiniPlayerContent(
-    isPlaying: Boolean,
-    progress: Float,
-    positionMs: Long,
-    durationMs: Long,
-    playbackSpeed: Float,
+    playerManager: com.lomo.ui.media.AudioPlayerController,
     onTogglePlay: () -> Unit,
-    onCycleSpeed: () -> Unit,
     onStop: () -> Unit,
 ) {
-    val locale = LocalLocale.current.platformLocale
-    val timestampText = "${formatAudioTimestamp(positionMs, locale)} / ${formatAudioTimestamp(durationMs, locale)}"
+    val isPlaying by playerManager.isPlaying.collectAsStateWithLifecycle()
+    val position = playerManager.playbackPosition.collectAsStateWithLifecycle()
+    val durationMs by playerManager.duration.collectAsStateWithLifecycle()
+    val playbackSpeed by playerManager.playbackSpeed.collectAsStateWithLifecycle()
+    val haptic = LocalAppHapticFeedback.current
     Surface(
         shape = AudioPlayerCardTokens.MiniBarShape,
         color = MaterialTheme.colorScheme.surfaceContainerHigh,
@@ -119,7 +106,9 @@ private fun GlobalAudioMiniPlayerContent(
     ) {
         Column(modifier = Modifier.fillMaxWidth()) {
             LinearProgressIndicator(
-                progress = { progress },
+                progress = {
+                    if (durationMs > 0L) (position.value.toFloat() / durationMs).coerceIn(0f, 1f) else 0f
+                },
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(AudioPlayerCardTokens.MiniBarProgressHeight),
@@ -168,14 +157,15 @@ private fun GlobalAudioMiniPlayerContent(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
-                    Text(
-                        text = timestampText,
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                    )
+                    MiniPlayerTimestamp(position, durationMs)
                 }
-                AudioSpeedChip(speed = playbackSpeed, onClick = onCycleSpeed)
+                AudioSpeedChip(
+                    speed = playbackSpeed,
+                    onClick = {
+                        haptic.medium()
+                        playerManager.setPlaybackSpeed(nextAudioPlaybackSpeed(playbackSpeed))
+                    },
+                )
                 LomoIconButton(
                     onClick = onStop,
                     modifier = Modifier.size(AudioPlayerCardTokens.SecondaryButtonSize),
@@ -190,4 +180,12 @@ private fun GlobalAudioMiniPlayerContent(
             }
         }
     }
+}
+
+@Composable
+private fun MiniPlayerTimestamp(position: State<Long>, durationMs: Long) {
+    val elapsedSeconds by remember(position) {
+        derivedStateOf { position.value / AUDIO_TIME_MILLIS_PER_SECOND }
+    }
+    AudioPlaybackTimestamp(elapsedSeconds, durationMs)
 }

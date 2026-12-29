@@ -3,7 +3,6 @@ package com.lomo.app.presentation.markdown
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -21,12 +20,15 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -136,7 +138,13 @@ private fun RowScope.VideoTimeline(player: Player, controls: VideoControls, inli
         activeTrackColor = Color.White,
         inactiveTrackColor = Color.White.copy(alpha = 0.32f),
     )
-    BoxWithConstraints(Modifier.weight(1f)) {
+    var barWidthPx by remember { mutableIntStateOf(0) }
+    val showDurationThresholdPx = with(LocalDensity.current) { 146.dp.toPx() }
+    Box(
+        Modifier
+            .weight(1f)
+            .onSizeChanged { barWidthPx = it.width },
+    ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -169,7 +177,7 @@ private fun RowScope.VideoTimeline(player: Player, controls: VideoControls, inli
                     )
                 },
             )
-            if (duration > 0 && this@BoxWithConstraints.maxWidth >= 146.dp) {
+            if (duration > 0 && barWidthPx >= showDurationThresholdPx) {
                 VideoTime(duration)
             }
         }

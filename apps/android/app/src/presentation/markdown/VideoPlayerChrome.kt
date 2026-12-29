@@ -9,7 +9,6 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
@@ -33,6 +32,7 @@ import com.lomo.app.media.VideoPhase
 import com.lomo.app.media.VideoPlaybackSession
 import com.lomo.app.media.VideoPlaybackState
 import com.lomo.app.media.VideoToggleOption
+import com.lomo.ui.component.common.ExpressiveContainedLoadingIndicator
 import com.lomo.ui.component.common.LomoIconButton
 import com.lomo.ui.component.common.LomoTextButton
 import com.lomo.ui.component.media.MediaPlayerIcons
@@ -147,11 +147,7 @@ internal fun VideoPlayerChrome(
                     diameter = diameter,
                 )
                 if (video.phase == VideoPhase.OPENING || video.phase == VideoPhase.BUFFERING) {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(diameter),
-                        strokeWidth = 2.dp,
-                        color = Color.White,
-                    )
+                    ExpressiveContainedLoadingIndicator(modifier = Modifier.size(diameter))
                 }
             }
         }
