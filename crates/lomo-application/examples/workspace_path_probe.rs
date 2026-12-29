@@ -1,13 +1,4 @@
-//! Behavior Contract:
-//! Capability: measure first index, existing-index reopen (the Rust part of switching),
-//! full rebuild, reads, creates, updates and dirty/idle refresh through `WorkspaceSession`.
-//! Scenarios: Given two independent seeded roots, when repeated samples run, then each fresh
-//! index has the requested memo count, switches reopen the other root, and every dirty refresh adds a
-//! distinct memo. Returned bodies and counts must match before recording success.
-//! Usage: `workspace_path_probe [documents=120] [memos_per_document=2] [samples=5] [attachment_subdirectories=0]`.
-//! Observable outcomes: JSON samples in milliseconds and platform action counts per path.
-//! TDD proof: diagnostic only; asserts real session outcomes, no timing pass threshold.
-//! Excludes: SAF/JNI, UI readiness, physical-device latency and durability fault injection.
+//! Measure workspace open, switch, scan, and rebuild latency across host filesystems.
 
 use std::{
     collections::BTreeMap,

@@ -194,9 +194,8 @@ mod tests {
         );
     }
 
-    // Behavior Contract: current scaffolding has no arguments or callable exports;
+    // current scaffolding has no arguments or callable exports;
     // exported classes require both generation and a reachable method or constructor.
-    // TDD proof: dependency-upgrade/ffi-new-surface-{red,green}.log.
     #[test]
     fn current_boltffi_scaffolding_and_classes_keep_explicit_obligations() {
         let surface = surface(

@@ -1,25 +1,4 @@
-//! Behavior Contract
-//!
-//! Capability: measure the production `lomo-workspace` document owner in an isolated process over
-//! exactly 100,000 materialized memo files, including its owned Render IR and byte-stable unedited
-//! serialization.
-//!
-//! Scenarios:
-//! - Given a scale corpus with exactly 100,000 Markdown files, when full samples run, then every file
-//!   is parsed by `parse_workspace_document`, its owned Render IR is counted, and unedited bytes are
-//!   verified identical.
-//! - Given measurement start, when timed full samples run, then one untimed full-corpus pass and one
-//!   untimed steady-state pass have already warmed page cache / allocator so p50 is steady-state
-//!   owner work rather than cold-FS or first-timed-pass noise.
-//! - Given the warmed corpus, when the warm path runs, then single-document p50 is reported.
-//! - Given a missing/incomplete corpus, invalid UTF-8/stem, parse failure, byte drift, or unavailable
-//!   process `VmHWM`, when measurement runs, then the process fails closed without emitting success.
-//!
-//! Observable outcomes: one `WORKSPACE_SCALE_BENCH` line with p50/p95/warm p50, file/memo/node
-//! counts, sample counts, and isolated peak RSS.
-//! TDD proof: RED before implementation was `error: no example target named
-//! workspace_scale_benchmark in lomo-workspace package`.
-//! Excludes: corpus generation, Stage-0 feasibility parser, Kotlin baseline collection, and APK size.
+//! Measure `lomo-workspace` parsing, rendering, and serialization across large materialized corpora.
 
 use std::env;
 use std::error::Error;

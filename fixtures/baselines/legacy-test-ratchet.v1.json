@@ -1,0 +1,128 @@
+{
+  "schema_version": 1,
+  "description": "Monotonic non-increasing ceilings for all business test directories, leaked pub mod visibility, and Kotlin Fake/MockK test doubles. New user-observable behavior belongs in specs/**/*.feature + crates/lomo-bdd; when retiring legacy tests or doubles, lower these ceilings.",
+  "directories": [
+    {
+      "path": "apps/tui/tests",
+      "extension": "rs",
+      "max_files": 6,
+      "max_cases": 38
+    },
+    {
+      "path": "apps/android/app/test",
+      "extension": "kt",
+      "max_files": 77,
+      "max_cases": 302
+    },
+    {
+      "path": "apps/android/data/test",
+      "extension": "kt",
+      "max_files": 130,
+      "max_cases": 631
+    },
+    {
+      "path": "apps/android/domain/test",
+      "extension": "kt",
+      "max_files": 50,
+      "max_cases": 176
+    },
+    {
+      "path": "apps/android/ui-components/test",
+      "extension": "kt",
+      "max_files": 24,
+      "max_cases": 115
+    },
+    {
+      "path": "crates/lomo-application/tests",
+      "extension": "rs",
+      "max_files": 40,
+      "max_cases": 316
+    },
+    {
+      "path": "crates/lomo-sync/tests",
+      "extension": "rs",
+      "max_files": 28,
+      "max_cases": 287
+    },
+    {
+      "path": "crates/lomo-workspace/tests",
+      "extension": "rs",
+      "max_files": 35,
+      "max_cases": 226
+    },
+    {
+      "path": "crates/lomo-store/tests",
+      "extension": "rs",
+      "max_files": 21,
+      "max_cases": 142
+    },
+    {
+      "path": "crates/lomo-lan/tests",
+      "extension": "rs",
+      "max_files": 16,
+      "max_cases": 121
+    },
+    {
+      "path": "crates/lomo-native/tests",
+      "extension": "rs",
+      "max_files": 22,
+      "max_cases": 95
+    },
+    {
+      "path": "crates/lomo-media/tests",
+      "extension": "rs",
+      "max_files": 11,
+      "max_cases": 53
+    },
+    {
+      "path": "crates/lomo-platform-fs/tests",
+      "extension": "rs",
+      "max_files": 10,
+      "max_cases": 45
+    },
+    {
+      "path": "crates/lomo-core/tests",
+      "extension": "rs",
+      "max_files": 13,
+      "max_cases": 43
+    },
+    {
+      "path": "crates/lomo-feasibility/tests",
+      "extension": "rs",
+      "max_files": 11,
+      "max_cases": 30
+    },
+    {
+      "path": "crates/lomo-git/tests",
+      "extension": "rs",
+      "max_files": 3,
+      "max_cases": 34
+    },
+    {
+      "path": "crates/lomo-archive/tests",
+      "extension": "rs",
+      "max_files": 1,
+      "max_cases": 3
+    }
+  ],
+  "pub_mod_ceilings": [
+    {
+      "path": "apps/tui/src/lib.rs",
+      "max_pub_mods": 25
+    },
+    {
+      "path": "crates/lomo-application/src/lib.rs",
+      "max_pub_mods": 12
+    }
+  ],
+  "kotlin_test_doubles": {
+    "roots": [
+      "apps/android/app/test",
+      "apps/android/data/test",
+      "apps/android/domain/test",
+      "apps/android/ui-components/test"
+    ],
+    "max_fake_files": 35,
+    "max_mockk_files": 57
+  }
+}

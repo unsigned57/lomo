@@ -441,7 +441,7 @@ rusqlite = ["database"]
 
     const BOLTFFI_GIT: &str = "https://github.com/boltffi/boltffi";
 
-    // Behavior Contract: the CLI install pin and the runtime dependency pin are two
+    // the CLI install pin and the runtime dependency pin are two
     // writes of one (git, rev) commit (R-05); equal pairs pass, any one-sided drift
     // is a violation, and a manifest that cannot prove its pin fails closed.
     #[test]
@@ -649,7 +649,7 @@ rusqlite = ["database"]
         violations.iter().any(|violation| violation.rule == rule)
     }
 
-    // Behavior Contract: a public wire-shaped type deriving Deserialize admits unchecked
+    // a public wire-shaped type deriving Deserialize admits unchecked
     // construction unless it names a checked entry (audit I7).
     #[test]
     fn wire_types_must_enter_through_a_checked_constructor() {
@@ -675,7 +675,7 @@ rusqlite = ["database"]
         }
     }
 
-    // Behavior Contract: identities, generations, fences and validators are owner-issued;
+    // identities, generations, fences and validators are owner-issued;
     // call-site literals, UUIDs, hashes and wall clocks are forgeries (audit I1).
     #[test]
     fn identity_fields_cannot_be_minted_at_call_sites() {
@@ -710,7 +710,7 @@ rusqlite = ["database"]
         }
     }
 
-    // Behavior Contract: failure disposition stays typed; message text never enters
+    // failure disposition stays typed; message text never enters
     // control flow (audit I2).
     #[test]
     fn error_disposition_cannot_be_decoded_from_message_text() {
@@ -737,7 +737,7 @@ rusqlite = ["database"]
         }
     }
 
-    // Behavior Contract: boundary crates prove a byte budget before materializing bytes
+    // boundary crates prove a byte budget before materializing bytes
     // (audit I5); the budget may be a `take` adapter, a `read_bounded` owner or a
     // declared `bounded-io-ok` contract.
     #[test]
@@ -771,7 +771,7 @@ rusqlite = ["database"]
         );
     }
 
-    // Behavior Contract: remote transport calls stay out of loops and collection
+    // remote transport calls stay out of loops and collection
     // iteration in the sync/git/lan boundary crates (audit I5, N+1 amplification).
     #[test]
     fn remote_transport_calls_cannot_hide_in_loops() {
@@ -804,7 +804,7 @@ rusqlite = ["database"]
         );
     }
 
-    // Behavior Contract: single-exit authority rows fail closed — a missing owner is a
+    // single-exit authority rows fail closed — a missing owner is a
     // policy error, comments/strings cannot carry a call site, and only owner files may
     // perform the call (audit I3).
     #[test]
@@ -857,5 +857,259 @@ rusqlite = ["database"]
                 source.1
             );
         }
+    }
+
+    #[test]
+    fn bdd_crate_cannot_bypass_black_box_boundary_even_via_dev_dependencies() {
+        let root = Path::new("/repo");
+        let manifest = "/repo/crates/lomo-bdd/Cargo.toml";
+        let metadata = json!({
+            "workspace_members": ["bdd-id"],
+            "packages": [{
+                "id": "bdd-id",
+                "name": "lomo-bdd",
+                "manifest_path": manifest,
+                "dependencies": [
+                    {
+                        "name": "lomo-application",
+                        "kind": null,
+                        "path": "/repo/crates/lomo-application"
+                    },
+                    {
+                        "name": "lomo-store",
+                        "kind": "dev",
+                        "path": "/repo/crates/lomo-store"
+                    },
+                    {
+                        "name": "lomo-tui",
+                        "kind": "dev",
+                        "path": "/repo/apps/tui"
+                    }
+                ]
+            }]
+        });
+        let violations = checked(rust_rules(root, &metadata));
+        assert_eq!(violations.len(), 2, "{violations:#?}");
+        assert!(violations.iter().all(|v| v.rule == "rust-owner-dependency"));
+        assert!(violations.iter().any(|v| v.detail.contains("lomo-store")));
+        assert!(violations.iter().any(|v| v.detail.contains("lomo-tui")));
+    }
+
+    #[test]
+    fn legacy_whitebox_ratchet_blocks_growth_and_allows_shrinking() {
+        let dir = tempfile::tempdir().unwrap_or_else(|error| panic!("tempdir: {error}"));
+        let init = Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(dir.path())
+            .status()
+            .unwrap_or_else(|error| panic!("git init: {error}"));
+        assert!(init.success(), "git init must succeed");
+        let legacy = dir.path().join("apps/tui/tests");
+        fs::create_dir_all(&legacy).unwrap_or_else(|error| panic!("mkdir: {error}"));
+        fs::write(
+            legacy.join("alpha.rs"),
+            "#[test]\nfn one() {}\n#[test]\nfn two() {}\n",
+        )
+        .unwrap_or_else(|error| panic!("write alpha: {error}"));
+
+        let exact_baseline = json!({
+            "schema_version": 1,
+            "directories": [{
+                "path": "apps/tui/tests",
+                "extension": "rs",
+                "max_files": 1,
+                "max_cases": 2
+            }]
+        })
+        .to_string();
+        assert_eq!(
+            checked(policy::legacy_whitebox_ratchet_violations_with_baseline(
+                dir.path(),
+                &exact_baseline
+            )),
+            []
+        );
+
+        // Adding a new test case or file exceeds the frozen ceiling.
+        fs::write(legacy.join("beta.rs"), "#[test]\nfn three() {}\n")
+            .unwrap_or_else(|error| panic!("write beta: {error}"));
+        let violations = checked(policy::legacy_whitebox_ratchet_violations_with_baseline(
+            dir.path(),
+            &exact_baseline,
+        ));
+        assert_eq!(violations.len(), 2, "{violations:#?}");
+        assert!(
+            violations
+                .iter()
+                .any(|v| v.rule == "legacy-whitebox-ratchet-files")
+        );
+        assert!(
+            violations
+                .iter()
+                .any(|v| v.rule == "legacy-whitebox-ratchet-cases")
+        );
+
+        // Retiring tests stays green.
+        fs::remove_file(legacy.join("beta.rs")).unwrap_or_else(|error| panic!("rm: {error}"));
+        fs::write(legacy.join("alpha.rs"), "#[test]\nfn one() {}\n")
+            .unwrap_or_else(|error| panic!("rewrite alpha: {error}"));
+        assert_eq!(
+            checked(policy::legacy_whitebox_ratchet_violations_with_baseline(
+                dir.path(),
+                &exact_baseline
+            )),
+            []
+        );
+    }
+
+    #[test]
+    fn legacy_ratchet_counts_declarations_across_lines_and_ignores_sample_text() {
+        let dir = tempfile::tempdir().unwrap_or_else(|error| panic!("tempdir: {error}"));
+        let root = dir.path();
+        assert!(
+            Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(root)
+                .status()
+                .unwrap_or_else(|error| panic!("git init: {error}"))
+                .success()
+        );
+        for path in ["apps/tui/tests", "apps/android/app/test"] {
+            fs::create_dir_all(root.join(path)).unwrap_or_else(|error| panic!("mkdir: {error}"));
+        }
+        let baseline = json!({
+            "schema_version": 1,
+            "directories": [
+                {"path":"apps/tui/tests", "extension":"rs", "max_files":1, "max_cases":1},
+                {"path":"apps/android/app/test", "extension":"kt", "max_files":1, "max_cases":1}
+            ]
+        })
+        .to_string();
+        let rust = root.join("apps/tui/tests/old.rs");
+        let kotlin = root.join("apps/android/app/test/Old.kt");
+        fs::write(
+            &rust,
+            r##"#[test] fn old() { let example = "#[test]"; }
+            /* #[test] fn example() {} */"##,
+        )
+        .unwrap_or_else(|error| panic!("write: {error}"));
+        fs::write(
+            &kotlin,
+            "test(\"test(\") {}\n/* sample\ntest(\"sample\") {}\n*/",
+        )
+        .unwrap_or_else(|error| panic!("write: {error}"));
+        assert_eq!(
+            checked(policy::legacy_whitebox_ratchet_violations_with_baseline(
+                root, &baseline
+            )),
+            []
+        );
+        fs::write(
+            &rust,
+            "# [test] fn old() {} #[tokio::test] async fn added() {}",
+        )
+        .unwrap_or_else(|error| panic!("write: {error}"));
+        fs::write(
+            &kotlin,
+            "class Legacy { init { test(\"old\") {} ; test\n (\"added\") {} } }",
+        )
+        .unwrap_or_else(|error| panic!("write: {error}"));
+        let failures = checked(policy::legacy_whitebox_ratchet_violations_with_baseline(
+            root, &baseline,
+        ));
+        assert_eq!(failures.len(), 2, "{failures:#?}");
+        assert!(
+            failures
+                .iter()
+                .all(|v| v.rule == "legacy-whitebox-ratchet-cases")
+        );
+    }
+
+    #[test]
+    fn structural_ratchets_block_pub_mod_and_kotlin_test_double_growth() {
+        let dir = tempfile::tempdir().unwrap_or_else(|error| panic!("tempdir: {error}"));
+        let init = Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(dir.path())
+            .status()
+            .unwrap_or_else(|error| panic!("git init: {error}"));
+        assert!(init.success(), "git init must succeed");
+
+        let tui_src = dir.path().join("apps/tui/src");
+        let tui_tests = dir.path().join("apps/tui/tests");
+        let kt_tests = dir.path().join("apps/android/app/test");
+        fs::create_dir_all(&tui_src).unwrap_or_else(|error| panic!("mkdir: {error}"));
+        fs::create_dir_all(&tui_tests).unwrap_or_else(|error| panic!("mkdir: {error}"));
+        fs::create_dir_all(&kt_tests).unwrap_or_else(|error| panic!("mkdir: {error}"));
+
+        fs::write(tui_src.join("lib.rs"), "pub mod alpha;\nmod beta;\n")
+            .unwrap_or_else(|error| panic!("write lib: {error}"));
+        fs::write(tui_tests.join("smoke.rs"), "#[test]\nfn ok() {}\n")
+            .unwrap_or_else(|error| panic!("write smoke: {error}"));
+        fs::write(kt_tests.join("FakeStore.kt"), "class FakeStore\n")
+            .unwrap_or_else(|error| panic!("write fake: {error}"));
+        fs::write(
+            kt_tests.join("SampleTest.kt"),
+            "import io.mockk.mockk\nclass SampleTest\n",
+        )
+        .unwrap_or_else(|error| panic!("write mockk: {error}"));
+
+        let baseline = json!({
+            "schema_version": 1,
+            "directories": [{
+                "path": "apps/tui/tests",
+                "extension": "rs",
+                "max_files": 1,
+                "max_cases": 1
+            }],
+            "pub_mod_ceilings": [{
+                "path": "apps/tui/src/lib.rs",
+                "max_pub_mods": 1
+            }],
+            "kotlin_test_doubles": {
+                "roots": ["apps/android/app/test"],
+                "max_fake_files": 1,
+                "max_mockk_files": 1
+            }
+        })
+        .to_string();
+
+        assert_eq!(
+            checked(policy::legacy_whitebox_ratchet_violations_with_baseline(
+                dir.path(),
+                &baseline
+            )),
+            []
+        );
+
+        // Widening a module to `pub mod` and adding a Fake + mockk file must fail closed.
+        fs::write(tui_src.join("lib.rs"), "pub mod alpha;\npub mod beta;\n")
+            .unwrap_or_else(|error| panic!("rewrite lib: {error}"));
+        fs::write(
+            kt_tests.join("FakeSecond.kt"),
+            "import io.mockk.mockk\nclass FakeSecond\n",
+        )
+        .unwrap_or_else(|error| panic!("write fake2: {error}"));
+
+        let violations = checked(policy::legacy_whitebox_ratchet_violations_with_baseline(
+            dir.path(),
+            &baseline,
+        ));
+        assert_eq!(violations.len(), 3, "{violations:#?}");
+        assert!(
+            violations
+                .iter()
+                .any(|v| v.rule == "legacy-pub-mod-ratchet")
+        );
+        assert!(
+            violations
+                .iter()
+                .any(|v| v.rule == "legacy-kotlin-fake-ratchet")
+        );
+        assert!(
+            violations
+                .iter()
+                .any(|v| v.rule == "legacy-kotlin-mockk-ratchet")
+        );
     }
 }

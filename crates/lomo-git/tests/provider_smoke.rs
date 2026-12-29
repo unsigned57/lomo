@@ -1,30 +1,4 @@
-//! Stage-5 real provider smoke (Git HTTPS lines) — credential-gated, never part of `just ci`.
-//!
-//! # Behavior Contract
-//!
-//! **Capability:** prove that the production `lomo-git` adapter completes a real
-//! `snapshot → EnsurePresent (tree/commit + non-force CAS push) → verify → EnsureAbsent →
-//! verify-absent` round trip against a real Git HTTPS remote, on an isolated branch, using Unicode
-//! Markdown and binary media paths.
-//!
-//! **Given/When/Then:**
-//! - Given a real HTTPS repository URL plus a username/token for one locked line, when the smoke
-//!   publishes an isolated branch containing a Unicode Markdown object and a binary media object,
-//!   then verify observes both with the SHA-256 digests the planner intended.
-//! - Given the verified branch state, when the smoke issues conditional `EnsureAbsent` intents,
-//!   then verify observes `AbsentVerified` for both paths.
-//! - Given a missing or blank credential, when the smoke resolves its configuration, then it panics
-//!   rather than reporting a silent pass.
-//!
-//! **Observable outcomes:** publish receipt statuses, verified digests/tokens, absent verification.
-//!
-//! **Exclusions:** push-reject/divergence, stale lock reclaim, shallow deepen and merge-commit
-//! resolution stay in `git_adapter_contract`; this target only proves the real HTTPS round trip.
-//! No force push, no reset, no user worktree checkout is reachable from this target.
-//!
-//! **TDD proof:** every test is `#[ignore]`d, so `just check` / `just ci` never execute or "pass"
-//! them. Run with credentials via
-//! `cargo test -p lomo-git --test provider_smoke -- --ignored --exact <test_name>`.
+//! Credential-gated real HTTPS Git remote smoke tests (ignored by default).
 
 #![deny(unsafe_code)]
 

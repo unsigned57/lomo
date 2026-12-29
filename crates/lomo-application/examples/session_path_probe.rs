@@ -1,30 +1,4 @@
-//! Behavior Contract
-//!
-//! Capability: measure the production `lomo-application` session hot paths in an isolated process
-//! over a deterministic seeded workspace — digest-matched idle reconcile, one verified `io.read`
-//! platform action through the same batch envelope `workspace_io` issues, and the cursor append
-//! fetch Android Paging pays on every list continuation.
-//!
-//! Scenarios:
-//! - Given a seeded workspace with the exact expected dated-document/memo shape, when the session
-//!   materializes the projection once, then subsequent `rebuild_projection` passes take the
-//!   digest-matched idle path and are timed as `reconcile_idle_ms` samples.
-//! - Given a bound POSIX executor, when a `Read` batch is issued with the same action/batch/deadline
-//!   wire envelope `WorkspaceIo::read` constructs (nonce action/job/batch ids, 60s deadline,
-//!   `validate_against` evidence check), then each verified round trip is an `io_read_ms` sample.
-//! - Given the materialized projection, when a first page warms the reader, then each
-//!   `query_memos_page` continuation fetch through the returned cursor is a `paging_append_ms`
-//!   sample.
-//! - Given missing arguments, a wrong seeded memo count, an unreadable memo path, an empty append
-//!   page, or unavailable process `VmHWM`, when the probe runs, then it fails closed without
-//!   emitting a success line.
-//!
-//! Observable outcomes: one `SESSION_PATH_BENCH` line with p50/p95 for `reconcile_idle`, `io_read`
-//! and `paging_append`, plus memo/doc counts, sample counts and isolated peak RSS.
-//! TDD proof: RED before implementation was `error: no example target named session_path_probe in
-//! lomo-application package`.
-//! Excludes: JNI marshalling (the facade round trip lives in `lomo-native`), UI frame timing,
-//! corpus generation, and APK size.
+//! Measure workspace session query, search, and mutation latency on a seeded workspace.
 
 use std::env;
 use std::error::Error;

@@ -112,7 +112,11 @@ mod tests {
             "crates/lomo-lan",
             "crates/lomo-native",
             "crates/lomo-xtask",
+            "crates/lomo-pty-harness",
+            "crates/lomo-webdriver",
+            "crates/lomo-sync-fixture",
             "crates/lomo-architecture-tests",
+            "crates/lomo-bdd",
             "apps/tui",
         ] {
             assert!(
@@ -137,6 +141,10 @@ mod tests {
             ("crates/lomo-git/Cargo.toml", "lomo-git"),
             ("crates/lomo-lan/Cargo.toml", "lomo-lan"),
             ("crates/lomo-native/Cargo.toml", "lomo-native"),
+            ("crates/lomo-pty-harness/Cargo.toml", "lomo-pty-harness"),
+            ("crates/lomo-webdriver/Cargo.toml", "lomo-webdriver"),
+            ("crates/lomo-sync-fixture/Cargo.toml", "lomo-sync-fixture"),
+            ("crates/lomo-bdd/Cargo.toml", "lomo-bdd"),
             ("apps/tui/Cargo.toml", "lomo-tui"),
         ] {
             assert!(
@@ -202,7 +210,11 @@ mod tests {
                 "invalid contract {path}"
             );
         }
-        for path in ["sync-safe-behavior.v1.json", "performance.v1.json"] {
+        for path in [
+            "sync-safe-behavior.v1.json",
+            "performance.v1.json",
+            "legacy-test-ratchet.v1.json",
+        ] {
             let value: serde_json::Value =
                 serde_json::from_str(&read(&format!("fixtures/baselines/{path}")))
                     .expect("baseline json");
@@ -537,11 +549,10 @@ mod tests {
         }
     }
 
-    // Behavior Contract: dependency syntax must not weaken module ownership.
+    // dependency syntax must not weaken module ownership.
     // Scenarios: Given quoted, inline or platform-qualified YAML dependencies, when the
     // architecture lock reads them, then it sees the same internal edges as block scalars.
     // Observable outcomes: actual dependency names, without comment or string decoys.
-    // TDD proof: this test fails against the former `strip_prefix("- //")` scanner.
     // Excludes: product behavior; graph-direction scenarios are in the policy contracts.
     #[test]
     fn module_dependency_syntax_cannot_hide_edges() {
@@ -573,6 +584,13 @@ mod tests {
     }
 
     #[test]
+    fn legacy_whitebox_test_directories_do_not_grow() {
+        let violations = policy::legacy_whitebox_ratchet_violations(&root())
+            .expect("legacy whitebox ratchet baseline must parse");
+        assert!(violations.is_empty(), "{violations:#?}");
+    }
+
+    #[test]
     fn host_dependency_closure_is_free_from_android_and_jni() {
         const HOST_PACKAGES: &[&str] = &[
             "lomo-application",
@@ -584,6 +602,10 @@ mod tests {
             "lomo-tui",
             "lomo-architecture-tests",
             "lomo-xtask",
+            "lomo-pty-harness",
+            "lomo-webdriver",
+            "lomo-sync-fixture",
+            "lomo-bdd",
         ];
         const FORBIDDEN: &[&str] = &[
             "lomo-native",

@@ -141,7 +141,7 @@ const AUTHORITY_ROWS: &[AuthorityRow] = &[
 /// Strips `//` comments, `/* */` comments and string literals so call-site patterns do
 /// not match inside text. String templates lose their contents — interpolated calls are
 /// an accepted blind spot.
-fn strip_kotlin_noise(source: &str) -> String {
+pub(super) fn strip_kotlin_noise(source: &str) -> String {
     let mut out = String::with_capacity(source.len());
     let mut chars = source.chars().peekable();
     while let Some(c) = chars.next() {

@@ -1,20 +1,4 @@
-//! Behavior Contract
-//!
-//! Capability: deterministically fuzz the production `lomo-workspace` owner with arbitrary valid
-//! UTF-8 fragment combinations while proving byte-stable serialize and double-parse determinism.
-//!
-//! Scenarios:
-//! - Given a fixed seed and generated mixes of Unicode, BOM/newlines, GFM, Lomo extensions, raw HTML,
-//!   controls, and incomplete delimiters, when each source is parsed twice, then both documents are
-//!   equal and unedited serialization returns the exact original bytes.
-//! - Given explicit seed/case bounds are missing or invalid, when the harness starts, then it fails
-//!   closed instead of silently reducing the run.
-//!
-//! Observable outcomes: one `WORKSPACE_PROPERTY_FUZZ` line with seed, completed cases, total bytes,
-//! and maximum owned Render IR node count.
-//! TDD proof: RED before implementation was `error: no example target named workspace_property_fuzz
-//! in lomo-workspace package`.
-//! Excludes: invalid UTF-8 generation (covered by `SourceBytes` contracts), I/O jobs, SAF, and perf.
+//! Deterministic property fuzzer for `lomo-workspace` parsing, rendering, and byte-stable serialization.
 
 use std::env;
 use std::error::Error;

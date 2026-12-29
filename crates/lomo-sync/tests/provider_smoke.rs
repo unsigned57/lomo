@@ -1,28 +1,4 @@
-//! Stage-5 real provider smoke (`WebDAV` + S3 lines) — credential-gated, never part of `just ci`.
-//!
-//! # Behavior Contract
-//!
-//! **Capability:** prove that the production `lomo-sync` adapter completes a real
-//! `snapshot → EnsurePresent → verify → EnsureAbsent → verify-absent` round trip against a real
-//! remote provider under an isolated prefix, using Unicode Markdown and binary media paths.
-//!
-//! **Given/When/Then:**
-//! - Given a real provider endpoint plus credentials for one locked line, when the smoke publishes
-//!   an isolated Unicode Markdown object and a binary media object, then verify observes both with
-//!   the SHA-256 digests the planner intended.
-//! - Given the verified remote tokens, when the smoke issues conditional `EnsureAbsent` intents,
-//!   then verify observes `AbsentVerified` for both paths and the isolated prefix is left clean.
-//! - Given a missing or blank credential, when the smoke resolves its configuration, then it panics
-//!   rather than reporting a silent pass (a credential-less run can never look GREEN).
-//!
-//! **Observable outcomes:** publish receipt statuses, verified digests/tokens, absent verification.
-//!
-//! **Exclusions:** conflict sessions, process-death resume, rclone mode matrix, and scale budgets
-//! stay in the hermetic contracts; this target only proves the real-wire provider round trip.
-//!
-//! **TDD proof:** every test is `#[ignore]`d, so `just check` / `just ci` never execute or "pass"
-//! them. Run with credentials via
-//! `cargo test -p lomo-sync --test provider_smoke -- --ignored --exact <test_name>`.
+//! Credential-gated real `WebDAV`/S3 provider smoke tests (ignored by default).
 
 #![deny(unsafe_code)]
 

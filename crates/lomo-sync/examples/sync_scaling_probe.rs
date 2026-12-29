@@ -1,8 +1,4 @@
-//! Behavior Contract: measure established idle planning through the real streaming planner.
-//! Given matching local, remote and baseline facts, planning must emit no intents at every size.
-//! Reports release host CPU time; excludes transport, durable record I/O, SAF and UI latency.
-//! TDD proof: regression preservation via sync package contracts; benchmark compares the same
-//! public planner before and after replacing repeated linear baseline lookups.
+//! Measure idle streaming sync planning CPU cost across workspace sizes.
 
 use std::{
     error::Error,

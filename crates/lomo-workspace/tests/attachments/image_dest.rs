@@ -1,26 +1,4 @@
-//! Contract: Markdown image destinations classify into a typed boundary at the workspace
-//! fact layer (I7/D-01/D-02).
-//!
-//! - Unit under test: `lomo_workspace::ImageDest`, `RenderInline::Image.destination`,
-//!   `RenderDocumentV1::attachment_destinations`.
-//! - Capability: `!(dest)` yields `Local(canonical workspace path)` | `External(raw URL-ish)` |
-//!   `Malformed(raw)` at parse time — equivalent spellings collapse to one local key, external
-//!   and malformed destinations can never become workspace IO paths, and the authored token
-//!   stays available for span rewrites.
-//! - Given equivalent local spellings (`./`, `//`, `\\`, `x/./`), when a document renders, then
-//!   they classify to the same `Local` path and dedup to one fact.
-//! - Given scheme/protocol-relative/anchor destinations, when a document renders, then they are
-//!   `External` and produce no local key.
-//! - Given root escapes or empty destinations, when a document renders, then they are
-//!   `Malformed` and produce no local key.
-//! - Given a typed destination list, when serialized, then the wire shape is the authored
-//!   token (schema-v1 compatible) and deserializes to the same classification.
-//!
-//! Observable outcomes: typed `attachment_destinations`, typed inline `destination`,
-//! `projected()` string agreement with the pre-existing canonical authority.
-//! TDD proof: RED before the enum existed (string destinations allowed `../` escapes to
-//! propagate); GREEN with classification at the fact boundary.
-//! Excludes: TUI placeholder wording, store projection shape (covered by its own contracts).
+//! Image destination classification and path-boundary tests.
 
 #[cfg(test)]
 mod tests {

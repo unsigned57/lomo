@@ -1,22 +1,4 @@
-//! Contract: attachment media classification is a workspace-owned fact (B-05/P-24, R-07).
-//!
-//! - Unit under test: `lomo_workspace::attachment_media_class`, `MediaClass`,
-//!   `is_audio_attachment_destination`.
-//! - Capability: every Markdown attachment destination projects exactly one owner media class
-//!   (`Image` | `Video` | `Audio` | `File`); no consumer may re-derive a class from MIME
-//!   prefixes or private extension tables.
-//! - Given destinations across the owner extension table, when classified, then image, audio
-//!   (including `.oga`), and video containers land on their class while unknown, extensionless,
-//!   or non-media destinations land on `File`.
-//! - Given a `data:` destination, when classified, then the declared media type decides the
-//!   class instead of a file extension.
-//! - Given the audio predicate kept for link-collection call sites, when the owner class is
-//!   `Audio`, then it agrees with `attachment_media_class` on every destination.
-//!
-//! Observable outcomes: typed `MediaClass` values per destination; audio predicate parity.
-//! TDD proof: RED before the enum/table existed (no owner classifier above the audio
-//! predicate); GREEN with the classifier as the single extension-table authority.
-//! Excludes: magic-byte/mime identity (lomo-media), Kotlin transport shape (lomo-native).
+//! Media extension classification behavior tests.
 
 #[cfg(test)]
 mod tests {

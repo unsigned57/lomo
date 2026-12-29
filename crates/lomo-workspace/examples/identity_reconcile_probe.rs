@@ -1,10 +1,4 @@
-//! Behavior Contract:
-//! Capability: measure external-edit identity reconciliation in the workspace owner.
-//! Given unique blocks and an appended block, when reconciliation runs, then every old
-//! identity survives and only the appended block remains unbound. Parsing and initial map
-//! creation are outside the timed samples. Reports five samples for three document sizes.
-//! TDD proof: regression preservation; `memo_identity_locator_contract` runs before/after.
-//! Excludes: filesystem I/O, projection publication, ambiguous blocks and device timing.
+//! Measure external-edit memo identity reconciliation latency.
 
 use lomo_core::OperationId;
 use lomo_workspace::{
