@@ -209,7 +209,8 @@ internal class LanRuntimeCoordinator internal constructor(
                 identity = null
             }
             if (generation == null) return false
-            if (identity == null) {
+            // A rename must reach future pairing dialogs before NSD advertises the new name.
+            if (identity?.run { local.displayName } != name) {
                 identity = InstalledIdentity(generation, engine.configureLanIdentity(deviceKey.publicIdentity(name)))
             }
             val network = usableNetwork() ?: return false

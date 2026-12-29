@@ -45,15 +45,18 @@ mod tests {
         }
     }
 
+    fn configure(
+        manager: &mut LanServiceManager,
+        identity: &TestIdentity,
+        name: &str,
+    ) -> Result<(), lomo_core::LomoError> {
+        manager.configure_identity(identity.public.clone(), DisplayName::parse(name)?)
+    }
+
     fn manager(identity: &TestIdentity, name: &str) -> (tempfile::TempDir, LanServiceManager) {
         let root = tempfile::tempdir().expect("app-private root exists");
         let mut manager = LanServiceManager::open(root.path()).expect("runtime opens");
-        manager
-            .configure_identity(
-                identity.public.clone(),
-                DisplayName::parse(name).expect("name"),
-            )
-            .expect("identity configures");
+        configure(&mut manager, identity, name).expect("identity configures");
         manager
             .update_network(
                 LanNetworkSnapshot::new(
@@ -118,6 +121,11 @@ mod tests {
         let (_tablet_root, tablet_runtime) = manager(&tablet, "Tablet");
         let tablet_endpoint = endpoint(&tablet_runtime, &tablet, "Tablet");
 
+        configure(&mut phone_runtime, &phone, "Studio").expect("rename before pairing");
+        assert!(matches!(
+            configure(&mut phone_runtime, &tablet, "Studio"),
+            Err(error) if error.code() == "lan_device_identity_changed"
+        ));
         let responder = thread::spawn(move || {
             let mut runtime = tablet_runtime;
             handle_one_inbound(&mut runtime, 1_700_000_000_000);
@@ -131,6 +139,9 @@ mod tests {
             .pairing_challenge(phone_challenge.pairing_id())
             .expect("responder exposes the pending challenge");
 
+        assert_eq!(tablet_challenge.peer_display_name().as_str(), "Studio");
+        // The name visible when this exchange began must survive a later local rename.
+        configure(&mut phone_runtime, &phone, "Desk").expect("rename during pairing");
         assert_eq!(phone_challenge.short_code(), tablet_challenge.short_code());
         assert_eq!(
             phone_challenge.transcript_to_sign(),
@@ -194,7 +205,8 @@ mod tests {
         assert!(
             tablet_runtime
                 .peers()
-                .contains_key(&lomo_lan::DeviceId::derive(&phone.public))
+                .get(&lomo_lan::DeviceId::derive(&phone.public))
+                .is_some_and(|peer| peer.display_name().as_str() == "Studio")
         );
     }
 

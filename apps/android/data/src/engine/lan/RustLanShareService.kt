@@ -195,8 +195,10 @@ internal class RustLanShareService(
     }
 
     override fun stopServices() {
-        runtime.stopServices()
         _runtimeState.value = LanShareRuntimeState.Stopped
+        appScope.launch(dispatcherProvider.io) {
+            runtime.stopServices()
+        }
     }
 
     override fun pairWorkspacePeer(device: DiscoveredDevice) = runWorkspaceMirrorCommand {
@@ -360,19 +362,23 @@ internal class RustLanShareService(
     }
 
     override suspend fun setLanShareEnabled(enabled: Boolean) {
-        preferences.updateLanShareEnabled(enabled)
-        if (enabled) {
-            runtime.startServices(lanShareDeviceName.value)
-        } else {
-            runtime.stopServices()
+        withContext(dispatcherProvider.io) {
+            preferences.updateLanShareEnabled(enabled)
+            if (enabled) {
+                runtime.startServices(lanShareDeviceName.value)
+            } else {
+                runtime.stopServices()
+            }
         }
     }
 
     override suspend fun setLanShareDeviceName(deviceName: String) {
-        val normalized = deviceName.filterNot(Char::isISOControl).trim().take(MAX_DEVICE_NAME_CHARS)
-        preferences.updateLanShareDeviceName(normalized)
-        if (preferences.lanShareEnabledValue()) {
-            runtime.startServices(resolvedDeviceName(normalized.ifEmpty { null }))
+        withContext(dispatcherProvider.io) {
+            val normalized = deviceName.filterNot(Char::isISOControl).trim().take(MAX_DEVICE_NAME_CHARS)
+            preferences.updateLanShareDeviceName(normalized)
+            if (preferences.lanShareEnabledValue()) {
+                runtime.startServices(resolvedDeviceName(normalized.ifEmpty { null }))
+            }
         }
     }
 

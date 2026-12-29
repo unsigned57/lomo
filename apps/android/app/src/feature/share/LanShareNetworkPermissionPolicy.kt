@@ -17,12 +17,19 @@ internal const val ACCESS_LOCAL_NETWORK_PERMISSION = CapabilityPermissionNames.A
 
 internal typealias LanSharePermissionRecognizer = (String) -> Boolean
 
-internal fun lanSharePermissionRecognizer(context: Context): LanSharePermissionRecognizer = { permission ->
-    runCatching {
-        context.packageManager.getPermissionInfo(permission, 0)
-        true
-    }.getOrElse { error ->
-        if (error is PackageManager.NameNotFoundException) false else true
+private val recognizedPermissionCache = java.util.concurrent.ConcurrentHashMap<String, Boolean>()
+
+internal fun lanSharePermissionRecognizer(context: Context): LanSharePermissionRecognizer {
+    val packageManager = context.applicationContext.packageManager
+    return { permission ->
+        recognizedPermissionCache.getOrPut(permission) {
+            runCatching {
+                packageManager.getPermissionInfo(permission, 0)
+                true
+            }.getOrElse { error ->
+                if (error is PackageManager.NameNotFoundException) false else true
+            }
+        }
     }
 }
 

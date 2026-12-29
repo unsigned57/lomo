@@ -26,7 +26,7 @@ val mediaShareModule = module {
     } bind MediaSourceResolver::class
 
     single<LanDeviceKey> { AndroidLanDeviceKey() }
-    single { NsdDiscoveryService(androidContext()) }
+    single { NsdDiscoveryService(androidContext(), dispatcherProvider = get()) }
     single {
         LanRuntimeCoordinator(
             context = androidContext(),

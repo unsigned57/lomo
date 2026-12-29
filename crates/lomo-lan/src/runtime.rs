@@ -856,31 +856,31 @@ impl LanServiceManager {
 
     /// Installs the public half of the non-exportable device key and the local display name.
     ///
-    /// Repeating the same facts is idempotent; replacing the key inside a live runtime is rejected
-    /// because peer/device identity must not silently rotate.
+    /// Renaming affects future introductions. In-flight exchanges keep their own copy of
+    /// the name they started with. The installation key is immutable for this runtime.
     ///
     /// # Errors
     ///
-    /// Conflict when different identity facts replace an installed identity.
+    /// Conflict when a different key would replace the installed device key.
     pub fn configure_identity(
         &mut self,
         public_key: crate::identity::DevicePublicKey,
         display_name: DisplayName,
     ) -> Result<(), LomoError> {
-        let identity = LocalDeviceIdentity {
-            public_key,
-            display_name,
-        };
-        if let Some(current) = &self.identity {
-            if current == &identity {
-                return Ok(());
+        if let Some(current) = &mut self.identity {
+            if current.public_key != public_key {
+                return Err(conflict(
+                    "lan_device_identity_changed",
+                    "device identity cannot change while the LAN runtime is open",
+                ));
             }
-            return Err(conflict(
-                "lan_device_identity_changed",
-                "device identity cannot change while the LAN runtime is open",
-            ));
+            current.display_name = display_name;
+        } else {
+            self.identity = Some(LocalDeviceIdentity {
+                public_key,
+                display_name,
+            });
         }
-        self.identity = Some(identity);
         Ok(())
     }
 

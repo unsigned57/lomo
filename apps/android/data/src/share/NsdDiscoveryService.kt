@@ -4,8 +4,9 @@ import android.content.Context
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.os.Build
-import androidx.core.content.ContextCompat
 import com.lomo.domain.model.DiscoveredDevice
+import com.lomo.domain.usecase.DispatcherProvider
+import kotlinx.coroutines.asExecutor
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -35,6 +36,7 @@ class NsdDiscoveryService(
     private val context: Context,
     private val onDiscoveryStartFailed: () -> Unit = {},
     private val onServiceRegistrationFailed: () -> Unit = {},
+    private val dispatcherProvider: DispatcherProvider = DispatcherProvider.Default,
 ) : LanShareDiscoveryCoordinator {
     private val nsdManager: NsdManager by lazy {
         context.getSystemService(Context.NSD_SERVICE) as NsdManager
@@ -197,7 +199,7 @@ class NsdDiscoveryService(
         runCatching {
             nsdManager.registerServiceInfoCallback(
                 serviceInfo,
-                ContextCompat.getMainExecutor(context),
+                dispatcherProvider.io.asExecutor(),
                 callback,
             )
         }.onFailure { error ->
