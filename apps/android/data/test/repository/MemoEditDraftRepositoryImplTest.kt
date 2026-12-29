@@ -7,12 +7,14 @@ import com.lomo.data.testing.testLomoDataStore
 import com.lomo.data.testing.testPreferences
 import com.lomo.domain.model.DraftId
 import com.lomo.domain.model.MemoEditDraft
+import com.lomo.domain.usecase.DispatcherProvider
 import io.kotest.assertions.throwables.shouldThrow
 import io.kotest.core.spec.style.FunSpec
 import io.kotest.matchers.nulls.shouldBeNull
 import io.kotest.matchers.nulls.shouldNotBeNull
 import io.kotest.matchers.shouldBe
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
@@ -24,7 +26,10 @@ class MemoEditDraftRepositoryImplTest :
             runTest {
                 val preferences = testPreferences(backgroundScope)
                 val store = LomoDataStore(preferences)
-                val repository = MemoEditDraftRepositoryImpl(store)
+                val repository = MemoEditDraftRepositoryImpl(
+                    store,
+                    DispatcherProvider(StandardTestDispatcher(testScheduler)),
+                )
 
                 repository.read().shouldBeNull()
 
@@ -36,7 +41,10 @@ class MemoEditDraftRepositoryImplTest :
         test("given written edit draft when cleared for another vs matching memo then only matching clears") {
             runTest {
                 val store = testLomoDataStore(backgroundScope)
-                val repository = MemoEditDraftRepositoryImpl(store)
+                val repository = MemoEditDraftRepositoryImpl(
+                    store,
+                    DispatcherProvider(StandardTestDispatcher(testScheduler)),
+                )
                 val draft =
                     MemoEditDraft(
                         draftId = DraftId("edit-draft-1"),
@@ -64,7 +72,10 @@ class MemoEditDraftRepositoryImplTest :
                 val legacyPayload =
                     """{"memoId":"memo-legacy","baselineRevision":4,"baselineFingerprint":"fp-4","content":"body"}"""
                 preferences.edit { it[LomoDataStoreKeys.MEMO_EDIT_DRAFT] = legacyPayload }
-                val repository = MemoEditDraftRepositoryImpl(store)
+                val repository = MemoEditDraftRepositoryImpl(
+                    store,
+                    DispatcherProvider(StandardTestDispatcher(testScheduler)),
+                )
 
                 val firstRead = repository.read().shouldNotBeNull()
                 val secondRead = repository.read().shouldNotBeNull()
@@ -87,7 +98,10 @@ class MemoEditDraftRepositoryImplTest :
                 val preferences = testPreferences(backgroundScope)
                 val store = LomoDataStore(preferences)
                 preferences.edit { it[LomoDataStoreKeys.MEMO_EDIT_DRAFT] = """{"unknownField":true}""" }
-                val repository = MemoEditDraftRepositoryImpl(store)
+                val repository = MemoEditDraftRepositoryImpl(
+                    store,
+                    DispatcherProvider(StandardTestDispatcher(testScheduler)),
+                )
 
                 shouldThrow<IllegalStateException> {
                     repository.read()
@@ -98,7 +112,10 @@ class MemoEditDraftRepositoryImplTest :
         test("given blank memoId when clear runs then IllegalArgumentException is thrown") {
             runTest {
                 val store = testLomoDataStore(backgroundScope)
-                val repository = MemoEditDraftRepositoryImpl(store)
+                val repository = MemoEditDraftRepositoryImpl(
+                    store,
+                    DispatcherProvider(StandardTestDispatcher(testScheduler)),
+                )
 
                 shouldThrow<IllegalArgumentException> {
                     repository.clear("  ")

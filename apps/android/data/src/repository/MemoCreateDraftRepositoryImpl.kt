@@ -4,9 +4,11 @@ import com.lomo.data.local.datastore.LomoDataStore
 import com.lomo.domain.model.DraftId
 import com.lomo.domain.model.MemoCreateDraft
 import com.lomo.domain.repository.MemoCreateDraftRepository
+import com.lomo.domain.usecase.DispatcherProvider
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.encodeToString
@@ -18,17 +20,25 @@ import kotlinx.serialization.json.Json
  * The retired plain-text key is imported once and then removed: the migration copies only the text
  * the old track actually owned, and never invents an attachment or a baseline.
  */
-class MemoCreateDraftRepositoryImpl(private val dataStore: LomoDataStore) : MemoCreateDraftRepository {
+class MemoCreateDraftRepositoryImpl(
+    private val dataStore: LomoDataStore,
+    private val dispatchers: DispatcherProvider,
+) : MemoCreateDraftRepository {
     private val operationLock = Mutex()
     private val json = Json { ignoreUnknownKeys = false }
 
     override suspend fun read(): MemoCreateDraft? = operationLock.withLock {
-        decode(dataStore.memoCreateDraft.first()) ?: importRetiredDraftText()
+        withContext(dispatchers.default) {
+            decode(dataStore.memoCreateDraft.first()) ?: importRetiredDraftText()
+        }
     }
 
     override suspend fun write(draft: MemoCreateDraft) {
         operationLock.withLock {
-            dataStore.updateMemoCreateDraft(json.encodeToString(draft))
+            // Order the slot before dispatching so a later clear cannot overtake a large encode.
+            withContext(dispatchers.default) {
+                dataStore.updateMemoCreateDraft(json.encodeToString(draft))
+            }
         }
     }
 

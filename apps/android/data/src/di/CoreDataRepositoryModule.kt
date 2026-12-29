@@ -81,8 +81,8 @@ val coreDataRepositoryModule = module {
 
     single { DirectorySettingsRepositoryImpl(androidContext(), get(), get()) }
     single<MediaStorageDataSource> { FileMediaStorageDataSource(get(), get()) }
-    single { MemoEditDraftRepositoryImpl(get()) } bind MemoEditDraftRepository::class
-    single { MemoCreateDraftRepositoryImpl(get()) } bind MemoCreateDraftRepository::class
+    singleOf(::MemoEditDraftRepositoryImpl) bind MemoEditDraftRepository::class
+    singleOf(::MemoCreateDraftRepositoryImpl) bind MemoCreateDraftRepository::class
     single { SettingsRepositoryImpl(get(), get()) } binds arrayOf(
         AppConfigRepository::class,
         AppPreferencesSnapshotRepository::class,
@@ -137,6 +137,10 @@ val coreDataRepositoryModule = module {
     single {
         val handles = get<com.lomo.data.engine.BindableSafDocumentHandleStore>()
         val mediaStorage = get<MediaStorageDataSource>()
+        val locationResolver = com.lomo.data.engine.CommittedMediaLocationResolver(
+            workspaceMount = { get<ManagedEngineSession>().mount.value },
+            documents = get(),
+        )
         MediaEdgeRepository(
             dependencies =
             MediaEdgeRepositoryDependencies(
@@ -145,10 +149,8 @@ val coreDataRepositoryModule = module {
                 mediaPort = get(),
                 workspaceMount =
                 get<com.lomo.domain.repository.EngineReadinessRepository>().mount,
-                committedLocation = com.lomo.data.engine.CommittedMediaLocationResolver(
-                    workspaceMount = { get<ManagedEngineSession>().mount.value },
-                    documents = get(),
-                )::resolve,
+                committedLocation = locationResolver::resolve,
+                committedLocationBatch = locationResolver::resolveBatch,
                 stageRoot = get(),
                 writeLease = get(),
                 createDraftRepository = get(),
@@ -165,7 +167,7 @@ val coreDataRepositoryModule = module {
     }
 
     // Credentials / Security
-    single { DefaultCredentialRepository(get<Context>()) } bind CredentialRepository::class
+    single { DefaultCredentialRepository(get<Context>(), get()) } bind CredentialRepository::class
     single<AppLockPreferenceSource> { DataStoreAppLockPreferenceSource(get<LomoDataStore>()) }
     single {
         DataStoreSecuritySessionPolicy(

@@ -49,7 +49,7 @@ class CredentialSecretMaterialSource(
                 ?: return false
         val status =
             runBlocking {
-                credentialRepository.credentialState(field.provider).statusFor(field)
+                credentialRepository.fieldStatus(field)
             }
         return status == StoredCredentialStatus.Present
     }

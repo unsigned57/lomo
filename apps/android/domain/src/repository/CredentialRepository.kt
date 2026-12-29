@@ -6,6 +6,7 @@ import com.lomo.domain.model.CredentialReadAuthorization
 import com.lomo.domain.model.CredentialSecretReadResult
 import com.lomo.domain.model.CredentialState
 import com.lomo.domain.model.SecuritySessionState
+import com.lomo.domain.model.StoredCredentialStatus
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
 
@@ -13,6 +14,9 @@ interface CredentialRepository {
     fun observeCredentialState(provider: CredentialProvider): Flow<CredentialState>
 
     suspend fun credentialState(provider: CredentialProvider): CredentialState
+
+    suspend fun fieldStatus(field: CredentialField): StoredCredentialStatus =
+        credentialState(field.provider).statusFor(field)
 
     suspend fun readSecret(
         field: CredentialField,

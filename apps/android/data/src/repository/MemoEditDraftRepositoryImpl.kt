@@ -4,20 +4,25 @@ import com.lomo.data.local.datastore.LomoDataStore
 import com.lomo.domain.model.DraftId
 import com.lomo.domain.model.MemoEditDraft
 import com.lomo.domain.repository.MemoEditDraftRepository
+import com.lomo.domain.usecase.DispatcherProvider
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 
 /** DataStore implementation of the single durable edit-session slot. */
-class MemoEditDraftRepositoryImpl(private val dataStore: LomoDataStore) : MemoEditDraftRepository {
+class MemoEditDraftRepositoryImpl(private val dataStore: LomoDataStore, private val dispatchers: DispatcherProvider) :
+    MemoEditDraftRepository {
     private val operationLock = Mutex()
     private val json = Json { ignoreUnknownKeys = false }
 
-    override suspend fun read(): MemoEditDraft? = operationLock.withLock {
+    override suspend fun read(): MemoEditDraft? = operationLock.withLock { readLocked() }
+
+    private suspend fun readLocked(): MemoEditDraft? = withContext(dispatchers.default) {
         decode(dataStore.memoEditDraft.first())
     }
 
@@ -59,14 +64,16 @@ class MemoEditDraftRepositoryImpl(private val dataStore: LomoDataStore) : MemoEd
 
     override suspend fun write(draft: MemoEditDraft) {
         operationLock.withLock {
-            dataStore.updateMemoEditDraft(json.encodeToString(draft))
+            withContext(dispatchers.default) {
+                dataStore.updateMemoEditDraft(json.encodeToString(draft))
+            }
         }
     }
 
     override suspend fun clear(memoId: String) {
         require(memoId.isNotBlank()) { "Memo edit draft clear requires a memo id" }
         operationLock.withLock {
-            val current = decode(dataStore.memoEditDraft.first())
+            val current = readLocked()
             if (current?.memoId == memoId) {
                 dataStore.updateMemoEditDraft(null)
             }

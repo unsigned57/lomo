@@ -7,17 +7,30 @@ import com.lomo.domain.model.CredentialProvider
 import com.lomo.domain.model.CredentialReadAuthorization
 import com.lomo.domain.model.CredentialSecretReadResult
 import com.lomo.domain.model.CredentialState
+import com.lomo.domain.model.StoredCredentialStatus
 import com.lomo.domain.model.identityField
 import com.lomo.domain.repository.CredentialRepository
+import com.lomo.domain.usecase.DispatcherProvider
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.withContext
 
-internal class DefaultCredentialRepository(openStore: (String) -> SecureStringStore) : CredentialRepository {
-    constructor(context: Context) : this({ name ->
-        KeystoreBackedPreferences(context, preferenceFileName = name, keyAlias = name)
-    })
+internal class DefaultCredentialRepository(
+    private val dispatcherProvider: DispatcherProvider = DispatcherProvider.Default,
+    openStore: (String) -> SecureStringStore,
+) : CredentialRepository {
+    constructor(
+        context: Context,
+        dispatcherProvider: DispatcherProvider = DispatcherProvider.Default,
+    ) : this(
+        dispatcherProvider = dispatcherProvider,
+        openStore = { name ->
+            KeystoreBackedPreferences(context, preferenceFileName = name, keyAlias = name)
+        },
+    )
 
     private val stores = CredentialProvider.entries.associateWith { provider ->
         lazy { openStore(provider.storeName()) }
@@ -25,9 +38,17 @@ internal class DefaultCredentialRepository(openStore: (String) -> SecureStringSt
     private val revisions = CredentialProvider.entries.associateWith { MutableStateFlow(0L) }
 
     override fun observeCredentialState(provider: CredentialProvider): Flow<CredentialState> =
-        revisions.getValue(provider).map { credentialState(provider) }
+        revisions.getValue(provider).map { readCredentialState(provider) }.flowOn(dispatcherProvider.io)
 
-    override suspend fun credentialState(provider: CredentialProvider): CredentialState {
+    override suspend fun credentialState(provider: CredentialProvider): CredentialState =
+        withContext(dispatcherProvider.io) { readCredentialState(provider) }
+
+    override suspend fun fieldStatus(field: CredentialField): StoredCredentialStatus =
+        withContext(dispatcherProvider.io) {
+            stores.getValue(field.provider).value.credentialStatus(field.storageKey())
+        }
+
+    private fun readCredentialState(provider: CredentialProvider): CredentialState {
         val store = stores.getValue(provider).value
         return CredentialState(
             provider,
@@ -44,14 +65,16 @@ internal class DefaultCredentialRepository(openStore: (String) -> SecureStringSt
         if (authorization is CredentialReadAuthorization.Denied) {
             return CredentialSecretReadResult.Unauthorized(authorization.reason)
         }
-        return when (val read = stores.getValue(field.provider).value.readString(field.storageKey())) {
-            SecureStringReadResult.Missing -> CredentialSecretReadResult.Missing
-            is SecureStringReadResult.Present -> CredentialSecretReadResult.Present(read.value)
-            is SecureStringReadResult.Unreadable -> CredentialSecretReadResult.Unreadable
+        return withContext(dispatcherProvider.io) {
+            when (val read = stores.getValue(field.provider).value.readString(field.storageKey())) {
+                SecureStringReadResult.Missing -> CredentialSecretReadResult.Missing
+                is SecureStringReadResult.Present -> CredentialSecretReadResult.Present(read.value)
+                is SecureStringReadResult.Unreadable -> CredentialSecretReadResult.Unreadable
+            }
         }
     }
 
-    override suspend fun writeSecrets(values: Map<CredentialField, String?>) {
+    override suspend fun writeSecrets(values: Map<CredentialField, String?>) = withContext(dispatcherProvider.io) {
         // No suspension between fields. A storage failure can still leave a committed prefix.
         val touched = mutableSetOf<CredentialProvider>()
         try {
@@ -67,13 +90,19 @@ internal class DefaultCredentialRepository(openStore: (String) -> SecureStringSt
     /** Compare account identifiers without exposing their contents to settings writers. */
     suspend fun updateIdentity(provider: CredentialProvider, value: String, beforeChange: suspend () -> Unit) {
         val field = provider.identityField()
-        if (stores.getValue(provider).value.getString(field.storageKey()).orEmpty() != value) beforeChange()
+        val current = withContext(dispatcherProvider.io) {
+            stores.getValue(provider).value.getString(field.storageKey()).orEmpty()
+        }
+        if (current != value) beforeChange()
         writeSecret(field, value)
     }
 
     suspend fun importLegacyWebDavUsername(username: String) {
         val field = CredentialField.WEBDAV_USERNAME
-        if (stores.getValue(field.provider).value.getString(field.storageKey()).isNullOrBlank()) {
+        val missing = withContext(dispatcherProvider.io) {
+            stores.getValue(field.provider).value.getString(field.storageKey()).isNullOrBlank()
+        }
+        if (missing) {
             writeSecret(field, username)
         }
     }

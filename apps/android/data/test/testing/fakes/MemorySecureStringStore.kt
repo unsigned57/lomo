@@ -3,6 +3,8 @@ package com.lomo.data.testing.fakes
 import com.lomo.data.security.DefaultCredentialRepository
 import com.lomo.data.security.SecureStringReadResult
 import com.lomo.data.security.SecureStringStore
+import com.lomo.domain.usecase.DispatcherProvider
+import kotlinx.coroutines.Dispatchers
 
 internal class MemorySecureStringStore : SecureStringStore {
     private val values = mutableMapOf<String, String>()
@@ -19,7 +21,9 @@ internal fun memoryCredentials(
     gitStore: SecureStringStore = MemorySecureStringStore(),
     webDavStore: SecureStringStore = MemorySecureStringStore(),
     s3Store: SecureStringStore = MemorySecureStringStore(),
-): DefaultCredentialRepository = DefaultCredentialRepository { file ->
+): DefaultCredentialRepository = DefaultCredentialRepository(
+    dispatcherProvider = DispatcherProvider(Dispatchers.Unconfined),
+) { file ->
     when (file) {
         "git_credentials" -> gitStore
         "webdav_credentials" -> webDavStore

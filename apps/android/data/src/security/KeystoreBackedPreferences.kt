@@ -21,6 +21,10 @@ internal class KeystoreBackedPreferences(
     private val keyStoreAlias = "$KEY_ALIAS_PREFIX$keyAlias"
     private val prefs: SharedPreferences =
         context.getSharedPreferences(preferenceFileName, Context.MODE_PRIVATE)
+    private val keyLock = Any()
+
+    @Volatile
+    private var cachedSecretKey: SecretKey? = null
 
     override fun readString(key: String): SecureStringReadResult {
         val encryptedValue = prefs.getString(key, null) ?: return SecureStringReadResult.Missing
@@ -28,6 +32,7 @@ internal class KeystoreBackedPreferences(
             .fold(
                 onSuccess = SecureStringReadResult::Present,
                 onFailure = { error ->
+                    invalidateCachedKey()
                     if (removeCorruptedEntryOnDecryptFailure) {
                         prefs.edit { remove(key) }
                     }
@@ -67,22 +72,35 @@ internal class KeystoreBackedPreferences(
         return cipher.doFinal(cipherText).toString(Charsets.UTF_8)
     }
 
-    private fun getOrCreateSecretKey(): SecretKey {
-        val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
-        (keyStore.getKey(keyStoreAlias, null) as? SecretKey)?.let { return it }
+    private fun invalidateCachedKey() {
+        synchronized(keyLock) {
+            cachedSecretKey = null
+        }
+    }
 
-        val keyGenerator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE)
-        val spec =
-            KeyGenParameterSpec
-                .Builder(
-                    keyStoreAlias,
-                    KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
-                ).setBlockModes(KeyProperties.BLOCK_MODE_GCM)
-                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
-                .setKeySize(KEY_SIZE_BITS)
-                .build()
-        keyGenerator.init(spec)
-        return keyGenerator.generateKey()
+    private fun getOrCreateSecretKey(): SecretKey {
+        cachedSecretKey?.let { return it }
+        return synchronized(keyLock) {
+            cachedSecretKey?.let { return@synchronized it }
+            val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+            val existing = keyStore.getKey(keyStoreAlias, null) as? SecretKey
+            val resolved = existing ?: run {
+                val keyGenerator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE)
+                val spec =
+                    KeyGenParameterSpec
+                        .Builder(
+                            keyStoreAlias,
+                            KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
+                        ).setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                        .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                        .setKeySize(KEY_SIZE_BITS)
+                        .build()
+                keyGenerator.init(spec)
+                keyGenerator.generateKey()
+            }
+            cachedSecretKey = resolved
+            resolved
+        }
     }
 
     private fun encode(bytes: ByteArray): String = Base64.getUrlEncoder().withoutPadding().encodeToString(bytes)

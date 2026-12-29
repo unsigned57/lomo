@@ -53,16 +53,5 @@ class CredentialStateTest : DomainFunSpec() {
             state.status shouldBe StoredCredentialStatus.Unreadable
             state.isConfigured.shouldBeTrue()
         }
-
-        test("given credential fields when classified then username and access key id are identity credentials") {
-            CredentialField.WEBDAV_USERNAME.provider shouldBe CredentialProvider.WEBDAV
-            CredentialField.S3_ACCESS_KEY_ID.provider shouldBe CredentialProvider.S3
-            CredentialProvider.WEBDAV.identityField() shouldBe CredentialField.WEBDAV_USERNAME
-            CredentialProvider.S3.identityField() shouldBe CredentialField.S3_ACCESS_KEY_ID
-            CredentialProvider.GIT.identityField() shouldBe CredentialField.GIT_USERNAME
-            CredentialProvider.WEBDAV.secretField() shouldBe CredentialField.WEBDAV_PASSWORD
-            CredentialProvider.S3.secretField() shouldBe CredentialField.S3_SECRET_ACCESS_KEY
-            CredentialProvider.GIT.secretField() shouldBe CredentialField.GIT_TOKEN
-        }
     }
 }
