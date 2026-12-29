@@ -98,6 +98,7 @@ pub use source::{
     BomKind, ByteSpan, DominantNewline, NewlineKind, SourceBytes, SourceFingerprint,
     SourceTextState, TrailingState,
 };
+pub use tags::iter_tag_matches;
 pub use trash::{
     TRASH_RECORD_DIRECTORY, TRASH_RECORD_SCHEMA_VERSION, TrashRecordCreate, TrashRecordV1,
     decode_trash_record, encode_trash_record, is_trash_record_path,

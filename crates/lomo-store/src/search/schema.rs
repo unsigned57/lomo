@@ -1,5 +1,6 @@
 //! Tantivy schema definition, tokenizer registration, and memo/watermark document builders.
 
+use std::collections::HashSet;
 use tantivy::Index;
 use tantivy::schema::{
     FAST, Field, INDEXED, IndexRecordOption, NumericOptions, STORED, STRING, Schema,
@@ -8,11 +9,11 @@ use tantivy::schema::{
 
 use super::tokenizer::{
     CharabiaTantivyTokenizer, CjkBigramTantivyTokenizer, WhitespaceLowerTokenizer,
-    extract_pinyin_full_and_initial_tokens,
+    pre_analyze_body, pre_analyze_words,
 };
 
 /// Schema format version stamped inside the Tantivy watermark document.
-pub const SEARCH_SCHEMA_VERSION: u32 = 1;
+pub const SEARCH_SCHEMA_VERSION: u32 = 2;
 
 pub const CHARABIA_TOKENIZER_NAME: &str = "lomo_charabia_zh";
 pub const CJK_BIGRAM_TOKENIZER_NAME: &str = "lomo_cjk_bigram";
@@ -41,6 +42,7 @@ pub struct SearchFields {
     pub tag_text: Field,
     pub source_path_text: Field,
     pub source_path_raw: Field,
+    pub short_prefix: Field,
     pub has_todo: Field,
     pub has_attachment: Field,
     pub has_url: Field,
@@ -120,6 +122,7 @@ pub fn build_search_schema() -> (Schema, SearchFields) {
         tag_text: builder.add_text_field("tag_text", charabia_opts.clone()),
         source_path_text: builder.add_text_field("source_path_text", charabia_opts),
         source_path_raw: builder.add_text_field("source_path_raw", ws_lower_opts),
+        short_prefix: builder.add_u64_field("short_prefix", INDEXED),
         has_todo: builder.add_u64_field("has_todo", INDEXED),
         has_attachment: builder.add_u64_field("has_attachment", INDEXED),
         has_url: builder.add_u64_field("has_url", INDEXED),
@@ -145,6 +148,51 @@ pub fn register_tokenizers(index: &Index) {
     tokenizers.register(WHITESPACE_LOWER_TOKENIZER_NAME, WhitespaceLowerTokenizer);
 }
 
+/// Two Unicode scalars need 21 bits each. Reserve zero for a missing second scalar,
+/// keeping one- and two-character terms distinct even for embedded NULs.
+pub(super) fn short_prefix_key(field: Field, first: char, second: Option<char>) -> u64 {
+    (u64::from(field.field_id()) << 42)
+        | (u64::from(first) << 21)
+        | second.map_or(0, |ch| u64::from(ch) + 1)
+}
+
+struct PrefixTerms(HashSet<u64>);
+
+impl PrefixTerms {
+    fn record<'a>(&mut self, field: Field, tokens: impl IntoIterator<Item = &'a str>) {
+        for text in tokens {
+            if text.len() > tantivy::tokenizer::MAX_TOKEN_LEN {
+                continue;
+            }
+            let mut chars = text.chars();
+            if let Some(first) = chars.next() {
+                self.0.insert(short_prefix_key(field, first, None));
+                if let Some(second) = chars.next() {
+                    self.0.insert(short_prefix_key(field, first, Some(second)));
+                }
+            }
+        }
+    }
+
+    fn add_words(
+        &mut self,
+        doc: &mut tantivy::TantivyDocument,
+        field: Field,
+        words: tantivy::tokenizer::PreTokenizedString,
+    ) {
+        self.record(field, words.tokens.iter().map(|token| token.text.as_str()));
+        doc.add_pre_tokenized_text(field, words);
+    }
+
+    fn add_lowercase(&mut self, doc: &mut tantivy::TantivyDocument, field: Field, text: &str) {
+        if !text.is_empty() {
+            // These fields already contain lowercase pinyin or normalized path components.
+            self.record(field, text.split_whitespace());
+            doc.add_text(field, text);
+        }
+    }
+}
+
 /// Builds a Tantivy memo document without storing redundant full body text.
 #[must_use]
 pub fn build_memo_document(
@@ -154,25 +202,32 @@ pub fn build_memo_document(
     let mut doc = tantivy::TantivyDocument::new();
     doc.add_u64(fields.doc_kind, DOC_KIND_MEMO);
     doc.add_text(fields.memo_id, &row.memo_id);
-    doc.add_text(fields.body_zh, &row.body);
-    doc.add_text(fields.body_cjk_bigram, &row.body);
+    let mut prefixes = PrefixTerms(HashSet::new());
+    let analyzed = pre_analyze_body(&row.body);
+    prefixes.add_words(&mut doc, fields.body_zh, analyzed.body_zh);
+    doc.add_pre_tokenized_text(fields.body_cjk_bigram, analyzed.body_cjk_bigram);
 
-    let (full_tokens, initial_tokens) = extract_pinyin_full_and_initial_tokens(&row.body);
-    let full_pinyin = full_tokens.join(" ");
-    if !full_pinyin.is_empty() {
-        doc.add_text(fields.pinyin_full, &full_pinyin);
-    }
-    let initial_pinyin = initial_tokens.join(" ");
-    if !initial_pinyin.is_empty() {
-        doc.add_text(fields.pinyin_initials, &initial_pinyin);
-    }
-
+    prefixes.add_lowercase(
+        &mut doc,
+        fields.pinyin_full,
+        &analyzed.pinyin_full.join(" "),
+    );
+    prefixes.add_lowercase(
+        &mut doc,
+        fields.pinyin_initials,
+        &analyzed.pinyin_initials.join(" "),
+    );
     if !row.source_path.is_empty() {
-        doc.add_text(fields.source_path_text, &row.source_path);
-        let raw_tokens = source_path_raw_tokens(&row.source_path);
-        if !raw_tokens.is_empty() {
-            doc.add_text(fields.source_path_raw, &raw_tokens);
-        }
+        prefixes.add_words(
+            &mut doc,
+            fields.source_path_text,
+            pre_analyze_words(row.source_path.clone()),
+        );
+        prefixes.add_lowercase(
+            &mut doc,
+            fields.source_path_raw,
+            &source_path_raw_tokens(&row.source_path),
+        );
     }
 
     for tag in &row.tags {
@@ -182,8 +237,14 @@ pub fn build_memo_document(
         }
     }
     if !row.tags.is_empty() {
-        let joined_tags = row.tags.join(" ");
-        doc.add_text(fields.tag_text, &joined_tags);
+        prefixes.add_words(
+            &mut doc,
+            fields.tag_text,
+            pre_analyze_words(row.tags.join(" ")),
+        );
+    }
+    for prefix in prefixes.0 {
+        doc.add_u64(fields.short_prefix, prefix);
     }
 
     doc.add_u64(fields.has_todo, u64::from(row.has_todo));

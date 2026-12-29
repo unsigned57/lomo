@@ -57,6 +57,17 @@ pub fn resource_limit(code: &str, diagnostic: &str) -> LomoError {
     )
 }
 
+/// Builds a cooperative cancellation error.
+#[must_use]
+pub fn cancelled(code: &str, diagnostic: &str) -> LomoError {
+    boundary(
+        ErrorCategory::Cancelled,
+        code,
+        RetryDisposition::Never,
+        diagnostic,
+    )
+}
+
 /// Builds a conflict error (`stale_snapshot`, concurrent writers).
 #[must_use]
 pub fn conflict(code: &str, diagnostic: &str) -> LomoError {

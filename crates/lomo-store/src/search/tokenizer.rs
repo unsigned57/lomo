@@ -7,7 +7,9 @@ use std::sync::LazyLock;
 use charabia::Language;
 use hanconv::TextDictionary;
 use pinyin::ToPinyinMulti;
-use tantivy::tokenizer::{Token as TantivyToken, TokenStream, Tokenizer as TantivyTokenizer};
+use tantivy::tokenizer::{
+    PreTokenizedString, Token as TantivyToken, TokenStream, Tokenizer as TantivyTokenizer,
+};
 
 use crate::schema::TOKENIZER_VERSION;
 
@@ -157,10 +159,55 @@ pub fn analyze_cjk_bigrams(text: &str) -> Vec<AnalyzedToken> {
     out
 }
 
+/// Single-pass pre-analyzed body fields for Tantivy document construction.
+pub(crate) struct PreAnalyzedBody {
+    pub body_zh: PreTokenizedString,
+    pub body_cjk_bigram: PreTokenizedString,
+    pub pinyin_full: Vec<String>,
+    pub pinyin_initials: Vec<String>,
+}
+
+/// Analyzes `text` once with Charabia and CJK run extraction to populate word, bigram, and pinyin
+/// fields without redundant segmentation passes.
+#[must_use]
+pub(crate) fn pre_analyze_body(text: &str) -> PreAnalyzedBody {
+    let words = analyze_charabia_tokens(text);
+    let runs = collect_cjk_runs(text);
+    let pinyin_full = extract_pinyin_full_from_parts(&words, &runs);
+    let pinyin_initials = extract_pinyin_initial_from_parts(&words, &runs);
+    let zh_tokens = word_tokens(words);
+    let bigram_tokens = build_cjk_bigram_units_from_runs(&runs)
+        .into_iter()
+        .map(|unit| TantivyToken {
+            offset_from: unit.byte_start,
+            offset_to: unit.byte_end,
+            position: unit.position,
+            text: unit.text,
+            position_length: 1,
+        })
+        .collect();
+    PreAnalyzedBody {
+        body_zh: PreTokenizedString {
+            text: text.to_owned(),
+            tokens: zh_tokens,
+        },
+        body_cjk_bigram: PreTokenizedString {
+            text: text.to_owned(),
+            tokens: bigram_tokens,
+        },
+        pinyin_full,
+        pinyin_initials,
+    }
+}
+
 pub(crate) fn analyze_cjk_bigram_units(text: &str) -> Vec<PositionedUnit> {
+    build_cjk_bigram_units_from_runs(&collect_cjk_runs(text))
+}
+
+fn build_cjk_bigram_units_from_runs(runs: &[Vec<CjkCharUnit>]) -> Vec<PositionedUnit> {
     let mut out = Vec::new();
     let mut position = 0usize;
-    for run in collect_cjk_runs(text) {
+    for run in runs {
         for (idx, first) in run.iter().enumerate() {
             out.push(PositionedUnit {
                 text: first.norm.to_string(),
@@ -202,16 +249,6 @@ pub fn extract_pinyin_initial_tokens(text: &str) -> Vec<String> {
     let words = analyze_charabia_tokens(text);
     let runs = collect_cjk_runs(text);
     extract_pinyin_initial_from_parts(&words, &runs)
-}
-
-/// Computes both full and initial pinyin token sets from a single Charabia + CJK-run pass.
-#[must_use]
-pub(crate) fn extract_pinyin_full_and_initial_tokens(text: &str) -> (Vec<String>, Vec<String>) {
-    let words = analyze_charabia_tokens(text);
-    let runs = collect_cjk_runs(text);
-    let full = extract_pinyin_full_from_parts(&words, &runs);
-    let initials = extract_pinyin_initial_from_parts(&words, &runs);
-    (full, initials)
 }
 
 fn extract_pinyin_full_from_parts(
@@ -277,6 +314,25 @@ fn extract_pinyin_initial_from_parts(
     out
 }
 
+fn word_tokens(words: Vec<AnalyzedToken>) -> Vec<TantivyToken> {
+    words
+        .into_iter()
+        .enumerate()
+        .map(|(position, token)| TantivyToken {
+            offset_from: token.byte_start,
+            offset_to: token.byte_end,
+            position,
+            text: token.text,
+            position_length: 1,
+        })
+        .collect()
+}
+
+pub(super) fn pre_analyze_words(text: String) -> PreTokenizedString {
+    let tokens = word_tokens(analyze_charabia_tokens(&text));
+    PreTokenizedString { text, tokens }
+}
+
 /// Tantivy tokenizer adapter backed by Charabia Chinese segmentation + emoji preservation.
 #[derive(Debug, Default, Clone)]
 pub struct CharabiaTantivyTokenizer;
@@ -285,18 +341,7 @@ impl TantivyTokenizer for CharabiaTantivyTokenizer {
     type TokenStream<'a> = VecTokenStream;
 
     fn token_stream<'a>(&'a mut self, text: &'a str) -> Self::TokenStream<'a> {
-        let tokens = analyze_charabia_tokens(text)
-            .into_iter()
-            .enumerate()
-            .map(|(position, token)| TantivyToken {
-                offset_from: token.byte_start,
-                offset_to: token.byte_end,
-                position,
-                text: token.text,
-                position_length: 1,
-            })
-            .collect();
-        VecTokenStream::new(tokens)
+        VecTokenStream::new(word_tokens(analyze_charabia_tokens(text)))
     }
 }
 

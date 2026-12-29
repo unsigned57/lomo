@@ -15,7 +15,7 @@ use crate::error::validation;
 use crate::query::{MemoFilters, MemoQueryBoundary, MemoSort, TagSelectionMode};
 use crate::schema::TOKENIZER_VERSION;
 
-use super::schema::{DOC_KIND_MEMO, SEARCH_SCHEMA_VERSION, SearchFields};
+use super::schema::{DOC_KIND_MEMO, SEARCH_SCHEMA_VERSION, SearchFields, short_prefix_key};
 use super::tokenizer::{analyze_charabia_tokens, analyze_cjk_bigrams, is_cjk, is_emoji_char};
 
 pub const MAX_SEARCH_QUERY_BYTES: usize = 4_096;
@@ -478,10 +478,7 @@ fn build_raw_path_clause(
             TermQuery::new(raw_term.clone(), IndexRecordOption::WithFreqs),
             BOOST_PATH_EXACT,
         ),
-        boosted(
-            prefix_range_query(fields.source_path_raw, raw_lower),
-            BOOST_PATH_PREFIX,
-        ),
+        prefix_query(fields, fields.source_path_raw, raw_lower, BOOST_PATH_PREFIX),
     ];
     if mode == StoreSearchMode::Fuzzy
         && let Some(distance) = fuzzy_edit_distance(raw_lower.chars().count())
@@ -562,7 +559,7 @@ fn build_charabia_cjk_branch(fields: &SearchFields, tokens: &[String]) -> Option
                     TermQuery::new(term, IndexRecordOption::WithFreqs),
                     exact_b,
                 ));
-                choices.push(boosted(prefix_range_query(field, single), prefix_b));
+                choices.push(prefix_query(fields, field, single, prefix_b));
             }
             Some(Box::new(BooleanQuery::union(choices)))
         }
@@ -676,18 +673,31 @@ fn build_word_or_emoji_query(
     }
 
     let mut branches: Vec<Box<dyn Query>> = Vec::new();
-    for (field, exact_b, prefix_b) in [
-        (fields.body_zh, BOOST_EXACT, BOOST_PREFIX),
-        (fields.tag_text, BOOST_EXACT, BOOST_PREFIX),
-        (fields.source_path_text, BOOST_PATH_EXACT, BOOST_PATH_PREFIX),
-        (fields.source_path_raw, BOOST_PATH_EXACT, BOOST_PATH_PREFIX),
+    let is_single_char = token.chars().count() == 1;
+    for (field, exact_b, prefix_b, allow_single_char_prefix) in [
+        (fields.body_zh, BOOST_EXACT, BOOST_PREFIX, true),
+        (fields.tag_text, BOOST_EXACT, BOOST_PREFIX, true),
+        (
+            fields.source_path_text,
+            BOOST_PATH_EXACT,
+            BOOST_PATH_PREFIX,
+            false,
+        ),
+        (
+            fields.source_path_raw,
+            BOOST_PATH_EXACT,
+            BOOST_PATH_PREFIX,
+            false,
+        ),
     ] {
         let term = Term::from_field_text(field, token);
         branches.push(boosted(
             TermQuery::new(term, IndexRecordOption::WithFreqs),
             exact_b,
         ));
-        branches.push(boosted(prefix_range_query(field, token), prefix_b));
+        if !is_single_char || allow_single_char_prefix {
+            branches.push(prefix_query(fields, field, token, prefix_b));
+        }
     }
 
     if mode == StoreSearchMode::Fuzzy {
@@ -700,15 +710,19 @@ fn build_word_or_emoji_query(
 fn append_fuzzy_branches(fields: &SearchFields, token: &str, branches: &mut Vec<Box<dyn Query>>) {
     let char_len = token.chars().count();
     if let Some(distance) = fuzzy_edit_distance(char_len) {
-        for (field, fuzzy_boost, prefix_boost) in [
-            (fields.body_zh, BOOST_FUZZY, BOOST_FUZZY_PREFIX),
-            (fields.tag_text, BOOST_FUZZY, BOOST_FUZZY_PREFIX),
+        for (field, fuzzy_boost, prefix_boost, allow_short_path_fuzzy) in [
+            (fields.body_zh, BOOST_FUZZY, BOOST_FUZZY_PREFIX, true),
+            (fields.tag_text, BOOST_FUZZY, BOOST_FUZZY_PREFIX, true),
             (
                 fields.source_path_text,
                 BOOST_PATH_FUZZY,
                 BOOST_PATH_FUZZY_PREFIX,
+                char_len >= 4,
             ),
         ] {
+            if !allow_short_path_fuzzy {
+                continue;
+            }
             let term = Term::from_field_text(field, token);
             let (query, boost) = if char_len >= 6 {
                 (
@@ -732,10 +746,14 @@ fn append_pinyin_branches(fields: &SearchFields, token: &str, branches: &mut Vec
         TermQuery::new(full_term.clone(), IndexRecordOption::WithFreqs),
         BOOST_PINYIN_EXACT,
     ));
-    branches.push(boosted(
-        prefix_range_query(fields.pinyin_full, token),
-        BOOST_PINYIN_PREFIX,
-    ));
+    if token.len() >= 2 {
+        branches.push(prefix_query(
+            fields,
+            fields.pinyin_full,
+            token,
+            BOOST_PINYIN_PREFIX,
+        ));
+    }
     if token.len() >= 4
         && let Some(dist) = fuzzy_edit_distance(token.len())
     {
@@ -750,19 +768,30 @@ fn append_pinyin_branches(fields: &SearchFields, token: &str, branches: &mut Vec
         TermQuery::new(initial_term, IndexRecordOption::WithFreqs),
         BOOST_PINYIN_EXACT,
     ));
-    branches.push(boosted(
-        prefix_range_query(fields.pinyin_initials, token),
+    branches.push(prefix_query(
+        fields,
+        fields.pinyin_initials,
+        token,
         BOOST_PINYIN_INITIAL_PREFIX,
     ));
 }
 
-/// Unbounded single-term FST prefix match without `PhrasePrefixQuery`'s `max_expansions` cutoff.
-fn prefix_range_query(field: Field, prefix: &str) -> InvertedIndexRangeQuery {
+/// A short prefix uses a single posting list, with the same constant score as a range.
+/// Longer prefixes keep the full dictionary interval so a late term can never be dropped.
+fn prefix_query(fields: &SearchFields, field: Field, prefix: &str, boost: f32) -> Box<dyn Query> {
+    let mut chars = prefix.chars();
+    if let (Some(first), second, None) = (chars.next(), chars.next(), chars.next()) {
+        let key = short_prefix_key(field, first, second);
+        return Box::new(ConstScoreQuery::new(
+            u64_term_query(fields.short_prefix, key),
+            boost,
+        ));
+    }
     let lower = Bound::Included(Term::from_field_text(field, prefix));
     let upper = next_utf8_prefix(prefix).map_or(Bound::Unbounded, |end| {
         Bound::Excluded(Term::from_field_text(field, &end))
     });
-    InvertedIndexRangeQuery::new(lower, upper)
+    boosted(InvertedIndexRangeQuery::new(lower, upper), boost)
 }
 
 fn next_utf8_prefix(prefix: &str) -> Option<String> {

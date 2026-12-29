@@ -6,7 +6,7 @@ pub mod query_builder;
 pub mod schema;
 pub mod tokenizer;
 
-pub use coordinator::{SearchCoordinator, SearchIndexStats, SearchPageRequest};
+pub use coordinator::{SearchCancelToken, SearchCoordinator, SearchIndexStats, SearchPageRequest};
 pub use query_builder::{
     MAX_PINYIN_QUERY_LEN, MAX_SEARCH_QUERY_BYTES, SearchChunkPlan, SearchQueryPlan, SearchSpanPlan,
     StoreSearchMode, fuzzy_edit_distance, is_pinyin_query_token,

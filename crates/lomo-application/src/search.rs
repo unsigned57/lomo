@@ -1,5 +1,6 @@
 //! Unified dual-mode Tantivy retrieval (`Fulltext` & `Fuzzy`) with epoch cancellation.
 
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use lomo_core::{LomoError, PageSize};
@@ -93,9 +94,13 @@ impl WorkspaceSession {
         request: &SearchRequest,
     ) -> Result<SearchOutcome<lomo_store::MemoCursorWindow>, LomoError> {
         self.search_if_current(request, || {
-            let page = self.with_reader(|reader| reader.search_window(store_request(request)))?;
-            self.maybe_compact_search_changelog()?;
-            Ok(page)
+            let cancel = lomo_store::SearchCancelToken::new(
+                Arc::clone(&self.search_epoch),
+                request.query_epoch,
+            );
+            self.with_search_reader(|reader| {
+                reader.search_window(store_request(request, Some(cancel)))
+            })
         })
     }
 
@@ -129,7 +134,16 @@ impl WorkspaceSession {
                 active_epoch: active,
             });
         }
-        let page = execute()?;
+        let page = match execute() {
+            Ok(page) => page,
+            Err(error) if error.code() == "search_cancelled" => {
+                return Ok(SearchOutcome::Discarded {
+                    query_epoch: request.query_epoch,
+                    active_epoch: self.search_epoch.load(Ordering::Acquire),
+                });
+            }
+            Err(error) => return Err(error),
+        };
         let current = self.search_epoch.load(Ordering::Acquire);
         if request.query_epoch < current {
             return Ok(SearchOutcome::Discarded {
@@ -169,9 +183,12 @@ pub(crate) fn validate_filters(filters: &MemoFilters) -> Result<(), LomoError> {
     }
     if let Some(tag) = &filters.tag {
         let source = format!("#{tag}");
-        let parsed =
-            lomo_workspace::render_markdown(&lomo_workspace::SourceBytes::try_from_str(&source)?)?;
-        if parsed.tag_names() != std::slice::from_ref(tag) {
+        let matches = lomo_workspace::iter_tag_matches(&source);
+        if matches.len() != 1
+            || matches
+                .first()
+                .is_none_or(|(name, start, end)| name != tag || *start != 0 || *end != source.len())
+        {
             return Err(validation(
                 "invalid_tag",
                 "tag filter must be one complete tag name without #",
@@ -181,7 +198,10 @@ pub(crate) fn validate_filters(filters: &MemoFilters) -> Result<(), LomoError> {
     Ok(())
 }
 
-fn store_request(request: &SearchRequest) -> SearchPageRequest<'_> {
+fn store_request(
+    request: &SearchRequest,
+    cancel: Option<lomo_store::SearchCancelToken>,
+) -> SearchPageRequest<'_> {
     let start = match (&request.anchor, request.cursor.as_ref(), request.backward) {
         (Some(anchor), None, false) => MemoQueryStart::AtMemo(anchor.as_str()),
         (None, Some(cursor), true) => MemoQueryStart::Before(cursor),
@@ -197,6 +217,7 @@ fn store_request(request: &SearchRequest) -> SearchPageRequest<'_> {
         boundary: None,
         start,
         page_size: request.page_size,
+        cancel,
     }
 }
 
@@ -204,8 +225,10 @@ fn execute_search(
     session: &WorkspaceSession,
     request: &SearchRequest,
 ) -> Result<SearchPage, LomoError> {
-    let search_page = session.with_reader(|reader| {
-        let page = reader.search_memos(store_request(request))?;
+    let cancel =
+        lomo_store::SearchCancelToken::new(Arc::clone(&session.search_epoch), request.query_epoch);
+    session.with_search_reader(|reader| {
+        let page = reader.search_memos(store_request(request, Some(cancel)))?;
         let total = page
             .items_before
             .saturating_add(u64::try_from(page.items.len()).unwrap_or(u64::MAX))
@@ -252,9 +275,7 @@ fn execute_search(
             items_after: page.items_after,
             total,
         })
-    })?;
-    session.maybe_compact_search_changelog()?;
-    Ok(search_page)
+    })
 }
 
 fn verify_version(expected: &MemoSummary, actual: &MemoSummary) -> Result<(), LomoError> {

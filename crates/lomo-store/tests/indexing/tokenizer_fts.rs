@@ -151,6 +151,7 @@ mod tests {
                     boundary: None,
                     start: MemoQueryStart::Head,
                     page_size: PageSize::new(10).expect("page"),
+                    cancel: None,
                 })
                 .expect("query")
         };
@@ -331,6 +332,7 @@ mod tests {
                 boundary: None,
                 start: MemoQueryStart::Head,
                 page_size: PageSize::new(10).expect("page"),
+                cancel: None,
             })
             .expect("reader initial search");
         assert_eq!(initial.items.len(), 1);
@@ -369,6 +371,7 @@ mod tests {
                 boundary: None,
                 start: MemoQueryStart::Head,
                 page_size: PageSize::new(10).expect("page"),
+                cancel: None,
             })
             .expect("incremental synced search");
         assert_eq!(updated.items.len(), 2);
@@ -387,6 +390,7 @@ mod tests {
                 boundary: None,
                 start: MemoQueryStart::Head,
                 page_size: PageSize::new(10).expect("page"),
+                cancel: None,
             })
             .expect("self-healed search");
         assert_eq!(healed.items.len(), 1);
@@ -475,6 +479,7 @@ mod tests {
                     boundary: None,
                     start: MemoQueryStart::Head,
                     page_size: PageSize::new(10).expect("page"),
+                    cancel: None,
                 },
             )
         });
@@ -527,6 +532,7 @@ mod tests {
                 boundary: None,
                 start: MemoQueryStart::Head,
                 page_size: PageSize::new(10).expect("page"),
+                cancel: None,
             })
             .expect("post-update alpha");
         assert_eq!(after_alpha.high_water_revision, 1);
@@ -556,6 +562,7 @@ mod tests {
                     boundary: None,
                     start: MemoQueryStart::Head,
                     page_size: PageSize::new(1).expect("page"),
+                    cancel: None,
                 })
                 .expect("first page");
             let cursor = page1.next_cursor.expect("page 1 next_cursor");
@@ -568,6 +575,7 @@ mod tests {
                     boundary: None,
                     start: MemoQueryStart::After(&cursor),
                     page_size: PageSize::new(1).expect("page"),
+                    cancel: None,
                 })
                 .expect_err("structurally different query must reject cursor");
             assert_eq!(
@@ -608,6 +616,7 @@ mod tests {
                 boundary: None,
                 start: MemoQueryStart::Head,
                 page_size: PageSize::new(10).expect("page"),
+                cancel: None,
             })
             .expect("9th chunk miss");
         assert!(miss.items.is_empty(), "9th chunk must not be ignored");
@@ -621,6 +630,7 @@ mod tests {
                 boundary: None,
                 start: MemoQueryStart::Head,
                 page_size: PageSize::new(10).expect("page"),
+                cancel: None,
             })
             .expect("9th chunk hit");
         assert_eq!(
@@ -637,6 +647,7 @@ mod tests {
                 boundary: None,
                 start: MemoQueryStart::Head,
                 page_size: PageSize::new(10).expect("page"),
+                cancel: None,
             })
             .expect("prefix query beyond 256 expansions");
         let tail_hit = prefix_hits
@@ -702,6 +713,7 @@ mod tests {
                 boundary: None,
                 start: MemoQueryStart::Head,
                 page_size: PageSize::new(10).expect("page"),
+                cancel: None,
             })
             .expect("subtree tag search");
         let subtree_ids: std::collections::BTreeSet<&str> = subtree
@@ -727,6 +739,7 @@ mod tests {
                 boundary: None,
                 start: MemoQueryStart::Head,
                 page_size: PageSize::new(10).expect("page"),
+                cancel: None,
             })
             .expect("exact alpha tag search");
         assert_eq!(
@@ -751,6 +764,7 @@ mod tests {
             boundary: None,
             start,
             page_size: PageSize::new(1).expect("page size"),
+            cancel: None,
         })
     }
 

@@ -13,10 +13,12 @@ use tantivy::schema::IndexRecordOption;
 use tantivy::{DocId, Score, Searcher, SegmentOrdinal, SegmentReader, Term};
 
 use crate::cursor::PageCursor;
-use crate::error::{corruption, storage, validation};
+use crate::error::{cancelled, corruption, storage, validation};
 use crate::query::{
     MemoQueryBoundary, MemoQueryStart, MemoSort, MemoSortField, MemoWindowSides, SortDirection,
 };
+
+use super::coordinator::SearchCancelToken;
 
 use super::schema::{
     FIELD_CREATED_AT_MS, FIELD_IS_PINNED, FIELD_MEMO_ID, FIELD_UPDATED_AT_MS, SearchFields,
@@ -333,7 +335,7 @@ pub(crate) fn review_month(
 ) -> Result<i64, lomo_core::LomoError> {
     let timestamp = jiff::Timestamp::from_millisecond(timestamp_ms)
         .map_err(|error| validation("invalid_review_timestamp", &error.to_string()))?;
-    let date = timestamp.to_zoned(zone.clone()).date();
+    let date = zone.to_datetime(timestamp).date();
     Ok(i64::from(date.year()) * 12 + i64::from(date.month()))
 }
 
@@ -358,6 +360,7 @@ pub fn collect_search_page(
     limit: usize,
     query_fingerprint: &str,
     high_water_revision: u64,
+    cancel: Option<SearchCancelToken>,
 ) -> Result<CollectedSearchPage, lomo_core::LomoError> {
     let evaluator = SortEvaluator::new(sort, has_query)?;
     let boundary_key = boundary.map(SortEvaluator::key_from_boundary);
@@ -400,6 +403,7 @@ pub fn collect_search_page(
         mode,
         bound_key,
         limit,
+        cancel,
     };
     let score_pruning = has_query
         && limit != 0
@@ -476,6 +480,7 @@ pub(crate) fn collect_search_walk(
         },
         bound_key,
         limit: limit + 1,
+        cancel: None,
     };
     let fruit = if has_query {
         searcher.search(query, &PrunedScoreCollector(&collector))
@@ -505,6 +510,7 @@ pub(crate) fn collect_search_window(
     limit: usize,
     fingerprint: &str,
     revision: u64,
+    cancel: Option<SearchCancelToken>,
 ) -> Result<(Vec<RankedDocKey>, bool, bool), lomo_core::LomoError> {
     let evaluator = SortEvaluator::new(sort, has_query)?;
     let (mode, bound_key) = match start {
@@ -531,6 +537,7 @@ pub(crate) fn collect_search_window(
         mode,
         bound_key,
         limit: limit + 1,
+        cancel,
     };
     let backwards = mode == CollectMode::ExclusiveBefore;
     let fruit = if has_query && !backwards {
@@ -588,6 +595,7 @@ pub fn collect_search_count(
         0,
         "",
         0,
+        None,
     )?;
     Ok(page.total)
 }
@@ -695,6 +703,7 @@ fn collect_all_matching_keys(
         mode: CollectMode::Head,
         bound_key: None,
         limit: usize::MAX,
+        cancel: None,
     };
     let fruit = searcher
         .search(query, &collector)
@@ -783,6 +792,7 @@ struct SearchPageCollector {
     mode: CollectMode,
     bound_key: Option<RankedDocKey>,
     limit: usize,
+    cancel: Option<SearchCancelToken>,
 }
 
 struct SearchPageFruit {
@@ -809,6 +819,8 @@ struct SegmentPageCollector {
     before_bound: u64,
     equal_bound: u64,
     scratch: Vec<u8>,
+    cancel: Option<SearchCancelToken>,
+    docs_checked: u32,
     error: Option<lomo_core::LomoError>,
 }
 
@@ -850,6 +862,8 @@ impl Collector for SearchPageCollector {
             before_bound: 0,
             equal_bound: 0,
             scratch: Vec::with_capacity(64),
+            cancel: self.cancel.clone(),
+            docs_checked: 0,
             error: None,
         })
     }
@@ -938,6 +952,20 @@ impl SegmentCollector for SegmentPageCollector {
         if self.error.is_some() {
             return;
         }
+        let checked = self.docs_checked;
+        self.docs_checked = checked.wrapping_add(1);
+        if checked.trailing_zeros() >= 6
+            && self
+                .cancel
+                .as_ref()
+                .is_some_and(SearchCancelToken::is_cancelled)
+        {
+            self.error = Some(cancelled(
+                "search_cancelled",
+                "superseded by a newer search epoch",
+            ));
+            return;
+        }
         let prefix = match self.extract_numeric_prefix(doc, score) {
             Ok(prefix) => prefix,
             Err(error) => {
@@ -987,6 +1015,9 @@ impl SegmentPageCollector {
         reason = "rank was widened from Tantivy's f32 score"
     )]
     fn pruning_threshold(&self) -> Score {
+        if self.error.is_some() {
+            return Score::INFINITY;
+        }
         if self.heap.len() == self.limit
             && let Some(rank) = self.heap.peek().and_then(|entry| entry.key.rank)
             && rank > f64::from(Score::MIN_POSITIVE)

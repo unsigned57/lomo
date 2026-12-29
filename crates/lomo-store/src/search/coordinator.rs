@@ -16,7 +16,7 @@ use tantivy::{Index, IndexReader, IndexWriter, ReloadPolicy, Searcher, TantivyDo
 use lomo_core::PageSize;
 
 use crate::cursor::PageCursor;
-use crate::error::{conflict, corruption, from_sqlite, storage, validation};
+use crate::error::{cancelled, conflict, corruption, from_sqlite, storage, validation};
 use crate::open::{compact_search_changelog, search_dir};
 use crate::query::{
     MemoFilters, MemoPage, MemoQuery, MemoQueryBoundary, MemoQueryStart, MemoSort, MemoSummary,
@@ -39,7 +39,8 @@ use super::schema::{
 
 const WRITER_HEAP_BYTES: usize = 15_000_000;
 const REBUILD_WRITER_HEAP_BYTES: usize = 64_000_000;
-const MAX_SEARCH_THREADS: usize = 4;
+const REBUILD_MEMOS_PER_THREAD: u16 = 512;
+const MAX_SEARCH_THREADS: u16 = 4;
 const MERGE_MIN_NUM_SEGMENTS: usize = 4;
 const CHANGELOG_COMPACTION_THRESHOLD: u64 = 1_024;
 const SNAPSHOT_ALIGN_ATTEMPTS: usize = 3;
@@ -60,8 +61,30 @@ pub struct SearchIndexStats {
     pub full_rebuilds: u64,
 }
 
+/// Cooperative cancellation token backed by the caller's monotonic search epoch.
+#[derive(Clone)]
+pub struct SearchCancelToken {
+    slot: Arc<AtomicU64>,
+    expected_epoch: u64,
+}
+
+impl SearchCancelToken {
+    #[must_use]
+    pub const fn new(slot: Arc<AtomicU64>, expected_epoch: u64) -> Self {
+        Self {
+            slot,
+            expected_epoch,
+        }
+    }
+
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        self.slot.load(Ordering::Relaxed) > self.expected_epoch
+    }
+}
+
 /// Request parameters for executing a paginated search inside [`SearchCoordinator`].
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct SearchPageRequest<'a> {
     pub text: Option<&'a str>,
     pub mode: StoreSearchMode,
@@ -70,6 +93,7 @@ pub struct SearchPageRequest<'a> {
     pub boundary: Option<&'a MemoQueryBoundary>,
     pub start: MemoQueryStart<'a>,
     pub page_size: PageSize,
+    pub cancel: Option<SearchCancelToken>,
 }
 
 struct LoadedSearchIndex {
@@ -265,42 +289,55 @@ impl SearchCoordinator {
         allow_compaction: bool,
         request: SearchPageRequest<'_>,
     ) -> Result<MemoPage, lomo_core::LomoError> {
-        if let Some(boundary) = request.boundary {
+        let SearchPageRequest {
+            text,
+            mode,
+            filters,
+            sort,
+            boundary,
+            start,
+            page_size,
+            cancel,
+        } = request;
+        if let Some(boundary) = boundary {
             boundary.validate()?;
         }
         let BuiltTantivyQuery {
             has_query,
             query_fingerprint_key,
             query,
-        } = build_tantivy_query(&self.fields, request.text, request.mode, request.filters)?;
+        } = build_tantivy_query(&self.fields, text, mode, filters)?;
 
-        let page_limit = usize::try_from(request.page_size.get())
+        let page_limit = usize::try_from(page_size.get())
             .map_err(|error| validation("invalid_page_size", &error.to_string()))?;
 
+        let cancel_check = cancel.clone();
         let (items, items_before, items_after, fingerprint, revision) = self
             .with_aligned_snapshot(
                 connection,
                 allow_compaction,
+                cancel_check.as_ref(),
                 |tx, _meta, loaded, revision| {
                     let fingerprint = search_fingerprint(
                         query_fingerprint_key.as_deref(),
-                        request.mode,
-                        request.filters,
-                        request.sort,
-                        request.boundary,
+                        mode,
+                        filters,
+                        sort,
+                        boundary,
                         &loaded.scoring_snapshot_key,
                     );
                     let collected = collect_search_page(
                         &loaded.searcher,
                         &self.fields,
                         query.as_ref(),
-                        request.sort,
+                        sort,
                         has_query,
-                        request.boundary,
-                        request.start,
+                        boundary,
+                        start,
                         page_limit,
                         &fingerprint,
                         revision,
+                        cancel,
                     )?;
                     let items = hydrate_summaries_in_order(tx, &collected.items, has_query)?;
                     Ok((
@@ -317,7 +354,7 @@ impl SearchCoordinator {
             items,
             items_before,
             items_after,
-            request.sort,
+            sort,
             fingerprint,
             revision,
         )
@@ -331,7 +368,17 @@ impl SearchCoordinator {
         connection: &Connection,
         request: SearchPageRequest<'_>,
     ) -> Result<crate::query::MemoCursorWindow, lomo_core::LomoError> {
-        if request.boundary.is_some() {
+        let SearchPageRequest {
+            text,
+            mode,
+            filters,
+            sort,
+            boundary,
+            start,
+            page_size,
+            cancel,
+        } = request;
+        if boundary.is_some() {
             return Err(validation(
                 "invalid_search_boundary",
                 "search windows use an unbounded query order",
@@ -341,48 +388,54 @@ impl SearchCoordinator {
             has_query,
             query_fingerprint_key,
             query,
-        } = build_tantivy_query(&self.fields, request.text, request.mode, request.filters)?;
-        let limit = usize::try_from(request.page_size.get())
+        } = build_tantivy_query(&self.fields, text, mode, filters)?;
+        let limit = usize::try_from(page_size.get())
             .map_err(|error| validation("invalid_page_size", &error.to_string()))?;
-        self.with_aligned_snapshot(connection, false, |tx, _meta, loaded, revision| {
-            let fingerprint = search_fingerprint(
-                query_fingerprint_key.as_deref(),
-                request.mode,
-                request.filters,
-                request.sort,
-                None,
-                &loaded.scoring_snapshot_key,
-            );
-            let (keys, has_before, has_after) = collect_search_window(
-                &loaded.searcher,
-                &self.fields,
-                query.as_ref(),
-                request.sort,
-                has_query,
-                request.start,
-                limit,
-                &fingerprint,
-                revision,
-            )?;
-            let items = hydrate_summaries_in_order(tx, &keys, has_query)?;
-            let make_cursor =
-                |memo| page_cursor_for(memo, request.sort, fingerprint.clone(), revision);
-            let prev_cursor = items
-                .first()
-                .filter(|_| has_before)
-                .map(make_cursor)
-                .transpose()?;
-            let next_cursor = items
-                .last()
-                .filter(|_| has_after)
-                .map(make_cursor)
-                .transpose()?;
-            Ok(crate::query::MemoCursorWindow {
-                items,
-                next_cursor,
-                prev_cursor,
-            })
-        })
+        let cancel_check = cancel.clone();
+        self.with_aligned_snapshot(
+            connection,
+            false,
+            cancel_check.as_ref(),
+            |tx, _meta, loaded, revision| {
+                let fingerprint = search_fingerprint(
+                    query_fingerprint_key.as_deref(),
+                    mode,
+                    filters,
+                    sort,
+                    None,
+                    &loaded.scoring_snapshot_key,
+                );
+                let (keys, has_before, has_after) = collect_search_window(
+                    &loaded.searcher,
+                    &self.fields,
+                    query.as_ref(),
+                    sort,
+                    has_query,
+                    start,
+                    limit,
+                    &fingerprint,
+                    revision,
+                    cancel,
+                )?;
+                let items = hydrate_summaries_in_order(tx, &keys, has_query)?;
+                let make_cursor = |memo| page_cursor_for(memo, sort, fingerprint.clone(), revision);
+                let prev_cursor = items
+                    .first()
+                    .filter(|_| has_before)
+                    .map(make_cursor)
+                    .transpose()?;
+                let next_cursor = items
+                    .last()
+                    .filter(|_| has_after)
+                    .map(make_cursor)
+                    .transpose()?;
+                Ok(crate::query::MemoCursorWindow {
+                    items,
+                    next_cursor,
+                    prev_cursor,
+                })
+            },
+        )
     }
 
     /// Walks one aligned page expecting an exact SQLite `expected_revision` (matching `StoreReader`).
@@ -416,6 +469,7 @@ impl SearchCoordinator {
         self.with_aligned_snapshot(
             connection,
             allow_compaction,
+            None,
             |tx, _meta, loaded, revision| {
                 if revision != expected_revision {
                     return Err(conflict(
@@ -472,15 +526,20 @@ impl SearchCoordinator {
             mode,
             &query.filters,
         )?;
-        self.with_aligned_snapshot(connection, allow_compaction, |_tx, _meta, loaded, _rev| {
-            collect_search_count(
-                &loaded.searcher,
-                &self.fields,
-                built.query.as_ref(),
-                &query.sort,
-                None,
-            )
-        })
+        self.with_aligned_snapshot(
+            connection,
+            allow_compaction,
+            None,
+            |_tx, _meta, loaded, _rev| {
+                collect_search_count(
+                    &loaded.searcher,
+                    &self.fields,
+                    built.query.as_ref(),
+                    &query.sort,
+                    None,
+                )
+            },
+        )
     }
 
     /// Computes live `above` and `below` ids for bounded window refresh across both search modes.
@@ -511,24 +570,30 @@ impl SearchCoordinator {
             mode,
             &query.filters,
         )?;
-        self.with_aligned_snapshot(connection, allow_compaction, |_tx, _meta, loaded, _rev| {
-            collect_window_sides(
-                &loaded.searcher,
-                &self.fields,
-                built.query.as_ref(),
-                &query.sort,
-                built.has_query,
-                memo_ids,
-                head,
-                tail,
-            )
-        })
+        self.with_aligned_snapshot(
+            connection,
+            allow_compaction,
+            None,
+            |_tx, _meta, loaded, _rev| {
+                collect_window_sides(
+                    &loaded.searcher,
+                    &self.fields,
+                    built.query.as_ref(),
+                    &query.sort,
+                    built.has_query,
+                    memo_ids,
+                    head,
+                    tail,
+                )
+            },
+        )
     }
 
     fn with_aligned_snapshot<F, T>(
         &self,
         connection: &Connection,
         allow_compaction: bool,
+        cancel: Option<&SearchCancelToken>,
         action: F,
     ) -> Result<T, lomo_core::LomoError>
     where
@@ -539,8 +604,32 @@ impl SearchCoordinator {
             u64,
         ) -> Result<T, lomo_core::LomoError>,
     {
-        for _attempt in 0..SNAPSHOT_ALIGN_ATTEMPTS {
-            let loaded = self.ensure_synced(connection, allow_compaction)?;
+        for attempt in 0..=SNAPSHOT_ALIGN_ATTEMPTS {
+            if cancel.is_some_and(SearchCancelToken::is_cancelled) {
+                return Err(cancelled(
+                    "search_cancelled",
+                    "superseded by a newer search epoch",
+                ));
+            }
+            // Pin the searcher first. On a warm hit all version checks and hydration use
+            // the same SQLite snapshot, even if another thread publishes an update meanwhile.
+            let loaded = if attempt == 0 {
+                let Some(current) = self
+                    .read_loaded()
+                    .filter(|index| self.generation_exists(index))
+                else {
+                    continue;
+                };
+                current
+            } else {
+                self.ensure_synced(connection, allow_compaction)?
+            };
+            if cancel.is_some_and(SearchCancelToken::is_cancelled) {
+                return Err(cancelled(
+                    "search_cancelled",
+                    "superseded by a newer search epoch",
+                ));
+            }
             let tx = connection
                 .unchecked_transaction()
                 .map_err(|error| from_sqlite(&error))?;
@@ -551,6 +640,14 @@ impl SearchCoordinator {
                 let revision = meta.high_water_revision;
                 let result = action(&tx, &meta, &loaded, revision)?;
                 drop(tx);
+                if attempt == 0 {
+                    self.handle_post_sync_compaction(
+                        connection,
+                        allow_compaction,
+                        &meta,
+                        meta.max_seq,
+                    )?;
+                }
                 return Ok(result);
             }
             drop(tx);
@@ -559,6 +656,12 @@ impl SearchCoordinator {
             "stale_snapshot",
             "search index alignment did not stabilize after concurrent writes",
         ))
+    }
+
+    fn generation_exists(&self, index: &LoadedSearchIndex) -> bool {
+        generation_dir(&self.workspace_root, &index.watermark.search_generation)
+            .join("meta.json")
+            .is_file()
     }
 
     fn ensure_synced(
@@ -570,9 +673,7 @@ impl SearchCoordinator {
             let meta = read_sqlite_search_meta(connection)?;
             if meta.search_generation == existing.watermark.search_generation
                 && meta.max_seq == existing.watermark.synced_seq
-                && generation_dir(&self.workspace_root, &existing.watermark.search_generation)
-                    .join("meta.json")
-                    .is_file()
+                && self.generation_exists(&existing)
             {
                 self.handle_post_sync_compaction(
                     connection,
@@ -595,18 +696,14 @@ impl SearchCoordinator {
         let meta = read_sqlite_search_meta(&tx)?;
 
         if let Some(existing) = self.read_loaded() {
-            let exists_on_disk =
-                generation_dir(&self.workspace_root, &existing.watermark.search_generation)
-                    .join("meta.json")
-                    .is_file();
-            if !exists_on_disk {
+            if !self.generation_exists(&existing) {
                 self.write_loaded(None);
             } else if existing.watermark.search_generation == meta.search_generation
                 && existing.watermark.synced_seq <= meta.max_seq
                 && !changelog_has_gap(&meta, existing.watermark.synced_seq)
             {
+                drop(tx);
                 if meta.max_seq == existing.watermark.synced_seq {
-                    drop(tx);
                     self.handle_post_sync_compaction(
                         connection,
                         allow_compaction,
@@ -615,8 +712,7 @@ impl SearchCoordinator {
                     )?;
                     return Ok(existing);
                 }
-                let updated = self.apply_incremental_sync(&tx, &meta, &existing)?;
-                drop(tx);
+                let updated = self.apply_incremental_sync(connection, &meta, &existing)?;
                 self.write_loaded(Some(Arc::clone(&updated)));
                 self.handle_post_sync_compaction(
                     connection,
@@ -643,8 +739,8 @@ impl SearchCoordinator {
                 return Ok(shared);
             }
             if !changelog_has_gap(&meta, opened.watermark.synced_seq) {
-                let updated = self.apply_incremental_sync(&tx, &meta, &Arc::new(opened))?;
                 drop(tx);
+                let updated = self.apply_incremental_sync(connection, &meta, &Arc::new(opened))?;
                 self.cleanup_stale_generations(&meta.search_generation);
                 self.write_loaded(Some(Arc::clone(&updated)));
                 self.handle_post_sync_compaction(
@@ -657,8 +753,8 @@ impl SearchCoordinator {
             }
         }
 
-        let rebuilt = Arc::new(self.rebuild_generation(&tx, &meta)?);
         drop(tx);
+        let rebuilt = Arc::new(self.rebuild_generation(connection, &meta)?);
         self.cleanup_stale_generations(&meta.search_generation);
         self.write_loaded(Some(Arc::clone(&rebuilt)));
         self.handle_post_sync_compaction(
@@ -812,23 +908,43 @@ impl SearchCoordinator {
         meta: &SqliteSearchMeta,
         current: &Arc<LoadedSearchIndex>,
     ) -> Result<Arc<LoadedSearchIndex>, lomo_core::LomoError> {
-        let dirty_ids =
-            read_dirty_memo_ids(connection, current.watermark.synced_seq, meta.max_seq)?;
         let writer = create_writer(&current.index)?;
-        for chunk in dirty_ids.chunks(DIRTY_BATCH_SIZE) {
-            for memo_id in chunk {
+        let mut cursor = current.watermark.synced_seq;
+        while cursor < meta.max_seq {
+            let tx = connection
+                .unchecked_transaction()
+                .map_err(|error| from_sqlite(&error))?;
+            let batch = read_sqlite_search_meta(&tx)?;
+            if batch.search_generation != meta.search_generation
+                || batch.max_seq < meta.max_seq
+                || changelog_has_gap(&batch, cursor)
+            {
+                return Err(conflict(
+                    "stale_snapshot",
+                    "search changelog changed during incremental sync",
+                ));
+            }
+            let (next, dirty_ids) = read_dirty_memo_ids(&tx, cursor, meta.max_seq)?;
+            let mut dirty_rows = Vec::with_capacity(dirty_ids.len());
+            stream_indexable_rows_by_ids(&tx, &dirty_ids, |row| {
+                dirty_rows.push(row);
+                Ok(())
+            })?;
+            // Release the WAL read mark before tokenization, backpressure, and writer I/O.
+            drop(tx);
+            for memo_id in &dirty_ids {
                 let _op = writer.delete_term(Term::from_field_text(self.fields.memo_id, memo_id));
             }
-            stream_indexable_rows_by_ids(connection, chunk, |row| {
-                let doc = build_memo_document(&self.fields, &row);
+            for row in &dirty_rows {
+                let doc = build_memo_document(&self.fields, row);
                 let _op = writer.add_document(doc).map_err(|error| {
                     storage(
                         "tantivy_add_doc_failed",
                         &format!("failed adding updated memo doc: {error}"),
                     )
                 })?;
-                Ok(())
-            })?;
+            }
+            cursor = next;
         }
         let watermark = Watermark {
             search_generation: meta.search_generation.clone(),
@@ -924,20 +1040,40 @@ impl SearchCoordinator {
                 )
             })?;
         register_tokenizers(&index);
-        let rebuild_threads = search_parallelism()?;
-        let writer = create_parallel_writer(&index, rebuild_threads, REBUILD_WRITER_HEAP_BYTES)?;
+        let writer = create_rebuild_writer(&index, connection)?;
 
-        stream_all_indexable_rows(connection, |row| {
-            let _op = writer
-                .add_document(build_memo_document(&self.fields, &row))
-                .map_err(|error| {
-                    storage(
-                        "tantivy_add_doc_failed",
-                        &format!("failed indexing memo row: {error}"),
-                    )
-                })?;
-            Ok(())
-        })?;
+        let mut after_memo_id: Option<String> = None;
+        loop {
+            let tx = connection
+                .unchecked_transaction()
+                .map_err(|error| from_sqlite(&error))?;
+            let page_meta = read_sqlite_search_meta(&tx)?;
+            if page_meta.search_generation != meta.search_generation {
+                return Err(conflict(
+                    "stale_snapshot",
+                    "search generation changed during Tantivy rebuild",
+                ));
+            }
+            let page = read_indexable_rows_page(&tx, after_memo_id.as_deref(), DIRTY_BATCH_SIZE)?;
+            drop(tx);
+            let Some(last) = page.last() else {
+                break;
+            };
+            after_memo_id = Some(last.memo_id.clone());
+            for row in &page {
+                let _op = writer
+                    .add_document(build_memo_document(&self.fields, row))
+                    .map_err(|error| {
+                        storage(
+                            "tantivy_add_doc_failed",
+                            &format!("failed indexing memo row: {error}"),
+                        )
+                    })?;
+            }
+            if page.len() < DIRTY_BATCH_SIZE {
+                break;
+            }
+        }
         let watermark = Watermark {
             search_generation: meta.search_generation.clone(),
             schema_version: SEARCH_SCHEMA_VERSION,
@@ -1059,7 +1195,7 @@ impl SearchCoordinator {
 
 fn search_parallelism() -> Result<usize, lomo_core::LomoError> {
     std::thread::available_parallelism()
-        .map(|workers| workers.get().min(MAX_SEARCH_THREADS))
+        .map(|workers| workers.get().min(usize::from(MAX_SEARCH_THREADS)))
         .map_err(|error| storage("search_parallelism_failed", &error.to_string()))
 }
 
@@ -1096,6 +1232,26 @@ fn generation_dir(workspace_root: &Path, generation: &str) -> PathBuf {
 
 fn create_writer(index: &Index) -> Result<IndexWriter, lomo_core::LomoError> {
     create_parallel_writer(index, 1, WRITER_HEAP_BYTES)
+}
+
+fn create_rebuild_writer(
+    index: &Index,
+    connection: &Connection,
+) -> Result<IndexWriter, lomo_core::LomoError> {
+    // Starting and committing several tiny segments costs more than a single writer on
+    // small collections. This bounded probe only sizes the writer. All rows are still
+    // streamed and validated against the same search generation during the rebuild.
+    let rows: u16 = connection
+        .query_row(
+            "SELECT count(*) FROM (SELECT 1 FROM memo LIMIT ?1)",
+            [REBUILD_MEMOS_PER_THREAD * MAX_SEARCH_THREADS],
+            |row| row.get(0),
+        )
+        .map_err(|error| from_sqlite(&error))?;
+    let partitions = usize::from(rows.div_ceil(REBUILD_MEMOS_PER_THREAD).max(1));
+    let threads = search_parallelism()?.min(partitions);
+    let heap_bytes = REBUILD_WRITER_HEAP_BYTES / usize::from(MAX_SEARCH_THREADS) * partitions;
+    create_parallel_writer(index, threads, heap_bytes)
 }
 
 fn create_parallel_writer(
@@ -1164,7 +1320,9 @@ fn read_sqlite_search_meta(
     };
     let (max_seq_i64, min_seq_i64): (i64, i64) = connection
         .query_row(
-            "SELECT COALESCE(MAX(seq), 0), COALESCE(MIN(seq), 0) FROM search_changelog",
+            // Separate extrema let SQLite use the rowid endpoints instead of scanning the log.
+            "SELECT COALESCE((SELECT MAX(seq) FROM search_changelog), 0), \
+                    COALESCE((SELECT MIN(seq) FROM search_changelog), 0)",
             [],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
@@ -1204,7 +1362,7 @@ fn read_dirty_memo_ids(
     connection: &Connection,
     after_seq: u64,
     through_seq: u64,
-) -> Result<Vec<String>, lomo_core::LomoError> {
+) -> Result<(u64, Vec<String>), lomo_core::LomoError> {
     let after = i64::try_from(after_seq).map_err(|error| {
         corruption(
             "invalid_changelog_seq",
@@ -1218,43 +1376,113 @@ fn read_dirty_memo_ids(
         )
     })?;
     let mut stmt = connection
-        .prepare(
-            "SELECT DISTINCT memo_id FROM search_changelog WHERE seq > ?1 AND seq <= ?2 ORDER BY memo_id ASC",
+        .prepare_cached(
+            "SELECT seq, memo_id FROM search_changelog WHERE seq > ?1 AND seq <= ?2 ORDER BY seq LIMIT ?3",
         )
         .map_err(|error| from_sqlite(&error))?;
+    let limit = i64::try_from(DIRTY_BATCH_SIZE)
+        .map_err(|error| corruption("invalid_search_page_limit", &error.to_string()))?;
     let rows = stmt
-        .query_map(params![after, through], |row| row.get::<_, String>(0))
+        .query_map(params![after, through, limit], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })
         .map_err(|error| from_sqlite(&error))?;
-    let mut ids = Vec::new();
+    let mut ids = Vec::with_capacity(DIRTY_BATCH_SIZE);
+    let mut next = after_seq;
     for row in rows {
-        ids.push(row.map_err(|error| from_sqlite(&error))?);
+        let (seq, id) = row.map_err(|error| from_sqlite(&error))?;
+        next = u64::try_from(seq)
+            .map_err(|error| corruption("invalid_changelog_seq", &error.to_string()))?;
+        ids.push(id);
     }
-    Ok(ids)
+    if next == after_seq {
+        return Err(conflict("stale_snapshot", "missing search changelog range"));
+    }
+    // Multiple triggers may touch one note. A later batch deletes any prior version before
+    // re-adding it. This keeps memory bounded even when all changed notes are distinct.
+    ids.sort_unstable();
+    ids.dedup();
+    Ok((next, ids))
 }
 
-fn stream_all_indexable_rows(
+fn read_indexable_rows_page(
     connection: &Connection,
-    visit: impl FnMut(IndexableMemoRow) -> Result<(), lomo_core::LomoError>,
-) -> Result<(), lomo_core::LomoError> {
-    let mut tag_stmt = connection
-        .prepare(
-            "SELECT mt.memo_id, t.name \
-             FROM memo_tag mt JOIN tag t ON t.id = mt.tag_id \
-             ORDER BY mt.memo_id ASC",
+    after_memo_id: Option<&str>,
+    limit: usize,
+) -> Result<Vec<IndexableMemoRow>, lomo_core::LomoError> {
+    let limit_i64 = i64::try_from(limit).map_err(|error| {
+        corruption(
+            "invalid_search_page_limit",
+            &format!("page limit exceeds i64: {error}"),
         )
-        .map_err(|error| from_sqlite(&error))?;
-    let mut memo_stmt = connection
-        .prepare(
+    })?;
+    let mut memo_stmt = if after_memo_id.is_some() {
+        connection.prepare(
             "SELECT memo_id, source_path, COALESCE(lomo_read_body(body), body_preview), \
              has_todo, has_attachment, has_url, is_pinned, is_trashed, \
              pending_operation_id IS NOT NULL, created_at_ms, updated_at_ms \
              FROM memo \
-             ORDER BY memo_id ASC",
+             WHERE memo_id > ?1 \
+             ORDER BY memo_id ASC \
+             LIMIT ?2",
+        )
+    } else {
+        connection.prepare(
+            "SELECT memo_id, source_path, COALESCE(lomo_read_body(body), body_preview), \
+             has_todo, has_attachment, has_url, is_pinned, is_trashed, \
+             pending_operation_id IS NOT NULL, created_at_ms, updated_at_ms \
+             FROM memo \
+             ORDER BY memo_id ASC \
+             LIMIT ?1",
+        )
+    }
+    .map_err(|error| from_sqlite(&error))?;
+    let mut rows = Vec::with_capacity(limit);
+    let mut memo_rows = match after_memo_id {
+        Some(cursor) => memo_stmt.query(params![cursor, limit_i64]),
+        None => memo_stmt.query(params![limit_i64]),
+    }
+    .map_err(|error| from_sqlite(&error))?;
+    while let Some(memo_row) = memo_rows.next().map_err(|error| from_sqlite(&error))? {
+        rows.push(row_to_indexable(memo_row).map_err(|error| from_sqlite(&error))?);
+    }
+    drop(memo_rows);
+    let Some(first_id) = rows.first().map(|r| r.memo_id.as_str()) else {
+        return Ok(rows);
+    };
+    let Some(last_id) = rows.last().map(|r| r.memo_id.as_str()) else {
+        return Ok(rows);
+    };
+    let mut tag_stmt = connection
+        .prepare(
+            "SELECT mt.memo_id, t.name \
+             FROM memo_tag mt JOIN tag t ON t.id = mt.tag_id \
+             WHERE mt.memo_id >= ?1 AND mt.memo_id <= ?2 \
+             ORDER BY mt.memo_id ASC",
         )
         .map_err(|error| from_sqlite(&error))?;
-    let mut tag_rows = tag_stmt.query([]).map_err(|error| from_sqlite(&error))?;
-    let mut memo_rows = memo_stmt.query([]).map_err(|error| from_sqlite(&error))?;
-    stream_merge_joined_rows(&mut memo_rows, &mut tag_rows, visit)
+    let mut tag_rows = tag_stmt
+        .query(params![first_id, last_id])
+        .map_err(|error| from_sqlite(&error))?;
+    let mut pending_tag = next_tag_pair(&mut tag_rows)?;
+    for row in &mut rows {
+        while let Some((ref tag_memo_id, _)) = pending_tag {
+            match tag_memo_id.as_str().cmp(row.memo_id.as_str()) {
+                std::cmp::Ordering::Less => {
+                    pending_tag = next_tag_pair(&mut tag_rows)?;
+                }
+                std::cmp::Ordering::Equal => {
+                    if let Some((_id, tag)) = pending_tag.take() {
+                        row.tags.push(tag);
+                    }
+                    pending_tag = next_tag_pair(&mut tag_rows)?;
+                }
+                std::cmp::Ordering::Greater => break,
+            }
+        }
+        row.tags.sort();
+    }
+    Ok(rows)
 }
 
 fn stream_indexable_rows_by_ids(
