@@ -31,7 +31,7 @@ pub struct QueuedIntent {
 }
 struct EnqueuedIntent {
     since: Instant,
-    intent: QueuedIntent,
+    intent: Arc<QueuedIntent>,
 }
 enum ReplayState {
     Healthy,
@@ -139,14 +139,10 @@ impl WriteBehind {
         _held: &Exclusive<'_>,
         record: &OperationIntentRecord,
     ) -> Result<(), LomoError> {
-        let flush = {
-            let queue = self.shared.lock_queue()?;
-            !queue.intents.is_empty()
-                && !crate::write_batch::accepts(
-                    queue.intents.iter().map(|entry| &entry.intent.record),
-                    record,
-                )?
-        };
+        let pending = self.shared.snapshot_intents()?;
+        let flush = !pending.is_empty()
+            && !crate::write_batch::accepts(pending.iter().map(|intent| &intent.record), record)?;
+        drop(pending);
         if flush {
             self.shared.drain_for_caller()?;
         }
@@ -156,7 +152,7 @@ impl WriteBehind {
         let mut queue = self.shared.lock_queue()?;
         queue.intents.push_back(EnqueuedIntent {
             since: Instant::now(),
-            intent,
+            intent: Arc::new(intent),
         });
         if queue.worker.as_ref().is_some_and(JoinHandle::is_finished) {
             let worker = queue
@@ -309,6 +305,17 @@ impl Drop for WriteBehind {
     }
 }
 impl Shared {
+    /// Freeze only ownership under the queue mutex. The transaction gate serializes
+    /// application while readers may continue to observe pending sources and receipts.
+    fn snapshot_intents(&self) -> Result<Vec<Arc<QueuedIntent>>, LomoError> {
+        Ok(self
+            .lock_queue()?
+            .intents
+            .iter()
+            .map(|entry| Arc::clone(&entry.intent))
+            .collect())
+    }
+
     fn lock_queue(&self) -> Result<MutexGuard<'_, Queue>, LomoError> {
         self.queue
             .lock()
@@ -336,42 +343,37 @@ impl Shared {
     }
     fn drain(&self) -> Result<(), LomoError> {
         loop {
-            let records = {
-                let queue = self.lock_queue()?;
-                queue
-                    .intents
-                    .iter()
-                    .map(|entry| entry.intent.record.clone())
-                    .collect::<Vec<_>>()
-            };
-            if records.is_empty() {
+            let pending = self.snapshot_intents()?;
+            if pending.is_empty() {
                 self.lock_queue()?.replay = ReplayState::Healthy;
                 return Ok(());
             }
             let applied = crate::write_batch::apply_queued_prefix(
                 &WorkspaceIo::physical(&self.config, &self.executor),
                 &self.journal,
-                &records,
+                &pending,
             )?;
-            for _ in 0..applied {
+            for intent in pending.iter().take(applied) {
                 // Keep ownership queued until its durable receipt exists. A failed receipt write
                 // must not lose the member whose already-converged bytes recovery will verify.
-                let mut queue = self.lock_queue()?;
-                let entry = queue.intents.front().ok_or_else(|| {
-                    corruption(
-                        "write_behind_intent_missing",
-                        "applied queue member disappeared",
-                    )
-                })?;
-                self.journal.mark_committed(
-                    &entry.intent.record.operation_id,
-                    entry.intent.receipt.clone(),
-                )?;
+                self.journal
+                    .mark_committed(&intent.record.operation_id, intent.receipt.clone())?;
                 crate::media_plan::release_committed_artifacts(
-                    &entry.intent.record.operation_id,
-                    &entry.intent.record.files,
+                    &intent.record.operation_id,
+                    &intent.record.files,
                 );
-                crate::media_plan::discard_private_staging(&entry.intent.staging);
+                crate::media_plan::discard_private_staging(&intent.staging);
+                let mut queue = self.lock_queue()?;
+                if !queue
+                    .intents
+                    .front()
+                    .is_some_and(|entry| Arc::ptr_eq(&entry.intent, intent))
+                {
+                    return Err(corruption(
+                        "write_behind_intent_missing",
+                        "applied queue prefix changed before acknowledgement",
+                    ));
+                }
                 queue.intents.pop_front();
             }
         }

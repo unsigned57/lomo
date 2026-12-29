@@ -7,10 +7,14 @@ use crate::{
     resource::{MAX_TRANSACTION_BYTES, MAX_TRANSACTION_FILES},
     transaction::PlannedFile,
     workspace_io::WorkspaceIo,
+    write_behind::QueuedIntent,
 };
 use lomo_core::{LomoError, OperationId, RelativeWorkspacePath};
 use lomo_store::SafProjectionMutationKind;
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 pub fn is_document_edit(record: &OperationIntentRecord) -> bool {
     record.mutations.len() == 1
@@ -97,7 +101,9 @@ pub fn accepts<'a>(
     Ok(true)
 }
 
-fn compose(records: &[OperationIntentRecord]) -> Result<Vec<PlannedFile>, LomoError> {
+fn compose<'a>(
+    records: impl Iterator<Item = &'a OperationIntentRecord>,
+) -> Result<Vec<PlannedFile>, LomoError> {
     let mut files: BTreeMap<RelativeWorkspacePath, (usize, PlannedFile)> = BTreeMap::new();
     let mut position = 0;
     for record in records {
@@ -244,11 +250,14 @@ pub fn apply_pending_prefix(
         validate_edit(io, &next)?;
         records.push(next);
     }
-    apply_edits(io, &records)?;
+    apply_edits(io, records.iter())?;
     Ok(records.len())
 }
 
-fn apply_edits(io: &WorkspaceIo<'_>, records: &[OperationIntentRecord]) -> Result<(), LomoError> {
+fn apply_edits<'a>(
+    io: &WorkspaceIo<'_>,
+    records: impl Iterator<Item = &'a OperationIntentRecord>,
+) -> Result<(), LomoError> {
     let files = compose(records)?;
     let states = crate::write_behind::prepare_files(io, &files, 0)?;
     for (file, state) in files.iter().zip(&states) {
@@ -265,10 +274,11 @@ fn apply_edits(io: &WorkspaceIo<'_>, records: &[OperationIntentRecord]) -> Resul
 pub fn apply_queued_prefix(
     io: &WorkspaceIo<'_>,
     journal: &IntentJournal,
-    records: &[OperationIntentRecord],
+    pending: &[Arc<QueuedIntent>],
 ) -> Result<usize, LomoError> {
-    let first = records
-        .first()
+    let records = || pending.iter().map(|intent| &intent.record);
+    let first = records()
+        .next()
         .ok_or_else(|| corruption("invalid_edit_batch", "empty queued prefix"))?;
     if !is_document_edit(first) {
         let current = journal
@@ -278,11 +288,11 @@ pub fn apply_queued_prefix(
         return Ok(1);
     }
     let mut count = 1;
-    for record in records.iter().skip(1) {
+    for record in records().skip(1) {
         if !is_document_edit(record) || record.path != first.path {
             break;
         }
-        if !accepts(records.iter().take(count), record)? {
+        if !accepts(records().take(count), record)? {
             return Err(resource_limit(
                 "edit_batch_too_large",
                 "queued edit chain exceeds its admission budget",
@@ -290,11 +300,6 @@ pub fn apply_queued_prefix(
         }
         count += 1;
     }
-    apply_edits(
-        io,
-        records
-            .get(..count)
-            .ok_or_else(|| corruption("invalid_edit_batch", "queued prefix is incomplete"))?,
-    )?;
+    apply_edits(io, records().take(count))?;
     Ok(count)
 }
