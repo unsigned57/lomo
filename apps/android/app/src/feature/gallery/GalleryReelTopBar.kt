@@ -36,7 +36,7 @@ private const val GALLERY_REEL_TOP_BAR_GLASS_TINT_ALPHA = 0.24f
 
 @Composable
 internal fun GalleryReelTopBar(
-    hazeState: HazeState,
+    hazeState: HazeState?,
     onClose: () -> Unit,
     onShowMenu: (() -> Unit)?,
     modifier: Modifier = Modifier,
@@ -81,7 +81,7 @@ internal fun GalleryReelTopBar(
 
 @Composable
 private fun GalleryReelTopBarPillButton(
-    hazeState: HazeState,
+    hazeState: HazeState?,
     icon: LomoIcons,
     contentDescription: String,
     onClick: () -> Unit,
@@ -95,10 +95,14 @@ private fun GalleryReelTopBarPillButton(
         }
     }
     Surface(
-        color = Color.Transparent,
+        color = if (hazeState == null) surfaceColor.copy(alpha = 0.72f) else Color.Transparent,
         contentColor = MaterialTheme.colorScheme.onSurface,
         shape = AppShapes.Full,
-        modifier = Modifier.hazeGlass(input = HazeInput.Sources(hazeState), style = glassStyle),
+        modifier = if (hazeState != null) {
+            Modifier.hazeGlass(input = HazeInput.Sources(hazeState), style = glassStyle)
+        } else {
+            Modifier
+        },
     ) {
         LomoIconButton(
             onClick = onClick,

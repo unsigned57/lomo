@@ -269,7 +269,6 @@ private fun GalleryScreenContent(
             GalleryGridContent(
                 memos = displayState.memos,
                 onItemAccess = onItemAccess,
-                aspectByMemoId = displayState.aspectByMemoId,
                 onShowMenu = onShowMenu,
                 contentPadding =
                 PaddingValues(

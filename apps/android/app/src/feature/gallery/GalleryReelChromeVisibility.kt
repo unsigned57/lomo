@@ -10,9 +10,3 @@ fun toggleGalleryReelChromeVisibility(current: GalleryReelChromeVisibility): Gal
         GalleryReelChromeVisibility.Visible -> GalleryReelChromeVisibility.Hidden
         GalleryReelChromeVisibility.Hidden -> GalleryReelChromeVisibility.Visible
     }
-
-fun nextChromeVisibilityOnPageChange(current: GalleryReelChromeVisibility): GalleryReelChromeVisibility =
-    when (current) {
-        GalleryReelChromeVisibility.Visible -> GalleryReelChromeVisibility.Visible
-        GalleryReelChromeVisibility.Hidden -> GalleryReelChromeVisibility.Hidden
-    }

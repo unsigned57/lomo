@@ -89,7 +89,7 @@ internal fun resolveLaunchNavigationStep(target: LaunchNavigationTarget, current
 internal fun LomoNavHost(
     navController: NavHostController,
     lanShareEnabled: Boolean,
-    foregroundEntryId: Long = 0L,
+    foregroundEntryIdState: androidx.compose.runtime.State<Long>? = null,
     suppressForegroundAutoInput: Boolean = false,
     pendingLaunchNavigation: PendingLaunchNavigationRequest? = null,
     onConsumeLaunchNavigation: (Long) -> Unit = {},
@@ -111,7 +111,7 @@ internal fun LomoNavHost(
 
     ForegroundMainEntryObserver(
         currentRoute = currentRoute,
-        foregroundEntryId = foregroundEntryId,
+        foregroundEntryIdState = foregroundEntryIdState,
         suppressForegroundAutoInput = suppressForegroundAutoInput,
         onResolvedMainForegroundEntryId = { resolved -> mainForegroundEntryId = resolved },
     )
@@ -153,10 +153,11 @@ internal fun LomoNavHost(
 @Composable
 private fun ForegroundMainEntryObserver(
     currentRoute: String?,
-    foregroundEntryId: Long,
+    foregroundEntryIdState: androidx.compose.runtime.State<Long>?,
     suppressForegroundAutoInput: Boolean,
     onResolvedMainForegroundEntryId: (Long) -> Unit,
 ) {
+    val foregroundEntryId = foregroundEntryIdState?.value ?: 0L
     var evaluatedForegroundEntryId by remember { mutableLongStateOf(0L) }
     var mainForegroundEntryId by remember { mutableLongStateOf(0L) }
 
@@ -312,7 +313,6 @@ private fun LomoNavigationGraph(
     }
 }
 
-@OptIn(androidx.compose.animation.ExperimentalSharedTransitionApi::class)
 private fun NavGraphBuilder.addSharedTransitionDestinations(
     navContext: LomoNavigationContext,
     mainForegroundEntryId: Long,
@@ -350,42 +350,26 @@ private fun NavGraphBuilder.addSharedTransitionDestinations(
     }
 
     composable<NavRoute.DailyReview> {
-        val animatedVisibilityScope = this
-        androidx.compose.animation.SharedTransitionLayout {
-            val mainViewModel: MainViewModel = activityKoinViewModel()
-            ProvideSharedAnimationLocals(
-                sharedTransitionScope = this,
-                animatedVisibilityScope = animatedVisibilityScope,
-            ) {
-                com.lomo.app.feature.review.DailyReviewScreen(
-                    onBackClick = navContext.popBackStackSafely,
-                    onNavigateToImage = navContext.navigateToImage,
-                    onNavigateToShare = navContext.navigateToShare,
-                    lanShareEnabled = navContext.lanShareEnabled,
-                    onRequestFocusMemo = mainViewModel.requestFocusMemoInDefaultMainList,
-                    onNavigateToMain = { navContext.navController.popBackStackOrNavigateMain() },
-                )
-            }
-        }
+        val mainViewModel: MainViewModel = activityKoinViewModel()
+        com.lomo.app.feature.review.DailyReviewScreen(
+            onBackClick = navContext.popBackStackSafely,
+            onNavigateToImage = navContext.navigateToImage,
+            onNavigateToShare = navContext.navigateToShare,
+            lanShareEnabled = navContext.lanShareEnabled,
+            onRequestFocusMemo = mainViewModel.requestFocusMemoInDefaultMainList,
+            onNavigateToMain = { navContext.navController.popBackStackOrNavigateMain() },
+        )
     }
 
     composable<NavRoute.Gallery> {
-        val animatedVisibilityScope = this
-        androidx.compose.animation.SharedTransitionLayout {
-            val viewers = koinInject<ViewerRoutes>()
-            ProvideSharedAnimationLocals(
-                sharedTransitionScope = this,
-                animatedVisibilityScope = animatedVisibilityScope,
-            ) {
-                GalleryScreen(
-                    onBackClick = navContext.popBackStackSafely,
-                    onNavigateToReel = { navContext.navController.navigate(viewers.openGallery(it)) },
-                    onNavigateToShare = navContext.navigateToShare,
-                    onNavigateToMain = { navContext.navController.popBackStackOrNavigateMain() },
-                    lanShareEnabled = navContext.lanShareEnabled,
-                )
-            }
-        }
+        val viewers = koinInject<ViewerRoutes>()
+        GalleryScreen(
+            onBackClick = navContext.popBackStackSafely,
+            onNavigateToReel = { request -> navContext.navController.navigate(viewers.openGallery(request)) },
+            onNavigateToShare = navContext.navigateToShare,
+            onNavigateToMain = { navContext.navController.popBackStackOrNavigateMain() },
+            lanShareEnabled = navContext.lanShareEnabled,
+        )
     }
     addImageViewerDestination(
         transitions = navContext.transitions,
@@ -485,7 +469,6 @@ private fun NavGraphBuilder.addNonSharedDestinations(
     }
 }
 
-@OptIn(androidx.compose.animation.ExperimentalSharedTransitionApi::class)
 private fun NavGraphBuilder.addImageViewerDestination(
     transitions: NavigationTransitions,
     navController: NavHostController,
@@ -497,51 +480,43 @@ private fun NavGraphBuilder.addImageViewerDestination(
         popEnterTransition = transitions.imageViewerPopEnter,
         popExitTransition = transitions.imageViewerPopExit,
     ) { entry ->
-        val animatedVisibilityScope = this
-        androidx.compose.animation.SharedTransitionLayout {
-            val route = entry.toRoute<NavRoute.ImageViewer>()
-            val mainViewModel: MainViewModel = activityKoinViewModel()
-            val liveMemoFlow = androidx.compose.runtime.remember(mainViewModel, route.memoId) {
-                route.memoId?.let(mainViewModel.observeMemoUiModel)
-                    ?: kotlinx.coroutines.flow.flowOf(null)
+        val route = entry.toRoute<NavRoute.ImageViewer>()
+        val mainViewModel: MainViewModel = activityKoinViewModel()
+        val liveMemoFlow = androidx.compose.runtime.remember(mainViewModel, route.memoId) {
+            route.memoId?.let(mainViewModel.observeMemoUiModel)
+                ?: kotlinx.coroutines.flow.flowOf(null)
+        }
+        val liveMemo by liveMemoFlow.collectAsStateWithLifecycle(initialValue = null)
+        val decodedUrl = URLDecoder.decode(route.url, StandardCharsets.UTF_8.toString())
+        val viewers = koinInject<ViewerRoutes>()
+        val imagePayload = remember(viewers, route) { viewers.image(route) }
+        val imageUrls =
+            androidx.compose.runtime.remember(imagePayload, decodedUrl) {
+                imagePayload?.imageUrls
+                    ?: decodedUrl.takeIf(String::isNotBlank)?.let(::listOf).orEmpty()
             }
-            val liveMemo by liveMemoFlow.collectAsStateWithLifecycle(initialValue = null)
-            val decodedUrl = URLDecoder.decode(route.url, StandardCharsets.UTF_8.toString())
-            val viewers = koinInject<ViewerRoutes>()
-            val imagePayload = remember(viewers, route) { viewers.image(route) }
-            val imageUrls =
-                androidx.compose.runtime.remember(imagePayload, decodedUrl) {
-                    imagePayload?.imageUrls
-                        ?: decodedUrl.takeIf(String::isNotBlank)?.let(::listOf).orEmpty()
-                }
-            val singleMemoViewer =
-                androidx.compose.runtime.remember(
-                    imagePayload,
-                    imageUrls,
-                    route.initialIndex,
-                    liveMemo,
-                ) {
-                    buildSingleMemoGalleryReelRequest(
-                        sourceMemo = liveMemo ?: imagePayload?.memo,
-                        imageUrls = imageUrls,
-                        initialIndex = route.initialIndex,
-                    )
-                }
-            ProvideSharedAnimationLocals(
-                sharedTransitionScope = this,
-                animatedVisibilityScope = animatedVisibilityScope,
+        val singleMemoViewer =
+            androidx.compose.runtime.remember(
+                imagePayload,
+                imageUrls,
+                route.initialIndex,
+                liveMemo,
             ) {
-                GalleryReelScreen(
-                    onTagClick = { tag -> navController.navigate(NavRoute.Tag(tag)) },
-                    request = singleMemoViewer.request,
-                    viewerMode = GalleryReelMode.SingleMemo,
-                    memoChromeEnabled = singleMemoViewer.memoChromeEnabled,
-                    activeMemoDetail = singleMemoViewer.memoDetail,
-                    onBackClick = popBackStackSafely,
-                    onTodoClick = mainViewModel.updateMemo,
+                buildSingleMemoGalleryReelRequest(
+                    sourceMemo = liveMemo ?: imagePayload?.memo,
+                    imageUrls = imageUrls,
+                    initialIndex = route.initialIndex,
                 )
             }
-        }
+        GalleryReelScreen(
+            onTagClick = { tag -> navController.navigate(NavRoute.Tag(tag)) },
+            request = singleMemoViewer.request,
+            viewerMode = GalleryReelMode.SingleMemo,
+            memoChromeEnabled = singleMemoViewer.memoChromeEnabled,
+            memoDetail = { singleMemoViewer.memoDetail },
+            onBackClick = popBackStackSafely,
+            onTodoClick = mainViewModel.updateMemo,
+        )
     }
 }
 

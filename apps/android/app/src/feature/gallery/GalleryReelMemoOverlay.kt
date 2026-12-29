@@ -1,9 +1,6 @@
 package com.lomo.app.feature.gallery
 
 import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.animateContentSize
-import androidx.compose.animation.core.Transition
-import androidx.compose.animation.core.updateTransition
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
@@ -25,10 +22,12 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.key
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.lomo.app.feature.main.MemoUiModel
@@ -60,7 +59,7 @@ private enum class GalleryReelPanelMode {
 
 @Composable
 fun GalleryReelMemoOverlay(
-    hazeState: HazeState,
+    hazeState: HazeState?,
     onTagClick: (String) -> Unit,
     memo: MemoUiModel?,
     onTodoClick: (com.lomo.domain.model.Memo, com.lomo.domain.model.markdown.MarkdownSourceSpan) -> Unit,
@@ -69,14 +68,13 @@ fun GalleryReelMemoOverlay(
     imageIndicator: GalleryReelImageIndicatorState? = null,
 ) {
     val panelMode = rememberGalleryReelPanelMode(memo, showMemoDetails)
-    val panelTransition = updateTransition(targetState = panelMode, label = "GalleryReelPanelMode")
 
     Box(modifier = modifier.fillMaxWidth()) {
         GalleryReelPanelSurface(
             hazeState = hazeState,
             onTagClick = onTagClick,
             memo = memo,
-            panelTransition = panelTransition,
+            targetMode = panelMode,
             showMemoDetails = showMemoDetails,
             onTodoClick = onTodoClick,
             modifier = Modifier.align(Alignment.BottomCenter),
@@ -103,17 +101,16 @@ private fun galleryReelHasDisplayContent(plainText: String, tags: List<String>):
 
 @Composable
 private fun GalleryReelPanelSurface(
-    hazeState: HazeState,
+    hazeState: HazeState?,
     onTagClick: (String) -> Unit,
     memo: MemoUiModel?,
-    panelTransition: Transition<GalleryReelPanelMode>,
+    targetMode: GalleryReelPanelMode,
     showMemoDetails: Boolean,
     onTodoClick: (com.lomo.domain.model.Memo, com.lomo.domain.model.markdown.MarkdownSourceSpan) -> Unit,
     modifier: Modifier = Modifier,
     imageIndicator: GalleryReelImageIndicatorState? = null,
 ) {
     val motionScheme = LocalLomoMotion.current.layout
-    val targetMode = panelTransition.targetState
     val panelShape =
         if (targetMode == GalleryReelPanelMode.Content) {
             RoundedCornerShape(
@@ -123,7 +120,12 @@ private fun GalleryReelPanelSurface(
         } else {
             AppShapes.Full
         }
-    val surfaceColor = MaterialTheme.colorScheme.surfaceContainer
+    val colors = MaterialTheme.colorScheme
+    val dark = colors.surface.luminance() < colors.onSurface.luminance()
+    // Glass adds an edge highlight and transmits the bright photo underneath.
+    // Use the theme's opaque surface in dark and OLED modes.
+    val surfaceColor = if (dark) colors.surface else colors.surfaceContainer
+    val glassSource = hazeState?.takeUnless { dark }
     val glassStyle = remember(panelShape, surfaceColor) {
         GlassStyle.regular.then {
             shape(panelShape)
@@ -133,7 +135,11 @@ private fun GalleryReelPanelSurface(
     }
 
     Surface(
-        color = Color.Transparent,
+        color = when {
+            dark -> surfaceColor
+            glassSource == null -> surfaceColor.copy(alpha = 0.84f)
+            else -> Color.Transparent
+        },
         contentColor = MaterialTheme.colorScheme.onSurface,
         shape = panelShape,
         modifier =
@@ -151,15 +157,17 @@ private fun GalleryReelPanelSurface(
                         .navigationBarsPadding()
                 },
             )
-            .animateContentSize(
-                animationSpec =
-                motionScheme.defaultSpatialSpec(),
-                alignment = Alignment.BottomCenter,
-            )
-            .hazeGlass(input = HazeInput.Sources(hazeState), style = glassStyle),
+            .then(
+                if (glassSource != null) {
+                    Modifier.hazeGlass(input = HazeInput.Sources(glassSource), style = glassStyle)
+                } else {
+                    Modifier
+                },
+            ),
     ) {
         AnimatedContent(
             targetState = targetMode,
+            contentAlignment = Alignment.BottomCenter,
             transitionSpec = {
                 fadeIn(
                     animationSpec =
@@ -175,12 +183,14 @@ private fun GalleryReelPanelSurface(
             when (mode) {
                 GalleryReelPanelMode.Content ->
                     memo?.let { resolvedMemo ->
-                        GalleryReelTextPanelContent(
-                            onTagClick = onTagClick,
-                            memo = resolvedMemo,
-                            imageIndicator = imageIndicator,
-                            onTodoClick = onTodoClick,
-                        )
+                        key(resolvedMemo.memo.id) {
+                            GalleryReelTextPanelContent(
+                                onTagClick = onTagClick,
+                                memo = resolvedMemo,
+                                imageIndicator = imageIndicator,
+                                onTodoClick = onTodoClick,
+                            )
+                        }
                     }
 
                 GalleryReelPanelMode.Compact ->

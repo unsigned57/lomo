@@ -1,8 +1,8 @@
 package com.lomo.app.feature.gallery
 
-/** Mosaic geometry can reorder memos; paging demand uses their source indices. */
+/** Signal both ends of the visible composition to the paging source. */
 internal fun galleryBandPagingIndex(band: GalleryMosaicLayout, memoIndexById: Map<String, Int>): Int =
-    band.tiles.maxOf { memoIndexById.getValue(it.memoId) }
+    memoIndexById.getValue(band.tiles.last().memoId)
 
 internal fun galleryBandFirstPagingIndex(band: GalleryMosaicLayout, memoIndexById: Map<String, Int>): Int =
-    band.tiles.minOf { memoIndexById.getValue(it.memoId) }
+    memoIndexById.getValue(band.tiles.first().memoId)

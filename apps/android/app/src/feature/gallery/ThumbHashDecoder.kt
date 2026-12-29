@@ -24,15 +24,28 @@ private const val ALPHA_SHIFT = 24
 private const val RED_SHIFT = 16
 private const val GREEN_SHIFT = 8
 
-private val thumbHashBitmaps = LruCache<List<Byte>, ImageBitmap>(THUMBHASH_BITMAP_CACHE_LIMIT)
+private class ThumbHashCacheKey(private val bytes: ByteArray) {
+    private val cachedHash: Int = bytes.contentHashCode()
+
+    override fun equals(other: Any?): Boolean = other is ThumbHashCacheKey && bytes.contentEquals(other.bytes)
+
+    override fun hashCode(): Int = cachedHash
+}
+
+private val thumbHashBitmaps = LruCache<ThumbHashCacheKey, ImageBitmap>(THUMBHASH_BITMAP_CACHE_LIMIT)
 
 internal fun clearThumbHashCache() {
     thumbHashBitmaps.evictAll()
 }
 
+internal fun peekThumbHashBitmap(hash: ByteArray): ImageBitmap? {
+    if (hash.size !in THUMBHASH_MIN_HEADER_BYTES..THUMBHASH_MAX_BYTES) return null
+    return thumbHashBitmaps[ThumbHashCacheKey(hash)]
+}
+
 internal fun decodeThumbHashBitmap(hash: ByteArray): ImageBitmap? {
     if (hash.size !in THUMBHASH_MIN_HEADER_BYTES..THUMBHASH_MAX_BYTES) return null
-    val cacheKey = hash.toList()
+    val cacheKey = ThumbHashCacheKey(hash.copyOf())
     thumbHashBitmaps[cacheKey]?.let { return it }
     val decoded = decodeThumbHashRgba(hash) ?: return null
     val bitmap = Bitmap.createBitmap(decoded.argb, decoded.width, decoded.height, Bitmap.Config.ARGB_8888)

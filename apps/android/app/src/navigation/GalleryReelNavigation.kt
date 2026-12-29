@@ -3,11 +3,8 @@ package com.lomo.app.navigation
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.runtime.setValue
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.navigation.NavGraphBuilder
 import androidx.navigation.NavHostController
@@ -60,11 +57,6 @@ internal fun NavGraphBuilder.addGalleryReelDestination(
         val request = remember(selection, liveGalleryItems) { selection.request(liveGalleryItems) }
             ?: return@composable
 
-        var activeMemoId by rememberSaveable(route.payloadKey) {
-            mutableStateOf(request.entries.getOrNull(request.initialMemoIndex)?.memoId.orEmpty())
-        }
-        val activeMemoDetail = collectGalleryMemoDetail(mainViewModel, activeMemoId)
-
         CompositionLocalProvider(
             com.lomo.ui.util.LocalAnimatedVisibilityScope provides this,
         ) {
@@ -90,8 +82,7 @@ internal fun NavGraphBuilder.addGalleryReelDestination(
                     onTagClick = { tag -> navController.navigate(NavRoute.Tag(tag)) },
                     request = request,
                     viewerMode = GalleryReelMode.Gallery,
-                    activeMemoDetail = activeMemoDetail,
-                    onActiveMemoIdChanged = { memoId -> activeMemoId = memoId },
+                    memoDetail = { memoId -> collectGalleryMemoDetail(mainViewModel, memoId) },
                     onMemoAccess = { memoId -> accessGalleryMemo(galleryItems, memoId) },
                     onBackClick = popBackStackSafely,
                     onTodoClick = mainViewModel.updateMemo,

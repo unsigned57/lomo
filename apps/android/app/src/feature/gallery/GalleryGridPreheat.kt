@@ -77,7 +77,7 @@ private data class GalleryBandViewport(val firstVisible: Int, val visibleCount: 
 private const val GALLERY_TILE_SPAN_DENOMINATOR = 2
 private const val GALLERY_TILE_PRELOAD_MIN_EDGE_PX = 96
 
-/** A hero tile spans at most half the mosaic's twelve columns; preheat at that footprint. */
+/** Keep speculative decodes at half the viewport. Visible tiles request their measured size. */
 private fun resolveGalleryTilePreloadSize(viewportWidthPx: Int): FeedImagePreloadSize {
     val edgePx = (viewportWidthPx / GALLERY_TILE_SPAN_DENOMINATOR).coerceAtLeast(GALLERY_TILE_PRELOAD_MIN_EDGE_PX)
     return FeedImagePreloadSize(widthPx = edgePx, heightPx = edgePx)

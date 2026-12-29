@@ -10,19 +10,25 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
@@ -39,16 +45,22 @@ import com.lomo.app.feature.image.lomoSizedImageRequest
 import com.lomo.app.presentation.markdown.MemoVideoPoster
 import com.lomo.app.util.isVideoAttachment
 import com.lomo.domain.model.ImagePreviewTier
+import com.lomo.domain.usecase.DispatcherProvider
 import com.lomo.ui.benchmark.benchmarkAnchor
+import com.lomo.ui.component.image.ImageLayoutRatios
 import com.lomo.ui.component.image.RetainedAsyncImage
 import com.lomo.ui.component.image.imagePreviewTier
+import com.lomo.ui.icon.LomoIcon
+import com.lomo.ui.icon.LomoIcons
 import com.lomo.ui.theme.AppShapes
 import com.lomo.ui.util.LocalAppHapticFeedback
-import kotlinx.collections.immutable.ImmutableMap
-import kotlin.math.max
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.withContext
+import org.koin.compose.koinInject
+import kotlin.math.roundToInt
 
-private val GALLERY_GRID_ITEM_SPACING = 6.dp
-private val GALLERY_GRID_CELL_SHAPE = AppShapes.Large
+private val GALLERY_GRID_ITEM_SPACING = 8.dp
+private val GALLERY_GRID_CELL_SHAPE = AppShapes.LargeIncreased
 private const val GALLERY_MOSAIC_CONTENT_TYPE = "gallery-mosaic"
 
 @OptIn(ExperimentalFoundationApi::class)
@@ -56,22 +68,41 @@ private const val GALLERY_MOSAIC_CONTENT_TYPE = "gallery-mosaic"
 fun GalleryGridContent(
     memos: List<GalleryUiItem>,
     onItemAccess: (Int) -> Unit,
-    aspectByMemoId: ImmutableMap<String, Float>,
     contentPadding: PaddingValues,
     onCellClick: (GallerySelection) -> Unit,
     onShowMenu: (GalleryUiItem) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val memoIndexById = remember(memos) { memos.withIndex().associate { it.value.memoId to it.index } }
-    val memoById = remember(memos) { memos.associateBy { item -> item.memoId } }
+    val memoIndexById = remember(memos) {
+        buildMap(memos.size) { memos.forEachIndexed { index, item -> put(item.memoId, index) } }
+    }
+    val ratios = remember(memos) {
+        val known = mutableStateMapOf<String, Float>()
+        for (item in memos) {
+            val ratio = item.primaryImageGeometry?.aspectRatio
+                ?: item.imageUrls.firstOrNull()?.let(ImageLayoutRatios::get)
+            if (ratio != null) known[item.memoId] = ratio
+        }
+        known
+    }
+    val aspectByMemoId = ratios.toMap()
+    val mosaicPlanner = remember { IncrementalGalleryMosaicPlanner() }
+    val decodeDispatcher = koinInject<DispatcherProvider>().default
     val layout =
-        remember(memos, aspectByMemoId) {
-            planPagedGalleryMosaic(memos, aspectByMemoId)
+        remember(mosaicPlanner, memos, aspectByMemoId) {
+            mosaicPlanner.plan(memos, aspectByMemoId)
         }
     val cellContext =
-        remember(memoById, memoIndexById, onCellClick, onShowMenu) {
+        remember(memos, onCellClick, onShowMenu, decodeDispatcher) {
             GalleryMosaicCellContext(
-                memoById = memoById,
+                itemForId = { id -> memos[memoIndexById.getValue(id)] },
+                onDecoded = { id, source, ratio ->
+                    if (ratio.isFinite() && ratio > 0f && id !in ratios) {
+                        ImageLayoutRatios.record(source, ratio)
+                        ratios[id] = ratio
+                    }
+                },
+                decodeDispatcher = decodeDispatcher,
                 onCellClick = { id, image ->
                     onCellClick(GallerySelection(id, memoIndexById.getValue(id), image))
                 },
@@ -110,7 +141,9 @@ fun GalleryGridContent(
 }
 
 private data class GalleryMosaicCellContext(
-    val memoById: Map<String, GalleryUiItem>,
+    val itemForId: (String) -> GalleryUiItem,
+    val onDecoded: (String, String, Float) -> Unit,
+    val decodeDispatcher: CoroutineDispatcher,
     val onCellClick: (memoId: String, imageIndex: Int) -> Unit,
     val onShowMenu: (GalleryUiItem) -> Unit,
 )
@@ -136,147 +169,104 @@ private fun GalleryMosaicBand(
     ) { measurables, constraints ->
         val spacingPx = GALLERY_GRID_ITEM_SPACING.roundToPx()
         val layoutWidth = constraints.galleryMosaicWidth()
-        val cellSize = galleryMosaicCellSize(layoutWidth, spacingPx)
-        val layoutHeight = galleryMosaicSpanSize(
-            cellSize = cellSize,
-            spacingPx = spacingPx,
-            span = mosaicLayout.rowCount,
-        )
-        val placeables =
-            measurables.mapIndexed { index, measurable ->
-                val tile = mosaicLayout.tiles[index]
-                measurable.measure(
-                    Constraints.fixed(
-                        width =
-                        galleryMosaicSpanSize(
-                            cellSize = cellSize,
-                            spacingPx = spacingPx,
-                            span = tile.columnSpan,
-                        ),
-                        height =
-                        galleryMosaicSpanSize(
-                            cellSize = cellSize,
-                            spacingPx = spacingPx,
-                            span = tile.rowSpan,
-                        ),
-                    ),
-                )
-            }
+        // Round shared edges, so the last tile reaches the far inset at every density.
+        val pitch = (layoutWidth + spacingPx).toFloat() / GALLERY_MOSAIC_COLUMN_COUNT
+        fun edge(unit: Int) = (unit * pitch).roundToInt()
+        fun span(start: Int, length: Int) = (edge(start + length) - edge(start) - spacingPx).coerceAtLeast(0)
 
-        layout(
-            width = layoutWidth,
-            height = constraints.galleryMosaicHeight(layoutHeight),
-        ) {
+        val placeables = measurables.mapIndexed { index, measurable ->
+            val tile = mosaicLayout.tiles[index]
+            measurable.measure(
+                Constraints.fixed(span(tile.column, tile.columnSpan), span(tile.row, tile.rowSpan)),
+            )
+        }
+        layout(layoutWidth, constraints.galleryMosaicHeight(span(0, mosaicLayout.rowCount))) {
             placeables.forEachIndexed { index, placeable ->
                 val tile = mosaicLayout.tiles[index]
-                placeable.placeRelative(
-                    x = tile.column * (cellSize + spacingPx),
-                    y = tile.row * (cellSize + spacingPx),
-                )
+                placeable.placeRelative(edge(tile.column), edge(tile.row))
             }
         }
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun GalleryMosaicCell(
     cellContext: GalleryMosaicCellContext,
     tile: GalleryMosaicTile,
     modifier: Modifier = Modifier,
 ) {
-    val item = cellContext.memoById[tile.memoId] ?: return
-    GalleryGridCell(
-        item = item,
-        layout = tile,
-        onCellClick = cellContext.onCellClick,
-        onShowMenu = cellContext.onShowMenu,
-        modifier = modifier,
-    )
-}
-
-@OptIn(ExperimentalFoundationApi::class)
-@Composable
-private fun GalleryGridCell(
-    item: GalleryUiItem,
-    layout: GalleryMosaicTile,
-    onCellClick: (memoId: String, imageIndex: Int) -> Unit,
-    onShowMenu: (GalleryUiItem) -> Unit,
-    modifier: Modifier = Modifier,
-) {
+    val item = cellContext.itemForId(tile.memoId)
     val haptic = LocalAppHapticFeedback.current
     val imageUrls = item.imageUrls
     if (imageUrls.isEmpty()) return
-
-    val pagerState = rememberPagerState(pageCount = { imageUrls.size })
-    LaunchedEffect(imageUrls.size) {
-        val lastIndex = imageUrls.lastIndex
-        if (lastIndex >= 0 && pagerState.currentPage > lastIndex) {
-            pagerState.scrollToPage(lastIndex)
-        }
-    }
-
-    val thumbHashBitmap = remember(item.primaryImageGeometry) {
-        val geometry = item.primaryImageGeometry
-        if (geometry != null && geometry.thumbHash.isNotEmpty()) {
-            decodeThumbHashBitmap(geometry.thumbHash)
-        } else {
-            null
+    val onCellClick = cellContext.onCellClick
+    val onShowMenu = cellContext.onShowMenu
+    val geometry = item.primaryImageGeometry
+    val thumbHashBitmap = if (geometry == null || geometry.thumbHash.isEmpty()) {
+        null
+    } else {
+        key(geometry, cellContext.decodeDispatcher) {
+            val cached = remember { peekThumbHashBitmap(geometry.thumbHash) }
+            cached ?: produceState<ImageBitmap?>(initialValue = null) {
+                value = withContext(cellContext.decodeDispatcher) { decodeThumbHashBitmap(geometry.thumbHash) }
+            }.value
         }
     }
 
     val primaryPlaceholderColor =
-        item.primaryImageGeometry?.placeholderArgb?.let(::Color)
+        geometry?.placeholderArgb?.let(::Color)
             ?: MaterialTheme.colorScheme.surfaceContainerHigh
     val fallbackContainerColor = MaterialTheme.colorScheme.surfaceContainerHigh
 
+    val pager = if (imageUrls.size > 1) rememberPagerState { imageUrls.size } else null
     Box(
-        modifier =
-        modifier
-            // Anchor before clip/clickable: the tagged node IS the cell, so the
-            // harness resolves a settled clickable cell directly.
+        modifier = modifier
             .benchmarkAnchor(BenchmarkAnchorContract.galleryCell(item.memoId))
             .clip(GALLERY_GRID_CELL_SHAPE)
             .combinedClickable(
-                onClick = {
-                    onCellClick(
-                        item.memoId,
-                        pagerState.currentPage.coerceIn(0, imageUrls.lastIndex),
-                    )
-                },
+                onClick = { onCellClick(item.memoId, (pager?.currentPage ?: 0).coerceAtMost(imageUrls.lastIndex)) },
                 onLongClick = {
                     haptic.longPress()
                     onShowMenu(item)
                 },
             ),
     ) {
-        if (imageUrls.size == 1) {
+        if (pager == null) {
             GalleryGridImage(
                 memoId = item.memoId,
-                imageUrl = layout.firstImageUrl,
+                imageUrl = tile.firstImageUrl,
                 imageIndex = 0,
                 placeholderColor = primaryPlaceholderColor,
                 thumbHashBitmap = thumbHashBitmap,
+                onDecoded = cellContext.onDecoded,
             )
         } else {
-            HorizontalPager(
-                state = pagerState,
-                modifier = Modifier.fillMaxSize(),
-                userScrollEnabled = true,
-            ) { page ->
+            HorizontalPager(state = pager, modifier = Modifier.fillMaxSize()) { page ->
                 GalleryGridImage(
                     memoId = item.memoId,
                     imageUrl = imageUrls[page],
                     imageIndex = page,
                     placeholderColor = if (page == 0) primaryPlaceholderColor else fallbackContainerColor,
                     thumbHashBitmap = if (page == 0) thumbHashBitmap else null,
+                    onDecoded = cellContext.onDecoded,
+                )
+            }
+            Surface(
+                modifier = Modifier.align(Alignment.TopEnd).padding(8.dp),
+                shape = AppShapes.Full,
+                color = Color.Black.copy(alpha = 0.45f),
+            ) {
+                LomoIcon(
+                    icon = LomoIcons.PhotoLibrary,
+                    contentDescription = null,
+                    tint = Color.White,
+                    modifier = Modifier.padding(6.dp).size(16.dp),
                 )
             }
         }
     }
 }
-
-private val GalleryMosaicLayout.key: String
-    get() = tiles.joinToString(separator = "|") { tile -> tile.memoId }
 
 private fun Constraints.galleryMosaicWidth(): Int = if (maxWidth == Constraints.Infinity) {
     minWidth
@@ -285,23 +275,9 @@ private fun Constraints.galleryMosaicWidth(): Int = if (maxWidth == Constraints.
 }
 
 private fun Constraints.galleryMosaicHeight(layoutHeight: Int): Int = if (maxHeight == Constraints.Infinity) {
-    max(minHeight, layoutHeight)
+    layoutHeight.coerceAtLeast(minHeight)
 } else {
     layoutHeight.coerceIn(minHeight, maxHeight)
-}
-
-private fun galleryMosaicCellSize(layoutWidth: Int, spacingPx: Int): Int {
-    val spacingWidth = spacingPx * (GALLERY_MOSAIC_COLUMN_COUNT - 1)
-    return max(
-        1,
-        (layoutWidth - spacingWidth) / GALLERY_MOSAIC_COLUMN_COUNT,
-    )
-}
-
-private fun galleryMosaicSpanSize(cellSize: Int, spacingPx: Int, span: Int): Int = if (span <= 0) {
-    0
-} else {
-    span * cellSize + (span - 1) * spacingPx
 }
 
 @Composable
@@ -311,6 +287,7 @@ private fun GalleryGridImage(
     imageIndex: Int,
     placeholderColor: Color,
     thumbHashBitmap: ImageBitmap?,
+    onDecoded: (String, String, Float) -> Unit,
 ) {
     if (imageUrl.isVideoAttachment()) {
         MemoVideoPoster(imageUrl, Modifier.fillMaxSize())
@@ -329,7 +306,13 @@ private fun GalleryGridImage(
         modifier =
         Modifier
             .fillMaxSize()
-            .then(if (isLoaded) Modifier else Modifier.background(placeholderColor)),
+            .then(
+                if (isLoaded) {
+                    Modifier.benchmarkAnchor(BenchmarkAnchorContract.GALLERY_IMAGE_READY)
+                } else {
+                    Modifier.background(placeholderColor)
+                },
+            ),
     ) {
         if (!isLoaded && thumbHashBitmap != null) {
             Image(
@@ -341,11 +324,16 @@ private fun GalleryGridImage(
         }
         RetainedAsyncImage(
             model = model,
+            retentionKey = imageUrl,
             contentDescription = null,
             contentScale = ContentScale.Crop,
             onState = { state ->
                 if (state is AsyncImagePainter.State.Success) {
                     isLoaded = true
+                    if (imageIndex == 0) {
+                        val image = state.result.image
+                        onDecoded(memoId, imageUrl, image.width.toFloat() / image.height)
+                    }
                 }
             },
             modifier =
