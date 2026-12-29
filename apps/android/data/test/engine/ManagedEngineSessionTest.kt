@@ -2276,6 +2276,95 @@ class ManagedEngineSessionTest : DataFunSpec() {
                 }
             }
         }
+
+        test(
+            "given retained projection revalidation when unchanged then reanchor is skipped and otherwise runs",
+        ) {
+            runTest {
+                data class Case(val rewritten: Boolean, val resultRevision: ULong, val expectReanchor: Boolean)
+                val cases = listOf(
+                    Case(rewritten = false, resultRevision = 7uL, expectReanchor = false),
+                    Case(rewritten = true, resultRevision = 7uL, expectReanchor = true),
+                    Case(rewritten = false, resultRevision = 9uL, expectReanchor = true),
+                )
+                for (case in cases) {
+                    val filesDir = kotlin.io.path.createTempDirectory("managed-engine-reanchor").toFile()
+                    val workspace = StorageLocation(filesDir.path)
+                    val settings = FakeDirectorySettingsRepository()
+                    settings.setLocation(StorageArea.ROOT, workspace)
+                    val invalidation = StoreInvalidationBus()
+                    val revalidationEntered = java.util.concurrent.CountDownLatch(1)
+                    val allowRevalidationFinish = java.util.concurrent.CountDownLatch(1)
+                    val port =
+                        SessionFakeNativeEnginePort(
+                            NativeEngineSnapshot.Ready(coreRevision = 2uL, eventSequence = 3uL),
+                        ).apply {
+                            projectionVerified = false
+                            projectionHighWaterRevision = 7uL
+                            onRebuild = {
+                                revalidationEntered.countDown()
+                                allowRevalidationFinish.await()
+                            }
+                            rebuildResult = com.lomo.nativebridge.StoreRebuildResult(
+                                memosIndexed = 2uL,
+                                fileCount = 1uL,
+                                attachmentCount = 0uL,
+                                workspaceDigest = "a".repeat(64),
+                                storeDigest = "a".repeat(64),
+                                corruptLomoIsolated = 0uL,
+                                highWaterRevision = case.resultRevision,
+                                rewritten = case.rewritten,
+                            )
+                        }
+                    val ioPool = java.util.concurrent.Executors.newSingleThreadExecutor()
+                    val session = engineSession(
+                        filesDir,
+                        settings = settings,
+                        appScope = backgroundScope,
+                        engineDispatcher = ioPool.asCoroutineDispatcher(),
+                        invalidation = invalidation,
+                    ) { request ->
+                        if (request.workspace == null) {
+                            SessionFakeNativeEnginePort(NativeEngineSnapshot.AwaitingWorkspaceSelection)
+                        } else {
+                            port
+                        }
+                    }
+                    try {
+                        session.requestEngineStart()
+                        revalidationEntered.await()
+                        session.mount.value.freshness shouldBe ProjectionFreshness.Revalidating(7uL)
+                        val postMountPublication = invalidation.publications.value
+                        var invalidated = 0
+                        object : androidx.paging.PagingSource<Int, String>() {
+                            override fun getRefreshKey(state: androidx.paging.PagingState<Int, String>): Int? = null
+
+                            override suspend fun load(params: LoadParams<Int>): LoadResult<Int, String> =
+                                LoadResult.Page(data = emptyList(), prevKey = null, nextKey = null)
+                        }.also { source ->
+                            source.registerInvalidatedCallback { invalidated += 1 }
+                            invalidation.register(source, setOf(StoreInvalidationScope.MemoList))
+                        }
+
+                        allowRevalidationFinish.countDown()
+                        session.mount.first { it.freshness is ProjectionFreshness.Verified }
+                        if (case.expectReanchor) {
+                            invalidated shouldBe 1
+                            invalidation.publications.value.coreRevision shouldBe case.resultRevision.toLong()
+                            invalidation.publications.value.eventSequence shouldBe null
+                        } else {
+                            invalidated shouldBe 0
+                            invalidation.publications.value shouldBe postMountPublication
+                        }
+                    } finally {
+                        allowRevalidationFinish.countDown()
+                        session.close()
+                        ioPool.shutdownNow()
+                        filesDir.deleteRecursively()
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -2416,6 +2505,7 @@ private class SessionFakeNativeEnginePort(initialSnapshot: NativeEngineSnapshot)
     var closeFailure: Throwable? = null
     var rebuildCount: Int = 0
     var onRebuild: (() -> Unit)? = null
+    var rebuildResult: com.lomo.nativebridge.StoreRebuildResult? = null
     var projectionHighWaterRevision: ULong = 0uL
     var projectionVerified: Boolean = true
 
@@ -2469,7 +2559,7 @@ private class SessionFakeNativeEnginePort(initialSnapshot: NativeEngineSnapshot)
     override fun startRebuild(batchSize: UInt): com.lomo.nativebridge.StoreRebuildResult {
         rebuildCount += 1
         onRebuild?.invoke() ?: error("store rebuild not expected")
-        return com.lomo.nativebridge.StoreRebuildResult(
+        return rebuildResult ?: com.lomo.nativebridge.StoreRebuildResult(
             memosIndexed = 2uL,
             fileCount = 1uL,
             attachmentCount = 0uL,

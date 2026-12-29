@@ -8,6 +8,7 @@ import io.kotest.assertions.throwables.shouldThrow
 import io.kotest.core.spec.style.FunSpec
 import io.kotest.matchers.collections.shouldContainExactly
 import io.kotest.matchers.shouldBe
+import kotlinx.coroutines.flow.first
 
 private class ProjectionPagingSource : PagingSource<Int, String>() {
     override suspend fun load(params: LoadParams<Int>): LoadResult<Int, String> =
@@ -86,6 +87,15 @@ class StoreInvalidationBusTest :
             bus.publications.value.eventSequence shouldBe 2
         }
 
+        test("publicationsFor emits immediately even after a disjoint scoped commit") {
+            val bus = StoreInvalidationBus()
+            bus.publish(commit(1, 1, listOf(StoreInvalidationScope.Pin)))
+
+            val initial = bus.publicationsFor(setOf(StoreInvalidationScope.Stats)).first()
+            initial.coreRevision shouldBe 1
+            initial.scopes shouldContainExactly setOf(StoreInvalidationScope.Pin)
+        }
+
         test("event gap promotes scoped commit to full invalidation") {
             val bus = StoreInvalidationBus()
             bus.publish(commit(1, 1, listOf(StoreInvalidationScope.Stats)))
@@ -141,6 +151,15 @@ class StoreInvalidationBusTest :
             afterPending.invalid shouldBe true
             bus.publications.value.coreRevision shouldBe 2
             bus.publications.value.eventSequence shouldBe 2
+        }
+
+        test("publicationsFor emits immediately even after a disjoint scoped commit") {
+            val bus = StoreInvalidationBus()
+            bus.publish(commit(1, 1, listOf(StoreInvalidationScope.Pin)))
+
+            val initial = bus.publicationsFor(setOf(StoreInvalidationScope.Stats)).first()
+            initial.coreRevision shouldBe 1
+            initial.scopes shouldContainExactly setOf(StoreInvalidationScope.Pin)
         }
 
         test("archive projection replacement re-anchors to a lower high-water and accepts the next commit") {

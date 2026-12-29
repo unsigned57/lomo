@@ -362,7 +362,9 @@ internal class ManagedEngineSession(
             }
         adapterLease.write {
             if (!closed.get() && activeAdapter === adapter) {
-                invalidation.reanchorProjection(result.highWaterRevision.toStoreLong("projection_revision"))
+                if (result.rewritten || result.highWaterRevision != authority.projectionRevision) {
+                    invalidation.reanchorProjection(result.highWaterRevision.toStoreLong("projection_revision"))
+                }
                 recoveryAuthority.set(null)
                 _mount.value = _mount.value.copy(
                     readiness = EngineReadiness.Ready,
@@ -607,9 +609,6 @@ internal class ManagedEngineSession(
         activeCapabilityToken = null
     }
 
-    protected override fun <T> withActiveWorkspaceAdapter(block: (RustEngineAdapter) -> T): T =
-        withWorkspaceAdapter(WorkspaceMount::admitsProjectionWrites, block)
-
     override fun awaitLanInbox(lastGeneration: ULong, timeoutMs: ULong): LanInboxWait =
         super.awaitLanInbox(lastGeneration, timeoutMs).also { observed ->
             val publication = observed.inbox?.mirrorPublication
@@ -659,10 +658,10 @@ internal class ManagedEngineSession(
             }
         }
 
-    protected override fun <T> withProjectionAdapter(block: (RustEngineAdapter) -> T): T =
-        withWorkspaceAdapter(WorkspaceMount::admitsProjectionReads, block)
-
-    private fun <T> withWorkspaceAdapter(admits: (WorkspaceMount) -> Boolean, block: (RustEngineAdapter) -> T): T {
+    protected override fun <T> withWorkspaceAdapter(
+        admits: (WorkspaceMount) -> Boolean,
+        block: (RustEngineAdapter) -> T,
+    ): T {
         check(!closed.get()) { "Managed engine session is closed" }
         return adapterLease.read {
             check(admits(_mount.value)) {

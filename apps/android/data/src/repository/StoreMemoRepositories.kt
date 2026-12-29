@@ -76,6 +76,7 @@ import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.flow.shareIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
@@ -105,7 +106,9 @@ class StoreMemoQueryRepository(
     private val liveMainListSource = AtomicReference<PagingSource<String, Memo>?>(null)
 
     override fun getGalleryItemsPagingSource(): PagingSource<String, GalleryMemo> =
-        port.galleryPages(dispatcherProvider).also(invalidation::register)
+        port.galleryPages(dispatcherProvider).also { source ->
+            invalidation.register(source, GALLERY_INVALIDATION_SCOPES)
+        }
 
     override suspend fun getRecentMemos(limit: Int): List<Memo> = withContext(dispatcherProvider.io) {
         port
@@ -120,7 +123,7 @@ class StoreMemoQueryRepository(
     }
 
     override fun observeListProjection(): Flow<com.lomo.domain.model.MemoProjectionPublication> =
-        invalidation.publications.map { publication ->
+        invalidation.publicationsFor(MAIN_LIST_INVALIDATION_SCOPES).map { publication ->
             com.lomo.domain.model.MemoProjectionPublication(coreRevision = publication.coreRevision)
         }
 
@@ -170,7 +173,7 @@ class StoreMemoQueryRepository(
         dispatcherProvider = dispatcherProvider,
         previewPrefetcher = previewPrefetcher,
     ).also { source ->
-        invalidation.register(source)
+        invalidation.register(source, MAIN_LIST_INVALIDATION_SCOPES)
         liveMainListSource.set(source)
     }
 
@@ -254,7 +257,7 @@ internal constructor(
             val memo = checkNotNull(port.getMemo(created.id)?.toDomainMemo()) {
                 "Created memo ${created.id} is absent from the projection"
             }
-            mediaCommit.publishCommittedMedia(promotes)
+            mediaCommit.publishCommittedMedia(promotes) { memo.imageUrls }
             if (memo.reminders.isNotEmpty()) reminderScheduler.syncForMemo(memo.id)
             memo to created.notification
         }
@@ -268,7 +271,7 @@ internal constructor(
             val opId = attempt.operationId.value
             val promotes = mediaCommit.plansForOperation(opId, attempt.draftId)
             port.updateMemo(opId, baseline, attempt.content, promotes)
-            mediaCommit.publishCommittedMedia(promotes)
+            mediaCommit.publishCommittedMedia(promotes) { port.committedImages(baseline.memoId) }
             reminderScheduler.syncForMemo(baseline.memoId)
         }
     }
@@ -383,7 +386,9 @@ internal class StoreMemoSearchRepository(
         query = query,
         dispatcherProvider = dispatcherProvider,
         previewPrefetcher = previewCache?.let { cache -> { memos -> cache.prefetchLeadingWindow(memos) } },
-    ).also(invalidation::register)
+    ).also { source ->
+        invalidation.register(source, TAG_BROWSE_INVALIDATION_SCOPES)
+    }
 
     override fun searchPagingSource(
         query: String,
@@ -404,7 +409,9 @@ internal class StoreMemoSearchRepository(
                 { memos -> cache.prefetchLeadingWindow(memos = memos, isStillValid = epochStillCurrent) }
             },
             isEpochCurrent = epochStillCurrent,
-        ).also(invalidation::register)
+        ).also { source ->
+            invalidation.register(source, SEARCH_INVALIDATION_SCOPES)
+        }
     }
 
     override suspend fun warmupSearchIndex() {
@@ -424,18 +431,24 @@ internal class StoreMemoStatisticsRepository(
     applicationScope: CoroutineScope,
     private val dispatcherProvider: DispatcherProvider = DispatcherProvider.Default,
 ) : MemoStatisticsRepository {
+    private val mountProjectionKey =
+        readiness.mount.map { mount ->
+            mount.admitsProjectionReads to mount.admittedAuthority?.let { authority ->
+                authority.workspaceId to authority.generation
+            }
+        }.distinctUntilChanged()
+
     /**
      * A publication is one projection snapshot. Share that bounded read across every sidebar
      * consumer and stop collecting when the application has no observers.
      */
     private val activeSidebarProjection: Flow<StoreSidebarProjection> =
         combine(
-            invalidation.publications.filter { publication ->
-                publication.scopes.isEmpty() || publication.scopes.any(SIDEBAR_INVALIDATION_SCOPES::contains)
-            },
-            readiness.mount,
-        ) { _, mount ->
-            val projection = if (mount.admitsProjectionReads) {
+            invalidation.publicationsFor(SIDEBAR_INVALIDATION_SCOPES),
+            mountProjectionKey,
+        ) { _, key ->
+            val admitsReads = key.first
+            val projection = if (admitsReads) {
                 port.sidebarProjection()
             } else {
                 StoreSidebarProjection(
@@ -445,7 +458,7 @@ internal class StoreMemoStatisticsRepository(
                     tagCounts = emptyList(),
                 )
             }
-            mount to projection
+            key to projection
         }.flowOn(dispatcherProvider.io)
             .shareIn(
                 scope = applicationScope,
@@ -455,7 +468,14 @@ internal class StoreMemoStatisticsRepository(
                 ),
                 replay = 1,
             )
-            .filter { (mount, _) -> mount == readiness.mount.value }
+            .filter { (key, _) ->
+                val current = readiness.mount.value
+                key == (
+                    current.admitsProjectionReads to current.admittedAuthority?.let { authority ->
+                        authority.workspaceId to authority.generation
+                    }
+                    )
+            }
             .map { (_, projection) -> projection }
 
     override suspend fun getMemoStatistics(zone: ZoneId, today: LocalDate, recentDays: Int?): MemoStatistics =
@@ -464,12 +484,10 @@ internal class StoreMemoStatisticsRepository(
         }
 
     override fun observeMemoStatistics(zone: ZoneId, today: LocalDate): Flow<MemoStatistics> = combine(
-        invalidation.publications.filter { publication ->
-            publication.scopes.isEmpty() || publication.scopes.any(STATS_INVALIDATION_SCOPES::contains)
-        },
-        readiness.mount,
-    ) { _, mount ->
-        loadMemoStatistics(zone = zone, today = today, admitsReads = mount.admitsProjectionReads)
+        invalidation.publicationsFor(STATS_INVALIDATION_SCOPES),
+        mountProjectionKey,
+    ) { _, key ->
+        loadMemoStatistics(zone = zone, today = today, admitsReads = key.first)
     }.flowOn(dispatcherProvider.io)
 
     override fun getSidebarStatisticsFlow(): Flow<MemoSidebarStatistics> = activeSidebarProjection
@@ -543,7 +561,9 @@ class StoreMemoTrashRepository(
         query = StoreMemoQuery(filters = StoreMemoFilters(trashOnly = true, includeTrash = true)),
         dispatcherProvider = dispatcherProvider,
         previewPrefetcher = previewPrefetcher,
-    ).also(invalidation::register)
+    ).also { source ->
+        invalidation.register(source, TRASH_INVALIDATION_SCOPES)
+    }
 
     override suspend fun restoreMemo(memo: Memo, operationId: com.lomo.domain.model.MemoOperationId) {
         mutate {
@@ -672,9 +692,9 @@ data class StoreProjectionPublication(
  * Monotonic projection-publication boundary replacing Room invalidation guesses after cutover.
  *
  * Rust commit revisions are the only mutation clock. Duplicate/older results are ignored, missing
- * revisions promote to [StoreInvalidationScope.Full], and every paging consumer invalidates.
- * Scopes remain diagnostic labels on [StoreProjectionPublication]. The clock is generational:
- * [reanchor] binds it to the workspace whose store it tracks.
+ * revisions promote to [StoreInvalidationScope.Full], and paging/observer consumers invalidate
+ * only when their registered scopes overlap (or unconditionally on [StoreInvalidationScope.Full]).
+ * The clock is generational: [reanchor] binds it to the workspace whose store it tracks.
  */
 class StoreInvalidationBus(
     private val eventSequenceRequiresFullInvalidate: (lastSeen: Long, incoming: Long) -> Boolean =
@@ -690,16 +710,31 @@ class StoreInvalidationBus(
             ),
         )
     val publications: StateFlow<StoreProjectionPublication> = _publications.asStateFlow()
+
+    /**
+     * Emits the current publication immediately upon subscription even when its scopes are
+     * disjoint from [scopes] (preventing StateFlow replay drops from stalling [combine]), then
+     * forwards only subsequent publications whose scopes overlap [scopes] or promote to empty.
+     */
+    fun publicationsFor(scopes: Set<StoreInvalidationScope>): Flow<StoreProjectionPublication> {
+        val initial = _publications.value
+        return _publications
+            .filter { publication ->
+                publication.scopes.isEmpty() || publication.scopes.any(scopes::contains)
+            }
+            .onStart { emit(initial) }
+            .distinctUntilChanged()
+    }
     private val activeScans = MutableStateFlow(0)
     val syncing: Flow<Boolean> = activeScans.map { it > 0 }.distinctUntilChanged()
-    private val pagingSources = mutableSetOf<PagingSource<*, *>>()
+    private val pagingSources = mutableMapOf<PagingSource<*, *>, Set<StoreInvalidationScope>>()
     private var lastGeneration = 0L
     private var lastCoreRevision = 0L
     private var lastEventSequence: Long? = 0L
 
-    fun register(source: PagingSource<*, *>) {
+    fun register(source: PagingSource<*, *>, scopes: Set<StoreInvalidationScope> = emptySet()) {
         synchronized(publicationLock) {
-            pagingSources += source
+            pagingSources[source] = scopes
         }
         source.registerInvalidatedCallback {
             synchronized(publicationLock) {
@@ -728,7 +763,7 @@ class StoreInvalidationBus(
                         eventSequence = null,
                         scopes = setOf(StoreInvalidationScope.Full),
                     )
-                pagingSources.toList()
+                pagingSources.keys.toList()
             }
         sources.forEach(PagingSource<*, *>::invalidate)
     }
@@ -742,8 +777,15 @@ class StoreInvalidationBus(
                 idempotentReplay = commit.idempotentReplay,
             ) ?: return
             _publications.value = StoreProjectionPublication(lastCoreRevision, lastEventSequence, decision)
-            // All page cursors are bound to the projection clock, including unrelated filters.
-            pagingSources.toList()
+            if (StoreInvalidationScope.Full in decision) {
+                pagingSources.keys.toList()
+            } else {
+                pagingSources.entries
+                    .filter { (_, scopes) ->
+                        scopes.isEmpty() || !java.util.Collections.disjoint(scopes, decision)
+                    }
+                    .map { (source, _) -> source }
+            }
         }
         sources.forEach(PagingSource<*, *>::invalidate)
     }
@@ -770,7 +812,7 @@ class StoreInvalidationBus(
                             eventSequence = null,
                             scopes = setOf(StoreInvalidationScope.Full),
                         )
-                    pagingSources.toList()
+                    pagingSources.keys.toList()
                 }
             }
         sources.forEach(PagingSource<*, *>::invalidate)
@@ -853,7 +895,7 @@ class StoreInvalidationBus(
                         eventSequence = null,
                         scopes = setOf(StoreInvalidationScope.Full),
                     )
-                pagingSources.toList()
+                pagingSources.keys.toList()
             }
         sources.forEach(PagingSource<*, *>::invalidate)
     }
@@ -863,6 +905,32 @@ class StoreInvalidationBus(
         const val PROTOCOL_FAILURE_CODE = "store_protocol_failure"
     }
 }
+
+private val MAIN_LIST_INVALIDATION_SCOPES = setOf(
+    StoreInvalidationScope.MemoList,
+    StoreInvalidationScope.Pin,
+    StoreInvalidationScope.Full,
+)
+private val GALLERY_INVALIDATION_SCOPES = setOf(
+    StoreInvalidationScope.MemoList,
+    StoreInvalidationScope.Pin,
+    StoreInvalidationScope.Full,
+)
+private val TAG_BROWSE_INVALIDATION_SCOPES = setOf(
+    StoreInvalidationScope.MemoList,
+    StoreInvalidationScope.Tags,
+    StoreInvalidationScope.Pin,
+    StoreInvalidationScope.Full,
+)
+private val SEARCH_INVALIDATION_SCOPES = setOf(
+    StoreInvalidationScope.Search,
+    StoreInvalidationScope.Pin,
+    StoreInvalidationScope.Full,
+)
+private val TRASH_INVALIDATION_SCOPES = setOf(
+    StoreInvalidationScope.Trash,
+    StoreInvalidationScope.Full,
+)
 
 internal fun transcribedEventSequenceRequiresFullInvalidate(lastSeen: Long, incoming: Long): Boolean {
     if (incoming == lastSeen) return false

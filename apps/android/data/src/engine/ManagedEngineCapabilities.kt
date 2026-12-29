@@ -15,6 +15,7 @@ import com.lomo.data.engine.lan.LanServicePhase
 import com.lomo.data.engine.lan.LanServiceState
 import com.lomo.data.engine.lan.LanSessionChallenge
 import com.lomo.data.engine.lan.LanTransferShape
+import com.lomo.domain.model.WorkspaceMount
 import com.lomo.domain.model.markdown.MarkdownRenderDocument
 import com.lomo.domain.repository.MarkdownWorkspaceRepository
 import com.lomo.domain.repository.MemoReferenceLink
@@ -34,9 +35,20 @@ internal abstract class ManagedEngineCapabilities :
     MemoReferenceRepository {
     protected abstract val engineDispatcher: CoroutineDispatcher
 
-    protected abstract fun <T> withActiveWorkspaceAdapter(block: (RustEngineAdapter) -> T): T
+    protected abstract fun <T> withWorkspaceAdapter(
+        admits: (WorkspaceMount) -> Boolean,
+        block: (RustEngineAdapter) -> T,
+    ): T
 
-    protected abstract fun <T> withProjectionAdapter(block: (RustEngineAdapter) -> T): T
+    protected fun <T> withActiveWorkspaceAdapter(block: (RustEngineAdapter) -> T): T =
+        withWorkspaceAdapter(WorkspaceMount::admitsProjectionWrites, block)
+
+    private fun <T> withProjectionAdapter(block: (RustEngineAdapter) -> T): T =
+        withWorkspaceAdapter(WorkspaceMount::admitsProjectionReads, block)
+
+    /** Keep the verified mount pinned across a synchronous operation that could otherwise follow a root switch. */
+    internal fun <T> withMountedWorkspace(expected: WorkspaceMount, operation: () -> T): T =
+        withWorkspaceAdapter({ it == expected && it.admitsProjectionWrites }) { operation() }
 
     protected abstract fun <T> withActiveEngineAdapter(block: (RustEngineAdapter) -> T): T
 

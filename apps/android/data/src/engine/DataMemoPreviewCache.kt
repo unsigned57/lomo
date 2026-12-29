@@ -6,6 +6,7 @@ import com.lomo.domain.model.MemoPreviewRenderRequest
 import com.lomo.domain.model.MemoPreviewRenderState
 import com.lomo.domain.model.WorkspaceAuthority
 import com.lomo.domain.model.markdown.MarkdownRenderDocument
+import com.lomo.domain.repository.DEFAULT_MEMO_PAGE_SIZE
 import com.lomo.domain.repository.EngineReadinessRepository
 import com.lomo.domain.usecase.DispatcherProvider
 import com.lomo.nativebridge.SessionMemoPreviewOutcome
@@ -16,8 +17,7 @@ import kotlinx.coroutines.withContext
 import java.util.concurrent.atomic.AtomicLong
 
 private const val PREVIEW_CACHE_MAX_SIZE = 512
-private const val PREVIEW_BATCH_LIMIT = 8
-internal const val DEFAULT_LEADING_PREVIEW_WINDOW = 20
+internal const val PREVIEW_BATCH_LIMIT = 8
 
 internal data class RawPreviewCacheKey(
     val workspaceId: String,
@@ -44,7 +44,6 @@ internal data class DataMemoPreviewCacheStats(
 private data class PendingPreviewEntry(
     val key: RawPreviewCacheKey,
     val request: MemoPreviewRenderRequest,
-    val expectedByteLength: ULong,
     val deferred: CompletableDeferred<MarkdownRenderDocument?>,
 )
 
@@ -123,7 +122,7 @@ internal class DataMemoPreviewCache(
 
     suspend fun prefetchLeadingWindow(
         memos: List<Memo>,
-        windowSize: Int = DEFAULT_LEADING_PREVIEW_WINDOW,
+        windowSize: Int = DEFAULT_MEMO_PAGE_SIZE,
         isStillValid: () -> Boolean = { true },
     ): List<Memo> {
         if (memos.isEmpty() || !isStillValid()) {
@@ -199,7 +198,6 @@ internal class DataMemoPreviewCache(
                         PendingPreviewEntry(
                             key = key,
                             request = request,
-                            expectedByteLength = request.expectedBodyPreview.encodeToByteArray().size.toULong(),
                             deferred = CompletableDeferred(),
                         )
                     inFlight[key] = entry
@@ -278,10 +276,11 @@ internal class DataMemoPreviewCache(
         for ((entry, outcome) in chunk.zip(outcomes)) {
             when (outcome) {
                 is SessionMemoPreviewOutcome.Rendered -> {
+                    val expectedByteLength = entry.request.expectedBodyPreview.encodeToByteArray().size.toULong()
                     val exactMatch =
                         outcome.memoId == entry.request.memoId &&
                             outcome.contentRevision == entry.request.contentRevision.toULong() &&
-                            outcome.sourceByteLength == entry.expectedByteLength
+                            outcome.sourceByteLength == expectedByteLength
                     if (exactMatch) {
                         val document = outcome.document.toDomainDocument(sourceByteLength = outcome.sourceByteLength)
                         synchronized(cacheLock) {

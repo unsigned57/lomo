@@ -190,3 +190,11 @@ internal fun seededSnapshot(
 
 internal suspend fun PagingSource<String, Memo>.loadPage(loadSize: Int): List<Memo> =
     page(PagingSource.LoadParams.Refresh(null, loadSize, false)).data
+
+internal suspend fun <T : Any> PagingSource<String, T>.page(
+    request: PagingSource.LoadParams<String>,
+): PagingSource.LoadResult.Page<String, T> = when (val result = load(request)) {
+    is PagingSource.LoadResult.Page -> result
+    is PagingSource.LoadResult.Error -> throw result.throwable
+    is PagingSource.LoadResult.Invalid -> error("Unexpectedly invalid page")
+}

@@ -10,6 +10,7 @@ import com.lomo.domain.model.EngineCommandFailureException
 import com.lomo.domain.model.GalleryMemo
 import com.lomo.domain.model.Memo
 import com.lomo.domain.model.MemoSearchMode
+import com.lomo.domain.repository.DEFAULT_MEMO_PAGE_SIZE
 import com.lomo.domain.usecase.DispatcherProvider
 import com.lomo.nativebridge.SessionSearchMode
 import com.lomo.nativebridge.SessionSearchOutcome
@@ -18,7 +19,6 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.withContext
 import com.lomo.nativebridge.StorePageCursor as BridgePageCursor
 
-internal const val DEFAULT_STORE_PAGING_SIZE = 30
 private const val SESSION_SEARCH_MAX_PAGE_SIZE = 256
 
 /** Refresh starts at a memo identity. Only a continuation carries a store cursor. */
@@ -26,7 +26,7 @@ private class CursorPagingSource<T : Any>(
     private val dispatchers: DispatcherProvider,
     private val identity: (T) -> String,
     private val consumeFocus: (() -> String?)? = null,
-    private val minimumSize: Int = DEFAULT_STORE_PAGING_SIZE,
+    private val minimumSize: Int = DEFAULT_MEMO_PAGE_SIZE,
     private val fetch: suspend (Window) -> LoadResult<String, T>,
 ) : PagingSource<String, T>() {
     override suspend fun load(params: LoadParams<String>): LoadResult<String, T> = withContext(dispatchers.io) {
@@ -34,6 +34,8 @@ private class CursorPagingSource<T : Any>(
             fetch(Window(params, minimumSize))
         } catch (cancelled: CancellationException) {
             throw cancelled
+        } catch (failure: EngineCommandFailureException) {
+            if (failure.failure.code == "stale_cursor") LoadResult.Invalid() else LoadResult.Error(failure)
         } catch (failure: Exception) {
             LoadResult.Error(failure)
         }
@@ -99,12 +101,7 @@ internal fun StoreReadPort.memoPages(
 
 internal fun StoreReadPort.galleryPages(dispatchers: DispatcherProvider): PagingSource<String, GalleryMemo> =
     CursorPagingSource(dispatchers, GalleryMemo::id) { window ->
-        val page = try {
-            queryGalleryPage(window.cursor?.let(::StorePageCursor), window.size, window.anchor, window.backward)
-        } catch (failure: EngineCommandFailureException) {
-            if (failure.failure.code == "stale_cursor") return@CursorPagingSource LoadResult.Invalid()
-            throw failure
-        }
+        val page = queryGalleryPage(window.cursor?.let(::StorePageCursor), window.size, window.anchor, window.backward)
         LoadResult.Page(
             page.items.map(StoreGalleryItem::toDomainGalleryMemo),
             page.prevCursor?.encoded,

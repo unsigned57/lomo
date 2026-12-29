@@ -6,6 +6,7 @@ import androidx.paging.PagingData
 import androidx.paging.PagingSource
 import androidx.paging.PagingState
 import androidx.paging.cachedIn
+import com.lomo.domain.repository.DEFAULT_MEMO_PAGE_SIZE
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -16,8 +17,6 @@ import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
 
-private const val DEFAULT_PAGE_SIZE = 20
-private const val DEFAULT_INITIAL_LOAD_SIZE = 60
 private const val DEFAULT_PREFETCH_DISTANCE = 10
 private const val DEFAULT_MAX_SIZE = 360
 private const val DEFAULT_ENABLE_PLACEHOLDERS = true
@@ -48,8 +47,8 @@ internal fun <Input : Any, Row : Any> Flow<Input?>.memoPages(
 }.cachedIn(scope)
 
 internal fun memoPagingConfig(
-    pageSize: Int = DEFAULT_PAGE_SIZE,
-    initialLoadSize: Int = DEFAULT_INITIAL_LOAD_SIZE,
+    pageSize: Int = DEFAULT_MEMO_PAGE_SIZE,
+    initialLoadSize: Int = pageSize,
     prefetchDistance: Int = DEFAULT_PREFETCH_DISTANCE,
     enablePlaceholders: Boolean = DEFAULT_ENABLE_PLACEHOLDERS,
     maxSize: Int = DEFAULT_MAX_SIZE,

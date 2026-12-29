@@ -18,6 +18,9 @@ import kotlinx.coroutines.flow.Flow
 import java.time.LocalDate
 import java.time.ZoneId
 
+/** The shared memo page size also bounds the first batch of card previews. */
+const val DEFAULT_MEMO_PAGE_SIZE = 30
+
 /**
  * Read-side list access that can serve bounded memo pages without full-list fallbacks.
  */
