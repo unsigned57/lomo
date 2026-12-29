@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
@@ -107,20 +108,17 @@ internal fun BinaryConflictDetail(facts: RemoteSyncBinaryConflictFacts) {
     }
 }
 
-@Composable
-internal fun MarkdownConflictDetailShell(
+internal fun LazyListScope.markdownConflictDetail(
     facts: RemoteSyncMarkdownConflictFacts,
-    draft: String,
+    readDraft: (String) -> String,
+    enabled: Boolean,
     onDraftChange: (String) -> Unit,
 ) {
-    Column(
-        modifier = Modifier.testTag("sync_center_markdown_detail"),
-        verticalArrangement = Arrangement.spacedBy(AppSpacing.MediumSmall),
-    ) {
+    item(key = "digests") {
         Surface(
             shape = AppShapes.ExtraLarge,
             color = MaterialTheme.colorScheme.surfaceContainerLow,
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier.fillMaxWidth().testTag("sync_center_markdown_detail"),
         ) {
             Column(
                 modifier = Modifier.padding(AppSpacing.Medium),
@@ -160,21 +158,21 @@ internal fun MarkdownConflictDetailShell(
                 )
             }
         }
-        MarkdownBodySection(
-            title = stringResource(R.string.sync_center_markdown_body_base),
-            body = facts.baseBody,
-        )
-        MarkdownBodySection(
-            title = stringResource(R.string.sync_center_markdown_body_local),
-            body = facts.localBody,
-        )
-        MarkdownBodySection(
-            title = stringResource(R.string.sync_center_markdown_body_remote),
-            body = facts.remoteBody,
-        )
+    }
+    item(key = "base", contentType = "body") {
+        MarkdownBodySection(stringResource(R.string.sync_center_markdown_body_base), facts.baseBody)
+    }
+    item(key = "local", contentType = "body") {
+        MarkdownBodySection(stringResource(R.string.sync_center_markdown_body_local), facts.localBody)
+    }
+    item(key = "remote", contentType = "body") {
+        MarkdownBodySection(stringResource(R.string.sync_center_markdown_body_remote), facts.remoteBody)
+    }
+    item(key = "editor") {
         OutlinedTextField(
-            value = draft,
+            value = readDraft(facts.path),
             onValueChange = onDraftChange,
+            enabled = enabled,
             label = { Text(stringResource(R.string.sync_center_merged_editor_label)) },
             shape = AppShapes.Large,
             modifier =

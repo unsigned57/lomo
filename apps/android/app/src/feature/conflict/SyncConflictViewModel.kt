@@ -8,6 +8,7 @@ import com.lomo.domain.model.SyncConflictResolutionChoice
 import com.lomo.domain.model.SyncConflictSet
 import com.lomo.domain.model.SyncReviewResolutionChoice
 import com.lomo.domain.model.SyncReviewSession
+import com.lomo.domain.usecase.DispatcherProvider
 import com.lomo.domain.usecase.RemoteSyncConflictDialogUseCase
 import com.lomo.domain.usecase.SyncReviewResolutionUseCase
 import kotlinx.collections.immutable.toImmutableMap
@@ -16,6 +17,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * Original conflict/review dialog ViewModel.
@@ -27,6 +29,7 @@ import kotlinx.coroutines.launch
 class SyncConflictViewModel(
     private val remoteSyncConflictDialogUseCase: RemoteSyncConflictDialogUseCase,
     private val syncReviewResolutionUseCase: SyncReviewResolutionUseCase,
+    private val dispatcherProvider: DispatcherProvider = DispatcherProvider.Default,
 ) : ViewModel() {
     private val _state = MutableStateFlow<SyncConflictDialogState>(SyncConflictDialogState.Hidden)
     val state: StateFlow<SyncConflictDialogState> = _state.asStateFlow()
@@ -185,20 +188,24 @@ class SyncConflictViewModel(
                             return@runSuspendCatching
                         }
                         _state.value =
-                            resolveRemoteConflictDialogState(
-                                current = current,
-                                session = session,
-                                useCase = remoteSyncConflictDialogUseCase,
-                                onSessionUpdated = { openRemoteSession = it },
-                            )
+                            withContext(dispatcherProvider.io) {
+                                resolveRemoteConflictDialogState(
+                                    current = current,
+                                    session = session,
+                                    useCase = remoteSyncConflictDialogUseCase,
+                                    onSessionUpdated = { openRemoteSession = it },
+                                )
+                            }
                     }
 
                     is SyncConflictDialogState.ReviewShowing ->
                         _state.value =
-                            resolveReviewDialogState(
-                                current = current,
-                                useCase = syncReviewResolutionUseCase,
-                            )
+                            withContext(dispatcherProvider.io) {
+                                resolveReviewDialogState(
+                                    current = current,
+                                    useCase = syncReviewResolutionUseCase,
+                                )
+                            }
 
                     SyncConflictDialogState.Hidden -> Unit
                 }
@@ -211,6 +218,31 @@ class SyncConflictViewModel(
                     }
                 }
             }
+        }
+    }
+
+    internal val batchApplySafeAutoResolve: () -> Unit = {
+        var applied = false
+        _state.update { current ->
+            when (current) {
+                is SyncConflictDialogState.Showing ->
+                    current.safeAutoResolveChoices()?.let { choices ->
+                        applied = true
+                        current.copy(perFileChoices = (current.perFileChoices + choices).toImmutableMap())
+                    } ?: current
+
+                is SyncConflictDialogState.ReviewShowing ->
+                    current.safeAutoResolveChoices()?.let { choices ->
+                        val allowed = choices.filterKeys { path -> path !in current.blockedPaths }
+                        applied = true
+                        current.copy(perItemChoices = (current.perItemChoices + allowed).toImmutableMap())
+                    } ?: current
+
+                SyncConflictDialogState.Hidden -> current
+            }
+        }
+        if (applied) {
+            applyResolution()
         }
     }
 
@@ -234,21 +266,7 @@ class SyncConflictViewModel(
 
 /** Safe auto-resolve entry; lives outside the ViewModel class for TooManyFunctions budget. */
 fun SyncConflictViewModel.autoResolveSafeConflicts() {
-    when (val current = state.value) {
-        is SyncConflictDialogState.Showing ->
-            current.safeAutoResolveChoices()?.let { choices ->
-                choices.forEach { (path, choice) -> setFileChoice(path, choice) }
-                applyResolution()
-            }
-
-        is SyncConflictDialogState.ReviewShowing ->
-            current.safeAutoResolveChoices()?.let { choices ->
-                choices.forEach { (path, choice) -> setReviewItemChoice(path, choice) }
-                applyResolution()
-            }
-
-        SyncConflictDialogState.Hidden -> Unit
-    }
+    batchApplySafeAutoResolve()
 }
 
 internal suspend fun resolveRemoteConflictDialogState(

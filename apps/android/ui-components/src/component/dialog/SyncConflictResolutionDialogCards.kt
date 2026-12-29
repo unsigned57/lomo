@@ -1,7 +1,6 @@
 package com.lomo.ui.component.dialog
 
 import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.height
@@ -34,7 +33,7 @@ internal fun ConflictFileCard(source: SyncBackendType, file: SyncConflictFile, s
         }
         Spacer(modifier = Modifier.height(AppSpacing.Medium))
         CustomChoiceToggle(source, state.choice, mergeAvailable, state.supportsSkip, state.onChoiceChanged)
-        ConflictDiffSection(file, state.isExpanded, mergedText, mergeAvailable)
+        ConflictDiffSection(file, state.isExpanded, mergedText, mergeAvailable, state.diffDispatcher)
     }
 }
 
@@ -46,6 +45,7 @@ internal fun ReviewFileCard(
     suggestedChoice: SyncReviewResolutionChoice?,
     supportsSkip: Boolean,
     isExpanded: Boolean,
+    diffDispatcher: kotlinx.coroutines.CoroutineDispatcher,
     onChoiceChanged: (SyncReviewResolutionChoice) -> Unit,
     onToggleExpanded: () -> Unit,
 ) {
@@ -60,7 +60,7 @@ internal fun ReviewFileCard(
         }
         Spacer(modifier = Modifier.height(AppSpacing.Medium))
         ReviewChoiceToggle(source, choice, mergeAvailable, supportsSkip, onChoiceChanged)
-        ReviewDiffSection(item, isExpanded, mergedText, mergeAvailable)
+        ReviewDiffSection(item, isExpanded, mergedText, mergeAvailable, diffDispatcher)
     }
 }
 
@@ -80,7 +80,6 @@ private fun ConflictReviewCard(choiceSelected: Boolean, label: String, content: 
         shape = AppShapes.ExtraLarge,
         colors = CardDefaults.cardColors(containerColor = cardColor),
         elevation = CardDefaults.cardElevation(defaultElevation = 0.dp),
-        modifier = Modifier.animateContentSize(animationSpec = LocalLomoMotion.current.layout.defaultSpatialSpec()),
     ) {
         Column(modifier = Modifier.padding(AppSpacing.Medium)) {
             content()

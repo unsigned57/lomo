@@ -50,16 +50,18 @@ class SimpleLineDiffTest : DomainFunSpec() {
             insertedLine.newLineNumber shouldBe 2
         }
 
-        test("distant changes produce separate hunks") {
-            // 10 equal lines, 1 change, 10 equal lines, 1 change
-            val oldLines =
-                (1..10).map { "line$it" } + listOf("old1") +
-                    (12..21).map { "line$it" } + listOf("old2")
-            val newLines =
-                (1..10).map { "line$it" } + listOf("new1") +
-                    (12..21).map { "line$it" } + listOf("new2")
-            val hunks = SimpleLineDiff.diff(oldLines.joinToString("\n"), newLines.joinToString("\n"))
-            hunks.size shouldBe 2
+        test("changes share a hunk until there is a gap in the displayed context") {
+            val prefix = (1..10).map { "line$it" }
+            for (distance in listOf(6, 7, 10)) {
+                val middle = (12 until 12 + distance).map { "line$it" }
+                val oldLines = prefix + "old1" + middle + "old2"
+                val newLines = prefix + "new1" + middle + "new2"
+                val hunks = SimpleLineDiff.diff(oldLines.joinToString("\n"), newLines.joinToString("\n"))
+                val first = listOf("line8", "line9", "line10", "old1", "new1") + middle.take(3)
+                val last = middle.takeLast(3) + listOf("old2", "new2")
+                hunks.map { hunk -> hunk.lines.map { it.text } } shouldBe
+                    if (distance == 6) listOf(first + last) else listOf(first, last)
+            }
         }
 
         test(

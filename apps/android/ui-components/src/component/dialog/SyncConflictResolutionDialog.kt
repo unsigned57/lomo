@@ -25,6 +25,7 @@ import kotlinx.collections.immutable.ImmutableMap
 import kotlinx.collections.immutable.ImmutableSet
 import kotlinx.collections.immutable.toImmutableList
 import kotlinx.collections.immutable.toImmutableMap
+import kotlinx.coroutines.CoroutineDispatcher
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -34,6 +35,7 @@ fun SyncConflictResolutionDialog(
     expandedFilePath: String?,
     isResolving: Boolean,
     callbacks: SyncConflictDialogCallbacks,
+    diffDispatcher: CoroutineDispatcher,
     modifier: Modifier = Modifier,
     isInitialImportPreview: Boolean = false,
     reviewMessages: ImmutableMap<String, String> = emptyMap<String, String>().toImmutableMap(),
@@ -115,6 +117,7 @@ fun SyncConflictResolutionDialog(
                             perFileChoices = perFileChoices,
                             expandedFilePath = expandedFilePath,
                             reviewMessages = reviewMessages,
+                            diffDispatcher = diffDispatcher,
                             onFileChoiceChanged = callbacks.onFileChoiceChanged,
                             onToggleExpanded = callbacks.onToggleExpanded,
                         ),
@@ -143,6 +146,7 @@ fun SyncReviewResolutionDialog(
     expandedFilePath: String?,
     isResolving: Boolean,
     callbacks: SyncReviewDialogCallbacks,
+    diffDispatcher: CoroutineDispatcher,
     modifier: Modifier = Modifier,
     isInitialImportPreview: Boolean = false,
 ) {
@@ -227,6 +231,7 @@ fun SyncReviewResolutionDialog(
                             perItemChoices = perItemChoices,
                             blockedPaths = blockedPaths,
                             expandedFilePath = expandedFilePath,
+                            diffDispatcher = diffDispatcher,
                             onItemChoiceChanged = callbacks.onItemChoiceChanged,
                             onToggleExpanded = callbacks.onToggleExpanded,
                         ),

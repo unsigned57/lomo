@@ -1,9 +1,11 @@
 package com.lomo.ui.component.dialog
 
 import com.lomo.domain.model.SimpleLineDiff
+import kotlinx.collections.immutable.ImmutableList
+import kotlinx.collections.immutable.toImmutableList
 
 internal sealed interface ConflictTextDiffPresentation {
-    data class Diff(val hunks: List<SimpleLineDiff.DiffHunk>) : ConflictTextDiffPresentation
+    data class Diff(val hunks: ImmutableList<SimpleLineDiff.DiffHunk>) : ConflictTextDiffPresentation
 
     data object NoTextDiffs : ConflictTextDiffPresentation
 
@@ -16,7 +18,7 @@ internal fun resolveConflictTextDiffPresentation(result: SimpleLineDiff.DiffResu
             if (result.hunks.isEmpty()) {
                 ConflictTextDiffPresentation.NoTextDiffs
             } else {
-                ConflictTextDiffPresentation.Diff(result.hunks)
+                ConflictTextDiffPresentation.Diff(result.hunks.toImmutableList())
             }
 
         is SimpleLineDiff.DiffResult.TooLarge -> ConflictTextDiffPresentation.TooLarge

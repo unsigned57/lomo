@@ -14,6 +14,7 @@ internal object DiffViewerTokens {
     val LineNumberEndPadding = AppSpacing.ExtraSmall
     val LineNumberFontSize = 11.sp
     val LineContentFontSize = 12.sp
+    val MaxViewportHeight = 360.dp
 
     const val LineNumberWidth = 4
 

@@ -14,8 +14,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
-import androidx.compose.material3.LinearWavyProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -33,6 +31,7 @@ import com.lomo.domain.model.RemoteSyncConflictSessionState
 import com.lomo.domain.model.RemoteSyncOverview
 import com.lomo.domain.model.RemoteSyncSessionPhase
 import com.lomo.domain.model.RemoteSyncSessionProgress
+import com.lomo.ui.component.common.ExpressiveContainedLoadingIndicator
 import com.lomo.ui.component.common.LomoButton
 import com.lomo.ui.component.common.LomoOutlinedButton
 import com.lomo.ui.icon.LomoIcon
@@ -42,7 +41,7 @@ import com.lomo.ui.theme.AppSpacing
 
 /**
  * Sync Center overview: three expressive M3E cards (session hero, configuration bento, conflicts)
- * with a wavy M3 Expressive progress indicator for a live session and durable facts styled as
+ * with an expressive loading indicator for a live session and durable facts styled as
  * tonal tiles.
  */
 @Composable
@@ -208,7 +207,6 @@ private fun SyncCenterConfigCard(config: RemoteSyncOverview) {
     }
 }
 
-@OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 private fun SyncCenterSessionCard(session: RemoteSyncSessionProgress, onCancel: () -> Unit) {
     val inFlight = isSessionInFlight(session)
@@ -243,19 +241,15 @@ private fun SyncCenterSessionCard(session: RemoteSyncSessionProgress, onCancel: 
             modifier = Modifier.testTag("sync_center_session_phase"),
         )
         val total = session.totalActions
-        when {
-            total != null && total > 0 ->
-                LinearWavyProgressIndicator(
-                    progress = {
-                        (session.completedActions.toFloat() / total).coerceIn(0f, 1f)
-                    },
-                    modifier = Modifier.fillMaxWidth(),
-                )
-
-            inFlight ->
-                LinearWavyProgressIndicator(modifier = Modifier.fillMaxWidth())
-
-            else -> Unit
+        if (inFlight) {
+            ExpressiveContainedLoadingIndicator(
+                modifier = Modifier.align(Alignment.CenterHorizontally),
+                progress = if (total != null && total > 0) {
+                    { (session.completedActions.toFloat() / total).coerceIn(0f, 1f) }
+                } else {
+                    null
+                },
+            )
         }
         if (total != null) {
             Surface(

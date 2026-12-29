@@ -7,6 +7,7 @@ import com.lomo.domain.model.SyncReviewResolutionChoice
 import kotlinx.collections.immutable.ImmutableList
 import kotlinx.collections.immutable.ImmutableMap
 import kotlinx.collections.immutable.ImmutableSet
+import kotlinx.coroutines.CoroutineDispatcher
 
 /** Callbacks invoked by the sync conflict resolution dialog. */
 data class SyncConflictDialogCallbacks(
@@ -37,6 +38,7 @@ internal data class ConflictFileListState(
     val perFileChoices: ImmutableMap<String, SyncConflictResolutionChoice>,
     val expandedFilePath: String?,
     val reviewMessages: ImmutableMap<String, String>,
+    val diffDispatcher: CoroutineDispatcher,
     val onFileChoiceChanged: (path: String, choice: SyncConflictResolutionChoice) -> Unit,
     val onToggleExpanded: (path: String) -> Unit,
 )
@@ -48,6 +50,7 @@ internal data class ReviewFileListState(
     val perItemChoices: ImmutableMap<String, SyncReviewResolutionChoice>,
     val blockedPaths: ImmutableSet<String>,
     val expandedFilePath: String?,
+    val diffDispatcher: CoroutineDispatcher,
     val onItemChoiceChanged: (path: String, choice: SyncReviewResolutionChoice) -> Unit,
     val onToggleExpanded: (path: String) -> Unit,
 )
@@ -58,6 +61,7 @@ internal data class ConflictFileCardState(
     val supportsSkip: Boolean,
     val isExpanded: Boolean,
     val reviewMessage: String?,
+    val diffDispatcher: CoroutineDispatcher,
     val onChoiceChanged: (SyncConflictResolutionChoice) -> Unit,
     val onToggleExpanded: () -> Unit,
 )

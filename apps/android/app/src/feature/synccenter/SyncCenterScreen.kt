@@ -28,7 +28,10 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.adaptive.currentWindowAdaptiveInfoV2
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.structuralEqualityPolicy
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.nestedscroll.nestedScroll
@@ -53,6 +56,7 @@ import com.lomo.ui.icon.LomoIcons
 import com.lomo.ui.theme.AppShapes
 import com.lomo.ui.theme.AppSpacing
 import com.lomo.ui.theme.LocalLomoMotion
+import kotlinx.collections.immutable.persistentMapOf
 
 /**
  * Sync Center Compose shell.
@@ -69,7 +73,23 @@ internal val SyncCenterMinTouchTarget = 48.dp
 
 @Composable
 fun SyncCenterRoute(viewModel: SyncCenterViewModel, onClose: () -> Unit, modifier: Modifier = Modifier) {
-    val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+    val source = viewModel.uiState.collectAsStateWithLifecycle()
+    // Apply reads the same state immediately, including edits made in the last frame.
+    // Only the editor subscribes to draft text. Resolution kind changes still update both panes.
+    val uiState by remember(source) {
+        derivedStateOf(structuralEqualityPolicy()) {
+            val current = source.value
+            val ready = current.load as? SyncCenterLoadState.Ready
+            if (ready == null || ready.mergedDrafts.isEmpty()) {
+                current
+            } else {
+                current.copy(load = ready.copy(mergedDrafts = persistentMapOf()))
+            }
+        }
+    }
+    val readDraft: (String) -> String = remember(source) {
+        { path -> (source.value.load as? SyncCenterLoadState.Ready)?.run { mergedDrafts[path] }.orEmpty() }
+    }
     val windowSizeClass = currentWindowAdaptiveInfoV2().windowSizeClass
     val isListDetail =
         windowSizeClass.isWidthAtLeastBreakpoint(WindowSizeClass.WIDTH_DP_EXPANDED_LOWER_BOUND)
@@ -80,6 +100,7 @@ fun SyncCenterRoute(viewModel: SyncCenterViewModel, onClose: () -> Unit, modifie
 
     SyncCenterScreen(
         state = uiState,
+        readDraft = readDraft,
         onIntent = viewModel.onIntent,
         onClose = onClose,
         modifier = modifier,
@@ -90,6 +111,7 @@ fun SyncCenterRoute(viewModel: SyncCenterViewModel, onClose: () -> Unit, modifie
 @Composable
 fun SyncCenterScreen(
     state: SyncCenterUiState,
+    readDraft: (String) -> String,
     onIntent: (SyncCenterIntent) -> Unit,
     onClose: () -> Unit,
     modifier: Modifier = Modifier,
@@ -136,6 +158,7 @@ fun SyncCenterScreen(
                     ),
             ) {
                 SyncCenterPaneHost(
+                    readDraft = readDraft,
                     load = state.load,
                     state = state,
                     onIntent = onIntent,
@@ -233,6 +256,7 @@ private fun SyncCenterTopBar(
 private fun SyncCenterPaneHost(
     load: SyncCenterLoadState,
     state: SyncCenterUiState,
+    readDraft: (String) -> String,
     onIntent: (SyncCenterIntent) -> Unit,
 ) {
     when (load) {
@@ -262,6 +286,7 @@ private fun SyncCenterPaneHost(
 
         is SyncCenterLoadState.Ready ->
             SyncCenterReadyBody(
+                readDraft = readDraft,
                 state = state,
                 ready = load,
                 onIntent = onIntent,
@@ -358,6 +383,7 @@ private val SyncCenterTabIconSize = 18.dp
 @Composable
 private fun SyncCenterReadyBody(
     state: SyncCenterUiState,
+    readDraft: (String) -> String,
     ready: SyncCenterLoadState.Ready,
     onIntent: (SyncCenterIntent) -> Unit,
 ) {
@@ -384,6 +410,7 @@ private fun SyncCenterReadyBody(
             SyncCenterPane.Conflicts ->
                 if (state.isListDetail) {
                     SyncCenterListDetailPane(
+                        readDraft = readDraft,
                         ready = ready,
                         onIntent = onIntent,
                     )
@@ -396,6 +423,7 @@ private fun SyncCenterReadyBody(
 
             SyncCenterPane.ConflictDetail ->
                 SyncCenterConflictDetailPane(
+                    readDraft = readDraft,
                     ready = ready,
                     path = ready.selected,
                     onIntent = onIntent,

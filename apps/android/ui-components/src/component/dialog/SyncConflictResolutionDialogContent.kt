@@ -5,7 +5,6 @@ import androidx.compose.animation.expandVertically
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -15,13 +14,13 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.remember
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.produceState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -34,6 +33,7 @@ import com.lomo.domain.model.SyncConflictFile
 import com.lomo.domain.model.SyncConflictResolutionChoice
 import com.lomo.domain.model.SyncReviewItem
 import com.lomo.domain.model.SyncReviewResolutionChoice
+import com.lomo.ui.component.common.ExpressiveContainedLoadingIndicator
 import com.lomo.ui.component.diff.DiffViewer
 import com.lomo.ui.generated.resources.Res
 import com.lomo.ui.generated.resources.sync_conflict_binary_file
@@ -45,7 +45,8 @@ import com.lomo.ui.icon.LomoIcon
 import com.lomo.ui.icon.LomoIcons
 import com.lomo.ui.theme.AppShapes
 import com.lomo.ui.theme.AppSpacing
-import kotlinx.collections.immutable.toImmutableList
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.withContext
 import org.jetbrains.compose.resources.StringResource
 import org.jetbrains.compose.resources.stringResource
 
@@ -89,6 +90,7 @@ internal fun ConflictDiffSection(
     isExpanded: Boolean,
     mergedText: String?,
     mergeAvailable: Boolean,
+    diffDispatcher: CoroutineDispatcher,
 ) {
     if (file.isBinary) return
     TextDiffSection(
@@ -97,6 +99,7 @@ internal fun ConflictDiffSection(
         incomingContent = file.remoteContent,
         mergedText = mergedText,
         mergeAvailable = mergeAvailable,
+        diffDispatcher = diffDispatcher,
     )
 }
 
@@ -106,6 +109,7 @@ internal fun ReviewDiffSection(
     isExpanded: Boolean,
     mergedText: String?,
     mergeAvailable: Boolean,
+    diffDispatcher: CoroutineDispatcher,
 ) {
     if (item.isBinary) return
     TextDiffSection(
@@ -114,6 +118,7 @@ internal fun ReviewDiffSection(
         incomingContent = item.incomingContent,
         mergedText = mergedText,
         mergeAvailable = mergeAvailable,
+        diffDispatcher = diffDispatcher,
     )
 }
 
@@ -219,16 +224,39 @@ private fun TextDiffSection(
     incomingContent: String?,
     mergedText: String?,
     mergeAvailable: Boolean,
+    diffDispatcher: CoroutineDispatcher,
 ) {
     AnimatedVisibility(visible = isExpanded, enter = expandVertically(), exit = shrinkVertically()) {
-        val diffResult = remember(localContent, incomingContent) {
-            SimpleLineDiff.diffResult(localContent.orEmpty(), incomingContent.orEmpty())
+        val diffPresentation by produceState<ConflictTextDiffPresentation?>(
+            initialValue = null,
+            key1 = localContent,
+            key2 = incomingContent,
+            key3 = diffDispatcher,
+        ) {
+            value = withContext(diffDispatcher) {
+                val result = SimpleLineDiff.diffResult(localContent.orEmpty(), incomingContent.orEmpty())
+                resolveConflictTextDiffPresentation(result)
+            }
         }
         Column(
             modifier = Modifier.fillMaxWidth().padding(top = AppSpacing.Medium),
             verticalArrangement = Arrangement.spacedBy(AppSpacing.Small),
         ) {
-            TextDiffResultBox(result = diffResult)
+            val resolved = diffPresentation
+            if (resolved == null) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(AppShapes.Medium)
+                        .background(MaterialTheme.colorScheme.background)
+                        .padding(AppSpacing.Medium),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    ExpressiveContainedLoadingIndicator(modifier = Modifier.size(24.dp))
+                }
+            } else {
+                TextDiffResultBox(resolved)
+            }
             if (mergeAvailable && mergedText != null) {
                 MergePreview(mergedText)
             }
@@ -237,22 +265,18 @@ private fun TextDiffSection(
 }
 
 @Composable
-private fun TextDiffResultBox(result: SimpleLineDiff.DiffResult) {
-    val diffPresentation = remember(result) {
-        resolveConflictTextDiffPresentation(result)
-    }
+private fun TextDiffResultBox(diffPresentation: ConflictTextDiffPresentation) {
     Box(
         modifier = Modifier
             .fillMaxWidth()
             .clip(AppShapes.Medium)
-            .background(MaterialTheme.colorScheme.background)
-            .horizontalScroll(rememberScrollState()),
+            .background(MaterialTheme.colorScheme.background),
     ) {
         when (diffPresentation) {
             is ConflictTextDiffPresentation.Diff ->
                 DiffViewer(
-                    hunks = diffPresentation.hunks.toImmutableList(),
-                    modifier = Modifier.padding(AppSpacing.ExtraSmall),
+                    hunks = diffPresentation.hunks,
+                    modifier = Modifier.fillMaxWidth().padding(AppSpacing.ExtraSmall),
                 )
 
             ConflictTextDiffPresentation.NoTextDiffs ->

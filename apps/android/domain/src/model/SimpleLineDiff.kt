@@ -64,8 +64,7 @@ object SimpleLineDiff {
             )
         }
 
-        val rawDiff = computeDiffLines(oldLines, newLines)
-        return DiffResult.Computed(groupIntoHunks(rawDiff))
+        return DiffResult.Computed(computeHunks(oldLines, newLines))
     }
 
     private fun exceedsBudget(
@@ -93,65 +92,44 @@ object SimpleLineDiff {
     private fun exceedsDiffLineBudget(oldLineCount: Int, newLineCount: Int, maxDiffLineCount: Int): Boolean =
         oldLineCount.toLong() + newLineCount.toLong() > maxDiffLineCount.toLong()
 
-    /**
-     * Adapts java-diff-utils Myers deltas into `DiffLine`s: deltas arrive in
-     * document order, so leading equal runs precede each chunk and every source
-     * chunk deletes before its target chunk inserts.
-     */
-    private fun computeDiffLines(oldLines: List<String>, newLines: List<String>): List<DiffLine> {
-        val lines = mutableListOf<DiffLine>()
+    /** Myers deltas are ordered. Emit only the unchanged lines that belong to a visible hunk. */
+    private fun computeHunks(oldLines: List<String>, newLines: List<String>): List<DiffHunk> {
+        val deltas = DiffUtils.diff(oldLines, newLines).deltas
+        val hunks = mutableListOf<DiffHunk>()
         var oldIndex = 0
         var newIndex = 0
-        for (delta in DiffUtils.diff(oldLines, newLines).deltas) {
-            val source = delta.source
-            val target = delta.target
-            while (oldIndex < source.position) {
-                lines.add(DiffLine(DiffOp.EQUAL, oldLines[oldIndex], oldIndex + 1, newIndex + 1))
+
+        fun MutableList<DiffLine>.appendContext(endExclusive: Int) {
+            while (oldIndex < endExclusive) {
+                add(DiffLine(DiffOp.EQUAL, oldLines[oldIndex], oldIndex + 1, newIndex + 1))
                 oldIndex += 1
                 newIndex += 1
             }
-            for (line in source.lines) {
-                lines.add(DiffLine(DiffOp.DELETE, line, oldIndex + 1, null))
-                oldIndex += 1
-            }
-            for (line in target.lines) {
-                lines.add(DiffLine(DiffOp.INSERT, line, null, newIndex + 1))
-                newIndex += 1
-            }
-        }
-        while (oldIndex < oldLines.size) {
-            lines.add(DiffLine(DiffOp.EQUAL, oldLines[oldIndex], oldIndex + 1, newIndex + 1))
-            oldIndex += 1
-            newIndex += 1
-        }
-        return lines
-    }
-
-    private fun groupIntoHunks(diffLines: List<DiffLine>): List<DiffHunk> {
-        val changeIndices = diffLines.indices.filter { diffLines[it].op != DiffOp.EQUAL }
-        if (diffLines.isEmpty() || changeIndices.isEmpty()) return emptyList()
-
-        // Build spans: each change expands to include context
-        class Span(val start: Int, val end: Int)
-
-        val spans = mutableListOf<Span>()
-        for (idx in changeIndices) {
-            val start = maxOf(0, idx - CONTEXT_LINES)
-            val end = minOf(diffLines.size - 1, idx + CONTEXT_LINES)
-            if (spans.isNotEmpty() && start <= spans.last().end + 1) {
-                val previousSpan = spans.last()
-                spans[spans.lastIndex] =
-                    Span(
-                        start = previousSpan.start,
-                        end = end,
-                    )
-            } else {
-                spans.add(Span(start, end))
-            }
         }
 
-        return spans.map { span ->
-            DiffHunk(lines = diffLines.subList(span.start, span.end + 1))
+        var next = 0
+        while (next < deltas.size) {
+            val skipped = (deltas[next].source.position - oldIndex - CONTEXT_LINES).coerceAtLeast(0)
+            oldIndex += skipped
+            newIndex += skipped
+            val lines = mutableListOf<DiffLine>()
+            // Changes belong together while their context windows touch.
+            do {
+                val delta = deltas[next]
+                next += 1
+                lines.appendContext(delta.source.position)
+                for (line in delta.source.lines) {
+                    lines.add(DiffLine(DiffOp.DELETE, line, oldIndex + 1, null))
+                    oldIndex += 1
+                }
+                for (line in delta.target.lines) {
+                    lines.add(DiffLine(DiffOp.INSERT, line, null, newIndex + 1))
+                    newIndex += 1
+                }
+            } while (next < deltas.size && deltas[next].source.position - oldIndex <= CONTEXT_LINES * 2)
+            lines.appendContext(minOf(oldIndex + CONTEXT_LINES, oldLines.size))
+            hunks.add(DiffHunk(lines))
         }
+        return hunks
     }
 }

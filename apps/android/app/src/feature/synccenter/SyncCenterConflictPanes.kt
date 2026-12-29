@@ -16,9 +16,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
@@ -26,7 +24,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -64,7 +62,11 @@ internal fun isConflictDetailLoading(ready: SyncCenterLoadState.Ready, path: Rem
 }
 
 @Composable
-internal fun SyncCenterListDetailPane(ready: SyncCenterLoadState.Ready, onIntent: (SyncCenterIntent) -> Unit) {
+internal fun SyncCenterListDetailPane(
+    ready: SyncCenterLoadState.Ready,
+    readDraft: (String) -> String,
+    onIntent: (SyncCenterIntent) -> Unit,
+) {
     Row(
         modifier =
         Modifier
@@ -98,6 +100,7 @@ internal fun SyncCenterListDetailPane(ready: SyncCenterLoadState.Ready, onIntent
                 SyncCenterConflictDetailPane(
                     ready = ready,
                     path = selected,
+                    readDraft = readDraft,
                     onIntent = onIntent,
                     showBack = false,
                 )
@@ -256,6 +259,7 @@ private val SyncCenterConflictRowIconSize = 20.dp
 internal fun SyncCenterConflictDetailPane(
     ready: SyncCenterLoadState.Ready,
     path: RemoteSyncConflictPath?,
+    readDraft: (String) -> String,
     onIntent: (SyncCenterIntent) -> Unit,
     showBack: Boolean,
 ) {
@@ -265,64 +269,69 @@ internal fun SyncCenterConflictDetailPane(
         }
         return
     }
-    Column(
-        modifier =
-        Modifier
-            .fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .testTag("sync_center_conflict_detail"),
-        verticalArrangement = Arrangement.spacedBy(AppSpacing.Medium),
-    ) {
-        if (showBack) {
-            LomoTextButton(
-                onClick = { onIntent(SyncCenterIntent.ClearSelection) },
-                modifier =
-                Modifier
-                    .defaultMinSize(minHeight = SyncCenterMinTouchTarget)
-                    .testTag("sync_center_detail_back"),
-            ) {
-                LomoIcon(
-                    icon = LomoIcons.ArrowBack,
-                    contentDescription = null,
-                    modifier = Modifier.size(SyncCenterDetailBackIconSize),
+    key(ready.conflictPage.sessionId, path.path) {
+        LazyColumn(
+            modifier = Modifier.fillMaxSize().testTag("sync_center_conflict_detail"),
+            verticalArrangement = Arrangement.spacedBy(AppSpacing.Medium),
+        ) {
+            if (showBack) {
+                item(key = "back") {
+                    LomoTextButton(
+                        onClick = { onIntent(SyncCenterIntent.ClearSelection) },
+                        modifier =
+                        Modifier
+                            .defaultMinSize(minHeight = SyncCenterMinTouchTarget)
+                            .testTag("sync_center_detail_back"),
+                    ) {
+                        LomoIcon(
+                            icon = LomoIcons.ArrowBack,
+                            contentDescription = null,
+                            modifier = Modifier.size(SyncCenterDetailBackIconSize),
+                        )
+                        Spacer(Modifier.width(AppSpacing.Small))
+                        Text(stringResource(R.string.sync_center_back_to_list))
+                    }
+                }
+            }
+            item(key = "header") { ConflictDetailHeader(path) }
+            if (isConflictDetailLoading(ready, path)) {
+                item(key = "loading") {
+                    ExpressiveContainedLoadingIndicator(modifier = Modifier.testTag("sync_center_detail_loading"))
+                }
+            }
+            if (path.isBinary) {
+                item(key = "binary") { BinaryConflictDetail(facts = binaryFactsFromState(ready, path)) }
+            } else if (path.isMarkdown) {
+                markdownConflictDetail(
+                    facts = markdownFactsFromState(ready, path),
+                    readDraft = readDraft,
+                    enabled = !ready.isResolving,
+                    onDraftChange = { draft -> onIntent(SyncCenterIntent.SetMergedDraft(path.path, draft)) },
                 )
-                Spacer(Modifier.width(AppSpacing.Small))
-                Text(stringResource(R.string.sync_center_back_to_list))
+            } else {
+                item(key = "unknown") {
+                    Text(
+                        text = stringResource(R.string.sync_center_unknown_kind),
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                }
+            }
+            item(key = "resolution") {
+                Column(verticalArrangement = Arrangement.spacedBy(AppSpacing.Medium)) {
+                    Text(
+                        text = stringResource(R.string.sync_center_resolution_heading),
+                        style = MaterialTheme.typography.titleSmallEmphasized,
+                    )
+                    ResolutionKindChips(
+                        path = path.path,
+                        selectedKind = ready.perPathResolutionKind[path.path],
+                        isBinary = path.isBinary,
+                        enabled = !ready.isResolving,
+                        onSelect = { kind -> onIntent(SyncCenterIntent.SetResolutionKind(path.path, kind)) },
+                    )
+                }
             }
         }
-        ConflictDetailHeader(path)
-        if (isConflictDetailLoading(ready, path)) {
-            ExpressiveContainedLoadingIndicator(
-                modifier = Modifier.testTag("sync_center_detail_loading"),
-            )
-        }
-        if (path.isBinary) {
-            BinaryConflictDetail(facts = binaryFactsFromState(ready, path))
-        } else if (path.isMarkdown) {
-            MarkdownConflictDetailShell(
-                facts = markdownFactsFromState(ready, path),
-                draft = ready.mergedDrafts[path.path].orEmpty(),
-                onDraftChange = { draft ->
-                    onIntent(SyncCenterIntent.SetMergedDraft(path.path, draft))
-                },
-            )
-        } else {
-            Text(
-                text = stringResource(R.string.sync_center_unknown_kind),
-                style = MaterialTheme.typography.bodyMedium,
-            )
-        }
-        Text(
-            text = stringResource(R.string.sync_center_resolution_heading),
-            style = MaterialTheme.typography.titleSmallEmphasized,
-        )
-        ResolutionKindChips(
-            path = path.path,
-            selectedKind = ready.perPathResolutionKind[path.path],
-            isBinary = path.isBinary,
-            enabled = !ready.isResolving,
-            onSelect = { kind -> onIntent(SyncCenterIntent.SetResolutionKind(path.path, kind)) },
-        )
     }
 }
 
