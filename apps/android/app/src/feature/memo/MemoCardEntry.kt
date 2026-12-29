@@ -7,6 +7,7 @@ import com.lomo.app.benchmark.BenchmarkAnchorContract
 import com.lomo.app.feature.main.MemoUiModel
 import com.lomo.app.presentation.markdown.MemoMarkdownMediaAdapter
 import com.lomo.domain.model.Memo
+import com.lomo.domain.repository.MemoReferenceLink
 import com.lomo.ui.benchmark.benchmarkAnchor
 import com.lomo.ui.component.card.MemoCard
 import org.koin.compose.currentKoinScope
@@ -57,13 +58,16 @@ fun MemoCardEntry(
             }
         }
 
-    val actions = currentKoinScope().getSource<MemoReferenceActions>()?.takeUnless { memo.isPending || memo.isDeleted }
+    val koinScope = currentKoinScope()
+    val actions = remember(koinScope, memo.isPending, memo.isDeleted) {
+        koinScope.getSource<MemoReferenceActions>()?.takeUnless { memo.isPending || memo.isDeleted }
+    }
     val backlinkPills = rememberMemoBacklinkPills(memo.id, memo.backlinkCount, actions)
     val quoteLabel = androidx.compose.ui.res.stringResource(com.lomo.app.R.string.reference_create)
     val textActions = remember(actions, memo.id, quoteLabel) {
         actions?.let {
             com.lomo.ui.text.MemoTextActions(
-                open = { target -> it.open(memo.id, com.lomo.domain.repository.MemoReferenceLink(target)) },
+                open = { target -> it.open(ReferenceLookup(memo.id, MemoReferenceLink(target), expectedCount = 1)) },
                 quote = { selected -> it.quote(memo.id, selected) },
                 quoteLabel = quoteLabel,
             )

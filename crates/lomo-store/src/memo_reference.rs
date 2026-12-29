@@ -25,12 +25,15 @@ pub struct MemoReferencePage {
     pub ids: Vec<String>,
 }
 
+// Keep the addressed memo and link keys ahead of the source and ambiguity lookups.
+// Without statistics SQLite can scan the entire active source set for each card,
+// even on a new projection with no links. CROSS JOIN fixes only the loop order.
 const TARGETS: &str = "
     SELECT t.memo_id, t.created_at_ms
     FROM memo_reference r
-    JOIN memo s ON s.memo_id = r.source_id
-    JOIN memo_wiki_name a ON a.note = r.note
-    JOIN memo t ON t.memo_id = a.memo_id
+    CROSS JOIN memo s ON s.memo_id = r.source_id
+    CROSS JOIN memo_wiki_name a ON a.note = r.note
+    CROSS JOIN memo t ON t.memo_id = a.memo_id
     WHERE s.memo_id = ?1 AND r.target = ?3
       AND (r.time_part IS NULL OR t.time_part = r.time_part)
       AND s.is_trashed = 0 AND s.pending_operation_id IS NULL
@@ -39,15 +42,15 @@ const TARGETS: &str = "
 // Both the count on a page of cards and opening the backlinks use this predicate.
 pub const BACKLINKS: &str = "
     FROM memo t
-    JOIN memo_wiki_name a ON a.memo_id = t.memo_id
-    JOIN memo_reference r ON r.note = a.note
-    JOIN memo s ON s.memo_id = r.source_id
+    CROSS JOIN memo_wiki_name a ON a.memo_id = t.memo_id
+    CROSS JOIN memo_reference r ON r.note = a.note
+    CROSS JOIN memo s ON s.memo_id = r.source_id
     WHERE (r.time_part IS NULL OR r.time_part = t.time_part)
       AND s.memo_id <> t.memo_id
       AND s.is_trashed = 0 AND s.pending_operation_id IS NULL
       AND t.is_trashed = 0 AND t.pending_operation_id IS NULL
       AND NOT EXISTS (
-          SELECT 1 FROM memo_wiki_name n JOIN memo other ON other.memo_id = n.memo_id
+          SELECT 1 FROM memo_wiki_name n CROSS JOIN memo other ON other.memo_id = n.memo_id
           WHERE n.note = a.note AND other.memo_id <> t.memo_id
             AND (r.time_part IS NULL OR other.time_part = r.time_part)
             AND other.is_trashed = 0 AND other.pending_operation_id IS NULL

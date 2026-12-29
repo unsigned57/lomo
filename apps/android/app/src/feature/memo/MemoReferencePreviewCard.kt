@@ -1,5 +1,8 @@
 package com.lomo.app.feature.memo
 
+import androidx.compose.animation.Crossfade
+import androidx.compose.animation.animateContentSize
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -8,6 +11,7 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.material3.Card
@@ -36,16 +40,17 @@ import com.lomo.app.presentation.markdown.MemoMarkdownMediaPresentationResolver
 import com.lomo.app.provider.MediaLocations
 import com.lomo.domain.model.markdown.MarkdownRenderContractException
 import com.lomo.domain.repository.MemoQueryRepository
-import com.lomo.ui.component.common.ExpressiveContainedLoadingIndicator
 import com.lomo.ui.component.common.LomoIconButton
 import com.lomo.ui.component.common.LomoSheetTokens
 import com.lomo.ui.component.common.LomoTextButton
+import com.lomo.ui.component.common.shimmerBrush
 import com.lomo.ui.component.markdown.MarkdownRenderer
 import com.lomo.ui.icon.LomoIcon
 import com.lomo.ui.icon.LomoIcons
 import com.lomo.ui.text.LocalMemoTextActions
 import com.lomo.ui.theme.AppShapes
 import com.lomo.ui.theme.AppSpacing
+import com.lomo.ui.theme.LocalLomoMotion
 import com.lomo.ui.util.LocalAppHapticFeedback
 import kotlinx.collections.immutable.ImmutableList
 import kotlinx.coroutines.CancellationException
@@ -55,6 +60,9 @@ private const val REFERENCE_SINGLE_MAX_BLOCKS = 8
 private const val REFERENCE_MULTI_MAX_BLOCKS = 3
 private const val REFERENCE_FALLBACK_SINGLE_LINES = 10
 private const val REFERENCE_FALLBACK_MULTI_LINES = 4
+private const val SKELETON_LABEL_WIDTH = 0.36f
+private const val SKELETON_BODY_WIDTH = 0.94f
+private const val SKELETON_LAST_LINE_WIDTH = 0.64f
 
 private sealed interface ReferencePreviewState {
     data object Loading : ReferencePreviewState
@@ -111,58 +119,70 @@ internal fun ReferencePreviewCard(
         }
     }
 
+    val layoutMotion = LocalLomoMotion.current.layout
     Card(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier.fillMaxWidth().animateContentSize(layoutMotion.defaultSpatialSpec()),
         shape = LomoSheetTokens.TileShape,
         colors = CardDefaults.cardColors(containerColor = LomoSheetTokens.tileSurfaceColor(MaterialTheme.colorScheme)),
     ) {
-        when (val current = previewState) {
-            ReferencePreviewState.Loading -> ReferencePreviewCardSkeleton()
+        Crossfade(
+            targetState = previewState,
+            animationSpec = layoutMotion.defaultEffectsSpec(),
+            modifier = Modifier.fillMaxWidth(),
+            label = "ReferencePreviewCardState",
+        ) { current ->
+            when (current) {
+                ReferencePreviewState.Loading -> ReferencePreviewCardSkeleton()
 
-            ReferencePreviewState.Missing -> ReferencePreviewStatusRow(
-                icon = LomoIcons.SearchOff,
-                message = stringResource(R.string.reference_missing_item),
-                isError = false,
-            )
+                ReferencePreviewState.Missing -> ReferencePreviewStatusRow(
+                    icon = LomoIcons.SearchOff,
+                    message = stringResource(R.string.reference_missing_item),
+                    isError = false,
+                )
 
-            ReferencePreviewState.Failed -> ReferencePreviewStatusRow(
-                icon = LomoIcons.Error,
-                message = stringResource(R.string.reference_failed),
-                isError = true,
-            )
+                ReferencePreviewState.Failed -> ReferencePreviewStatusRow(
+                    icon = LomoIcons.Error,
+                    message = stringResource(R.string.reference_failed),
+                    isError = true,
+                )
 
-            is ReferencePreviewState.Readable -> {
-                Column(
-                    modifier = Modifier.fillMaxWidth()
-                        .clickable(role = Role.Button, onClickLabel = stringResource(R.string.action_jump)) {
-                            haptic.medium()
-                            onJump(id)
-                        }
-                        .padding(horizontal = AppSpacing.Medium)
-                        .padding(top = AppSpacing.ExtraSmall, bottom = AppSpacing.Medium),
-                    verticalArrangement = Arrangement.spacedBy(AppSpacing.ExtraSmall),
-                ) {
-                    ReferenceCardTopBar(
-                        timestamp = current.timestamp,
-                        onQuote = {
-                            haptic.medium()
-                            onQuote(id)
-                        },
-                        onJump = {
-                            haptic.medium()
-                            onJump(id)
-                        },
-                    )
-                    when (current) {
-                        is ReferencePreviewState.Rendered -> ReferenceRenderedPreviewBody(current.uiModel, single)
-
-                        is ReferencePreviewState.PlainText -> Text(
-                            text = current.content,
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurface,
-                            maxLines = if (single) REFERENCE_FALLBACK_SINGLE_LINES else REFERENCE_FALLBACK_MULTI_LINES,
-                            overflow = TextOverflow.Ellipsis,
+                is ReferencePreviewState.Readable -> {
+                    Column(
+                        modifier = Modifier.fillMaxWidth()
+                            .clickable(role = Role.Button, onClickLabel = stringResource(R.string.action_jump)) {
+                                haptic.medium()
+                                onJump(id)
+                            }
+                            .padding(horizontal = AppSpacing.Medium)
+                            .padding(top = AppSpacing.ExtraSmall, bottom = AppSpacing.Medium),
+                        verticalArrangement = Arrangement.spacedBy(AppSpacing.ExtraSmall),
+                    ) {
+                        ReferenceCardTopBar(
+                            timestamp = current.timestamp,
+                            onQuote = {
+                                haptic.medium()
+                                onQuote(id)
+                            },
+                            onJump = {
+                                haptic.medium()
+                                onJump(id)
+                            },
                         )
+                        when (current) {
+                            is ReferencePreviewState.Rendered -> ReferenceRenderedPreviewBody(current.uiModel, single)
+
+                            is ReferencePreviewState.PlainText -> Text(
+                                text = current.content,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                maxLines = if (single) {
+                                    REFERENCE_FALLBACK_SINGLE_LINES
+                                } else {
+                                    REFERENCE_FALLBACK_MULTI_LINES
+                                },
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
                     }
                 }
             }
@@ -243,12 +263,15 @@ private fun ReferenceCardTagPills(tags: ImmutableList<String>) {
 }
 
 @Composable
-private fun ReferencePreviewCardSkeleton() {
-    Box(
-        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 20.dp),
-        contentAlignment = Alignment.Center,
+internal fun ReferencePreviewCardSkeleton() {
+    val brush = shimmerBrush()
+    Column(
+        modifier = Modifier.fillMaxWidth().padding(horizontal = AppSpacing.Medium, vertical = 18.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        ExpressiveContainedLoadingIndicator(modifier = Modifier.size(32.dp))
+        Box(Modifier.fillMaxWidth(SKELETON_LABEL_WIDTH).height(12.dp).background(brush, AppShapes.Full))
+        Box(Modifier.fillMaxWidth(SKELETON_BODY_WIDTH).height(16.dp).background(brush, AppShapes.Full))
+        Box(Modifier.fillMaxWidth(SKELETON_LAST_LINE_WIDTH).height(16.dp).background(brush, AppShapes.Full))
     }
 }
 

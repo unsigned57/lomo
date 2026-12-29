@@ -1,11 +1,17 @@
 package com.lomo.app.feature.memo
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -13,10 +19,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.unit.dp
 import androidx.paging.compose.LazyPagingItems
 import com.lomo.app.R
 import com.lomo.app.benchmark.BenchmarkAnchorContract
 import com.lomo.domain.model.MemoSearchMode
+import com.lomo.ui.component.common.ExpressiveLoadingIndicator
 import com.lomo.ui.component.common.LomoIconButton
 import com.lomo.ui.component.common.LomoModeCapsule
 import com.lomo.ui.component.common.LomoModeOption
@@ -24,6 +32,7 @@ import com.lomo.ui.component.input.InputSheetPicker
 import com.lomo.ui.icon.LomoIcon
 import com.lomo.ui.icon.LomoIcons
 import com.lomo.ui.theme.AppSpacing
+import com.lomo.ui.theme.LocalLomoMotion
 import com.lomo.ui.util.LocalAppHapticFeedback
 
 @Composable
@@ -36,10 +45,18 @@ internal fun rememberReferenceSearchPanel(
     insertFailed: Boolean,
     onSelect: (ReferenceSearchCandidate, ReferenceInsertMode) -> Unit,
     onDismiss: () -> Unit,
-): InputSheetPicker.Search {
+): InputSheetPicker {
     var insertion by remember { mutableStateOf(ReferenceInsertMode.Link) }
     val haptic = LocalAppHapticFeedback.current
-    return InputSheetPicker.Search(
+    val componentMotion = LocalLomoMotion.current.component
+    val capsuleAppearance = remember { Animatable(0f) }
+    LaunchedEffect(Unit) {
+        capsuleAppearance.animateTo(
+            targetValue = 1f,
+            animationSpec = componentMotion.defaultSpatialSpec(),
+        )
+    }
+    return InputSheetPicker(
         query = search,
         hint = stringResource(R.string.reference_picker_hint),
         benchmarkTag = BenchmarkAnchorContract.REFERENCE_SEARCH,
@@ -49,9 +66,19 @@ internal fun rememberReferenceSearchPanel(
             }
         },
         trailing = {
-            if (search.text.isNotEmpty()) {
-                LomoIconButton(onClick = { search.edit { replace(0, length, "") } }, enabled = !busy) {
-                    LomoIcon(LomoIcons.Close, stringResource(R.string.cd_clear_search))
+            if (busy) {
+                ExpressiveLoadingIndicator(
+                    modifier = Modifier.padding(horizontal = 12.dp).size(20.dp),
+                )
+            } else {
+                AnimatedVisibility(
+                    visible = search.text.isNotEmpty(),
+                    enter = fadeIn(componentMotion.fastEffectsSpec()),
+                    exit = fadeOut(componentMotion.fastEffectsSpec()),
+                ) {
+                    LomoIconButton(onClick = { search.edit { replace(0, length, "") } }) {
+                        LomoIcon(LomoIcons.Close, stringResource(R.string.cd_clear_search))
+                    }
                 }
             }
             val fuzzy = searchMode == MemoSearchMode.Fuzzy
@@ -76,14 +103,21 @@ internal fun rememberReferenceSearchPanel(
         Box(Modifier.fillMaxSize()) {
             ReferenceCandidateList(
                 query = search.text.toString(),
+                searchMode = searchMode,
                 results = results,
                 mode = insertion,
-                compact = false,
                 busy = busy,
                 insertFailed = insertFailed,
+                onSwitchToFuzzy = {
+                    haptic.light()
+                    onSearchModeChange(MemoSearchMode.Fuzzy)
+                },
                 onSelect = { onSelect(it, insertion) },
             )
-            LomoModeCapsule(Modifier.align(Alignment.BottomCenter).padding(bottom = AppSpacing.ExtraSmall)) {
+            LomoModeCapsule(
+                modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = AppSpacing.ExtraSmall),
+                appearanceFraction = { capsuleAppearance.value },
+            ) {
                 ReferenceInsertMode.entries.forEach { mode ->
                     LomoModeOption(
                         selected = insertion == mode,

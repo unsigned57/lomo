@@ -1,7 +1,7 @@
 package com.lomo.app.feature.memo
 
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.key
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.paging.cachedIn
@@ -18,14 +18,19 @@ import com.lomo.domain.model.MemoListFilter
 import com.lomo.domain.model.MemoSearchMode
 import com.lomo.domain.repository.MemoSearchRepository
 import kotlinx.collections.immutable.toImmutableList
-import kotlinx.coroutines.delay
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.FlowPreview
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.debounce
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.flow.onStart
 import org.koin.compose.koinInject
 
 private const val REFERENCE_RESULTS_PAGE_SIZE = 20
 private const val REFERENCE_SEARCH_DEBOUNCE_MS = 160L
 
+@OptIn(FlowPreview::class, ExperimentalCoroutinesApi::class)
 @Composable
 internal fun rememberReferenceSearchResults(
     query: String,
@@ -35,33 +40,46 @@ internal fun rememberReferenceSearchResults(
     val search = koinInject<MemoSearchRepository>()
     val mapper = koinInject<MemoUiMapper>()
     val authority = koinInject<AppConfigStateProvider>().admittedAuthority
-    val text = query.trim()
-    // Key the cache by query, not by the panel layout or IME insets.
-    return key(text, searchMode, editorId, search, mapper, authority) {
-        val scope = rememberCoroutineScope()
-        val pages = remember {
-            val config = memoPagingConfig(
-                pageSize = REFERENCE_RESULTS_PAGE_SIZE,
-                initialLoadSize = REFERENCE_RESULTS_PAGE_SIZE,
-                enablePlaceholders = false,
-            )
-            authority.onStart {
-                if (text.isNotEmpty()) delay(REFERENCE_SEARCH_DEBOUNCE_MS)
-            }.memoPages(scope, config) {
-                LoadingAwarePagingSource(
-                    delegate = search.searchPagingSource(text, searchMode, MemoListFilter()),
-                    onPageLoaded = mapper::prefetchPreviews,
-                )
-            }.map { page ->
-                page.filter { it.id != editorId && !it.isPending && !it.isDeleted }.map { memo ->
-                    ReferenceSearchCandidate(
-                        memo = memo,
-                        previewText = extractReferenceCandidatePreviewText(mapper.plainTextPreview(memo), memo.content),
-                        tags = memo.tags.toImmutableList(),
-                    )
-                }
-            }.cachedIn(scope)
-        }
-        pages.collectAsLazyPagingItems()
+    val scope = rememberCoroutineScope()
+    val queryFlow = remember { MutableStateFlow(query.trim()) }
+    LaunchedEffect(query) {
+        queryFlow.value = query.trim()
     }
+    val modeFlow = remember { MutableStateFlow(searchMode) }
+    LaunchedEffect(searchMode) {
+        modeFlow.value = searchMode
+    }
+    val pages = remember(editorId, search, mapper, authority, scope) {
+        val config = memoPagingConfig(
+            pageSize = REFERENCE_RESULTS_PAGE_SIZE,
+            initialLoadSize = REFERENCE_RESULTS_PAGE_SIZE,
+            enablePlaceholders = false,
+        )
+        queryFlow
+            .debounce { text -> if (text.isEmpty()) 0L else REFERENCE_SEARCH_DEBOUNCE_MS }
+            .distinctUntilChanged()
+            .flatMapLatest { text ->
+                modeFlow.flatMapLatest { mode ->
+                    authority.memoPages(scope, config) {
+                        LoadingAwarePagingSource(
+                            delegate = search.searchPagingSource(text, mode, MemoListFilter()),
+                            onPageLoaded = mapper::prefetchPreviews,
+                        )
+                    }.map { page ->
+                        page.filter { it.id != editorId && !it.isPending && !it.isDeleted }.map { memo ->
+                            ReferenceSearchCandidate(
+                                memo = memo,
+                                previewText = extractReferenceCandidatePreviewText(
+                                    mapper.plainTextPreview(memo),
+                                    memo.content,
+                                ),
+                                tags = memo.tags.toImmutableList(),
+                            )
+                        }
+                    }
+                }
+            }
+            .cachedIn(scope)
+    }
+    return pages.collectAsLazyPagingItems()
 }

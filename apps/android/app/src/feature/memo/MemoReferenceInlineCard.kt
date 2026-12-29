@@ -1,37 +1,37 @@
 package com.lomo.app.feature.memo
 
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.isImeVisible
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.key
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.paging.LoadState
@@ -39,24 +39,46 @@ import androidx.paging.compose.LazyPagingItems
 import androidx.paging.compose.itemKey
 import com.lomo.app.R
 import com.lomo.app.benchmark.BenchmarkAnchorContract
+import com.lomo.domain.model.MemoSearchMode
 import com.lomo.ui.benchmark.benchmarkAnchor
-import com.lomo.ui.component.common.LomoIconButton
+import com.lomo.ui.component.common.ExpressiveContainedLoadingIndicator
+import com.lomo.ui.component.common.ExpressiveLoadingIndicator
+import com.lomo.ui.component.common.LomoFilledTonalButton
 import com.lomo.ui.component.common.LomoTextButton
 import com.lomo.ui.icon.LomoIcon
 import com.lomo.ui.icon.LomoIcons
 import com.lomo.ui.theme.AppShapes
 import com.lomo.ui.theme.AppSpacing
+import com.lomo.ui.theme.LocalLomoMotion
 import com.lomo.ui.theme.memoBodyTextStyle
 import com.lomo.ui.util.LocalAppHapticFeedback
 
 private const val MATCH_CONTEXT = 8
 private const val MAX_CANDIDATE_PREVIEW_TAGS = 3
-private const val INLINE_ROWS_WITH_KEYBOARD = 2
-private const val INLINE_ROWS_WITHOUT_KEYBOARD = 5
-private val LOADING_LINE_HEIGHT = 2.dp
 private val ACTION_CAPSULE_CLEARANCE = 72.dp
+private val STATUS_BADGE_SIZE = 48.dp
+private val STATUS_ICON_SIZE = 22.dp
+private val APPEND_LOADING_SIZE = 28.dp
 
 private val WHITESPACE_RUN = Regex("""\s+""")
+
+private enum class ReferenceCandidateListPhase {
+    Loading,
+    Error,
+    Empty,
+    Results,
+}
+
+private fun resolveReferenceCandidateListPhase(
+    refreshing: Boolean,
+    refreshFailed: Boolean,
+    itemCount: Int,
+): ReferenceCandidateListPhase = when {
+    refreshing && itemCount == 0 -> ReferenceCandidateListPhase.Loading
+    refreshFailed && itemCount == 0 -> ReferenceCandidateListPhase.Error
+    !refreshing && itemCount == 0 -> ReferenceCandidateListPhase.Empty
+    else -> ReferenceCandidateListPhase.Results
+}
 
 internal fun extractReferenceCandidatePreviewText(plainText: String, rawContent: String): String {
     val source = plainText.ifBlank { rawContent }
@@ -112,175 +134,257 @@ internal fun buildReferenceHighlightAnnotatedString(
 }
 
 @Composable
-internal fun InlineReferenceSuggestions(
-    query: String,
-    results: LazyPagingItems<ReferenceSearchCandidate>,
-    busy: Boolean,
-    insertFailed: Boolean,
-    onSelect: (ReferenceSearchCandidate) -> Unit,
-    onExpand: () -> Unit,
-    onClose: () -> Unit,
-) {
-    val colors = MaterialTheme.colorScheme
-    Column(Modifier.fillMaxWidth().padding(top = AppSpacing.ExtraSmall)) {
-        Row(
-            modifier = Modifier.fillMaxWidth().padding(start = AppSpacing.Small),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(AppSpacing.ExtraSmall),
-        ) {
-            Text(
-                text = stringResource(
-                    if (query.isBlank()) R.string.reference_recent_memos else R.string.reference_search_results,
-                ),
-                style = MaterialTheme.typography.labelLarge,
-                color = colors.primary,
-                modifier = Modifier.weight(1f),
-            )
-            LomoIconButton(onClick = onExpand, enabled = !busy) {
-                LomoIcon(LomoIcons.Search, stringResource(R.string.reference_search_more))
-            }
-            LomoIconButton(onClick = onClose, enabled = !busy) {
-                LomoIcon(LomoIcons.Close, stringResource(R.string.action_close))
-            }
-        }
-        ReferenceCandidateList(
-            query = query,
-            results = results,
-            compact = true,
-            mode = ReferenceInsertMode.Link,
-            busy = busy,
-            insertFailed = insertFailed,
-            onSelect = onSelect,
-        )
-    }
-}
-
-@Composable
-@OptIn(ExperimentalLayoutApi::class)
 internal fun ReferenceCandidateList(
     query: String,
+    searchMode: MemoSearchMode,
     results: LazyPagingItems<ReferenceSearchCandidate>,
     mode: ReferenceInsertMode,
-    compact: Boolean,
     busy: Boolean,
     insertFailed: Boolean,
+    onSwitchToFuzzy: () -> Unit,
     onSelect: (ReferenceSearchCandidate) -> Unit,
 ) {
     val colorScheme = MaterialTheme.colorScheme
+    val layoutMotion = LocalLomoMotion.current.layout
     val state = results.loadState
     val refreshing = state.refresh is LoadState.Loading
-    val failed = state.refresh is LoadState.Error || state.append is LoadState.Error || state.prepend is LoadState.Error
+    val refreshFailed = state.refresh is LoadState.Error
     val searching = query.isNotBlank()
-    val height = if (compact) {
-        val rows = if (WindowInsets.isImeVisible) {
-            INLINE_ROWS_WITH_KEYBOARD
-        } else {
-            results.itemCount.coerceIn(INLINE_ROWS_WITH_KEYBOARD, INLINE_ROWS_WITHOUT_KEYBOARD)
-        }
-        Modifier.height(inlineRowHeight() * rows + LOADING_LINE_HEIGHT)
-    } else {
-        Modifier.fillMaxHeight()
-    }
-    val anchor = if (compact) {
-        BenchmarkAnchorContract.REFERENCE_SUGGESTIONS
-    } else {
-        BenchmarkAnchorContract.REFERENCE_RESULTS
-    }
-    Column(Modifier.fillMaxWidth().then(height).benchmarkAnchor(anchor)) {
-        Box(Modifier.fillMaxWidth().height(LOADING_LINE_HEIGHT)) {
-            if (busy || refreshing) LinearProgressIndicator(Modifier.fillMaxWidth())
-        }
+    val phase = resolveReferenceCandidateListPhase(refreshing, refreshFailed, results.itemCount)
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .benchmarkAnchor(BenchmarkAnchorContract.REFERENCE_RESULTS),
+    ) {
         if (insertFailed) {
-            Text(
-                text = stringResource(R.string.reference_failed),
-                color = colorScheme.error,
-                style = MaterialTheme.typography.bodyMedium,
-                modifier = Modifier.padding(AppSpacing.Small),
-            )
-        }
-        key(results) {
-            LazyColumn(
-                modifier = Modifier.fillMaxWidth(),
-                verticalArrangement = Arrangement.spacedBy(if (compact) 0.dp else AppSpacing.Small),
-                contentPadding = if (compact) {
-                    PaddingValues()
-                } else {
-                    PaddingValues(
-                        top = AppSpacing.MediumSmall,
-                        bottom = ACTION_CAPSULE_CLEARANCE,
-                    )
-                },
+            Surface(
+                color = colorScheme.errorContainer,
+                shape = AppShapes.Medium,
+                modifier = Modifier.fillMaxWidth().padding(bottom = AppSpacing.Small),
             ) {
-                items(count = results.itemCount, key = results.itemKey { it.memo.id }) { index ->
-                    val candidate = results[index] ?: return@items
-                    ReferenceCandidateRow(
-                        candidate = candidate,
-                        compact = compact,
-                        query = query,
-                        enabled = !busy && !refreshing,
-                        mode = mode,
-                        onSelect = { onSelect(candidate) },
-                    )
+                Text(
+                    text = stringResource(R.string.reference_failed),
+                    color = colorScheme.onErrorContainer,
+                    style = MaterialTheme.typography.bodySmall,
+                    modifier = Modifier.padding(horizontal = AppSpacing.MediumSmall, vertical = AppSpacing.Small),
+                )
+            }
+        }
+        AnimatedContent(
+            targetState = phase,
+            transitionSpec = {
+                fadeIn(layoutMotion.defaultEffectsSpec()) togetherWith
+                    fadeOut(layoutMotion.fastEffectsSpec())
+            },
+            modifier = Modifier.fillMaxSize(),
+            label = "ReferenceCandidateListPhase",
+        ) { targetPhase ->
+            when (targetPhase) {
+                ReferenceCandidateListPhase.Loading -> Box(
+                    modifier = Modifier.fillMaxSize(),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    ExpressiveContainedLoadingIndicator()
                 }
-                when {
-                    failed -> item(key = "failed") {
-                        Row(
-                            modifier = Modifier.fillMaxWidth().padding(vertical = AppSpacing.Small),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Text(
-                                text = stringResource(R.string.reference_failed),
-                                modifier = Modifier.weight(1f),
-                                color = colorScheme.error,
-                                style = MaterialTheme.typography.bodySmall,
-                            )
-                            LomoTextButton(onClick = results::retry) {
-                                Text(stringResource(R.string.action_retry))
-                            }
-                        }
-                    }
 
-                    state.append is LoadState.Loading -> item(key = "load-more") {
-                        LinearProgressIndicator(
-                            modifier = Modifier.fillMaxWidth().padding(vertical = AppSpacing.Small),
-                        )
-                    }
+                ReferenceCandidateListPhase.Error -> ReferenceCandidateErrorState(onRetry = results::retry)
 
-                    !refreshing && results.itemCount == 0 -> item(key = "empty") {
-                        Box(
-                            modifier = Modifier.fillMaxWidth().padding(vertical = if (compact) 14.dp else 28.dp),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Text(
-                                text = stringResource(
-                                    if (searching) R.string.reference_no_matches else R.string.reference_empty_recent,
-                                ),
-                                color = colorScheme.onSurfaceVariant,
-                                style = MaterialTheme.typography.bodyMedium,
-                            )
-                        }
-                    }
-                }
+                ReferenceCandidateListPhase.Empty -> ReferenceCandidateEmptyState(
+                    searching = searching,
+                    searchMode = searchMode,
+                    onSwitchToFuzzy = onSwitchToFuzzy,
+                )
+
+                ReferenceCandidateListPhase.Results -> ReferenceCandidateResultsContent(
+                    query = query,
+                    searching = searching,
+                    refreshing = refreshing,
+                    results = results,
+                    mode = mode,
+                    busy = busy,
+                    onSelect = onSelect,
+                )
             }
         }
     }
 }
 
 @Composable
-private fun inlineRowHeight() = with(LocalDensity.current) {
-    val typography = MaterialTheme.typography
-    val lines = typography.labelMedium.lineHeight.toDp() + typography.memoBodyTextStyle().lineHeight.toDp()
-    (lines + AppSpacing.Small * 2 + 2.dp).coerceAtLeast(56.dp)
+private fun ReferenceCandidateResultsContent(
+    query: String,
+    searching: Boolean,
+    refreshing: Boolean,
+    results: LazyPagingItems<ReferenceSearchCandidate>,
+    mode: ReferenceInsertMode,
+    busy: Boolean,
+    onSelect: (ReferenceSearchCandidate) -> Unit,
+) {
+    val colorScheme = MaterialTheme.colorScheme
+    val motion = LocalLomoMotion.current.layout
+    val state = results.loadState
+    val appendFailed = state.append is LoadState.Error || state.prepend is LoadState.Error
+    Box(modifier = Modifier.fillMaxSize()) {
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            verticalArrangement = Arrangement.spacedBy(AppSpacing.Small),
+            contentPadding = PaddingValues(
+                top = AppSpacing.ExtraSmall,
+                bottom = ACTION_CAPSULE_CLEARANCE,
+            ),
+        ) {
+            if (searching) {
+                item(key = "matches") {
+                    Text(
+                        text = stringResource(R.string.reference_search_results),
+                        style = MaterialTheme.typography.labelLarge,
+                        color = colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+            items(count = results.itemCount, key = results.itemKey { it.memo.id }) { index ->
+                val candidate = results[index] ?: return@items
+                ReferenceCandidateRow(
+                    candidate = candidate,
+                    query = query,
+                    enabled = !busy && !refreshing,
+                    mode = mode,
+                    onSelect = { onSelect(candidate) },
+                    modifier = Modifier.animateItem(
+                        fadeInSpec = motion.defaultEffectsSpec(),
+                        placementSpec = motion.defaultSpatialSpec(),
+                        fadeOutSpec = motion.fastEffectsSpec(),
+                    ),
+                )
+            }
+            when {
+                appendFailed -> item(key = "failed") {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(vertical = AppSpacing.Small),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = stringResource(R.string.reference_failed),
+                            modifier = Modifier.weight(1f),
+                            color = colorScheme.error,
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                        LomoTextButton(onClick = results::retry) {
+                            Text(stringResource(R.string.action_retry))
+                        }
+                    }
+                }
+
+                state.append is LoadState.Loading -> item(key = "load-more") {
+                    Box(
+                        modifier = Modifier.fillMaxWidth().padding(vertical = AppSpacing.MediumSmall),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        ExpressiveLoadingIndicator(modifier = Modifier.size(APPEND_LOADING_SIZE))
+                    }
+                }
+            }
+        }
+        if (refreshing) {
+            ExpressiveContainedLoadingIndicator(modifier = Modifier.align(Alignment.TopCenter))
+        }
+    }
+}
+
+@Composable
+private fun ReferenceCandidateEmptyState(searching: Boolean, searchMode: MemoSearchMode, onSwitchToFuzzy: () -> Unit) {
+    val colorScheme = MaterialTheme.colorScheme
+    Column(
+        modifier = Modifier.fillMaxSize().padding(horizontal = AppSpacing.Large),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(AppSpacing.MediumSmall, Alignment.CenterVertically),
+    ) {
+        Surface(
+            color = colorScheme.surfaceContainerHighest,
+            shape = CircleShape,
+            modifier = Modifier.size(STATUS_BADGE_SIZE),
+        ) {
+            Box(contentAlignment = Alignment.Center) {
+                LomoIcon(
+                    icon = if (searching) LomoIcons.SearchOff else LomoIcons.Notes,
+                    contentDescription = null,
+                    tint = colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(STATUS_ICON_SIZE),
+                )
+            }
+        }
+        Text(
+            text = stringResource(
+                if (searching) R.string.reference_no_matches else R.string.reference_empty_recent,
+            ),
+            color = colorScheme.onSurfaceVariant,
+            style = MaterialTheme.typography.bodyMedium,
+            textAlign = TextAlign.Center,
+        )
+        if (searching && searchMode == MemoSearchMode.Fulltext) {
+            LomoFilledTonalButton(onClick = onSwitchToFuzzy) {
+                LomoIcon(
+                    icon = LomoIcons.ManageSearch,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp),
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(stringResource(R.string.search_mode_switch_to_fuzzy))
+            }
+        }
+    }
+}
+
+@Composable
+private fun ReferenceCandidateErrorState(onRetry: () -> Unit) {
+    val haptic = LocalAppHapticFeedback.current
+    val colorScheme = MaterialTheme.colorScheme
+    Column(
+        modifier = Modifier.fillMaxSize().padding(horizontal = AppSpacing.Large),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(AppSpacing.MediumSmall, Alignment.CenterVertically),
+    ) {
+        Surface(
+            color = colorScheme.errorContainer,
+            shape = CircleShape,
+            modifier = Modifier.size(STATUS_BADGE_SIZE),
+        ) {
+            Box(contentAlignment = Alignment.Center) {
+                LomoIcon(
+                    icon = LomoIcons.Error,
+                    contentDescription = null,
+                    tint = colorScheme.onErrorContainer,
+                    modifier = Modifier.size(STATUS_ICON_SIZE),
+                )
+            }
+        }
+        Text(
+            text = stringResource(R.string.reference_failed),
+            style = MaterialTheme.typography.bodyMedium,
+            color = colorScheme.onSurfaceVariant,
+            textAlign = TextAlign.Center,
+        )
+        LomoFilledTonalButton(
+            onClick = {
+                haptic.medium()
+                onRetry()
+            },
+        ) {
+            LomoIcon(icon = LomoIcons.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+            Spacer(modifier = Modifier.width(6.dp))
+            Text(text = stringResource(R.string.action_retry))
+        }
+    }
 }
 
 @Composable
 private fun ReferenceCandidateRow(
     candidate: ReferenceSearchCandidate,
-    compact: Boolean,
     query: String,
     enabled: Boolean,
     mode: ReferenceInsertMode,
     onSelect: () -> Unit,
+    modifier: Modifier = Modifier,
 ) {
     val haptic = LocalAppHapticFeedback.current
     val colors = MaterialTheme.colorScheme
@@ -293,44 +397,36 @@ private fun ReferenceCandidateRow(
         )
     }
     Surface(
-        modifier = Modifier.fillMaxWidth(),
-        shape = if (compact) AppShapes.Medium else AppShapes.LargeIncreased,
-        color = if (compact) Color.Transparent else colors.surfaceContainerLow,
+        modifier = modifier.fillMaxWidth(),
+        shape = AppShapes.LargeIncreased,
+        color = if (candidate.memo.isPinned) colors.surfaceContainer else colors.surfaceContainerLow,
     ) {
         Column(
-            modifier = Modifier.fillMaxWidth().clickable(
-                enabled = enabled,
-                role = Role.Button,
-                onClickLabel = stringResource(
-                    if (mode ==
-                        ReferenceInsertMode.Link
-                    ) {
-                        R.string.reference_insert_link
-                    } else {
-                        R.string.reference_insert_quote
-                    },
-                ),
-            ) {
-                haptic.light()
-                onSelect()
-            }.then(
-                if (compact) {
-                    Modifier.height(inlineRowHeight()).padding(horizontal = AppSpacing.Small)
-                } else {
-                    Modifier.padding(AppSpacing.Medium)
-                },
-            ),
-            verticalArrangement = Arrangement.spacedBy(
-                if (compact) 2.dp else AppSpacing.Small,
-                Alignment.CenterVertically,
-            ),
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable(
+                    enabled = enabled,
+                    role = Role.Button,
+                    onClickLabel = stringResource(
+                        if (mode == ReferenceInsertMode.Link) {
+                            R.string.reference_insert_link
+                        } else {
+                            R.string.reference_insert_quote
+                        },
+                    ),
+                ) {
+                    haptic.light()
+                    onSelect()
+                }
+                .padding(AppSpacing.Medium),
+            verticalArrangement = Arrangement.spacedBy(AppSpacing.Small, Alignment.CenterVertically),
         ) {
-            ReferenceCandidateMetadataRow(candidate = candidate)
+            ReferenceCandidateMetadataRow(candidate)
             Text(
                 text = highlighted,
                 style = MaterialTheme.typography.memoBodyTextStyle(),
                 color = colors.onSurface,
-                maxLines = if (compact) 1 else 3,
+                maxLines = 3,
                 overflow = TextOverflow.Ellipsis,
             )
         }
@@ -341,23 +437,24 @@ private fun ReferenceCandidateRow(
 private fun ReferenceCandidateMetadataRow(candidate: ReferenceSearchCandidate) {
     val colorScheme = MaterialTheme.colorScheme
     Row(
+        modifier = Modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(AppSpacing.Small),
     ) {
         Text(
-            text = candidate.memo.displayTimestamp(),
+            text = candidate.memo.displayTimestamp().replace('_', '-'),
             style = MaterialTheme.typography.labelMedium,
             color = colorScheme.onSurfaceVariant,
             maxLines = 1,
         )
         if (candidate.tags.isNotEmpty()) {
-            Spacer(modifier = Modifier.width(2.dp))
             Text(
                 text = candidate.tags.take(MAX_CANDIDATE_PREVIEW_TAGS).joinToString("  ") { "#$it" },
                 style = MaterialTheme.typography.labelMedium,
                 color = colorScheme.primary,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f, fill = false),
             )
         }
     }

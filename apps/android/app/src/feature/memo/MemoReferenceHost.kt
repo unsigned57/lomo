@@ -26,12 +26,9 @@ import org.koin.core.annotation.KoinExperimentalAPI
 import org.koin.core.component.getScopeId
 import org.koin.core.component.getScopeName
 
-internal class MemoReferenceActions(
-    val quote: (String, String?) -> Unit,
-    val open: (String, MemoReferenceLink?) -> Unit,
-)
+internal class MemoReferenceActions(val quote: (String, String?) -> Unit, val open: (ReferenceLookup) -> Unit)
 
-internal data class ReferenceLookup(val memoId: String, val link: MemoReferenceLink?)
+internal data class ReferenceLookup(val memoId: String, val link: MemoReferenceLink?, val expectedCount: Int)
 
 @OptIn(KoinExperimentalAPI::class)
 @Composable
@@ -83,7 +80,7 @@ internal fun MemoReferenceHost(
                     }
                 }
             },
-            open = { id, link -> lookup = ReferenceLookup(id, link) },
+            open = { lookup = it },
         )
     }
     KoinScope(
@@ -114,13 +111,13 @@ internal fun rememberMemoBacklinkPills(
 ): ImmutableList<MemoCardMetadataPill> {
     if (actions == null || count == 0) return persistentListOf()
     val label = pluralStringResource(R.plurals.reference_backlinks, count, count)
-    return remember(id, label, actions) {
+    return remember(id, count, label, actions) {
         persistentListOf(
             MemoCardMetadataPill(
                 label = label,
                 icon = LomoIcons.Link,
                 isError = false,
-                onClick = { actions.open(id, null) },
+                onClick = { actions.open(ReferenceLookup(id, link = null, expectedCount = count)) },
             ),
         )
     }

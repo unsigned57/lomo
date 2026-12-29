@@ -1,14 +1,19 @@
 package com.lomo.app.feature.memo
 
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -32,6 +37,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -42,16 +49,16 @@ import com.lomo.app.provider.MediaLocations
 import com.lomo.app.provider.MediaResolver
 import com.lomo.domain.repository.MemoReferenceLink
 import com.lomo.domain.repository.MemoReferenceRepository
-import com.lomo.ui.component.common.ExpressiveContainedLoadingIndicator
 import com.lomo.ui.component.common.ExpressiveLoadingIndicator
 import com.lomo.ui.component.common.LomoFilledTonalButton
-import com.lomo.ui.component.common.LomoIconButton
 import com.lomo.ui.component.common.LomoModalBottomSheet
+import com.lomo.ui.component.common.LomoSheetTokens
 import com.lomo.ui.component.common.LomoTextButton
 import com.lomo.ui.component.common.rememberModalSheetPresentation
 import com.lomo.ui.icon.LomoIcon
 import com.lomo.ui.icon.LomoIcons
 import com.lomo.ui.theme.AppSpacing
+import com.lomo.ui.theme.LocalLomoMotion
 import com.lomo.ui.util.LocalAppHapticFeedback
 import kotlinx.collections.immutable.ImmutableList
 import kotlinx.collections.immutable.toImmutableList
@@ -59,7 +66,9 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import org.koin.compose.koinInject
 
+private val REFERENCE_PREVIEW_HEIGHT = 184.dp
 private val REFERENCE_LIST_MAX_HEIGHT = 480.dp
+private const val MAX_LOADING_PREVIEWS = 3
 
 internal fun formatReferenceLinkSubtitle(link: MemoReferenceLink): String {
     val file = link.target.substringBefore('#').substringAfterLast('/').removeSuffix(".md")
@@ -154,12 +163,11 @@ internal fun ReferenceSheet(
             ReferenceSheetHeader(
                 target = target,
                 total = loaded?.total,
-                onDismiss = onDismiss,
             )
             Spacer(modifier = Modifier.height(14.dp))
             ReferenceSheetBody(
                 state = state,
-                backlinks = target.link == null,
+                target = target,
                 rootDirectory = rootDirectory,
                 imageDirectory = imageDirectory,
                 imageMap = imageMap,
@@ -173,12 +181,16 @@ internal fun ReferenceSheet(
 }
 
 @Composable
-private fun ReferenceSheetHeader(target: ReferenceLookup, total: Int?, onDismiss: () -> Unit) {
+private fun ReferenceSheetHeader(target: ReferenceLookup, total: Int?) {
     val isBacklinks = target.link == null
     val title = when {
-        isBacklinks && total != null -> pluralStringResource(R.plurals.reference_backlinks, total, total)
-        isBacklinks -> stringResource(R.string.reference_loading)
+        isBacklinks -> {
+            val count = total ?: target.expectedCount
+            pluralStringResource(R.plurals.reference_backlinks, count, count)
+        }
+
         total != null && total > 1 -> stringResource(R.string.reference_choices_title)
+
         else -> stringResource(R.string.reference_original)
     }
     val subtitle = when {
@@ -186,34 +198,25 @@ private fun ReferenceSheetHeader(target: ReferenceLookup, total: Int?, onDismiss
         target.link != null && total == 0 -> formatReferenceLinkSubtitle(target.link)
         else -> null
     }
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
-        verticalAlignment = Alignment.CenterVertically,
+    Column(
+        modifier = Modifier.fillMaxWidth().animateContentSize(LocalLomoMotion.current.layout.defaultSpatialSpec()),
+        verticalArrangement = Arrangement.spacedBy(2.dp),
     ) {
-        Column(
-            modifier = Modifier.weight(1f),
-            verticalArrangement = Arrangement.spacedBy(2.dp),
-        ) {
+        Text(
+            text = title,
+            style = MaterialTheme.typography.titleLarge,
+            color = MaterialTheme.colorScheme.onSurface,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        if (subtitle != null) {
             Text(
-                text = title,
-                style = MaterialTheme.typography.titleLarge,
-                color = MaterialTheme.colorScheme.onSurface,
-                maxLines = 1,
+                text = subtitle,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
             )
-            if (subtitle != null) {
-                Text(
-                    text = subtitle,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-        }
-        LomoIconButton(onClick = onDismiss) {
-            LomoIcon(icon = LomoIcons.Close, contentDescription = stringResource(R.string.action_close))
         }
     }
 }
@@ -221,7 +224,7 @@ private fun ReferenceSheetHeader(target: ReferenceLookup, total: Int?, onDismiss
 @Composable
 private fun ReferenceSheetBody(
     state: ReferenceFeedState,
-    backlinks: Boolean,
+    target: ReferenceLookup,
     rootDirectory: String?,
     imageDirectory: String?,
     imageMap: MediaLocations,
@@ -230,61 +233,94 @@ private fun ReferenceSheetBody(
     onJump: (String) -> Unit,
     onQuote: (String) -> Unit,
 ) {
-    when (state) {
-        ReferenceFeedState.Loading -> ReferenceSheetLoadingState()
+    // Keep the sheet anchor fixed while IDs and individual preview bodies arrive.
+    val height = (REFERENCE_PREVIEW_HEIGHT * target.expectedCount).coerceAtMost(REFERENCE_LIST_MAX_HEIGHT)
+    val motion = LocalLomoMotion.current.layout
+    AnimatedContent(
+        targetState = state,
+        contentKey = { it::class },
+        contentAlignment = Alignment.Center,
+        modifier = Modifier.fillMaxWidth().height(height),
+        transitionSpec = {
+            fadeIn(motion.defaultEffectsSpec()) togetherWith fadeOut(motion.fastEffectsSpec())
+        },
+        label = "ReferenceSheetContent",
+    ) { current ->
+        when (current) {
+            ReferenceFeedState.Loading -> ReferenceSheetLoadingState(target.expectedCount)
 
-        ReferenceFeedState.Failed -> ReferenceSheetErrorState(onRetry = onRetry)
+            ReferenceFeedState.Failed -> ReferenceSheetErrorState(onRetry = onRetry)
 
-        is ReferenceFeedState.Loaded -> {
-            if (state.ids.isEmpty()) {
-                ReferenceSheetEmptyState(backlinks)
+            is ReferenceFeedState.Loaded -> if (current.ids.isEmpty()) {
+                ReferenceSheetEmptyState(backlinks = target.link == null)
             } else {
-                val single = state.total == 1
-                LazyColumn(
-                    modifier = Modifier.fillMaxWidth().heightIn(max = REFERENCE_LIST_MAX_HEIGHT),
-                    contentPadding = PaddingValues(vertical = 2.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    items(state.ids, key = { it }) { id ->
-                        ReferencePreviewCard(
-                            id = id,
-                            single = single,
-                            rootDirectory = rootDirectory,
-                            imageDirectory = imageDirectory,
-                            imageMap = imageMap,
-                            onJump = onJump,
-                            onQuote = onQuote,
-                        )
-                    }
-                    when {
-                        state.loadMoreFailed -> item(key = "load-more-failed") {
-                            Row(
-                                modifier = Modifier.fillMaxWidth().padding(vertical = AppSpacing.Small),
-                                horizontalArrangement = Arrangement.Center,
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Text(
-                                    text = stringResource(R.string.reference_failed),
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.error,
-                                )
-                                Spacer(modifier = Modifier.width(AppSpacing.Small))
-                                LomoTextButton(onClick = onLoadMore) {
-                                    Text(stringResource(R.string.action_retry))
-                                }
-                            }
-                        }
+                ReferenceSheetLoadedList(
+                    state = current,
+                    rootDirectory = rootDirectory,
+                    imageDirectory = imageDirectory,
+                    imageMap = imageMap,
+                    onLoadMore = onLoadMore,
+                    onJump = onJump,
+                    onQuote = onQuote,
+                )
+            }
+        }
+    }
+}
 
-                        state.hasMore -> item(key = "load-more") {
-                            LaunchedEffect(state.ids.size) { onLoadMore() }
-                            Box(
-                                modifier = Modifier.fillMaxWidth().padding(vertical = 12.dp),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                ExpressiveLoadingIndicator(modifier = Modifier.size(28.dp))
-                            }
-                        }
+@Composable
+private fun ReferenceSheetLoadedList(
+    state: ReferenceFeedState.Loaded,
+    rootDirectory: String?,
+    imageDirectory: String?,
+    imageMap: MediaLocations,
+    onLoadMore: () -> Unit,
+    onJump: (String) -> Unit,
+    onQuote: (String) -> Unit,
+) {
+    val single = state.total == 1
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(vertical = 2.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        items(state.ids, key = { it }) { id ->
+            ReferencePreviewCard(
+                id = id,
+                single = single,
+                rootDirectory = rootDirectory,
+                imageDirectory = imageDirectory,
+                imageMap = imageMap,
+                onJump = onJump,
+                onQuote = onQuote,
+            )
+        }
+        when {
+            state.loadMoreFailed -> item(key = "load-more-failed") {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(vertical = AppSpacing.Small),
+                    horizontalArrangement = Arrangement.Center,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = stringResource(R.string.reference_failed),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                    Spacer(modifier = Modifier.width(AppSpacing.Small))
+                    LomoTextButton(onClick = onLoadMore) {
+                        Text(stringResource(R.string.action_retry))
                     }
+                }
+            }
+
+            state.hasMore -> item(key = "load-more") {
+                LaunchedEffect(state.ids.size) { onLoadMore() }
+                Box(
+                    modifier = Modifier.fillMaxWidth().padding(vertical = 12.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    ExpressiveLoadingIndicator(modifier = Modifier.size(28.dp))
                 }
             }
         }
@@ -292,19 +328,19 @@ private fun ReferenceSheetBody(
 }
 
 @Composable
-private fun ReferenceSheetLoadingState() {
-    Box(
-        modifier = Modifier.fillMaxWidth().height(144.dp),
-        contentAlignment = Alignment.Center,
+private fun ReferenceSheetLoadingState(count: Int) {
+    val loading = stringResource(R.string.reference_loading)
+    Column(
+        modifier = Modifier.fillMaxSize().semantics { contentDescription = loading },
+        verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-            ExpressiveContainedLoadingIndicator(modifier = Modifier.size(48.dp))
-            Spacer(modifier = Modifier.height(12.dp))
-            Text(
-                text = stringResource(R.string.reference_loading),
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
+        repeat(count.coerceIn(1, MAX_LOADING_PREVIEWS)) {
+            Surface(
+                shape = LomoSheetTokens.TileShape,
+                color = LomoSheetTokens.tileSurfaceColor(MaterialTheme.colorScheme),
+            ) {
+                ReferencePreviewCardSkeleton()
+            }
         }
     }
 }

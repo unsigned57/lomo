@@ -3,6 +3,7 @@ package com.lomo.app.feature.memo
 import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -124,57 +125,88 @@ internal fun removeReferenceTriggerRange(value: TextFieldValue, range: TextRange
     return TextFieldValue(prefix + suffix, TextRange(prefix.length))
 }
 
-private fun MemoEditorContentState.acceptsTrigger(text: String, start: Int): Boolean {
-    if (!sourceText.regionMatches(0, text, 0, start + 1)) return false
-    val document = (renderState as? MarkdownRenderState.Ready)?.document ?: return false
-    val byte = text.substring(0, start).encodeToByteArray().size.toULong()
-    return document.blocks.any { it.hasTextAt(byte) }
+private const val UTF8_ONE_BYTE_MAX = 0x7F
+private const val UTF8_TWO_BYTE_MAX = 0x7FF
+private const val UTF8_THREE_BYTE_MAX = 0xFFFF
+private const val UTF8_THREE_BYTES = 3
+private const val UTF8_FOUR_BYTES = 4
+private const val TRIGGER_LOOKBACK_CHARS = 64
+
+private fun MemoEditorContentState.visibleReferenceAnchor(
+    candidate: ReferenceTrigger,
+    text: String,
+    manual: Boolean,
+    dismissed: Int?,
+): ReferenceTrigger? {
+    val start = candidate.range.start
+    if (!manual && dismissed == start) return null
+    if (!sourceText.regionMatches(0, text, 0, start + 1)) return null
+    val document = (renderState as? MarkdownRenderState.Ready)?.document ?: return null
+    var bytes = 0
+    var i = 0
+    val limit = start.coerceAtMost(text.length)
+    while (i < limit) {
+        val codePoint = Character.codePointAt(text, i)
+        bytes += when {
+            codePoint <= UTF8_ONE_BYTE_MAX -> 1
+            codePoint <= UTF8_TWO_BYTE_MAX -> 2
+            codePoint <= UTF8_THREE_BYTE_MAX -> UTF8_THREE_BYTES
+            else -> UTF8_FOUR_BYTES
+        }
+        i += Character.charCount(codePoint)
+    }
+    val byte = bytes.toULong()
+    return candidate.takeIf { document.blocks.any { block -> block.hasTextAt(byte) } }
+}
+
+private fun MemoEditorController.activeReferenceTrigger(): ReferenceTrigger? {
+    if (displayMode != InputEditorDisplayMode.Edit) return null
+    val raw = inputState.text
+    val sel = inputState.selection
+    if (!sel.collapsed) return null
+    val cursor = sel.start.coerceIn(0, raw.length)
+    val probeStart = (cursor - TRIGGER_LOOKBACK_CHARS).coerceAtLeast(0)
+    val mayHaveTrigger = (probeStart until cursor).any { i -> raw[i] == '@' || raw[i] == '[' }
+    return if (!mayHaveTrigger) null else referenceTrigger(inputValue)
 }
 
 private fun MemoEditorController.stillEditing(value: TextFieldValue): Boolean =
     inputValue.text == value.text && inputValue.selection == value.selection
 
-private fun MemoEditorController.quoteCandidate(candidate: ReferenceSearchCandidate, anchor: ReferenceTrigger?) {
-    if (anchor != null) updateInputValue(removeReferenceTriggerRange(inputValue, anchor.range))
-    attachQuote(
-        PendingMemoQuote(
-            targetId = candidate.memo.id,
-            timestamp = candidate.memo.displayTimestamp().replace('_', '-'),
-            excerpt = candidate.previewText,
-        ),
-    )
-}
-
 @Composable
 internal fun rememberMemoReferencePicker(
     controller: MemoEditorController,
-    state: MemoEditorContentState,
+    state: State<MemoEditorContentState>,
     manual: Boolean,
-    onExpand: () -> Unit,
     onClose: () -> Unit,
 ): InputSheetPicker? {
+    val trigger by remember(controller) {
+        androidx.compose.runtime.derivedStateOf {
+            controller.activeReferenceTrigger()
+        }
+    }
     if (controller.displayMode != InputEditorDisplayMode.Edit) return null
-    val value = controller.inputValue
-    val trigger = referenceTrigger(value)
-    val triggerStart = trigger?.run { range.start }
+    val activeTrigger = trigger
+    val triggerStart = activeTrigger?.run { range.start }
     var dismissed by remember { mutableStateOf<Int?>(null) }
     LaunchedEffect(triggerStart) {
-        if (trigger == null) dismissed = null
+        if (activeTrigger == null) dismissed = null
     }
-    val anchor = trigger?.takeIf { candidate ->
-        dismissed != candidate.range.start && state.acceptsTrigger(value.text, candidate.range.start)
-    }
+    if (!manual && activeTrigger == null) return null
+    val value = controller.inputValue
+    val anchor = activeTrigger?.let { state.value.visibleReferenceAnchor(it, value.text, manual, dismissed) }
     if (!manual && anchor == null) return null
     val range = anchor?.range ?: value.selection
-    val search = remember(manual) { TextFieldState(initialText = anchor?.query.orEmpty()) }
+    val activeSessionKey = if (manual) "manual" else "trigger-${anchor?.run { range.start }}"
+    val search = remember(activeSessionKey) { TextFieldState(initialText = anchor?.query.orEmpty()) }
     var searchMode by remember { mutableStateOf(MemoSearchMode.Fulltext) }
-    val query = if (manual) search.text.toString() else checkNotNull(anchor).query
+    val query = search.text.toString()
     val references = koinInject<MemoReferenceRepository>()
     val scope = rememberCoroutineScope()
     var busy by remember { mutableStateOf(false) }
     var insertFailed by remember(value, query) { mutableStateOf(false) }
 
-    fun close() {
+    val close: () -> Unit = {
         dismissed = triggerStart
         onClose()
     }
@@ -189,7 +221,16 @@ internal fun rememberMemoReferencePicker(
         if (!busy && controller.stillEditing(value)) {
             val quote = mode == ReferenceInsertMode.Quote
             if (quote && controller.editingMemo == null) {
-                controller.quoteCandidate(candidate, anchor)
+                anchor?.let {
+                    controller.updateInputValue(removeReferenceTriggerRange(controller.inputValue, it.range))
+                }
+                controller.attachQuote(
+                    PendingMemoQuote(
+                        targetId = candidate.memo.id,
+                        timestamp = candidate.memo.displayTimestamp().replace('_', '-'),
+                        excerpt = candidate.previewText,
+                    ),
+                )
                 close()
             } else {
                 busy = true
@@ -219,28 +260,14 @@ internal fun rememberMemoReferencePicker(
         }
     }
 
-    return if (manual) {
-        rememberReferenceSearchPanel(
-            search = search,
-            searchMode = searchMode,
-            onSearchModeChange = { searchMode = it },
-            results = results,
-            busy = busy,
-            insertFailed = insertFailed,
-            onSelect = onSelectCandidate,
-            onDismiss = { if (!busy) close() },
-        )
-    } else {
-        InputSheetPicker.Suggestions(onDismiss = ::close) {
-            InlineReferenceSuggestions(
-                query = query,
-                results = results,
-                busy = busy || state.sourceText != value.text,
-                insertFailed = insertFailed,
-                onSelect = { onSelectCandidate(it, ReferenceInsertMode.Link) },
-                onExpand = onExpand,
-                onClose = ::close,
-            )
-        }
-    }
+    return rememberReferenceSearchPanel(
+        search = search,
+        searchMode = searchMode,
+        onSearchModeChange = { searchMode = it },
+        results = results,
+        busy = busy,
+        insertFailed = insertFailed,
+        onSelect = onSelectCandidate,
+        onDismiss = { if (!busy) close() },
+    )
 }
