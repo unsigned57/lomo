@@ -171,7 +171,10 @@ impl WorkspaceSession {
         archive_path: &Path,
         staging_root: &Path,
     ) -> Result<RebuildResult, LomoError> {
-        let _held = self.write_behind.exclusive()?;
+        self.settle_legacy_migration()?;
+        let held = self.write_behind.exclusive()?;
+        self.require_verified_projection()?;
+        self.recover_pending(&held)?;
         let previous = previous_generation_root(staging_root)?;
         archive_inspect(archive_path, staging_root)?;
         // A valid ZIP can still contain an unreadable legacy journal. Normalize
@@ -186,7 +189,14 @@ impl WorkspaceSession {
             return Err(error);
         }
         archive_activate(staging_root, workspace_root, &previous)?;
-        self.rebuild_locked(false)
+        self.projection_verified
+            .store(false, std::sync::atomic::Ordering::Release);
+        self.executor
+            .refresh_workspace_root(&self.config.capability, workspace_root)?;
+        let result = self.rebuild_locked(true)?;
+        self.projection_verified
+            .store(true, std::sync::atomic::Ordering::Release);
+        Ok(result)
     }
 }
 

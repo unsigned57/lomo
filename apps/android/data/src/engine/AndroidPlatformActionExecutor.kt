@@ -14,6 +14,9 @@ internal fun interface PlatformActionAccess {
     /** Executes and independently verifies one Rust-authored Android capability action. */
     fun execute(action: PlatformAction): ActionOutcome
 
+    fun refreshWorkspaceRoot(capability: String, root: String): Unit =
+        error("Direct workspace replacement is unavailable for this grant")
+
     fun executeReadBatch(
         actions: List<PlatformAction>,
         parallel: (List<PlatformAction>) -> List<ActionResult>,
@@ -29,6 +32,8 @@ internal class AndroidPlatformActionExecutor(
      */
     private val readExecutor: ExecutorService,
 ) {
+    fun refreshWorkspaceRoot(capability: String, root: String) = access.refreshWorkspaceRoot(capability, root)
+
     fun execute(batch: PlatformActionBatch): PlatformBatchResult {
         require(batch.schemaVersion == PLATFORM_SCHEMA_VERSION) {
             "Unsupported platform batch schema: ${batch.schemaVersion}"

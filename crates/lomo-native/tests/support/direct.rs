@@ -13,6 +13,13 @@ pub struct PosixBatchHost {
 }
 
 impl PlatformBatchHost for PosixBatchHost {
+    fn refresh_workspace_root(&self, capability: String, root: String) -> Result<(), EngineError> {
+        let token = CapabilityToken::parse(&capability).map_err(EngineError::from)?;
+        self.executor
+            .refresh_workspace_root(&token, std::path::Path::new(&root))
+            .map_err(EngineError::from)
+    }
+
     fn execute(&self, batch: PlatformActionBatch) -> Result<PlatformBatchResult, EngineError> {
         let core_batch = lomo_native::batch_from_ffi(batch)?;
         let result = self

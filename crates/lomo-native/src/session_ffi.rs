@@ -9,10 +9,10 @@ use std::sync::Arc;
 use boltffi::{data, export};
 use lomo_application::{
     CreateMemoRequest, DeleteMemoRequest, EmptyTrashRequest, MemoVersion, PinMemoRequest,
-    PinPolicy, RestoreRevisionRequest, SearchMode, SearchOutcome, SearchRequest, TaskTarget,
-    TrashAction, TrashMemoRequest, UpdateMemoRequest, WorkspaceSession, WorkspaceSessionConfig,
+    PinPolicy, RestoreRevisionRequest, SearchMode, SearchOutcome, SearchRequest,
+    StatisticsSnapshot, TaskTarget, TrashAction, TrashMemoRequest, UpdateMemoRequest,
+    WorkspaceSession, WorkspaceSessionConfig,
     calendar::{CivilDate, DateFormat, TimestampFormat},
-    statistics::StatisticsSnapshot,
 };
 use lomo_core::{
     self as core, CapabilityToken, LomoError, OperationId, PageSize, PlatformActionExecutor,
@@ -45,6 +45,19 @@ struct HostedExecutor {
 }
 
 impl PlatformActionExecutor for HostedExecutor {
+    fn refresh_workspace_root(
+        &self,
+        capability: &CapabilityToken,
+        root: &Path,
+    ) -> Result<(), LomoError> {
+        let path = root.to_str().ok_or_else(|| {
+            lomo_application::error::validation("workspace_root_not_utf8", "invalid direct root")
+        })?;
+        self.host
+            .refresh_workspace_root(capability.as_str().to_owned(), path.to_owned())
+            .map_err(lomo_from_engine)
+    }
+
     fn execute(
         &self,
         batch: &core::PlatformActionBatch,
@@ -1663,8 +1676,21 @@ pub fn session_import_archive(
     staging_root: &str,
 ) -> Result<StoreRebuildResult, EngineError> {
     with_session(engine, |session| {
+        let Some(core::WorkspaceDescriptor::Direct { canonical_root, .. }) = &engine.workspace
+        else {
+            return Err(lomo_application::error::validation(
+                "archive_direct_required",
+                "legacy restore requires a direct workspace",
+            ));
+        };
+        if Path::new(workspace_root) != canonical_root {
+            return Err(lomo_application::error::validation(
+                "archive_workspace_mismatch",
+                "restore must target the selected workspace",
+            ));
+        }
         session.import_archive(
-            Path::new(workspace_root),
+            canonical_root,
             Path::new(archive_path),
             Path::new(staging_root),
         )

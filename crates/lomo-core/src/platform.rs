@@ -1113,6 +1113,22 @@ impl PlatformBatchResult {
 /// Implementations (such as POSIX filesystem on Linux, or SAF on Android) execute
 /// capability-bound platform action batches and produce verified batch results.
 pub trait PlatformActionExecutor: Send + Sync {
+    /// Refreshes the existing direct workspace grant after an authorized directory swap.
+    /// Implementations must retain the original root path and discard old listing cursors.
+    ///
+    /// # Errors
+    /// Refuses unsupported grants, unrelated paths and unavailable replacement directories.
+    fn refresh_workspace_root(
+        &self,
+        _capability: &CapabilityToken,
+        _root: &std::path::Path,
+    ) -> Result<(), LomoError> {
+        Err(LomoError::validation(
+            "workspace_refresh_unsupported",
+            "executor cannot replace a direct workspace generation",
+        ))
+    }
+
     /// Executes a batch of platform actions against platform-managed storage.
     ///
     /// The returned result is an ordered prefix of actions from the batch,

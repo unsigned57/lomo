@@ -123,12 +123,20 @@ internal object BoltFfiNativeEngineFactory {
          * other Kotlin throwable crosses the callback as a pending exception and panics inside
          * the Rust wire decoder, so unexpected host failures are surfaced as typed engine errors.
          */
+        override fun refreshWorkspaceRoot(capability: String, root: String) {
+            try {
+                executor.refreshWorkspaceRoot(capability, root)
+            } catch (failure: Exception) {
+                throw failure.asPlatformBatchHostError(null)
+            }
+        }
+
         override fun execute(batch: PlatformActionBatch): PlatformBatchResult = try {
             executor.execute(batch)
         } catch (error: EngineError) {
             throw error
         } catch (failure: Exception) {
-            throw failure.asPlatformBatchHostError(batch)
+            throw failure.asPlatformBatchHostError(batch.jobId)
         }
     }
 
@@ -151,14 +159,14 @@ internal object BoltFfiNativeEngineFactory {
  * as the cause. The generated [EngineError] has no cause constructor parameter, so the cause is
  * attached through `initCause`; the wire payload still carries only the string diagnostic.
  */
-private fun Exception.asPlatformBatchHostError(batch: PlatformActionBatch): EngineError = EngineError
+private fun Exception.asPlatformBatchHostError(jobId: String?): EngineError = EngineError
     .Failure(
         EngineFailure(
             category = "platform",
             code = "platform_batch_host_error",
             retryDisposition = "transient",
             operationId = null,
-            jobId = batch.jobId,
+            jobId = jobId,
             diagnostic = message ?: javaClass.simpleName,
         ),
     ).apply { initCause(this@asPlatformBatchHostError) }

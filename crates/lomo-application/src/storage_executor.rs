@@ -81,6 +81,14 @@ fn private_action(action: &PlatformAction) -> Result<bool, LomoError> {
 }
 
 impl PlatformActionExecutor for WorkspaceStorageExecutor {
+    fn refresh_workspace_root(
+        &self,
+        capability: &lomo_core::CapabilityToken,
+        root: &std::path::Path,
+    ) -> Result<(), LomoError> {
+        self.documents.refresh_workspace_root(capability, root)
+    }
+
     fn execute(&self, batch: &PlatformActionBatch) -> Result<PlatformBatchResult, LomoError> {
         // Admit the complete route plan before the first side effect. Consecutive runs preserve
         // both platform batching and the protocol's stop-at-first-failure prefix.

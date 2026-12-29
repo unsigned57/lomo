@@ -31,6 +31,17 @@ mod tests {
     }
 
     impl PlatformBatchHost for PausedBatchHost {
+        fn refresh_workspace_root(
+            &self,
+            capability: String,
+            root: String,
+        ) -> Result<(), EngineError> {
+            let token = CapabilityToken::parse(&capability).map_err(EngineError::from)?;
+            self.executor
+                .refresh_workspace_root(&token, Path::new(&root))
+                .map_err(EngineError::from)
+        }
+
         fn execute(&self, batch: PlatformActionBatch) -> Result<PlatformBatchResult, EngineError> {
             let batch = lomo_native::batch_from_ffi(batch)?;
             if batch.actions().iter().any(|action| matches!(action, lomo_core::PlatformAction::WriteFromExchange { path, .. } if Path::new(path.as_str()).extension().is_some_and(|extension| extension.eq_ignore_ascii_case("md")))) && self.armed.swap(false, Ordering::SeqCst) {

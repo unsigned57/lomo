@@ -11,6 +11,7 @@ use crate::sys::Root;
 #[derive(Clone, Debug)]
 pub struct BoundRoot {
     root: Arc<Root>,
+    canonical: Arc<Path>,
 }
 
 impl BoundRoot {
@@ -68,6 +69,7 @@ impl RootRegistry {
         let root = Root::open(&canonical)?;
         let bound = BoundRoot {
             root: Arc::new(root),
+            canonical: canonical.into(),
         };
 
         let mut roots = self
@@ -81,6 +83,42 @@ impl RootRegistry {
             ));
         }
         roots.insert(capability, bound);
+        drop(roots);
+        Ok(())
+    }
+
+    /// Only the archive publication boundary may renew an anchor. Ordinary operations must
+    /// never follow a renamed root to the object that happened to take its place.
+    pub(crate) fn refresh(
+        &self,
+        capability: &CapabilityToken,
+        path: &Path,
+    ) -> Result<(), LomoError> {
+        let canonical = path
+            .canonicalize()
+            .map_err(|error| storage("capability_root_unavailable", &error.to_string()))?;
+        let original = self.resolve(capability)?;
+        if canonical != original.canonical.as_ref() || path.is_symlink() {
+            return Err(permission(
+                "workspace_root_mismatch",
+                "archive changed the bound workspace path",
+            ));
+        }
+        let replacement = Arc::new(Root::open(&canonical)?);
+        let mut roots = self
+            .roots
+            .write()
+            .map_err(|_poison| internal("lock_poisoned", "registry rwlock poisoned"))?;
+        let bound = roots
+            .get_mut(capability)
+            .ok_or_else(|| permission("capability_unbound", "unknown workspace grant"))?;
+        if !Arc::ptr_eq(&original.root, &bound.root) {
+            return Err(permission(
+                "workspace_root_changed",
+                "a concurrent restore changed the root",
+            ));
+        }
+        bound.root = replacement;
         drop(roots);
         Ok(())
     }

@@ -589,6 +589,12 @@ pub enum ShutdownOutcome {
 /// results. The native facade performs conversion only.
 #[export]
 pub trait PlatformBatchHost: Send + Sync {
+    /// Refreshes directory handles and cursors after a verified Direct restore.
+    ///
+    /// # Errors
+    /// The path no longer identifies the selected workspace or the grant was revoked.
+    fn refresh_workspace_root(&self, capability: String, root: String) -> Result<(), EngineError>;
+
     /// Executes one verified platform-action batch.
     ///
     /// # Errors
@@ -882,11 +888,12 @@ impl LomoEngine {
     /// Installs the public half of the Android Keystore identity used by LAN pairing.
     ///
     /// The private key never crosses `BoltFFI`; Rust receives only the validated public key and
-    /// display name that it binds into every pairing transcript.
+    /// display name that it binds into each new pairing transcript. The same installation
+    /// can update its display name without replacing its key or restarting the listener.
     ///
     /// # Errors
     ///
-    /// Validation for malformed identity facts; conflict if identity changes while open.
+    /// Validation for malformed identity facts and conflict if the key changes while open.
     #[expect(
         clippy::needless_pass_by_value,
         reason = "BoltFFI boundary requires owned wire DTOs for foreign callers"

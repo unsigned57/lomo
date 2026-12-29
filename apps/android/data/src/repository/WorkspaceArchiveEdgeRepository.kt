@@ -12,9 +12,10 @@ import com.lomo.domain.usecase.MigrationSettingsSummary
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerializationException
 import java.io.File
+import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
-import java.util.UUID
+import java.nio.file.Files
 
 /**
  * Production workspace archive edge after P4-10B: path-only [ArchivePort] (Rust archive v2).
@@ -34,36 +35,44 @@ constructor(
 ) : MigrationArchiveRepository {
     override suspend fun importAllNotesArchive(input: InputStream): MigrationArchiveSummary =
         withContext(dispatcherProvider.io) {
-            val root = requireDirectWorkspaceRoot()
-            val archiveFile = stageCompressedArchive(input)
-            val staging =
-                File(context.cacheDir, "lomo-archive-import-${UUID.randomUUID()}").apply {
-                    mkdirs()
+            val root = File(requireDirectWorkspaceRoot()).canonicalFile
+            val parent = requireNotNull(root.parentFile) { "Restore needs a parent for the generation switch" }
+            // Both renames must stay on the workspace filesystem. Rust exclusively creates
+            // the staging leaf, so only reserve a fresh parent here.
+            val scratch = Files.createTempDirectory(parent.toPath(), ".lomo-archive-").toFile()
+            val staging = File(scratch, "incoming")
+            val previous = File(scratch, "incoming.previous")
+            val result = try {
+                restoreNotes(input, root, staging)
+            } catch (failure: Exception) {
+                if (previous.exists()) {
+                    failure.addSuppressed(IOException("Previous workspace retained at $previous"))
+                } else if (!scratch.deleteRecursively()) {
+                    failure.addSuppressed(IOException("Failed to clean restore staging at $scratch"))
                 }
-            // The session-owned switch keeps the previous generation at "<staging>.previous".
-            val previousGeneration = File(staging.absolutePath + ".previous")
-            try {
-                val rebuild =
-                    archivePort.archiveImportRebuild(
-                        workspaceRoot = root,
-                        archivePath = archiveFile.absolutePath,
-                        stagingRoot = staging.absolutePath,
-                    )
-                // The projection was replaced, not advanced: re-anchor so a lower imported high-water
-                // does not make every later commit look stale to the publication clock.
-                invalidation.reanchorProjection(rebuild.highWaterRevision)
-                MigrationArchiveSummary(
-                    noteCount = rebuild.memosIndexed.toInt().coerceAtLeast(0),
-                    trashCount = 0,
-                    imageCount = rebuild.attachmentCount.toInt().coerceAtLeast(0),
-                    voiceCount = 0,
-                )
-            } finally {
-                archiveFile.delete()
-                staging.deleteRecursively()
-                previousGeneration.deleteRecursively()
+                throw failure
             }
+            if (!scratch.deleteRecursively()) throw IOException("Failed to clean completed restore at $scratch")
+            result
         }
+
+    private fun restoreNotes(input: InputStream, root: File, staging: File): MigrationArchiveSummary {
+        // behavior-contract: blocking-io-ok: the Direct restore caller owns the IO dispatcher
+        val archive = File.createTempFile("lomo-archive-input-", ".zip", context.cacheDir)
+        val rebuild = try {
+            archive.outputStream().use { destination -> input.copyTo(destination) }
+            archivePort.archiveImportRebuild(root.absolutePath, archive.absolutePath, staging.absolutePath)
+        } finally {
+            if (!archive.delete()) timber.log.Timber.w("Unable to remove the temporary archive input")
+        }
+        invalidation.reanchorProjection(rebuild.highWaterRevision)
+        return MigrationArchiveSummary(
+            noteCount = rebuild.memosIndexed.toInt().coerceAtLeast(0),
+            trashCount = 0,
+            imageCount = rebuild.attachmentCount.toInt().coerceAtLeast(0),
+            voiceCount = 0,
+        )
+    }
 
     override suspend fun exportEncryptedSettings(output: OutputStream, password: String): MigrationSettingsSummary =
         withContext(dispatcherProvider.io) {
@@ -102,12 +111,4 @@ constructor(
 
     private fun requireDirectWorkspaceRoot(): String = workspaceRoot.absolutePathOrNull()
         ?: error("Archive path FFI requires an active Direct workspace root")
-
-    private fun stageCompressedArchive(input: InputStream): File {
-        val archiveFile =
-            // behavior-contract: blocking-io-ok: archive staging is invoked from Dispatchers.IO workers
-            File.createTempFile("lomo-archive-input-", ".zip", context.cacheDir)
-        archiveFile.outputStream().use { destination -> input.copyTo(destination) }
-        return archiveFile
-    }
 }

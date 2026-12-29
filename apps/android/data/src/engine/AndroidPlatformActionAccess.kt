@@ -29,6 +29,17 @@ internal class AndroidPlatformActionAccess(
     private val directDocuments: DirectRootDocumentsGateway = DirectRootDocumentsGateway(),
     private val mountedPages: SafDirectoryPages = SafDirectoryPages(),
 ) : PlatformActionAccess {
+    override fun refreshWorkspaceRoot(capability: String, root: String) {
+        val grant = registry.resolve(capability)
+        require(grant is DirectCapabilityGrant && grant.canonicalRoot.path == root) {
+            "Restore must stay within the selected Direct workspace"
+        }
+        check(grant.hasSameBindingAs(DirectCapabilityGrant.bind(capability, grant.canonicalRoot))) {
+            "The restored workspace is no longer a directory at the selected path"
+        }
+        mountedPages.clear()
+    }
+
     override fun executeReadBatch(
         actions: List<PlatformAction>,
         parallel: (List<PlatformAction>) -> List<ActionResult>,

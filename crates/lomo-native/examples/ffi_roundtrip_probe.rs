@@ -1,28 +1,4 @@
-//! Behavior Contract
-//!
-//! Capability: measure one host-visible FFI facade round trip — `LomoEngine::query_memos`
-//! decodes wire `StoreMemoQuery`/cursor into core types, queries the committed projection, then
-//! encodes `StoreMemoPage` wire DTOs back out — in an isolated process over a deterministic
-//! seeded workspace. This is the conversion+query cost Android's JNI layer pays per list call;
-//! the JVM/Kotlin side is out of scope for the host probe.
-//!
-//! Scenarios:
-//! - Given a seeded workspace opened through `LomoEngine::open` + `open_workspace_session` with a
-//!   POSIX `PlatformBatchHost`, when `query_memos` is called with a default wire query, then each
-//!   call is an `ffi_roundtrip_ms` sample covering FFI decode → core query → FFI encode.
-//! - Given a `next_cursor` from a page, when a follow-up `query_memos` decodes that cursor, then
-//!   it also counts as a round-trip sample.
-//! - Given the seed, when memos are projected, then each carries a paragraph, a tag, an image
-//!   destination and a task, so a sample pays the body-dependent share of a production page.
-//! - Given missing args, an unexpected memo count, an empty first page, or a `query_count`
-//!   mismatch, when the probe runs, then it fails closed without emitting a success line.
-//!
-//! Observable outcomes: one `FFI_ROUNDTRIP_BENCH` line with p50/p95 for the round trip, memo
-//! count, sample count and isolated peak RSS.
-//! TDD proof: RED before implementation was `error: no example target named ffi_roundtrip_probe in
-//! lomo-native package`.
-//! Excludes: JNI marshal cost inside ART (Android macrobenchmark covers the real device path),
-//! session-open cost, and sync/media FFI surfaces.
+//! Measure host-side FFI decode, projection query, and wire-encode round-trip latency.
 
 use std::env;
 use std::error::Error;
@@ -56,6 +32,13 @@ struct PosixBatchHost {
 }
 
 impl PlatformBatchHost for PosixBatchHost {
+    fn refresh_workspace_root(&self, capability: String, root: String) -> Result<(), EngineError> {
+        let token = CapabilityToken::parse(&capability).map_err(EngineError::from)?;
+        self.executor
+            .refresh_workspace_root(&token, std::path::Path::new(&root))
+            .map_err(EngineError::from)
+    }
+
     fn execute(&self, batch: PlatformActionBatch) -> Result<PlatformBatchResult, EngineError> {
         let core_batch = batch_from_ffi(batch)?;
         let result = self

@@ -1029,6 +1029,24 @@ fn validate_move_preconditions(
 }
 
 impl PlatformActionExecutor for FsPlatformActionExecutor {
+    fn refresh_workspace_root(
+        &self,
+        capability: &CapabilityToken,
+        root: &std::path::Path,
+    ) -> Result<(), LomoError> {
+        self.registry.refresh(capability, root)?;
+        *self
+            .directory_pages
+            .lock()
+            .map_err(|_poison| internal("lock_poisoned", "directory pages poisoned"))? =
+            DirectoryPages::default();
+        self.witnesses
+            .lock()
+            .map_err(|_poison| internal("lock_poisoned", "action witnesses poisoned"))?
+            .clear();
+        Ok(())
+    }
+
     fn execute(&self, batch: &PlatformActionBatch) -> Result<PlatformBatchResult, LomoError> {
         let now_millis = SystemTime::now()
             .duration_since(UNIX_EPOCH)

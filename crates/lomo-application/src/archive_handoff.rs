@@ -328,6 +328,8 @@ impl WorkspaceSession {
         self.projection_verified
             .store(false, std::sync::atomic::Ordering::Release);
         self.with_control_mut(|control| restore.apply(control))?;
+        self.executor
+            .refresh_workspace_root(&self.config.capability, workspace)?;
         let rebuilt = self.rebuild_locked(true)?;
         self.projection_verified
             .store(true, std::sync::atomic::Ordering::Release);
@@ -391,6 +393,10 @@ impl ArchiveRestore {
                 "workspace or saved restore generation is missing",
             )),
         }
+    }
+
+    pub(crate) fn workspace(&self) -> &Path {
+        &self.workspace
     }
 
     pub(crate) fn complete(self, state_dir: &Path) -> Result<(), LomoError> {
