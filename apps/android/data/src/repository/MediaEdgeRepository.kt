@@ -71,6 +71,7 @@ data class MediaEdgeRepositoryDependencies(
     /** Engine-installed workspace; committed media facts are scoped to it. */
     val workspaceMount: StateFlow<WorkspaceMount>,
     val committedLocation: (String) -> StorageLocation?,
+    val committedLocationBatch: ((Collection<String>) -> Map<String, StorageLocation?>)? = null,
     val stageRoot: MediaStageRootProvider,
     val writeLease: WorkspaceMutationLease,
     val createDraftRepository: MemoCreateDraftRepository,
@@ -95,6 +96,7 @@ constructor(
     private val indexImages = dependencies.indexImages
     private val mediaPort: MediaPort = dependencies.mediaPort
     private val committedLocation = dependencies.committedLocation
+    private val committedLocationBatch = dependencies.committedLocationBatch
     private val stageRoot: MediaStageRootProvider = dependencies.stageRoot
     private val writeLease: WorkspaceMutationLease = dependencies.writeLease
     private val createDraftRepository: MemoCreateDraftRepository = dependencies.createDraftRepository
@@ -239,6 +241,11 @@ constructor(
             val exact = safImageLocations(request, workspaceMount, committedLocation) { failure ->
                 lookupFailure.value = request to imageInventoryUnavailable(selection, failure)
             }
+            val exactBatch = committedLocationBatch?.let { batchResolver ->
+                safImageLocationsBatch(request, workspaceMount, batchResolver) { failure ->
+                    lookupFailure.value = request to imageInventoryUnavailable(selection, failure)
+                }
+            }
             emit(
                 ImageLocationSnapshot.Ready(
                     emptyMap(),
@@ -255,13 +262,14 @@ constructor(
                 ),
             )
             aliasesRequested.await()
-            exact
+            exact to exactBatch
         }
         val result = try {
             val aliases = withContext(dispatcherProvider.io) { indexImages(selection) }
             val locations = if (exactLookup == null) {
                 aliases
             } else {
+                val (singleExact, batchExact) = exactLookup
                 object : ImageLocationIndex {
                     override fun find(path: String, basename: Boolean): Map<MediaEntryId, MediaImageDescriptor> {
                         val query = ImageLocationQuery(path, basename)
@@ -273,7 +281,11 @@ constructor(
                     ): Map<ImageLocationQuery, Map<MediaEntryId, MediaImageDescriptor>> {
                         if (workspaceMount.value.mediaInventoryRequest() != request) return emptyMap()
                         val indexed = aliases.findBatch(queries.filter(ImageLocationQuery::basename))
-                        return queries.associateWith { query -> indexed[query].orEmpty() + exactLookup(query.path) }
+                        val exactMap = batchExact?.invoke(queries.map(ImageLocationQuery::path))
+                        return queries.associateWith { query ->
+                            val resolvedExact = exactMap?.get(query.path) ?: singleExact(query.path)
+                            indexed[query].orEmpty() + resolvedExact
+                        }
                     }
                 }
             }
@@ -286,27 +298,31 @@ constructor(
         emit(result)
     }
 
-    /**
-     * Commit-receipt publication: a successful memo command already carries the promoted
-     * artifacts' final relative paths and witnessed digests, so the location owner learns each
-     * final location directly instead of re-walking the manifest. The staged preview entry keyed
-     * by the same relative path is replaced by the final location under the same content identity.
-     */
-    override fun publishCommittedMedia(plans: List<MediaPromotePlan>) {
+    // A pending row can be read before its file exists. Replace any cached miss with the
+    // provider's final location and retire the draft preview in the same emission.
+    override fun publishCommittedMedia(plans: List<MediaPromotePlan>, committedImages: () -> List<String>) {
         if (plans.isEmpty()) return
-        val locations = plans.associate { plan ->
-            MediaEntryId(plan.finalRelativePath) to committedLocation(plan.finalRelativePath)?.let { location ->
-                MediaImageDescriptor(location = location, contentId = plan.staged.digest)
-            }
+        val staged = plans.associate { MediaEntryId(it.finalRelativePath) to it.staged.digest }
+        val paths = if (workspaceMount.value.attachments.yearly) {
+            committedImages().filter(::isValidWorkspacePath).distinct()
+        } else {
+            staged.keys.map(MediaEntryId::raw)
         }
-        updateCommittedEntries(promoted = locations.keys) { current ->
+        val resolved = if (committedLocationBatch != null) {
+            committedLocationBatch.invoke(paths)
+        } else {
+            paths.associateWith(committedLocation)
+        }
+        updateCommittedEntries(promoted = staged.keys) { current ->
             val next = current.toMutableMap()
-            for ((entryId, descriptor) in locations) {
-                if (descriptor == null) {
-                    next.remove(entryId)
-                } else {
-                    next[entryId] = descriptor
-                }
+            next.keys.removeAll(staged.keys)
+            for ((path, location) in resolved) {
+                if (location == null) continue
+                val id = MediaEntryId(path)
+                // Rewritten names have no witnessed digest association in the host plan.
+                // Never infer identity from a basename or the order of markdown attachments.
+                val digest = staged[id] ?: current[id]?.takeIf { it.location == location }?.contentId
+                next[id] = MediaImageDescriptor(location, digest)
             }
             next
         }
@@ -691,6 +707,43 @@ private fun WorkspaceMount.mediaInventoryRequest(): MediaInventoryRequest = Medi
     directories = MediaStorageSelection(location?.raw, attachments.images?.raw, attachments.yearly),
     generation = mediaGeneration(),
 )
+
+private fun safImageLocationsBatch(
+    request: MediaInventoryRequest,
+    mount: StateFlow<WorkspaceMount>,
+    resolveBatch: (Collection<String>) -> Map<String, StorageLocation?>,
+    onFailure: (Throwable) -> Unit,
+): (Collection<String>) -> Map<String, Map<MediaEntryId, MediaImageDescriptor>> = lookup@{ paths ->
+    if (mount.value.mediaInventoryRequest() != request) return@lookup emptyMap()
+    val valid = paths.filter(::isValidWorkspacePath)
+    if (valid.isEmpty()) return@lookup emptyMap()
+    val observed = try {
+        Result.success(resolveBatch(valid))
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (failure: Exception) {
+        Result.failure(failure)
+    }
+    observed.fold(
+        onSuccess = { resolved ->
+            if (mount.value.mediaInventoryRequest() != request) {
+                emptyMap()
+            } else {
+                resolved.mapValues { (path, location) ->
+                    if (location == null) {
+                        emptyMap()
+                    } else {
+                        mapOf(MediaEntryId(path) to MediaImageDescriptor(location, contentId = null))
+                    }
+                }
+            }
+        },
+        onFailure = {
+            onFailure(it)
+            emptyMap()
+        },
+    )
+}
 
 private fun safImageLocations(
     request: MediaInventoryRequest,

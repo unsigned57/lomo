@@ -264,7 +264,7 @@ class MediaEdgeRepositoryPublishTest : DataFunSpec() {
                         )
                         repository.publishCommittedMedia(
                             listOf(MediaPromotePlan("receipt", stagedFacts("f".repeat(64)), id.raw)),
-                        )
+                        ) { listOf(id.raw) }
                         awaitItem().getValue(id).contentId shouldBe "f".repeat(64)
                         scans shouldBe 1
                         cancelAndIgnoreRemainingEvents()
@@ -293,7 +293,7 @@ class MediaEdgeRepositoryPublishTest : DataFunSpec() {
                         val id = MediaEntryId("images/old.png")
                         repository.publishCommittedMedia(
                             listOf(MediaPromotePlan("old-receipt", stagedFacts("e".repeat(64)), id.raw)),
-                        )
+                        ) { listOf(id.raw) }
                         awaitItem().getValue(id).contentId shouldBe "e".repeat(64)
 
                         mounted.value = imageMount(root, generation = 2, image = "/new-images")
@@ -502,7 +502,7 @@ class MediaEdgeRepositoryPublishTest : DataFunSpec() {
                 val repository = mediaEdgeRepository(workspace)
                 repository.publishCommittedMedia(
                     listOf(MediaPromotePlan("commit", stagedFacts("c".repeat(64)), "media/photo #1.png")),
-                )
+                ) { listOf("media/photo #1.png") }
                 val raw = repository.readyImageLocations().first().getValue(
                     MediaEntryId("media/photo #1.png"),
                 ).location.raw
@@ -548,7 +548,7 @@ class MediaEdgeRepositoryPublishTest : DataFunSpec() {
 
             repository.publishCommittedMedia(
                 listOf(MediaPromotePlan("op-saf", stagedFacts("d".repeat(64)), "media/img_1.png")),
-            )
+            ) { listOf("media/img_1.png") }
 
             val descriptor = repository.readyImageLocations().first()[MediaEntryId("media/img_1.png")]
             descriptor shouldNotBe null
@@ -570,7 +570,7 @@ class MediaEdgeRepositoryPublishTest : DataFunSpec() {
                         finalRelativePath = "media/img_1.png",
                     ),
                 ),
-            )
+            ) { listOf("media/img_1.png") }
 
             val descriptor = repository.readyImageLocations().first()[MediaEntryId("media/img_1.png")]
             descriptor shouldNotBe null
@@ -591,7 +591,7 @@ class MediaEdgeRepositoryPublishTest : DataFunSpec() {
                         finalRelativePath = "media/missing.png",
                     ),
                 ),
-            )
+            ) { listOf("media/missing.png") }
 
             repository.readyImageLocations().first()[MediaEntryId("media/missing.png")] shouldBe null
         }
@@ -612,7 +612,7 @@ class MediaEdgeRepositoryPublishTest : DataFunSpec() {
                 val entry = MediaEntryId("media/img_1.png")
                 repository.publishCommittedMedia(
                     listOf(MediaPromotePlan("op-ws", stagedFacts("e".repeat(64)), "media/img_1.png")),
-                )
+                ) { listOf(entry.raw) }
                 repository.readyImageLocations().first()[entry]?.location?.raw shouldBe
                     "file://${finalFile.absolutePath}"
 

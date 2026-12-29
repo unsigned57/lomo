@@ -9,56 +9,6 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.map
 
-internal object ThrowingMediaRepository : MediaRepository {
-    override suspend fun importImage(
-        source: StorageLocation,
-        draftId: com.lomo.domain.model.DraftId,
-    ): StorageLocation = unexpected("importImage")
-
-    override fun observeImageLocations(): Flow<ImageLocationSnapshot> = unexpected("observeImageLocations")
-
-    override suspend fun refreshImageLocations() {
-        unexpected("refreshImageLocations")
-    }
-
-    override suspend fun allocateVoiceCaptureTarget(entryId: MediaEntryId): StorageLocation =
-        unexpected("allocateVoiceCaptureTarget")
-
-    override suspend fun finalizeVoiceCapture(
-        recordingLocation: StorageLocation,
-        humanNameHint: String,
-        draftId: com.lomo.domain.model.DraftId,
-    ): StorageLocation = unexpected("finalizeVoiceCapture")
-
-    override suspend fun removeVoiceCapture(
-        entryId: MediaEntryId,
-        captureLocation: StorageLocation,
-        draftId: com.lomo.domain.model.DraftId,
-    ) {
-        unexpected("removeVoiceCapture")
-    }
-
-    override suspend fun runOrphanSweepAtOperationBoundary() {
-        unexpected("runOrphanSweepAtOperationBoundary")
-    }
-
-    override suspend fun reconcileDraftMedia(
-        draftId: com.lomo.domain.model.DraftId,
-    ): com.lomo.domain.model.DraftMediaReconciliation = unexpected("reconcileDraftMedia")
-
-    override suspend fun releaseDraftLeases(draftId: com.lomo.domain.model.DraftId) {
-        unexpected("releaseDraftLeases")
-    }
-}
-
-internal class RecordingCommittedMediaLocationSink : CommittedMediaLocationSink {
-    val published = mutableListOf<com.lomo.data.engine.media.MediaPromotePlan>()
-
-    override fun publishCommittedMedia(plans: List<com.lomo.data.engine.media.MediaPromotePlan>) {
-        published += plans
-    }
-}
-
 internal class RecordingMediaRepository : MediaRepository {
     private val locations = MutableStateFlow<Map<MediaEntryId, MediaImageDescriptor>>(emptyMap())
 
@@ -121,9 +71,6 @@ internal class RecordingMediaRepository : MediaRepository {
         releasedDraftIds += draftId
     }
 }
-
-private fun unexpected(method: String): Nothing =
-    error("Unexpected MediaRepository.$method call in this memo lifecycle test")
 
 /**
  * MediaPort with no staged artifacts. Stage-lease queries return nothing and releases are no-ops,

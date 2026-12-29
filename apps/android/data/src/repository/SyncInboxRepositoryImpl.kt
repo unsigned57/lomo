@@ -4,6 +4,7 @@ import com.lomo.data.engine.media.PendingMediaStageRegistry
 import com.lomo.data.engine.sha256Hex
 import com.lomo.data.engine.store.StoreMemoCreate
 import com.lomo.data.engine.store.StoreMemoCreator
+import com.lomo.data.engine.store.StoreReadPort
 import com.lomo.domain.model.StorageArea
 import com.lomo.domain.model.SyncBackendType
 import com.lomo.domain.model.SyncReviewItem
@@ -134,6 +135,7 @@ internal class SyncInboxRepositoryImpl(
 internal class InboxImporter(
     private val storage: StoragePreferencesRepository,
     private val writer: StoreMemoCreator,
+    private val reader: StoreReadPort,
     private val stages: PendingMediaStageRegistry,
     private val media: CommittedMediaLocationSink,
 ) {
@@ -183,8 +185,8 @@ internal class InboxImporter(
             dateFormat = storage.getStorageFilenameFormat().first(),
             timestampFormat = storage.getStorageTimestampFormat().first(),
         )
-        try {
-            writer.createMemo(request).notification.getOrThrow()
+        val created = try {
+            writer.createMemo(request).also { it.notification.getOrThrow() }
         } catch (error: CancellationException) {
             throw error
         } catch (error: Exception) {
@@ -192,7 +194,7 @@ internal class InboxImporter(
             Timber.w(error, "Sync inbox commit pending for %s", drop.path)
             return false
         }
-        media.publishCommittedMedia(promotes)
+        media.publishCommittedMedia(promotes) { reader.committedImages(created.id) }
         return true
     }
 }

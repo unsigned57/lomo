@@ -18,6 +18,9 @@ class FakeMediaRepository : MediaRepository {
     var refreshImageLocationsCallCount = 0
         private set
 
+    var orphanSweepCallCount = 0
+        private set
+
     fun setImageLocations(value: Map<MediaEntryId, StorageLocation>) {
         imageLocations.value =
             value.mapValues { (_, location) ->
@@ -58,7 +61,9 @@ class FakeMediaRepository : MediaRepository {
         removedVoiceCaptureIds += entryId
     }
 
-    override suspend fun runOrphanSweepAtOperationBoundary() = Unit
+    override suspend fun runOrphanSweepAtOperationBoundary() {
+        orphanSweepCallCount += 1
+    }
 
     var reconcileResult: com.lomo.domain.model.DraftMediaReconciliation? = null
     val releasedDraftIds = mutableListOf<com.lomo.domain.model.DraftId>()
