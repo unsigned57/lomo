@@ -1,7 +1,10 @@
 package com.lomo.app.feature.search
 
 import androidx.compose.animation.AnimatedContentTransitionScope
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.ContentTransform
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -30,6 +33,7 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
@@ -37,12 +41,15 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.paging.LoadState
 import androidx.paging.compose.LazyPagingItems
 import com.lomo.app.R
+import com.lomo.app.benchmark.BenchmarkAnchorContract
 import com.lomo.app.feature.image.ImageViewerRequest
 import com.lomo.app.feature.main.MemoUiModel
 import com.lomo.app.feature.memo.MemoCardList
 import com.lomo.app.feature.memo.MemoMenuSelection
 import com.lomo.domain.model.Memo
 import com.lomo.domain.model.MemoSearchMode
+import com.lomo.ui.benchmark.LocalBenchmarkAnchorConfig
+import com.lomo.ui.benchmark.benchmarkAnchor
 import com.lomo.ui.component.common.EmptyState
 import com.lomo.ui.component.common.ExpressiveContainedLoadingIndicator
 import com.lomo.ui.component.common.LomoFilledTonalButton
@@ -65,6 +72,7 @@ internal fun SearchScreenContent(
     onOpenEditor: (Memo) -> Unit,
     onShowMenu: (MemoMenuSelection) -> Unit,
     onTodoClick: (Memo, com.lomo.domain.model.markdown.MarkdownSourceSpan) -> Unit,
+    highlightQuery: String = query,
     searchMode: MemoSearchMode = MemoSearchMode.Fulltext,
     isFilterActive: Boolean = false,
     showLoading: Boolean = pagedItems.loadState.refresh is LoadState.Loading,
@@ -73,6 +81,7 @@ internal fun SearchScreenContent(
 ) {
     val motionScheme = com.lomo.ui.theme.LocalLomoMotion.current.layout
     val resultListContentPadding = searchResultListContentPadding(padding)
+    val statusBarPadding = WindowInsets.safeDrawing.only(WindowInsetsSides.Top).asPaddingValues().calculateTopPadding()
     val activeExits by exitAnimationRegistry.entries.collectAsStateWithLifecycle()
     val effectiveShowLoading = showLoading && activeExits.isEmpty()
     val contentState =
@@ -82,51 +91,71 @@ internal fun SearchScreenContent(
             hasResults = pagedItems.itemCount > 0,
             hasActiveExits = activeExits.isNotEmpty(),
         )
-    androidx.compose.animation.AnimatedContent(
-        targetState = contentState,
-        transitionSpec = { searchContentTransitionSpec(motionScheme) },
-        contentKey = SearchContentState::key,
-        label = "SearchContentTransition",
-        modifier = Modifier.fillMaxSize(),
-    ) { state ->
-        when (state) {
-            SearchContentState.EmptyInitial ->
-                EmptyState(
-                    icon = LomoIcons.Search,
-                    title = stringResource(R.string.search_empty_initial_title),
-                    description = stringResource(R.string.search_empty_initial_desc),
-                    modifier = Modifier.padding(padding).fillMaxSize().verticalScroll(rememberScrollState()),
-                )
-
-            SearchContentState.Loading ->
-                SearchLoadingState(modifier = Modifier.padding(padding))
-
-            SearchContentState.NoResults ->
-                SearchNoResultsState(
-                    padding,
-                    searchMode,
-                    isFilterActive,
-                    onToggleSearchMode,
-                    onClearFilter,
-                )
-
-            SearchContentState.Results ->
-                CompositionLocalProvider(
-                    LocalSearchHighlightQuery provides query,
-                ) {
-                    MemoCardList(
-                        onImageClick = onNavigateToImage,
-                        pagedMemos = pagedItems,
-                        doubleTapEditEnabled = doubleTapEditEnabled,
-                        freeTextCopyEnabled = freeTextCopyEnabled,
-                        onMemoEdit = onOpenEditor,
-                        onShowMenu = onShowMenu,
-                        onTodoClick = onTodoClick,
-                        exitAnimationRegistry = exitAnimationRegistry,
-                        listState = listState,
-                        contentPadding = resultListContentPadding,
+    val benchmarkFuzzySearch = LocalBenchmarkAnchorConfig.current.enabled && searchMode == MemoSearchMode.Fuzzy
+    val resultsVisible = contentState == SearchContentState.Results && pagedItems.itemCount > 0
+    val resultTag =
+        if (benchmarkFuzzySearch && resultsVisible && !showLoading && highlightQuery == query.trim()) {
+            BenchmarkAnchorContract.fuzzyResultsReady(highlightQuery.length)
+        } else {
+            null
+        }
+    Box(
+        modifier = Modifier.fillMaxSize().benchmarkAnchor(resultTag)
+            .traceFuzzyResult(resultTag != null && highlightQuery.length == 1),
+    ) {
+        androidx.compose.animation.AnimatedContent(
+            targetState = contentState,
+            transitionSpec = { searchContentTransitionSpec(motionScheme) },
+            contentKey = SearchContentState::key,
+            label = "SearchContentTransition",
+            modifier = Modifier.fillMaxSize(),
+        ) { state ->
+            when (state) {
+                SearchContentState.EmptyInitial ->
+                    EmptyState(
+                        icon = LomoIcons.Search,
+                        title = stringResource(R.string.search_empty_initial_title),
+                        description = stringResource(R.string.search_empty_initial_desc),
+                        modifier = Modifier.padding(padding).fillMaxSize().verticalScroll(rememberScrollState()),
                     )
-                }
+
+                SearchContentState.NoResults ->
+                    SearchNoResultsState(
+                        padding,
+                        searchMode,
+                        isFilterActive,
+                        onToggleSearchMode,
+                        onClearFilter,
+                    )
+
+                SearchContentState.Results ->
+                    CompositionLocalProvider(
+                        LocalSearchHighlightQuery provides highlightQuery,
+                    ) {
+                        MemoCardList(
+                            onImageClick = onNavigateToImage,
+                            pagedMemos = pagedItems,
+                            doubleTapEditEnabled = doubleTapEditEnabled,
+                            freeTextCopyEnabled = freeTextCopyEnabled,
+                            onMemoEdit = onOpenEditor,
+                            onShowMenu = onShowMenu,
+                            onTodoClick = onTodoClick,
+                            exitAnimationRegistry = exitAnimationRegistry,
+                            listState = listState,
+                            contentPadding = resultListContentPadding,
+                        )
+                    }
+            }
+        }
+        AnimatedVisibility(
+            visible = contentState == SearchContentState.Results && effectiveShowLoading,
+            enter = fadeIn(motionScheme.fastEffectsSpec()),
+            exit = fadeOut(motionScheme.fastEffectsSpec()),
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .padding(top = padding.calculateTopPadding() + statusBarPadding + 72.dp),
+        ) {
+            ExpressiveContainedLoadingIndicator()
         }
     }
 }
@@ -147,16 +176,6 @@ private fun AnimatedContentTransitionScope<SearchContentState>.searchContentTran
     motionScheme: MotionScheme,
 ): ContentTransform = androidx.compose.animation.fadeIn(motionScheme.defaultEffectsSpec()) togetherWith
     androidx.compose.animation.fadeOut(motionScheme.fastEffectsSpec())
-
-@Composable
-private fun SearchLoadingState(modifier: Modifier = Modifier) {
-    Box(
-        modifier = modifier.fillMaxSize(),
-        contentAlignment = Alignment.Center,
-    ) {
-        ExpressiveContainedLoadingIndicator()
-    }
-}
 
 @Composable
 private fun SearchNoResultsState(
@@ -221,6 +240,19 @@ private fun SearchNoResultsState(
                     }
                 }
             }
+        }
+    }
+}
+
+// Only the benchmarkable first fuzzy result records traversal. Never put query text into traces.
+private fun Modifier.traceFuzzyResult(enabled: Boolean): Modifier {
+    if (!enabled) return this
+    return drawWithContent {
+        android.os.Trace.beginSection("lomoFuzzyResultDraw")
+        try {
+            drawContent()
+        } finally {
+            android.os.Trace.endSection()
         }
     }
 }

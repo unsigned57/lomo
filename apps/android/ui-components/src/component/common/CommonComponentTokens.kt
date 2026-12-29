@@ -48,6 +48,10 @@ internal object DraggableScrollbarTokens {
 
 internal object ElevatedCapsuleTokens {
     private const val OutlineAlpha = 0.35f
+    private const val SearchContainerAlpha = 0.96f
+
+    fun searchContainerColor(scheme: ColorScheme): Color =
+        scheme.surfaceContainerHigh.copy(alpha = SearchContainerAlpha)
 
     fun outline(scheme: ColorScheme): Color = scheme.outlineVariant.copy(alpha = OutlineAlpha)
 }

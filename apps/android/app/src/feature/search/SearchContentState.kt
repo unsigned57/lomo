@@ -2,7 +2,6 @@ package com.lomo.app.feature.search
 
 internal enum class SearchContentState(val key: String) {
     EmptyInitial("empty-initial"),
-    Loading("loading"),
     NoResults("no-results"),
     Results("results"),
 }
@@ -13,8 +12,10 @@ internal fun resolveSearchContentState(
     hasResults: Boolean,
     hasActiveExits: Boolean = false,
 ): SearchContentState = when {
-    query.trim().isEmpty() -> SearchContentState.EmptyInitial
-    showLoading -> SearchContentState.Loading
-    !hasResults && !hasActiveExits -> SearchContentState.NoResults
-    else -> SearchContentState.Results
+    query.isBlank() -> SearchContentState.EmptyInitial
+
+    // The same list hosts the loading indicator before the first row and during refresh.
+    hasResults || hasActiveExits || showLoading -> SearchContentState.Results
+
+    else -> SearchContentState.NoResults
 }

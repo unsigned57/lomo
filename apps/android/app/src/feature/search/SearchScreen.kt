@@ -126,6 +126,7 @@ private fun collectSearchScreenUiSnapshot(
 
     return SearchScreenUiSnapshot(
         query = state.query,
+        activeQuery = state.activeQuery,
         searchMode = state.searchMode,
         showLoading = showLoading,
         searchFilter = state.filter,

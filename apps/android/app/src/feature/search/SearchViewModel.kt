@@ -12,7 +12,6 @@ import com.lomo.app.feature.common.appWhileSubscribed
 import com.lomo.app.feature.common.memoPages
 import com.lomo.app.feature.common.memoPagingConfig
 import com.lomo.app.feature.main.MemoUiModel
-import com.lomo.app.feature.main.mapPage
 import com.lomo.domain.model.MemoListFilter
 import com.lomo.domain.model.MemoSearchMode
 import com.lomo.domain.model.WorkspaceAuthority
@@ -36,6 +35,7 @@ data class SearchScreenState(
     val searchMode: MemoSearchMode = MemoSearchMode.Fulltext,
     val filter: MemoListFilter = MemoListFilter(),
     val isSearching: Boolean = false,
+    val activeQuery: String = "",
 )
 
 @OptIn(FlowPreview::class)
@@ -52,9 +52,19 @@ class SearchViewModel(dependencies: EditableMemoCollectionDependencies, private 
         if (current == null || text.isBlank()) null else SearchQueryInput(text.trim(), filter, searchMode, current)
     }.distinctUntilChanged()
 
+    private val queryControls = combine(query, filters.filter, mode) { text, filter, searchMode ->
+        Triple(text, filter, searchMode)
+    }
+
     val uiState: StateFlow<SearchScreenState> =
-        combine(query, filters.filter, mode, request, loaded) { text, filter, searchMode, pending, completed ->
-            SearchScreenState(text, searchMode, filter, isSearching = pending != null && pending != completed)
+        combine(queryControls, request, loaded, active) { (text, filter, searchMode), pending, completed, committed ->
+            SearchScreenState(
+                query = text,
+                searchMode = searchMode,
+                filter = filter,
+                isSearching = pending != null && (pending != completed || committed != pending),
+                activeQuery = if (text.isBlank()) "" else completed?.query.orEmpty(),
+            )
         }.stateIn(viewModelScope, appWhileSubscribed(), SearchScreenState())
 
     private val results = active
@@ -67,7 +77,8 @@ class SearchViewModel(dependencies: EditableMemoCollectionDependencies, private 
         }
 
     val pagedUiMemos: Flow<PagingData<MemoUiModel>> =
-        combine(collection.media, results, dependencies.memoUiMapper::mapPage).cachedIn(viewModelScope)
+        combine(collection.media, results, dependencies.memoUiMapper::mapPage)
+            .cachedIn(viewModelScope)
 
     internal val screenCommands = SearchScreenCommands(
         onQueryChanged = { query.value = it },
@@ -84,7 +95,8 @@ class SearchViewModel(dependencies: EditableMemoCollectionDependencies, private 
         viewModelScope.launch {
             request.debounce { if (it == null) 0L else SEARCH_QUERY_DEBOUNCE_MILLIS }.collect { next ->
                 if (next != active.value) {
-                    loaded.value = null
+                    // Keep highlights aligned with the rows still displayed during refresh.
+                    if (next?.authority != loaded.value?.authority) loaded.value = null
                     active.value = next
                 }
             }

@@ -57,9 +57,12 @@ internal fun SearchBarInputField(
     val focusManager = LocalFocusManager.current
     val keyboardController = LocalSoftwareKeyboardController.current
     val canClear = interactive && query.isNotEmpty()
+    val queryInputTransformation = androidx.compose.runtime.remember(onQueryChanged) {
+        InputTransformation { onQueryChanged(asCharSequence().toString()) }
+    }
     TextField(
         state = inputState,
-        inputTransformation = InputTransformation { onQueryChanged(asCharSequence().toString()) },
+        inputTransformation = queryInputTransformation,
         lineLimits = TextFieldLineLimits.SingleLine,
         scrollState = inputScroll,
         readOnly = !interactive,

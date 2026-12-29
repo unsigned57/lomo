@@ -7,7 +7,6 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
@@ -28,7 +27,6 @@ import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHostState
-import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -47,7 +45,6 @@ import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
-import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.withResumed
 import androidx.paging.compose.LazyPagingItems
@@ -59,7 +56,7 @@ import com.lomo.app.feature.memo.MemoEditorSurface
 import com.lomo.app.feature.memo.MemoMenuCommandHandler
 import com.lomo.domain.model.MemoSearchMode
 import com.lomo.ui.benchmark.benchmarkAnchorRoot
-import com.lomo.ui.theme.AppShapes
+import com.lomo.ui.component.common.LomoSearchBarSurface
 import com.lomo.ui.theme.AppSpacing
 import com.lomo.ui.theme.LocalLomoMotion
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -111,11 +108,14 @@ internal fun SearchBars(
         ),
     ) { innerPadding ->
         val isImeVisible = WindowInsets.isImeVisible
+        val hasQueryText by androidx.compose.runtime.remember(inputState) {
+            androidx.compose.runtime.derivedStateOf { inputState.text.isNotEmpty() }
+        }
         val isCapsuleVisible =
             isSearchModeCapsuleVisible(
                 isBarsVisible = isBarsVisible,
                 isImeVisible = isImeVisible,
-                hasQueryText = inputState.text.isNotEmpty(),
+                hasQueryText = hasQueryText,
             )
 
         Box(
@@ -228,7 +228,7 @@ private fun BoxScope.FloatingSearchModeCapsule(
 ) {
     val componentMotion = LocalLomoMotion.current.component
     val appearance = updateTransition(visible, label = "SearchModeCapsuleVisibility")
-    val appearanceFraction by appearance.animateFloat(
+    val appearanceFractionState = appearance.animateFloat(
         transitionSpec = {
             if (targetState) {
                 componentMotion.defaultSpatialSpec()
@@ -250,7 +250,7 @@ private fun BoxScope.FloatingSearchModeCapsule(
             SearchModeFloatingCapsule(
                 searchMode = searchMode,
                 onToggleSearchMode = { if (visible) onToggleSearchMode() },
-                appearanceFraction = appearanceFraction,
+                appearanceFraction = { appearanceFractionState.value },
             )
         }
     }
@@ -282,16 +282,7 @@ private fun FloatingSearchTopBar(
                 vertical = AppSpacing.Small,
             ),
     ) {
-        Surface(
-            shape = AppShapes.Full,
-            color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.96f),
-            tonalElevation = 6.dp,
-            shadowElevation = 6.dp,
-            border =
-            BorderStroke(
-                width = 1.dp,
-                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f),
-            ),
+        LomoSearchBarSurface(
             modifier =
             Modifier
                 .fillMaxWidth()

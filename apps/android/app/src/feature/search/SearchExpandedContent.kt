@@ -64,6 +64,7 @@ internal fun SearchExpandedContent(
                 },
                 pagedItems = pagedItems,
                 query = uiState.query,
+                highlightQuery = uiState.activeQuery,
                 showLoading = uiState.showLoading,
                 doubleTapEditEnabled = uiState.doubleTapEditEnabled,
                 freeTextCopyEnabled = uiState.freeTextCopyEnabled,

@@ -8,6 +8,7 @@ import kotlinx.collections.immutable.ImmutableList
 
 internal data class SearchScreenUiSnapshot(
     val query: String,
+    val activeQuery: String,
     val searchMode: MemoSearchMode,
     val showLoading: Boolean,
     val searchFilter: MemoListFilter,
