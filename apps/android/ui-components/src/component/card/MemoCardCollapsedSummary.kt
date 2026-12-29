@@ -4,6 +4,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.style.TextOverflow
 import com.lomo.ui.text.MemoParagraphText
@@ -20,11 +21,17 @@ internal fun MemoCardCollapsedSummary(
     onLongClick: (() -> Unit)? = null,
     selectionRegistrar: MemoTextSelectionRegistrar? = null,
 ) {
-    val displaySummary = collapsedSummary.normalizeCjkMixedSpacingForDisplay()
-    val summaryStyle =
+    val displaySummary =
+        remember(collapsedSummary) {
+            collapsedSummary.normalizeCjkMixedSpacingForDisplay()
+        }
+    val baseSummaryStyle =
         MaterialTheme.typography.memoSummaryTextStyle()
             .copy(color = MaterialTheme.colorScheme.onSurface)
-            .scriptAwareFor(displaySummary)
+    val summaryStyle =
+        remember(displaySummary, baseSummaryStyle) {
+            baseSummaryStyle.scriptAwareFor(displaySummary)
+        }
     MemoParagraphText(
         text = displaySummary,
         style = summaryStyle,

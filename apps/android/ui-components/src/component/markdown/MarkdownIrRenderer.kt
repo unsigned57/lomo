@@ -117,8 +117,10 @@ internal fun MarkdownIrRenderer(
                     policy = presentationPolicy,
                 )
             }
-    LaunchedEffect(plan.totalBlocks, onTotalBlocks) {
-        onTotalBlocks?.invoke(plan.totalBlocks)
+    if (onTotalBlocks != null) {
+        LaunchedEffect(plan.totalBlocks, onTotalBlocks) {
+            onTotalBlocks(plan.totalBlocks)
+        }
     }
     val context =
         MarkdownIrRenderContext(
@@ -141,7 +143,9 @@ internal fun MarkdownIrRenderer(
         modifier = modifier,
         verticalArrangement = Arrangement.spacedBy(blockSpacing),
     ) {
-        plan.items.forEach { item ->
+        val visibleCount = minOf(plan.items.size, maxVisibleBlocks)
+        for (itemIndex in 0 until visibleCount) {
+            val item = plan.items[itemIndex]
             when (item) {
                 is MarkdownIrPresentationItem.Block ->
                     MarkdownIrBlockDisplay(
@@ -407,12 +411,17 @@ private fun MarkdownIrListItem(
     context: MarkdownIrRenderContext,
     itemSpacing: Dp,
 ) {
+    val actionSpan = item.actionSpan
+    val checked = item.checked
+    val row = if (actionSpan != null && checked != null) {
+        Modifier.benchmarkAnchor(LocalBenchmarkAnchorConfig.current.taskRow)
+    } else {
+        Modifier
+    }
     Row(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = row.fillMaxWidth(),
         verticalAlignment = Alignment.Top,
     ) {
-        val actionSpan = item.actionSpan
-        val checked = item.checked
         val onTaskClick = context.onTaskClick
         if (actionSpan != null && checked != null) {
             CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides CHECKBOX_INTERACTIVE_SIZE_DP.dp) {

@@ -12,7 +12,9 @@ import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.onGloballyPositioned
@@ -28,11 +30,19 @@ internal fun MemoCardContainer(
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val scheme = MaterialTheme.colorScheme
-    val containerColor by animateColorAsState(
-        targetValue = if (isPinned) scheme.surfaceContainer else scheme.surfaceContainerLow,
-        animationSpec = LocalLomoMotion.current.component.defaultEffectsSpec(),
-        label = "MemoCardContainerColor",
-    )
+    var wasPinned by remember { mutableStateOf(isPinned) }
+    if (isPinned && !wasPinned) wasPinned = true
+    val targetColor = if (isPinned) scheme.surfaceContainer else scheme.surfaceContainerLow
+    val containerColor =
+        if (wasPinned) {
+            animateColorAsState(
+                targetValue = targetColor,
+                animationSpec = LocalLomoMotion.current.component.defaultEffectsSpec(),
+                label = "MemoCardContainerColor",
+            ).value
+        } else {
+            targetColor
+        }
     val pressFeedback = remember(interactionSource) { MemoTextPressFeedback(interactionSource) }
     CompositionLocalProvider(LocalMemoTextPressFeedback provides pressFeedback) {
         Card(

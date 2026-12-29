@@ -2,9 +2,10 @@ package com.lomo.ui.component.card
 
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.unit.Density
 import com.lomo.domain.model.markdown.MarkdownRenderDocument
 import com.lomo.ui.component.markdown.MarkdownIrPresentationPlan
@@ -18,6 +19,7 @@ internal data class MemoCardHeightCacheKey(
     val presentationPlanHash: Int,
     val densityBits: Int,
     val fontScaleBits: Int,
+    val windowWidthPx: Int,
 )
 
 /**
@@ -36,6 +38,7 @@ internal object MemoCardHeightCache {
         presentationPlan: MarkdownIrPresentationPlan?,
         density: Float,
         fontScale: Float,
+        windowWidthPx: Int,
         content: String = processedContent,
     ): MemoCardHeightCacheKey = MemoCardHeightCacheKey(
         rawContentHash = content.hashCode(),
@@ -45,6 +48,7 @@ internal object MemoCardHeightCache {
         presentationPlanHash = presentationPlan?.hashCode() ?: 0,
         densityBits = density.toBits(),
         fontScaleBits = fontScale.toBits(),
+        windowWidthPx = windowWidthPx,
     )
 
     fun get(key: MemoCardHeightCacheKey): Int? = store.get(key)
@@ -60,17 +64,20 @@ internal object MemoCardHeightCache {
     }
 }
 
-internal class MemoCardMeasuredHeight(val heightPx: Int, val onBodyHeightChanged: (Int) -> Unit)
+internal class MemoCardMeasuredHeight(val exceedsCollapsedHeight: Boolean, val onBodyHeightChanged: (Int) -> Unit)
 
 @Composable
 internal fun rememberMemoCardMeasuredHeight(
     content: String,
-    timestamp: Long,
     processedContent: String,
     renderDocument: MarkdownRenderDocument,
     presentationPlan: MarkdownIrPresentationPlan?,
     density: Density,
+    collapsedHeightPx: Int,
+    skipOverflowTracking: Boolean,
 ): MemoCardMeasuredHeight {
+    if (skipOverflowTracking) return remember { MemoCardMeasuredHeight(false) {} }
+    val windowWidthPx = LocalWindowInfo.current.containerSize.width
     val heightCacheKey =
         remember(
             content,
@@ -79,6 +86,7 @@ internal fun rememberMemoCardMeasuredHeight(
             presentationPlan,
             density.density,
             density.fontScale,
+            windowWidthPx,
         ) {
             MemoCardHeightCache.keyFor(
                 processedContent = processedContent,
@@ -86,27 +94,19 @@ internal fun rememberMemoCardMeasuredHeight(
                 presentationPlan = presentationPlan,
                 density = density.density,
                 fontScale = density.fontScale,
+                windowWidthPx = windowWidthPx,
                 content = content,
             )
         }
-    val cachedHeightPx = MemoCardHeightCache.get(heightCacheKey)
-    var bodyHeightPx by
-        remember(timestamp, density.density, density.fontScale) {
-            mutableIntStateOf(cachedHeightPx ?: 0)
+    var exceedsCollapsed by remember(heightCacheKey, collapsedHeightPx) {
+        mutableStateOf(MemoCardHeightCache.get(heightCacheKey)?.let { it > collapsedHeightPx } == true)
+    }
+    val onBodyHeightChanged = remember(heightCacheKey, collapsedHeightPx) {
+        { measuredHeightPx: Int ->
+            MemoCardHeightCache.put(heightCacheKey, measuredHeightPx)
+            // The window can also host a narrower column. Its measured result always wins.
+            exceedsCollapsed = measuredHeightPx > collapsedHeightPx
         }
-    val onBodyHeightChanged =
-        remember(heightCacheKey) {
-            { measuredHeightPx: Int ->
-                if (measuredHeightPx > 0) {
-                    MemoCardHeightCache.put(heightCacheKey, measuredHeightPx)
-                }
-                if (bodyHeightPx != measuredHeightPx) {
-                    bodyHeightPx = measuredHeightPx
-                }
-            }
-        }
-    return MemoCardMeasuredHeight(
-        heightPx = cachedHeightPx ?: bodyHeightPx,
-        onBodyHeightChanged = onBodyHeightChanged,
-    )
+    }
+    return MemoCardMeasuredHeight(exceedsCollapsed, onBodyHeightChanged)
 }

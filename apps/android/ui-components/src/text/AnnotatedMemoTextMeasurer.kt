@@ -2,7 +2,6 @@ package com.lomo.ui.text
 
 import android.graphics.Typeface
 import android.text.TextPaint
-import androidx.compose.runtime.referentialEqualityPolicy
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextStyle
@@ -14,30 +13,29 @@ import androidx.compose.ui.unit.TextUnit
 import java.util.TreeMap
 
 internal class AnnotatedMemoTextMeasurer(
-    private val annotatedText: AnnotatedString,
+    annotatedText: AnnotatedString,
     baseStyle: TextStyle,
     density: Density,
     private val basePaint: TextPaint,
     customTypeface: Typeface? = null,
     typefaceResolver: MemoSpanTypefaceResolver,
 ) : MemoTextMeasurer {
+    val metricRuns = resolveSpanPaintRuns(annotatedText, baseStyle, density, basePaint.textSize)
     private val runs: List<SpanMeasureRun> =
         buildSpanMeasureRuns(
-            annotatedText = annotatedText,
+            keyRuns = metricRuns,
             baseStyle = baseStyle,
-            density = density,
             basePaint = basePaint,
             customTypeface = customTypeface,
             typefaceResolver = typefaceResolver,
         )
 
+    override fun measureEllipsis(): Float = basePaint.measureText(MEMO_TEXT_ELLIPSIS)
+
     override fun measureText(text: String, start: Int, end: Int): Float {
-        // Only the original text owns the spans. A separately measured ellipsis uses the base paint.
-        if (runs.isEmpty() || start >= end || !referentialEqualityPolicy<String>().equivalent(
-                text,
-                annotatedText.text,
-            )
-        ) {
+        // A cached layout can hold an equal paragraph from another composition.
+        // Its offsets still refer to the same styled runs.
+        if (runs.isEmpty() || start >= end) {
             return basePaint.measureText(text, start, end)
         }
         var totalWidth = 0f
@@ -125,14 +123,12 @@ internal fun resolveSpanPaintRuns(
 }
 
 private fun buildSpanMeasureRuns(
-    annotatedText: AnnotatedString,
+    keyRuns: List<SpanPaintRun>,
     baseStyle: TextStyle,
-    density: Density,
     basePaint: TextPaint,
     customTypeface: Typeface?,
     typefaceResolver: MemoSpanTypefaceResolver,
 ): List<SpanMeasureRun> {
-    val keyRuns = resolveSpanPaintRuns(annotatedText, baseStyle, density, basePaint.textSize)
     if (keyRuns.isEmpty()) return emptyList()
 
     val paintCache = HashMap<MemoSpanPaintKey, TextPaint>()

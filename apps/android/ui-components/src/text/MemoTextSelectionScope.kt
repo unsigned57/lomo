@@ -104,7 +104,7 @@ internal class MemoTextSelectionRegistrar {
         private set
 
     val hasSelection: Boolean
-        get() = selection.hasSelection(blockOrder())
+        get() = selection != MemoMultiParagraphSelection.None && selection.hasSelection(blockOrder())
 
     fun register(block: MemoTextSelectionScopeBlock) {
         blocksByKey[block.key] = block
@@ -148,6 +148,7 @@ internal class MemoTextSelectionRegistrar {
     }
 
     fun rangeForBlock(blockKey: Any): IntRange? {
+        if (selection == MemoMultiParagraphSelection.None) return null
         val block = blocksByKey[blockKey] ?: return null
         return selection.selectedRangeForBlock(
             blockKey = blockKey,
@@ -157,14 +158,16 @@ internal class MemoTextSelectionRegistrar {
     }
 
     fun selectedTextOrNull(): String? {
-        if (!selection.hasSelection(blockOrder())) return null
-        val pairs = blocksByKey.entries.map { (key, block) -> key to block.text }
+        if (selection == MemoMultiParagraphSelection.None) return null
+        val order = blockOrder()
+        if (!selection.hasSelection(order)) return null
+        val pairs = order.map { key -> key to blocksByKey.getValue(key).text }
         val text = selection.selectedText(pairs)
         return text.takeIf { it.isNotEmpty() }
     }
 
     fun handlePositionsInScope(): MemoTextSelectionScopeHandles? {
-        if (!selection.hasSelection(blockOrder())) return null
+        if (!hasSelection) return null
         val anchor = selection.anchor ?: return null
         val focus = selection.focus ?: return null
         val anchorScope = positionInScope(anchor) ?: return null
@@ -233,7 +236,7 @@ internal fun MemoTextSelectionScope(
     modifier: Modifier = Modifier,
     content: @Composable (MemoTextSelectionRegistrar?) -> Unit,
 ) {
-    val registrar = remember { MemoTextSelectionRegistrar() }
+    val registrar = remember(enabled) { MemoTextSelectionRegistrar() }
     val scopeModifier =
         if (enabled) {
             modifier
@@ -246,7 +249,7 @@ internal fun MemoTextSelectionScope(
         }
     Box(modifier = scopeModifier) {
         content(if (enabled) registrar else null)
-        if (enabled) {
+        if (enabled && registrar.selection != MemoMultiParagraphSelection.None) {
             MemoTextSelectionScopeChrome(registrar = registrar)
         }
     }

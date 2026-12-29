@@ -5,53 +5,31 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.style.TextDecoration
 
-internal data class MemoUrlVisualStyle(val color: Color, val isUnderlineText: Boolean)
+/** Immutable paint inputs only. The URL and interaction listener stay in the composition. */
+internal data class MemoUrlVisualStyle(val start: Int, val end: Int, val color: Color, val isUnderlineText: Boolean)
 
-internal fun resolveMemoUrlVisualStyle(
-    text: AnnotatedString,
-    start: Int,
-    end: Int,
+internal fun AnnotatedString.linkVisualStyles(
+    links: List<AnnotatedString.Range<LinkAnnotation>>,
     defaultColor: Color,
-    defaultUnderline: Boolean,
-): MemoUrlVisualStyle {
-    val linkStyle =
-        text
-            .getLinkAnnotations(start, end)
-            .lastOrNull { range -> range.start < end && range.end > start }
-            ?.item
-            ?.let { annotation -> annotation as? LinkAnnotation.Url }
-            ?.styles
-            ?.style
-    val coveringStyles =
-        text.spanStyles.filter { range ->
-            range.start < end && range.end > start
+): List<MemoUrlVisualStyle> {
+    if (links.isEmpty()) return emptyList()
+    val spans = spanStyles
+    return links.map { link ->
+        val start = link.start
+        val end = link.end
+        val annotation = links.lastOrNull { it.start < end && it.end > start }?.item
+        val style = (annotation as? LinkAnnotation.Url)?.styles?.style
+        var color = defaultColor
+        var underline = false
+        for (span in spans) {
+            if (span.start >= end || span.end <= start) continue
+            if (span.item.color != Color.Unspecified) color = span.item.color
+            span.item.textDecoration?.let { underline = it.contains(TextDecoration.Underline) }
         }
-
-    val resolvedColor =
-        when {
-            linkStyle?.color != null && linkStyle.color != Color.Unspecified -> linkStyle.color
-
-            else ->
-                coveringStyles
-                    .lastOrNull { it.item.color != Color.Unspecified }
-                    ?.run {
-                        item.color
-                    }
-                    ?: defaultColor
+        if (style != null) {
+            if (style.color != Color.Unspecified) color = style.color
+            underline = style.textDecoration?.contains(TextDecoration.Underline) == true
         }
-    val underlineDecoration =
-        coveringStyles
-            .mapNotNull { range -> range.item.textDecoration }
-            .lastOrNull()
-    val resolvedUnderline =
-        when {
-            linkStyle != null -> linkStyle.textDecoration?.contains(TextDecoration.Underline) == true
-            underlineDecoration != null -> underlineDecoration.contains(TextDecoration.Underline)
-            else -> defaultUnderline
-        }
-
-    return MemoUrlVisualStyle(
-        color = resolvedColor,
-        isUnderlineText = resolvedUnderline,
-    )
+        MemoUrlVisualStyle(start, end, color, underline)
+    }
 }

@@ -5,11 +5,7 @@ import kotlin.math.min
 
 internal data class ForcedSplitResult(val lines: List<NaturalLine>, val remainder: LayoutToken?)
 
-internal data class NaturalLine(
-    val tokens: List<LayoutToken>,
-    val endsWithHardBreak: Boolean,
-    val hasEllipsis: Boolean = false,
-)
+internal data class NaturalLine(val tokens: List<LayoutToken>, val endsWithHardBreak: Boolean)
 
 internal data class LayoutToken(
     val source: String,

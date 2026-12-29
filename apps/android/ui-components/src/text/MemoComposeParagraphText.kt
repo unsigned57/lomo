@@ -1,20 +1,18 @@
 package com.lomo.ui.text
 
-import androidx.compose.foundation.Canvas
+import android.graphics.Typeface
 import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.height
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalDensity
@@ -31,6 +29,8 @@ import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontSynthesis
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Density
+import kotlin.math.ceil
 
 @Composable
 internal fun MemoComposeParagraphText(
@@ -62,97 +62,92 @@ internal fun MemoComposeParagraphText(
             style.fontStyle ?: FontStyle.Normal,
         )
     // Read scope.selection here (inside the composable) so the snapshot system propagates
-    // changes to this paragraph block even when its own `rangeForBlock` would return null
-    // (e.g. an out-of-selection paragraph whose only signal is the scope-level boolean).
-    val scopeHasSelection = scope?.run { selection.hasSelection(blockOrder()) } == true
+    // changes to this paragraph block even when its own `rangeForBlock` would return null.
+    val scopeHasSelection = scope?.hasSelection == true
+    val resources = rememberMemoParagraphMeasureResources(
+        text = text,
+        style = style,
+        maxLines = maxLines,
+        overflow = overflow,
+        defaultLinkColor = defaultLinkColor,
+        customTypeface = customTypeface,
+        typefaceLookup = typefaceLookup,
+    )
+    val layoutSlot = remember { MemoParagraphLayoutSlot() }
+    val bindings = rememberMemoParagraphScopeBindings(
+        scope = scope,
+        blockKey = resolvedBlockKey,
+        selectable = selectable,
+        layoutSlot = layoutSlot,
+        text = text.text,
+    )
+    val currentCallbacks = rememberUpdatedState(
+        MemoParagraphCallbacks(
+            onSelectionChange = bindings.onSelectionChange,
+            clearScopeSelection = { scope?.clear() },
+            onOpenLink = openLink,
+            onPress = { position ->
+                pressHost?.let { host -> pressTarget.press(this, host, position) }
+            },
+            onTapFeedback = onTapFeedback,
+            onBodyClick = onBodyClick,
+            onDoubleClick = onDoubleClick,
+            onLongClick = onLongClick,
+        ),
+    )
 
-    BoxWithConstraints(modifier = modifier) {
-        val paragraphLayout =
-            rememberMemoComposeParagraphLayout(
-                text = text,
-                style = style,
-                maxLines = maxLines,
-                overflow = overflow,
-                widthPx = constraints.maxWidth.toFloat(),
-                maxHeightPx = constraints.maxHeight,
-                customTypeface = customTypeface,
-                typefaceLookup = typefaceLookup,
-            )
-        val heightDp =
-            with(LocalDensity.current) {
-                paragraphLayout.layout.heightPx
-                    .coerceAtLeast(paragraphLayout.lineMetrics.lineHeightPx)
-                    .toDp()
-            }
-        val bindings =
-            rememberMemoParagraphScopeBindings(
-                scope = scope,
-                blockKey = resolvedBlockKey,
-                selectable = selectable,
-                paragraphLayout = paragraphLayout,
-                text = text.text,
-            )
-        // The gesture detector below must survive recompositions: a press already publishes
-        // tap-feedback and press-state changes, so fresh callback identities here would restart
-        // pointerInput mid-gesture and silently drop the tap.
-        val currentCallbacks =
-            rememberUpdatedState(
-                MemoParagraphCallbacks(
-                    onSelectionChange = bindings.onSelectionChange,
-                    clearScopeSelection = { scope?.clear() },
-                    onOpenLink = openLink,
-                    onPress = { position ->
-                        pressHost?.let { host -> pressTarget.press(this, host, position) }
-                    },
-                    onTapFeedback = onTapFeedback,
-                    onBodyClick = onBodyClick,
-                    onDoubleClick = onDoubleClick,
-                    onLongClick = onLongClick,
-                ),
-            )
-        Box(
-            modifier =
-            Modifier
-                .height(heightDp)
-                .semantics {
-                    this.text = AnnotatedString(text.text)
-                    if (paragraphLayout.linkRanges.isNotEmpty()) {
-                        customActions = paragraphLayout.linkRanges.map { range ->
-                            CustomAccessibilityAction(text.text.substring(range.start, range.end)) {
-                                currentCallbacks.value.onOpenLink(range.item)
-                                true
-                            }
+    Layout(
+        modifier = modifier
+            .semantics {
+                this.text = AnnotatedString(text.text)
+                if (resources.engine.linkRanges.isNotEmpty()) {
+                    customActions = resources.engine.linkRanges.map { range ->
+                        CustomAccessibilityAction(text.text.substring(range.start, range.end)) {
+                            currentCallbacks.value.onOpenLink(range.item)
+                            true
                         }
                     }
                 }
-                .onGloballyPositioned { coordinates ->
-                    pressTarget.coordinates = coordinates
-                    bindings.onCoordinatesChanged(coordinates)
-                }
-                .memoParagraphPointerInput(
-                    selectable = selectable,
-                    selectionState = bindings.selectionState,
-                    paragraphLayout = paragraphLayout,
-                    scopeHasSelection = scopeHasSelection,
-                    callbacks = currentCallbacks,
-                ),
-        ) {
-            Canvas(modifier = Modifier.fillMaxSize()) {
+            }
+            .onGloballyPositioned { coordinates ->
+                pressTarget.coordinates = coordinates
+                bindings.onCoordinatesChanged(coordinates)
+            }
+            .memoParagraphPointerInput(
+                selectable = selectable,
+                selectionState = bindings.selectionState,
+                layoutSlot = layoutSlot,
+                scopeHasSelection = scopeHasSelection,
+                callbacks = currentCallbacks,
+            )
+            .drawBehind {
+                val active = layoutSlot.active ?: return@drawBehind
                 drawMemoTextLayout(
-                    annotatedText = text,
-                    baseStyle = style,
-                    layout = paragraphLayout.layout,
-                    measurer = paragraphLayout.measurer,
-                    baseLetterSpacingPx = paragraphLayout.baseLetterSpacingPx,
+                    text = text.text,
+                    layout = active.layout,
+                    drawPlan = active.drawPlan,
+                    measurer = active.measurer,
+                    baseLetterSpacingPx = active.baseLetterSpacingPx,
                     selectionState = bindings.selectionState,
                     selectionHighlightColor = selectionHighlightColor,
-                    defaultLinkColor = defaultLinkColor,
-                    customTypeface = customTypeface,
-                    typefaceResolver = typefaceLookup,
                 )
+            },
+        measurePolicy = { _, constraints ->
+            val maxWidthPx = if (constraints.hasBoundedWidth) constraints.maxWidth.toFloat() else Float.MAX_VALUE
+            val active = layoutSlot.resolve(resources, maxWidthPx, constraints.maxHeight)
+            val width = if (constraints.hasBoundedWidth) {
+                constraints.maxWidth
+            } else {
+                ceil(active.layout.lines.maxOfOrNull(MemoTextLine::visualWidthPx) ?: 0f)
+                    .toInt()
+                    .coerceIn(constraints.minWidth, constraints.maxWidth)
             }
-        }
-    }
+            val height = ceil(active.layout.heightPx.coerceAtLeast(resources.engine.lineMetrics.lineHeightPx))
+                .toInt()
+                .coerceIn(constraints.minHeight, constraints.maxHeight)
+            layout(width, height) {}
+        },
+    )
 }
 
 @Composable
@@ -183,7 +178,7 @@ private fun rememberMemoParagraphScopeBindings(
     scope: MemoTextSelectionRegistrar?,
     blockKey: Any,
     selectable: Boolean,
-    paragraphLayout: MemoComposeParagraphLayout,
+    layoutSlot: MemoParagraphLayoutSlot,
     text: String,
 ): MemoParagraphScopeBindings {
     val currentScope by rememberUpdatedState(scope)
@@ -192,46 +187,40 @@ private fun rememberMemoParagraphScopeBindings(
             onDispose { scope.unregister(blockKey) }
         }
     }
-    val selectionRange =
-        if (scope != null && selectable) {
-            scope.rangeForBlock(blockKey)
-        } else {
-            null
-        }
-    val selectionState =
-        if (selectionRange != null) {
-            MemoTextSelectionState(
-                anchorOffset = selectionRange.first,
-                focusOffset = selectionRange.last + 1,
-            )
-        } else {
-            MemoTextSelectionState.None
-        }
+    val selectionRange = if (scope != null && selectable) scope.rangeForBlock(blockKey) else null
+    val selectionState = if (selectionRange != null) {
+        MemoTextSelectionState(anchorOffset = selectionRange.first, focusOffset = selectionRange.last + 1)
+    } else {
+        MemoTextSelectionState.None
+    }
     val onSelectionChange: (MemoTextSelectionState) -> Unit =
         remember(scope, blockKey, text) {
             change@{ next ->
                 val activeScope = currentScope ?: return@change
                 val range = next.selectedRange
-                if (range == null) {
-                    activeScope.clear()
-                } else {
-                    activeScope.beginSelection(blockKey, range)
-                }
+                if (range == null) activeScope.clear() else activeScope.beginSelection(blockKey, range)
             }
         }
+    val registrationSlot = remember(scope, blockKey, selectable) { arrayOfNulls<Any>(2) }
     val onCoordinatesChanged: (LayoutCoordinates) -> Unit =
-        remember(scope, blockKey, paragraphLayout, text) {
+        remember(scope, blockKey, layoutSlot, text, selectable, registrationSlot) {
             coords@{ coordinates ->
                 val activeScope = currentScope ?: return@coords
+                val active = layoutSlot.active ?: return@coords
                 if (!selectable) return@coords
+                if (registrationSlot[0] === coordinates && registrationSlot[1] === active) {
+                    return@coords
+                }
+                registrationSlot[0] = coordinates
+                registrationSlot[1] = active
                 activeScope.register(
                     MemoTextSelectionScopeBlock(
                         key = blockKey,
                         text = text,
                         coordinates = coordinates,
-                        layout = paragraphLayout.layout,
-                        measurer = paragraphLayout.measurer,
-                        baseLetterSpacingPx = paragraphLayout.baseLetterSpacingPx,
+                        layout = active.layout,
+                        measurer = active.measurer,
+                        baseLetterSpacingPx = active.baseLetterSpacingPx,
                     ),
                 )
             }
@@ -243,76 +232,195 @@ private fun rememberMemoParagraphScopeBindings(
     )
 }
 
+private class MemoParagraphTextInput(
+    val text: AnnotatedString,
+    val style: TextStyle,
+    val maxLines: Int,
+    val overflow: TextOverflow,
+    val density: Density,
+    val fontSizePx: Float,
+)
+
+private class MemoParagraphFontResources(
+    val customTypeface: Typeface?,
+    val typefaceLookup: MemoSpanTypefaceResolver,
+    val baseTypeface: Typeface?,
+    val metricSpanRuns: List<SpanPaintRun>,
+    val resolvedSpanFonts: List<Typeface?>,
+)
+
+private class MemoParagraphEngineResources(
+    val measurer: MemoTextMeasurer,
+    val engine: MemoTextLayoutEngine,
+    val lineMetrics: MemoLineMetrics,
+    val baseLetterSpacingPx: Float,
+    val linkRanges: List<AnnotatedString.Range<LinkAnnotation>>,
+    val linkStyles: List<MemoUrlVisualStyle>,
+    val protectedRanges: List<MemoTextProtectedRange>,
+)
+
+private class MemoParagraphMeasureResources(
+    val input: MemoParagraphTextInput,
+    val fonts: MemoParagraphFontResources,
+    val engine: MemoParagraphEngineResources,
+)
+
 @Composable
-private fun rememberMemoComposeParagraphLayout(
+private fun rememberMemoParagraphMeasureResources(
     text: AnnotatedString,
     style: TextStyle,
     maxLines: Int,
     overflow: TextOverflow,
-    widthPx: Float,
-    maxHeightPx: Int,
-    customTypeface: android.graphics.Typeface?,
+    defaultLinkColor: Color,
+    customTypeface: Typeface?,
     typefaceLookup: MemoSpanTypefaceResolver,
-): MemoComposeParagraphLayout {
+): MemoParagraphMeasureResources {
     val density = LocalDensity.current
-    val textPaint =
-        remember(style, density, customTypeface, typefaceLookup) {
-            style.toBaseTextPaint(density, customTypeface, typefaceLookup)
-        }
-    val spanCacheKey = if (text.spanStyles.isEmpty()) null else text
-    val measurer =
-        remember(textPaint, spanCacheKey, style, density, customTypeface, typefaceLookup) {
-            if (spanCacheKey == null) {
-                AndroidMemoTextMeasurer(textPaint)
-            } else {
-                AnnotatedMemoTextMeasurer(
-                    annotatedText = spanCacheKey,
-                    baseStyle = style,
-                    density = density,
-                    basePaint = textPaint,
-                    customTypeface = customTypeface,
-                    typefaceResolver = typefaceLookup,
-                )
-            }
-        }
-    val engine = remember(measurer) { MemoTextLayoutEngine(measurer) }
-    val lineMetrics = remember(style, density, textPaint) { style.resolveLineMetrics(density, textPaint) }
-    val baseLetterSpacingPx = remember(style, density) { style.resolveMemoLetterSpacingPx(density) }
-    val linkRanges = remember(text) { text.getLinkAnnotations(0, text.length) }
-    val effectiveMaxLines =
-        remember(maxLines, maxHeightPx, lineMetrics) {
-            resolveMemoTextLayoutMaxLines(
-                requestedMaxLines = maxLines,
-                maxHeightPx = maxHeightPx,
-                lineHeightPx = lineMetrics.lineHeightPx,
+    return remember(
+        text,
+        style,
+        maxLines,
+        overflow,
+        defaultLinkColor,
+        density,
+        customTypeface,
+        typefaceLookup,
+    ) {
+        val textPaint = style.toBaseTextPaint(density, customTypeface, typefaceLookup)
+        val fontSizePx = style.resolveFontSizePx(density)
+        val measurer = if (text.spanStyles.isEmpty()) {
+            AndroidMemoTextMeasurer(textPaint)
+        } else {
+            AnnotatedMemoTextMeasurer(
+                annotatedText = text,
+                baseStyle = style,
+                density = density,
+                basePaint = textPaint,
+                customTypeface = customTypeface,
+                typefaceResolver = typefaceLookup,
             )
         }
-    val layoutInput =
-        MemoTextLayoutInput(
-            text = text.text,
-            maxWidthPx = widthPx,
-            fontSizePx = style.resolveFontSizePx(density),
-            baseLetterSpacingPx = baseLetterSpacingPx,
-            maxLines = effectiveMaxLines,
-            lineHeightPx = lineMetrics.lineHeightPx,
-            baselinePx = lineMetrics.baselinePx,
-            protectedRanges = linkRanges.map { MemoTextProtectedRange(it.start, it.end) },
-            ellipsizeLastVisibleLine =
-            overflow == TextOverflow.Ellipsis ||
-                effectiveMaxLines < maxLines,
+        val metricRuns = (measurer as? AnnotatedMemoTextMeasurer)?.metricRuns.orEmpty()
+        val linkRanges = text.getLinkAnnotations(0, text.length)
+        MemoParagraphMeasureResources(
+            input = MemoParagraphTextInput(
+                text = text,
+                style = style,
+                maxLines = maxLines,
+                overflow = overflow,
+                density = density,
+                fontSizePx = fontSizePx,
+            ),
+            fonts = MemoParagraphFontResources(
+                customTypeface = customTypeface,
+                typefaceLookup = typefaceLookup,
+                baseTypeface = textPaint.typeface,
+                metricSpanRuns = metricRuns,
+                resolvedSpanFonts = metricRuns.map { run ->
+                    val key = run.key
+                    typefaceLookup(key.fontFamily, key.fontWeight, key.fontStyle)
+                },
+            ),
+            engine = MemoParagraphEngineResources(
+                measurer = measurer,
+                engine = MemoTextLayoutEngine(measurer),
+                lineMetrics = style.resolveLineMetrics(density, textPaint),
+                baseLetterSpacingPx = style.resolveMemoLetterSpacingPx(density),
+                linkRanges = linkRanges,
+                linkStyles = text.linkVisualStyles(linkRanges, defaultLinkColor),
+                protectedRanges = linkRanges.map { MemoTextProtectedRange(it.start, it.end) },
+            ),
         )
-    val layoutCacheKey = layoutInput.toMemoTextLayoutCacheKey()
-    val layout =
-        remember(layoutCacheKey, engine) {
-            engine.layout(layoutInput)
+    }
+}
+
+private class MemoParagraphLayoutSlot {
+    private var lastResources: MemoParagraphMeasureResources? = null
+    private var lastMaxWidthPx: Float = Float.NaN
+    private var lastMaxHeightPx: Int = -1
+    var active: MemoComposeParagraphLayout? = null
+        private set
+
+    fun resolve(
+        resources: MemoParagraphMeasureResources,
+        maxWidthPx: Float,
+        maxHeightPx: Int,
+    ): MemoComposeParagraphLayout {
+        val current = active
+        if (current != null &&
+            lastResources === resources &&
+            lastMaxWidthPx == maxWidthPx &&
+            lastMaxHeightPx == maxHeightPx
+        ) {
+            return current
         }
-    return MemoComposeParagraphLayout(
-        layout = layout,
-        measurer = measurer,
-        lineMetrics = lineMetrics,
-        baseLetterSpacingPx = baseLetterSpacingPx,
-        linkRanges = linkRanges,
-    )
+        val effectiveMaxLines = resolveMemoTextLayoutMaxLines(
+            requestedMaxLines = resources.input.maxLines,
+            maxHeightPx = maxHeightPx,
+            lineHeightPx = resources.engine.lineMetrics.lineHeightPx,
+        )
+        val input = MemoTextLayoutInput(
+            text = resources.input.text.text,
+            maxWidthPx = maxWidthPx,
+            fontSizePx = resources.input.fontSizePx,
+            baseLetterSpacingPx = resources.engine.baseLetterSpacingPx,
+            maxLines = effectiveMaxLines,
+            lineHeightPx = resources.engine.lineMetrics.lineHeightPx,
+            baselinePx = resources.engine.lineMetrics.baselinePx,
+            protectedRanges = resources.engine.protectedRanges,
+            ellipsizeLastVisibleLine =
+            resources.input.overflow == TextOverflow.Ellipsis || effectiveMaxLines < resources.input.maxLines,
+        )
+        val cacheKey = MemoTextGlobalLayoutCacheKey(
+            inputKey = input.toMemoTextLayoutCacheKey(),
+            baseTypeface = resources.fonts.baseTypeface,
+            metricSpanRuns = resources.fonts.metricSpanRuns,
+            resolvedSpanFonts = resources.fonts.resolvedSpanFonts,
+        )
+        val layout = MemoTextLayoutCache.get(cacheKey) ?: resources.engine.engine.layout(input).also {
+            MemoTextLayoutCache.put(cacheKey, it)
+        }
+        val drawPlanKey = MemoTextGlobalDrawPlanCacheKey(
+            layoutKey = cacheKey,
+            spanStyles = resources.input.text.spanStyles,
+            linkStyles = resources.engine.linkStyles,
+            baseStyle = resources.input.style,
+            density = resources.input.density.density,
+            fontScale = resources.input.density.fontScale,
+            customTypeface = resources.fonts.customTypeface,
+        )
+        val drawPlan = MemoTextDrawPlanCache.get(drawPlanKey) ?: buildMemoTextDrawPlan(
+            annotatedText = resources.input.text,
+            layout = layout,
+            measurer = resources.engine.measurer,
+            baseLetterSpacingPx = resources.engine.baseLetterSpacingPx,
+            linkStyles = resources.engine.linkStyles,
+            paintContext = MemoGlyphPaintContext(
+                baseStyle = resources.input.style,
+                annotatedText = resources.input.text,
+                linkStyles = resources.engine.linkStyles,
+                density = resources.input.density,
+                baseLetterSpacingPx = resources.engine.baseLetterSpacingPx,
+                customTypeface = resources.fonts.customTypeface,
+                typefaceResolver = resources.fonts.typefaceLookup,
+            ),
+        ).also { builtPlan ->
+            MemoTextDrawPlanCache.put(drawPlanKey, builtPlan)
+        }
+        return MemoComposeParagraphLayout(
+            layout = layout,
+            drawPlan = drawPlan,
+            measurer = resources.engine.measurer,
+            lineMetrics = resources.engine.lineMetrics,
+            baseLetterSpacingPx = resources.engine.baseLetterSpacingPx,
+            linkRanges = resources.engine.linkRanges,
+        ).also { built ->
+            lastResources = resources
+            lastMaxWidthPx = maxWidthPx
+            lastMaxHeightPx = maxHeightPx
+            active = built
+        }
+    }
 }
 
 @Composable
@@ -320,19 +428,43 @@ private fun rememberMemoSpanTypefaceLookup(text: AnnotatedString, style: TextSty
     val resolver = LocalFontFamilyResolver.current
     val fontSynthesis = style.fontSynthesis ?: FontSynthesis.All
     val keys = remember(text, style) { collectMemoSpanTypefaceKeys(text, style) }
-    val resolvedTypefaces =
+    val resolvedStates = remember(keys, resolver, fontSynthesis) {
         keys.associateWith { key ->
             resolver.resolve(
                 fontFamily = key.fontFamily,
                 fontWeight = key.fontWeight,
                 fontStyle = key.fontStyle,
                 fontSynthesis = fontSynthesis,
-            ).value as? android.graphics.Typeface
+            )
         }
-    return remember(resolvedTypefaces) {
-        { fontFamily, fontWeight, fontStyle ->
-            resolvedTypefaces[MemoSpanTypefaceKey(fontFamily, fontWeight, fontStyle)]
+    }
+    return if (resolvedStates.size == 1) {
+        val (onlyKey, onlyState) = resolvedStates.entries.first()
+        val onlyTypeface = onlyState.value as? Typeface
+        remember(onlyKey, onlyTypeface) {
+            { fontFamily, fontWeight, fontStyle ->
+                if (onlyKey.fontFamily == fontFamily &&
+                    onlyKey.fontWeight == fontWeight &&
+                    onlyKey.fontStyle == fontStyle
+                ) {
+                    onlyTypeface
+                } else {
+                    null
+                }
+            }
         }
+    } else {
+        val lookupState =
+            remember(resolvedStates) {
+                androidx.compose.runtime.derivedStateOf {
+                    val map = resolvedStates.mapValues { (_, state) -> state.value as? Typeface }
+                    val lookup: MemoSpanTypefaceResolver = { fontFamily, fontWeight, fontStyle ->
+                        map[MemoSpanTypefaceKey(fontFamily, fontWeight, fontStyle)]
+                    }
+                    lookup
+                }
+            }
+        lookupState.value
     }
 }
 
@@ -355,11 +487,11 @@ private fun MemoParagraphCallbacks.clearSelection(state: MemoTextSelectionState)
 private fun Modifier.memoParagraphPointerInput(
     selectable: Boolean,
     selectionState: MemoTextSelectionState,
-    paragraphLayout: MemoComposeParagraphLayout,
+    layoutSlot: MemoParagraphLayoutSlot,
     scopeHasSelection: Boolean,
     callbacks: androidx.compose.runtime.State<MemoParagraphCallbacks>,
 ): Modifier = pointerInput(
-    paragraphLayout,
+    layoutSlot,
     selectable,
     selectionState,
     scopeHasSelection,
@@ -373,6 +505,7 @@ private fun Modifier.memoParagraphPointerInput(
             }
         },
         onTap = { position ->
+            val paragraphLayout = layoutSlot.active ?: return@detectTapGestures
             val offset = paragraphLayout.offsetForPosition(position)
             val link = paragraphLayout.linkRanges.firstOrNull { range -> offset in range.start until range.end }?.item
             val outcome =
@@ -410,6 +543,7 @@ private fun Modifier.memoParagraphPointerInput(
             }
         },
         onLongPress = { position ->
+            val paragraphLayout = layoutSlot.active ?: return@detectTapGestures
             if (selectable) {
                 val offset = paragraphLayout.offsetForPosition(position)
                 val range = paragraphLayout.layout.selectionRangeAtOffset(offset)
@@ -426,8 +560,9 @@ private fun Modifier.memoParagraphPointerInput(
     )
 }
 
-internal data class MemoComposeParagraphLayout(
+internal class MemoComposeParagraphLayout(
     val layout: MemoTextLayout,
+    val drawPlan: MemoTextDrawPlan,
     val measurer: MemoTextMeasurer,
     val lineMetrics: MemoLineMetrics,
     val baseLetterSpacingPx: Float,

@@ -99,6 +99,7 @@ internal fun MemoCardReminderPills(
     haptic: com.lomo.ui.util.AppHapticFeedback,
     onReminderClick: (ReminderMarker) -> Unit,
 ) {
+    if (reminders.isEmpty()) return
     val formatter = remember { DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm") }
     val doneLabel = stringResource(Res.string.reminder_done)
     reminders.forEach { reminder ->

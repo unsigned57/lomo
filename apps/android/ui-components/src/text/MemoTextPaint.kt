@@ -72,24 +72,47 @@ internal fun TextStyle.toBaseTextPaint(
     paint.letterSpacing = 0f
 }
 
-internal fun TextStyle.toGlyphTextPaint(
-    annotatedText: AnnotatedString,
-    offset: Int,
-    defaultLinkColor: Color,
-    density: Density,
-    customTypeface: Typeface? = null,
-    typefaceResolver: MemoSpanTypefaceResolver? = null,
-): TextPaint {
-    val spanStyle = annotatedText.resolveSpanStyle(offset)
-    val linkStyle = annotatedText.resolveLinkVisualStyle(offset, defaultLinkColor)
-    return TextPaint(Paint.ANTI_ALIAS_FLAG).also { paint ->
-        paint.color = resolveGlyphColor(spanStyle, linkStyle).toArgb()
-        paint.textSize = resolveSpanFontSizePx(spanStyle, density)
-        paint.typeface = resolveMemoTypeface(spanStyle, customTypeface, typefaceResolver)
-        paint.isUnderlineText =
-            linkStyle?.isUnderlineText == true ||
-            spanStyle.textDecoration?.contains(TextDecoration.Underline) == true
-        paint.isStrikeThruText = spanStyle.textDecoration?.contains(TextDecoration.LineThrough) == true
+internal data class MemoGlyphPaintKey(
+    val colorArgb: Int,
+    val textSizePx: Float,
+    val typeface: Typeface,
+    val underline: Boolean,
+    val strikeThru: Boolean,
+)
+
+internal class MemoGlyphPaintContext(
+    private val baseStyle: TextStyle,
+    private val annotatedText: AnnotatedString,
+    private val linkStyles: List<MemoUrlVisualStyle>,
+    private val density: Density,
+    private val baseLetterSpacingPx: Float,
+    private val customTypeface: Typeface?,
+    private val typefaceResolver: MemoSpanTypefaceResolver,
+) {
+    private val cache = HashMap<MemoGlyphPaintKey, TextPaint>(4)
+
+    fun resolvePaint(offset: Int): TextPaint {
+        val spanStyle = annotatedText.resolveSpanStyle(offset)
+        val linkStyle = linkStyles.lastOrNull { offset >= it.start && offset < it.end }
+        val textSizePx = baseStyle.resolveSpanFontSizePx(spanStyle, density)
+        val key = MemoGlyphPaintKey(
+            colorArgb = baseStyle.resolveGlyphColor(spanStyle, linkStyle).toArgb(),
+            textSizePx = textSizePx,
+            typeface = baseStyle.resolveMemoTypeface(spanStyle, customTypeface, typefaceResolver),
+            underline = linkStyle?.isUnderlineText == true ||
+                spanStyle.textDecoration?.contains(TextDecoration.Underline) == true,
+            strikeThru = spanStyle.textDecoration?.contains(TextDecoration.LineThrough) == true,
+        )
+        return cache.getOrPut(key) {
+            TextPaint(Paint.ANTI_ALIAS_FLAG).also { paint ->
+                paint.color = key.colorArgb
+                paint.textSize = key.textSizePx
+                paint.typeface = key.typeface
+                paint.letterSpacing = if (key.textSizePx > 0f) baseLetterSpacingPx / key.textSizePx else 0f
+                paint.isUnderlineText = key.underline
+                paint.isStrikeThruText = key.strikeThru
+            }
+        }
     }
 }
 

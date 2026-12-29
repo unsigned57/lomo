@@ -11,38 +11,42 @@ private val FULL_WIDTH_PUNCTUATION_MAP =
         '?' to '？',
     )
 
-internal fun consumeDashRunChunk(source: CharSequence, index: Int, previousVisibleChar: Char?): NormalizedChunk? {
-    val runLength = source.hyphenRunLengthFrom(index)
-    return if (source[index] == HYPHEN_MINUS && runLength >= DASH_RUN_THRESHOLD) {
-        val normalizedRun =
-            if (
-                shouldConvertDashRun(
-                    source = source,
-                    startIndex = index,
-                    runLength = runLength,
-                    previousVisibleChar = previousVisibleChar,
-                )
-            ) {
-                EM_DASH.toString().repeat(runLength)
-            } else {
-                HYPHEN_MINUS.toString().repeat(runLength)
-            }
-
-        NormalizedChunk(
-            text = normalizedRun,
-            nextIndex = index + runLength,
-        )
-    } else {
-        null
-    }
-}
-
-internal fun consumeRepeatedQuoteChunk(
+internal fun tryAppendDashRun(
+    builder: Appendable,
     source: CharSequence,
     index: Int,
     previousVisibleChar: Char?,
     state: MemoDisplayTextState,
-): NormalizedChunk? {
+): Int {
+    val runLength = source.hyphenRunLengthFrom(index)
+    if (source[index] != HYPHEN_MINUS || runLength < DASH_RUN_THRESHOLD) {
+        return -1
+    }
+    val ch =
+        if (
+            shouldConvertDashRun(
+                source = source,
+                startIndex = index,
+                runLength = runLength,
+                previousVisibleChar = previousVisibleChar,
+            )
+        ) {
+            EM_DASH
+        } else {
+            HYPHEN_MINUS
+        }
+    repeat(runLength) { builder.append(ch) }
+    state.previousVisibleChar = ch
+    return index + runLength
+}
+
+internal fun tryAppendRepeatedQuote(
+    builder: Appendable,
+    source: CharSequence,
+    index: Int,
+    previousVisibleChar: Char?,
+    state: MemoDisplayTextState,
+): Int {
     val rawChar = source[index]
     val runLength = source.sameCharRunLengthFrom(index, rawChar)
     val isRepeatedQuoteRun =
@@ -54,70 +58,57 @@ internal fun consumeRepeatedQuoteChunk(
                 runLength = runLength,
                 previousVisibleChar = previousVisibleChar,
             )
-
-    return if (isRepeatedQuoteRun) {
-        val normalizedQuote =
-            if (rawChar == DOUBLE_QUOTE) {
-                normalizeDoubleQuote(state)
-            } else {
-                normalizeSingleQuote(
-                    source = source,
-                    index = index,
-                    state = state,
-                )
-            }
-
-        NormalizedChunk(
-            text = normalizedQuote.toString(),
-            nextIndex = index + runLength,
-        )
-    } else {
-        null
+    if (!isRepeatedQuoteRun) {
+        return -1
     }
+    val normalizedQuote =
+        if (rawChar == DOUBLE_QUOTE) {
+            normalizeDoubleQuote(state)
+        } else {
+            normalizeSingleQuote(
+                source = source,
+                index = index,
+                state = state,
+            )
+        }
+    builder.append(normalizedQuote)
+    state.previousVisibleChar = normalizedQuote
+    return index + runLength
 }
 
-internal fun normalizeCharacterChunk(
+internal fun normalizeCharacter(
     source: CharSequence,
     index: Int,
     previousVisibleChar: Char?,
     state: MemoDisplayTextState,
-): NormalizedChunk {
-    val rawChar = source[index]
-    val normalizedChar =
-        when (rawChar) {
-            DOUBLE_QUOTE ->
-                normalizeDoubleQuote(state)
+): Char = when (val rawChar = source[index]) {
+    DOUBLE_QUOTE ->
+        normalizeDoubleQuote(state)
 
-            SINGLE_QUOTE ->
-                normalizeSingleQuote(
-                    source = source,
-                    index = index,
-                    state = state,
-                )
+    SINGLE_QUOTE ->
+        normalizeSingleQuote(
+            source = source,
+            index = index,
+            state = state,
+        )
 
-            OPEN_PAREN ->
-                normalizeOpenParenthesis(
-                    source = source,
-                    index = index,
-                    previousVisibleChar = previousVisibleChar,
-                    state = state,
-                )
+    OPEN_PAREN ->
+        normalizeOpenParenthesis(
+            source = source,
+            index = index,
+            previousVisibleChar = previousVisibleChar,
+            state = state,
+        )
 
-            CLOSE_PAREN ->
-                normalizeCloseParenthesis(state)
+    CLOSE_PAREN ->
+        normalizeCloseParenthesis(state)
 
-            else ->
-                normalizeHalfWidthPunctuation(
-                    source = source,
-                    index = index,
-                    rawChar = rawChar,
-                )
-        }
-
-    return NormalizedChunk(
-        text = normalizedChar.toString(),
-        nextIndex = index + 1,
-    )
+    else ->
+        normalizeHalfWidthPunctuation(
+            source = source,
+            index = index,
+            rawChar = rawChar,
+        )
 }
 
 private fun normalizeDoubleQuote(state: MemoDisplayTextState): Char = if (state.nextDoubleQuoteIsOpen) {

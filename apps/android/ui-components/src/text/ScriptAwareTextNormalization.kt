@@ -1,14 +1,5 @@
 package com.lomo.ui.text
 
-internal data class MemoDisplayTextState(
-    var previousVisibleChar: Char? = null,
-    var nextDoubleQuoteIsOpen: Boolean = true,
-    var nextSingleQuoteIsOpen: Boolean = true,
-    var chineseParenthesisDepth: Int = 0,
-)
-
-internal data class NormalizedChunk(val text: String, val nextIndex: Int)
-
 internal fun appendNormalizedDisplayLiteral(builder: Appendable, source: CharSequence, state: MemoDisplayTextState) {
     var previousVisibleChar = state.previousVisibleChar
     var index = 0
@@ -22,22 +13,29 @@ internal fun appendNormalizedDisplayLiteral(builder: Appendable, source: CharSeq
                 rawChar = rawChar,
             )
 
-        val chunk =
-            consumeSpecialChunk(
-                source = source,
-                index = index,
-                previousVisibleChar = previousVisibleChar,
-                state = state,
-            ) ?: normalizeCharacterChunk(
+        val specialNextIndex =
+            appendSpecialChunk(
+                builder = builder,
                 source = source,
                 index = index,
                 previousVisibleChar = previousVisibleChar,
                 state = state,
             )
-
-        builder.append(chunk.text)
-        previousVisibleChar = chunk.text.last()
-        index = chunk.nextIndex
+        if (specialNextIndex >= 0) {
+            previousVisibleChar = state.previousVisibleChar
+            index = specialNextIndex
+        } else {
+            val normalizedChar =
+                normalizeCharacter(
+                    source = source,
+                    index = index,
+                    previousVisibleChar = previousVisibleChar,
+                    state = state,
+                )
+            builder.append(normalizedChar)
+            previousVisibleChar = normalizedChar
+            index += 1
+        }
     }
 
     state.previousVisibleChar = previousVisibleChar
@@ -57,18 +55,29 @@ private fun appendBoundaryIfNeeded(builder: Appendable, previousVisibleChar: Cha
     return ' '
 }
 
-private fun consumeSpecialChunk(
+private fun appendSpecialChunk(
+    builder: Appendable,
     source: CharSequence,
     index: Int,
     previousVisibleChar: Char?,
     state: MemoDisplayTextState,
-): NormalizedChunk? = consumeDashRunChunk(
-    source = source,
-    index = index,
-    previousVisibleChar = previousVisibleChar,
-) ?: consumeRepeatedQuoteChunk(
-    source = source,
-    index = index,
-    previousVisibleChar = previousVisibleChar,
-    state = state,
-)
+): Int {
+    val dashNext =
+        tryAppendDashRun(
+            builder = builder,
+            source = source,
+            index = index,
+            previousVisibleChar = previousVisibleChar,
+            state = state,
+        )
+    if (dashNext >= 0) {
+        return dashNext
+    }
+    return tryAppendRepeatedQuote(
+        builder = builder,
+        source = source,
+        index = index,
+        previousVisibleChar = previousVisibleChar,
+        state = state,
+    )
+}

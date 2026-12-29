@@ -4,7 +4,6 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
@@ -13,7 +12,6 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.layout.Measurable
@@ -43,33 +41,18 @@ internal fun MarkdownTableBlock(
     val colorScheme = MaterialTheme.colorScheme
     val baseBodyStyle = MaterialTheme.typography.memoBodyTextStyle().copy(color = colorScheme.onSurface)
     val headerStyle = baseBodyStyle.copy(fontWeight = FontWeight.SemiBold)
-
-    BoxWithConstraints(modifier = modifier.fillMaxWidth()) {
-        val availableWidthPx = if (constraints.hasBoundedWidth) constraints.maxWidth else 0
-        Surface(
-            shape = MaterialTheme.shapes.small,
-            color = colorScheme.surfaceContainerLow,
-            border = BorderStroke(1.dp, colorScheme.outlineVariant),
-        ) {
-            Box(modifier = Modifier.horizontalScroll(rememberScrollState())) {
-                MarkdownTableGridLayout(
-                    grid = grid,
-                    availableWidthPx = availableWidthPx,
-                    headerStyle = headerStyle,
-                    cellStyle = baseBodyStyle,
-                )
-            }
-        }
+    Surface(
+        modifier = modifier.fillMaxWidth(),
+        shape = MaterialTheme.shapes.small,
+        color = colorScheme.surfaceContainerLow,
+        border = BorderStroke(1.dp, colorScheme.outlineVariant),
+    ) {
+        MarkdownTableGridLayout(grid = grid, headerStyle = headerStyle, cellStyle = baseBodyStyle)
     }
 }
 
 @Composable
-private fun MarkdownTableGridLayout(
-    grid: NormalizedTableGrid,
-    availableWidthPx: Int,
-    headerStyle: TextStyle,
-    cellStyle: TextStyle,
-) {
+private fun MarkdownTableGridLayout(grid: NormalizedTableGrid, headerStyle: TextStyle, cellStyle: TextStyle) {
     val colorScheme = MaterialTheme.colorScheme
     val rowCount = grid.allRows.size
     val columnCount = grid.columnCount
@@ -77,6 +60,8 @@ private fun MarkdownTableGridLayout(
     val hDividerCount = (rowCount - 1).coerceAtLeast(0)
 
     Layout(
+        // The scroll modifier relaxes the maximum and preserves the viewport's minimum width.
+        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
         content = {
             for (rowIndex in 0 until rowCount) {
                 val bgColor =
@@ -115,7 +100,8 @@ private fun MarkdownTableGridLayout(
                 dividerPx = 1.dp.roundToPx().coerceAtLeast(1),
                 minColPx = MIN_COLUMN_WIDTH.roundToPx(),
                 maxColPx = MAX_COLUMN_WIDTH.roundToPx(),
-                availableWidthPx = availableWidthPx,
+                availableWidthPx = constraints.minWidth,
+                alignments = grid.alignments,
             )
         measureAndPlaceTableGrid(
             measurables = measurables,
@@ -128,16 +114,12 @@ private fun MarkdownTableGridLayout(
 @Composable
 private fun MarkdownTableCell(text: AnnotatedString, alignment: MarkdownTableAlignment, style: TextStyle) {
     val themedText = rememberThemedMarkdownText(text = text, styleLinks = true)
-    Box(
+    Text(
+        text = themedText,
+        style = style,
+        textAlign = alignment.toTextAlign(),
         modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-        contentAlignment = alignment.toBoxAlignment(),
-    ) {
-        Text(
-            text = themedText,
-            style = style,
-            textAlign = alignment.toTextAlign(),
-        )
-    }
+    )
 }
 
 private data class TableGridMeasureMetrics(
@@ -148,6 +130,7 @@ private data class TableGridMeasureMetrics(
     val minColPx: Int,
     val maxColPx: Int,
     val availableWidthPx: Int,
+    val alignments: List<MarkdownTableAlignment>,
 )
 
 private fun androidx.compose.ui.layout.MeasureScope.measureAndPlaceTableGrid(
@@ -163,7 +146,18 @@ private fun androidx.compose.ui.layout.MeasureScope.measureAndPlaceTableGrid(
     val hDividerStartIndex = cellStartIndex + cellCount
     val vDividerStartIndex = hDividerStartIndex + (rowCount - 1).coerceAtLeast(0)
 
-    val colWidths = computeColumnWidths(measurables, cellStartIndex, metrics)
+    val colWidths = IntArray(columnCount) { metrics.minColPx }
+    // With no room to widen a wrapped column, the measured cell widths suffice.
+    // Only a wide viewport can change line wrapping when distributing spare space.
+    val canWidenWrappedCells = metrics.availableWidthPx >
+        metrics.maxColPx + (columnCount - 1) * (metrics.minColPx + dividerPx)
+    if (canWidenWrappedCells) {
+        if (columnCount > 1) {
+            measureNaturalWidths(measurables, cellStartIndex, metrics, colWidths)
+        }
+        distributeExtraWidth(metrics, colWidths)
+    }
+    val cellConstraints = Constraints(maxWidth = metrics.maxColPx)
 
     val cellPlaceables = ArrayList<Placeable>(cellCount)
     val rowHeights = IntArray(rowCount)
@@ -171,7 +165,13 @@ private fun androidx.compose.ui.layout.MeasureScope.measureAndPlaceTableGrid(
         var rowMaxHeight = 0
         for (colIndex in 0 until columnCount) {
             val idx = cellStartIndex + rowIndex * columnCount + colIndex
-            val placeable = measurables[idx].measure(Constraints.fixedWidth(colWidths[colIndex]))
+            val bounds = if (canWidenWrappedCells) {
+                Constraints(maxWidth = colWidths[colIndex])
+            } else {
+                cellConstraints
+            }
+            val placeable = measurables[idx].measure(bounds)
+            colWidths[colIndex] = maxOf(colWidths[colIndex], placeable.width)
             cellPlaceables += placeable
             if (placeable.height > rowMaxHeight) {
                 rowMaxHeight = placeable.height
@@ -180,6 +180,7 @@ private fun androidx.compose.ui.layout.MeasureScope.measureAndPlaceTableGrid(
         rowHeights[rowIndex] = rowMaxHeight
     }
 
+    if (!canWidenWrappedCells) distributeExtraWidth(metrics, colWidths)
     val tableWidth =
         (colWidths.sum() + (columnCount - 1).coerceAtLeast(0) * dividerPx)
             .coerceIn(constraints.minWidth, constraints.maxWidth)
@@ -240,7 +241,14 @@ private fun Placeable.PlacementScope.placeTableGrid(grid: TableGridPlaceables) {
     for (rowIndex in 0 until rowCount) {
         var colX = 0
         for (colIndex in 0 until columnCount) {
-            grid.cells[rowIndex * columnCount + colIndex].placeRelative(colX, rowY)
+            val cell = grid.cells[rowIndex * columnCount + colIndex]
+            val space = grid.colWidths[colIndex] - cell.width
+            val shift = when (grid.metrics.alignments[colIndex]) {
+                MarkdownTableAlignment.LEFT, MarkdownTableAlignment.NONE -> 0
+                MarkdownTableAlignment.CENTER -> space / 2
+                MarkdownTableAlignment.RIGHT -> space
+            }
+            cell.placeRelative(colX + shift, rowY)
             colX += grid.colWidths[colIndex] + dividerPx
         }
         rowY += grid.rowHeights[rowIndex] + dividerPx
@@ -261,12 +269,12 @@ private fun Placeable.PlacementScope.placeTableGrid(grid: TableGridPlaceables) {
     }
 }
 
-private fun computeColumnWidths(
+private fun measureNaturalWidths(
     measurables: List<Measurable>,
     cellStartIndex: Int,
     metrics: TableGridMeasureMetrics,
-): IntArray {
-    val colWidths = IntArray(metrics.columnCount)
+    colWidths: IntArray,
+) {
     for (colIndex in 0 until metrics.columnCount) {
         var widest = metrics.minColPx
         for (rowIndex in 0 until metrics.rowCount) {
@@ -274,10 +282,14 @@ private fun computeColumnWidths(
             val natural = measurables[idx].maxIntrinsicWidth(Constraints.Infinity)
             if (natural > widest) {
                 widest = natural
+                if (widest >= metrics.maxColPx) break
             }
         }
         colWidths[colIndex] = widest.coerceIn(metrics.minColPx, metrics.maxColPx)
     }
+}
+
+private fun distributeExtraWidth(metrics: TableGridMeasureMetrics, colWidths: IntArray) {
     val totalDividerWidth = (metrics.columnCount - 1).coerceAtLeast(0) * metrics.dividerPx
     val totalNaturalWidth = colWidths.sum() + totalDividerWidth
     if (metrics.availableWidthPx > totalNaturalWidth && metrics.columnCount > 0) {
@@ -288,7 +300,6 @@ private fun computeColumnWidths(
             colWidths[colIndex] += perColumn + if (colIndex < remainder) 1 else 0
         }
     }
-    return colWidths
 }
 
 private data class NormalizedTableGrid(
@@ -332,14 +343,4 @@ private fun MarkdownTableAlignment.toTextAlign(): TextAlign = when (this) {
     MarkdownTableAlignment.CENTER -> TextAlign.Center
 
     MarkdownTableAlignment.RIGHT -> TextAlign.End
-}
-
-private fun MarkdownTableAlignment.toBoxAlignment(): Alignment = when (this) {
-    MarkdownTableAlignment.NONE,
-    MarkdownTableAlignment.LEFT,
-    -> Alignment.TopStart
-
-    MarkdownTableAlignment.CENTER -> Alignment.TopCenter
-
-    MarkdownTableAlignment.RIGHT -> Alignment.TopEnd
 }

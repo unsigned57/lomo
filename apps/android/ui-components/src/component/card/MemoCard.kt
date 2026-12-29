@@ -3,6 +3,7 @@ package com.lomo.ui.component.card
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.snap
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
@@ -45,6 +46,8 @@ import androidx.compose.ui.unit.dp
 import com.lomo.domain.model.ReminderMarker
 import com.lomo.domain.model.markdown.MarkdownRenderDocument
 import com.lomo.domain.model.markdown.MarkdownSourceSpan
+import com.lomo.ui.benchmark.LocalBenchmarkAnchorConfig
+import com.lomo.ui.benchmark.benchmarkAnchor
 import com.lomo.ui.component.common.LomoIconButton
 import com.lomo.ui.component.common.lomoCompactInteractiveHeight
 import com.lomo.ui.component.markdown.MarkdownIrPresentationPlan
@@ -99,15 +102,6 @@ fun MemoCard(
     mediaContent: (@Composable (MarkdownMediaPresentation) -> Unit)? = null,
 ) {
     val density = LocalDensity.current
-    val heightState =
-        rememberMemoCardMeasuredHeight(
-            content = content,
-            timestamp = timestamp,
-            processedContent = processedContent,
-            renderDocument = renderDocument,
-            presentationPlan = presentationPlan,
-            density = density,
-        )
     val collapsedHeightPx = remember(density) { with(density) { MemoCardTokens.CollapsedBodyMaxHeight.roundToPx() } }
     val hasVisualMedia =
         remember(renderDocument) {
@@ -116,9 +110,19 @@ fun MemoCard(
                     it.mediaClass == com.lomo.domain.model.MediaClass.VIDEO
             }
         }
+    val heightState =
+        rememberMemoCardMeasuredHeight(
+            content = content,
+            processedContent = processedContent,
+            renderDocument = renderDocument,
+            presentationPlan = presentationPlan,
+            density = density,
+            collapsedHeightPx = collapsedHeightPx,
+            skipOverflowTracking = shouldShowExpand || hasVisualMedia,
+        )
     val canExpand =
         shouldShowMemoCardExpand(
-            contentHeightPx = heightState.heightPx,
+            contentHeightPx = if (heightState.exceedsCollapsedHeight) collapsedHeightPx + 1 else 0,
             collapsedHeightPx = collapsedHeightPx,
             hasHiddenContent = shouldShowExpand,
             hasImages = hasVisualMedia,
@@ -256,6 +260,8 @@ private fun MemoCardRenderedContent(
                 collapsedSummary = collapsedSummary,
                 isExpanded = expansion.bodyExpanded,
                 clampHeight = clampBodyHeight,
+                animateSizeChanges = expansion.animatingExpansion,
+                onAnimationFinished = expansion.onAnimationFinished,
                 state = bodyState,
             )
             MemoCardFooter(
@@ -273,11 +279,14 @@ private fun MemoCardRenderedContent(
     }
 }
 
-private class MemoCardExpansion(
+@androidx.compose.runtime.Immutable
+private data class MemoCardExpansion(
     val requestedExpanded: Boolean,
     val bodyExpanded: Boolean,
     val isCollapsedPreview: Boolean,
     val collapsedPreviewMode: MemoCardCollapsedPreviewMode,
+    val animatingExpansion: Boolean,
+    val onAnimationFinished: () -> Unit,
     val updateExpanded: (Boolean) -> Unit,
 )
 
@@ -292,11 +301,13 @@ private fun rememberMemoCardExpansion(
     onExpandedChange: ((Boolean) -> Unit)?,
 ): MemoCardExpansion {
     var internalExpanded by rememberSaveable(timestamp) { mutableStateOf(false) }
+    var animationTarget by remember(timestamp) { mutableStateOf<Boolean?>(null) }
     val requestedExpanded = isExpanded ?: internalExpanded
     val currentOnExpandedChange by rememberUpdatedState(onExpandedChange)
     val updateExpanded =
-        remember(isExpanded) {
+        remember(timestamp, isExpanded) {
             { expanded: Boolean ->
+                animationTarget = expanded
                 if (isExpanded == null) internalExpanded = expanded
                 currentOnExpandedChange?.invoke(expanded)
                 Unit
@@ -314,6 +325,8 @@ private fun rememberMemoCardExpansion(
             hasProcessedContent = processedContent.isNotBlank(),
             collapsedSummary = collapsedSummary,
         ),
+        animatingExpansion = animationTarget == requestedExpanded,
+        onAnimationFinished = remember(timestamp) { { animationTarget = null } },
         updateExpanded = updateExpanded,
     )
 }
@@ -404,39 +417,44 @@ private fun MemoCardHeaderActions(
         horizontalArrangement = Arrangement.spacedBy(MemoCardTokens.HeaderActionSpacing),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        AnimatedVisibility(
-            visible = isPinned,
-            enter =
-            fadeIn(componentMotion.fastEffectsSpec()) +
-                scaleIn(initialScale = 0.85f, animationSpec = componentMotion.fastSpatialSpec()),
-            exit =
-            fadeOut(componentMotion.fastEffectsSpec()) +
-                scaleOut(targetScale = 0.85f, animationSpec = componentMotion.fastSpatialSpec()),
-        ) {
-            Surface(
-                color = MaterialTheme.colorScheme.tertiaryContainer,
-                shape = MemoCardTokens.PinnedBadgeShape,
+        var everPinned by remember { mutableStateOf(isPinned) }
+        if (isPinned && !everPinned) everPinned = true
+        if (everPinned) {
+            AnimatedVisibility(
+                visible = isPinned,
+                enter =
+                fadeIn(componentMotion.fastEffectsSpec()) +
+                    scaleIn(initialScale = 0.85f, animationSpec = componentMotion.fastSpatialSpec()),
+                exit =
+                fadeOut(componentMotion.fastEffectsSpec()) +
+                    scaleOut(targetScale = 0.85f, animationSpec = componentMotion.fastSpatialSpec()),
             ) {
-                Row(
-                    modifier =
-                    Modifier.padding(
-                        horizontal = MemoCardTokens.PinnedBadgeHorizontalPadding,
-                        vertical = MemoCardTokens.PinnedBadgeVerticalPadding,
-                    ),
-                    horizontalArrangement = Arrangement.spacedBy(MemoCardTokens.PinnedBadgeSpacing),
-                    verticalAlignment = Alignment.CenterVertically,
+                Surface(
+                    color = MaterialTheme.colorScheme.tertiaryContainer,
+                    shape = MemoCardTokens.PinnedBadgeShape,
                 ) {
-                    LomoIcon(
-                        icon = LomoIcons.KeepFilled,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.onTertiaryContainer,
-                        modifier = Modifier.size(MemoCardTokens.PinnedIconSize),
-                    )
-                    Text(
-                        text = stringResource(Res.string.memo_pinned_badge),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onTertiaryContainer,
-                    )
+                    Row(
+                        modifier =
+                        Modifier.padding(
+                            horizontal = MemoCardTokens.PinnedBadgeHorizontalPadding,
+                            vertical = MemoCardTokens.PinnedBadgeVerticalPadding,
+                        ),
+                        horizontalArrangement = Arrangement.spacedBy(MemoCardTokens.PinnedBadgeSpacing),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        LomoIcon(
+                            icon = LomoIcons.KeepFilled,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onTertiaryContainer,
+                            modifier = Modifier.size(MemoCardTokens.PinnedIconSize),
+                        )
+                        Text(
+                            text = stringResource(Res.string.memo_pinned_badge),
+                            modifier = Modifier.benchmarkAnchor(LocalBenchmarkAnchorConfig.current.pinnedBadge),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onTertiaryContainer,
+                        )
+                    }
                 }
             }
         }
@@ -476,6 +494,8 @@ private fun MemoCardBody(
     collapsedSummary: String,
     isExpanded: Boolean,
     clampHeight: Boolean,
+    animateSizeChanges: Boolean,
+    onAnimationFinished: () -> Unit,
     state: MemoCardBodyState,
 ) {
     val layoutMotion = LocalLomoMotion.current.layout
@@ -485,9 +505,16 @@ private fun MemoCardBody(
         modifier =
         Modifier
             .fillMaxWidth()
-            .animateContentSize(
-                animationSpec =
-                layoutMotion.defaultSpatialSpec(),
+            .then(
+                if (shouldShowExpand) {
+                    // Keep the previous size for the first tap. Reflow and cache hydration snap.
+                    Modifier.animateContentSize(
+                        animationSpec = if (animateSizeChanges) layoutMotion.defaultSpatialSpec() else snap(),
+                        finishedListener = { _, _ -> onAnimationFinished() },
+                    )
+                } else {
+                    Modifier
+                },
             )
             .heightIn(max = if (clampHeight) MemoCardTokens.CollapsedBodyMaxHeight else Dp.Infinity)
             .clipToBounds(),
@@ -498,6 +525,7 @@ private fun MemoCardBody(
             processedContent = processedContent,
             isExpanded = isExpanded,
             isCollapsedPreview = isCollapsedPreview,
+            clampHeight = clampHeight,
             bodyTransitionMode = bodyTransitionMode,
             state = state,
         )

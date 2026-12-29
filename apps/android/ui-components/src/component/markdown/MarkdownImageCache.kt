@@ -22,24 +22,27 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.painter.Painter
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
-import coil3.compose.AsyncImagePainter
 import coil3.compose.rememberAsyncImagePainter
 import coil3.compose.rememberConstraintsSizeResolver
 import coil3.request.ImageRequest
 import com.lomo.domain.model.ImagePreviewTier
 import com.lomo.ui.component.common.ExpressiveLoadingIndicator
+import com.lomo.ui.component.image.ImageLayoutRatios
 import com.lomo.ui.component.image.imagePreviewTier
 import com.lomo.ui.component.image.rememberRetainedSuccessPainter
 import com.lomo.ui.generated.resources.Res
@@ -47,21 +50,9 @@ import com.lomo.ui.generated.resources.markdown_image_content_description
 import com.lomo.ui.generated.resources.markdown_image_load_failed
 import com.lomo.ui.util.LocalAnimatedVisibilityScope
 import com.lomo.ui.util.LocalSharedTransitionScope
-import com.lomo.ui.util.SynchronizedLruStore
 import kotlinx.collections.immutable.ImmutableList
 import kotlinx.coroutines.flow.collectLatest
 import org.jetbrains.compose.resources.stringResource
-
-internal object MarkdownImageCache {
-    private const val MAX_CACHE_SIZE = 200
-    private val cache = SynchronizedLruStore<String, Float>(MAX_CACHE_SIZE)
-
-    fun get(url: String): Float? = cache.get(url)
-
-    fun put(url: String, ratio: Float) {
-        cache.put(url, ratio)
-    }
-}
 
 internal fun resolveMarkdownImageSharedElementKey(
     destination: String,
@@ -104,7 +95,7 @@ internal fun MarkdownImageBlock(
                 .build()
         }
 
-    var aspectRatio by remember(destination) { mutableStateOf(MarkdownImageCache.get(destination)) }
+    val initialRatio = remember(destination) { ImageLayoutRatios.get(destination) }
 
     val sharedTransitionScope = LocalSharedTransitionScope.current
     val animatedVisibilityScope = LocalAnimatedVisibilityScope.current
@@ -117,13 +108,17 @@ internal fun MarkdownImageBlock(
             sharedElementKey = sharedElementKey,
         )
 
-    val painter = rememberAsyncImagePainter(model)
-    val state by painter.state.collectAsState()
+    val painter = key(destination) { rememberAsyncImagePainter(model) }
+    val state by key(destination) { painter.state.collectAsState() }
     val retainedSuccessPainter = rememberRetainedSuccessPainter(modelKey = destination, state = state)
 
-    val newAspectRatio = state.resolvedAspectRatio()
     val successPainter = state.successPainter()
-    val ratio = resolveMarkdownImageLayoutRatio(cachedRatio = aspectRatio, freshRatio = newAspectRatio)
+    // The retained painter is the current success, or the last one for this destination.
+    val newAspectRatio = retainedSuccessPainter?.resolvedAspectRatio()
+    val ratio = resolveMarkdownImageLayoutRatio(
+        cachedRatio = initialRatio,
+        freshRatio = newAspectRatio,
+    )
     val modifier =
         Modifier.rememberImageBlockModifier(
             ratio = ratio,
@@ -132,11 +127,8 @@ internal fun MarkdownImageBlock(
             sharedModifier = sharedModifier,
         ).then(sizeResolver)
 
-    LaunchedEffect(destination, newAspectRatio) {
-        if (newAspectRatio != null && newAspectRatio != aspectRatio) {
-            MarkdownImageCache.put(destination, newAspectRatio)
-            aspectRatio = newAspectRatio
-        }
+    if (successPainter != null && newAspectRatio != null && newAspectRatio != initialRatio) {
+        SideEffect { ImageLayoutRatios.record(destination, newAspectRatio) }
     }
 
     Box(
@@ -286,15 +278,11 @@ private fun Modifier.rememberImageBlockModifier(
     return clickableModifier.then(sharedModifier)
 }
 
-private fun AsyncImagePainter.State.resolvedAspectRatio(): Float? =
-    (this as? AsyncImagePainter.State.Success)?.let { success ->
-        val size = success.painter.intrinsicSize
-        if (size.width > 0f && size.height > 0f) {
-            size.width / size.height
-        } else {
-            null
-        }
-    }
+private fun Painter.resolvedAspectRatio(): Float? {
+    val size = intrinsicSize
+    if (size == Size.Unspecified || size.width <= 0f || size.height <= 0f) return null
+    return size.width / size.height
+}
 
 @Composable
 private fun PagerIndicatorDot(isActive: Boolean) {

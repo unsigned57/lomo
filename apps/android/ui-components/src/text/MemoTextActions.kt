@@ -4,7 +4,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.style.TextDecoration
-import java.util.Locale
 
 class MemoTextActions(val open: (String) -> Unit, val quote: (String) -> Unit, val quoteLabel: String)
 
@@ -13,20 +12,17 @@ val LocalMemoTextActions = androidx.compose.runtime.staticCompositionLocalOf<Mem
 internal fun AnnotatedString.withSearchHighlight(query: String, highlightColor: Color): AnnotatedString {
     if (query.isBlank() || isEmpty()) return this
 
+    // Match against the original UTF-16 indices. Lowercasing can expand a character
+    // (for example İ), shifting a later match outside the source annotation bounds.
+    var found = text.indexOf(query, ignoreCase = true)
+    if (found < 0) return this
+    val style = SpanStyle(background = highlightColor)
     val editable = AnnotatedString.Builder()
     editable.append(this)
-    val lowerText = text.lowercase(Locale.ROOT)
-    val lowerQuery = query.lowercase(Locale.ROOT)
-    var startIndex = 0
-    while (startIndex < lowerText.length) {
-        val foundIndex = lowerText.indexOf(lowerQuery, startIndex)
-        if (foundIndex < 0) break
-        editable.addStyle(
-            SpanStyle(background = highlightColor),
-            foundIndex,
-            foundIndex + lowerQuery.length,
-        )
-        startIndex = foundIndex + lowerQuery.length
+    while (found >= 0) {
+        val end = found + query.length
+        editable.addStyle(style, found, end)
+        found = text.indexOf(query, startIndex = end, ignoreCase = true)
     }
     return editable.toAnnotatedString()
 }
@@ -66,16 +62,3 @@ internal fun AnnotatedString.resolveBackgroundColor(offset: Int): Color = spanSt
         item.background
     }
     ?: Color.Unspecified
-
-internal fun AnnotatedString.resolveLinkVisualStyle(offset: Int, defaultLinkColor: Color): MemoUrlVisualStyle? =
-    getLinkAnnotations(offset, (offset + 1).coerceAtMost(length))
-        .lastOrNull()
-        ?.let { range ->
-            resolveMemoUrlVisualStyle(
-                text = this,
-                start = range.start,
-                end = range.end,
-                defaultColor = defaultLinkColor,
-                defaultUnderline = false,
-            )
-        }

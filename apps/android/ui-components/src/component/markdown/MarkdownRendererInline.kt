@@ -3,6 +3,7 @@ package com.lomo.ui.component.markdown
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.AnnotatedString
@@ -27,14 +28,16 @@ internal fun MDText(
     if (text.isEmpty()) return
 
     val themedText = rememberThemedMarkdownText(text = text)
-    val layoutSample: CharSequence = themedText
     val baseStyle = style ?: MaterialTheme.typography.memoBodyTextStyle()
+    val fallbackColor = contentColor ?: MaterialTheme.colorScheme.onSurface
     val finalStyle =
-        resolveMarkdownParagraphTextStyle(
-            baseStyle = baseStyle,
-            fallbackColor = contentColor ?: MaterialTheme.colorScheme.onSurface,
-            text = layoutSample,
-        )
+        remember(baseStyle, fallbackColor, themedText) {
+            resolveMarkdownParagraphTextStyle(
+                baseStyle = baseStyle,
+                fallbackColor = fallbackColor,
+                text = themedText,
+            )
+        }
 
     MemoParagraphText(
         text = themedText,

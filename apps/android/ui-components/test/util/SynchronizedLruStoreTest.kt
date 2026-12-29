@@ -18,9 +18,7 @@ class SynchronizedLruStoreTest : UiComponentsFunSpec() {
             store.get("second") shouldBe null
             store.get("third") shouldBe "c"
         }
-    }
 
-    init {
         test("snapshot and clear expose current contents without retaining stale entries") {
             val store = SynchronizedLruStore<String, Int>(maxEntries = 3)
 

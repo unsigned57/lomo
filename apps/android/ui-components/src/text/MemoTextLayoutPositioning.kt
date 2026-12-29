@@ -42,17 +42,12 @@ internal fun MemoTextLayout.offsetForPosition(
     val line =
         lines.firstOrNull { position.y in it.topPx..it.bottomPx }
             ?: lines.minBy { line -> kotlin.math.abs(position.y - line.topPx) }
-    var resolvedOffset = line.runs.lastOrNull()?.end ?: 0
-    var found = false
     line.forEachGlyph(text, measurer, baseLetterSpacingPx) { glyph ->
-        if (!found && position.x <= glyph.xPx + glyph.widthPx / 2f) {
-            resolvedOffset = glyph.start
-            found = true
-        } else if (!found) {
-            resolvedOffset = glyph.end
+        if (position.x <= glyph.xPx + glyph.widthPx / 2f) {
+            return glyph.start
         }
     }
-    return resolvedOffset.coerceIn(0, text.length)
+    return line.runs.lastOrNull()?.end ?: 0
 }
 
 internal fun MemoTextLayout.positionForOffset(
@@ -62,6 +57,8 @@ internal fun MemoTextLayout.positionForOffset(
 ): Offset {
     if (lines.isEmpty()) return Offset.Zero
     lines.forEach { line ->
+        val last = line.runs.lastOrNull() ?: return@forEach
+        if (offset > last.end) return@forEach
         line.forEachGlyph(text, measurer, baseLetterSpacingPx) { glyph ->
             if (offset <= glyph.start) {
                 return Offset(glyph.xPx, line.bottomPx)
