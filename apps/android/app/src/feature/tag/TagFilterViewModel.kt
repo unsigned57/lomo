@@ -10,7 +10,6 @@ import com.lomo.app.feature.common.EditableMemoCollectionDependencies
 import com.lomo.app.feature.common.appWhileSubscribed
 import com.lomo.app.feature.common.memoPages
 import com.lomo.app.feature.main.MemoUiModel
-import com.lomo.app.feature.main.mapPage
 import com.lomo.domain.usecase.MemoSearchUseCase
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
@@ -37,5 +36,6 @@ class TagFilterViewModel(
         search.tagSubtree(tagName)
     }
     val pagedUiMemos: Flow<PagingData<MemoUiModel>> =
-        combine(collection.media, results, dependencies.memoUiMapper::mapPage).cachedIn(viewModelScope)
+        combine(collection.media, results, dependencies.memoUiMapper::mapPage)
+            .cachedIn(viewModelScope)
 }

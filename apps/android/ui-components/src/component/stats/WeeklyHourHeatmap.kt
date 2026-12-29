@@ -150,6 +150,9 @@ private fun WeeklyHeatmapCanvas(
     density: androidx.compose.ui.unit.Density,
     onTap: (WeeklyHeatmapCellHit?, Offset) -> Unit,
 ) {
+    val labelWidths = remember(textPaint) {
+        FloatArray(HourAxis.HoursInDay) { hour -> textPaint.measureText(HOUR_LABELS[hour]) }
+    }
     Canvas(
         modifier = Modifier
             .fillMaxWidth()
@@ -180,8 +183,8 @@ private fun WeeklyHeatmapCanvas(
     ) {
         for (hour in 0 until HourAxis.HoursInDay) {
             if (hour % HourAxis.LabelInterval == 0) {
-                val label = "${hour}h"
-                val textWidth = textPaint.measureText(label)
+                val label = HOUR_LABELS[hour]
+                val textWidth = labelWidths[hour]
                 drawContext.canvas.nativeCanvas.drawText(
                     label,
                     gutterPx + hour * cellStep + cellSizePx / 2 - textWidth / 2,
@@ -310,6 +313,8 @@ private fun WeeklyHeatmapSelectionPopup(
     }
 }
 
+private val HOUR_LABELS = Array(HourAxis.HoursInDay) { hour -> "${hour}h" }
+
 private fun resolveWeeklyHeatmapHit(
     offset: Offset,
     gutterPx: Float,
@@ -340,8 +345,12 @@ internal data class WeeklyHeatmapColors(
 )
 
 @Composable
-private fun rememberWeeklyHeatmapColors(): WeeklyHeatmapColors =
-    StatsChartTokens.weeklyHeatmapColors(MaterialTheme.colorScheme)
+private fun rememberWeeklyHeatmapColors(): WeeklyHeatmapColors {
+    val colorScheme = MaterialTheme.colorScheme
+    return remember(colorScheme.surfaceContainerHighest, colorScheme.primary) {
+        StatsChartTokens.weeklyHeatmapColors(colorScheme)
+    }
+}
 
 @Composable
 private fun rememberWeeklyHeatmapTextPaint(density: androidx.compose.ui.unit.Density, textColor: Int): Paint {

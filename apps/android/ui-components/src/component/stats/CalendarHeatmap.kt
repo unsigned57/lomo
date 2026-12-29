@@ -230,7 +230,12 @@ internal fun rememberHeatmapLayout(
 }
 
 @Composable
-private fun rememberHeatmapColors(): HeatmapColors = StatsChartTokens.heatmapColors(MaterialTheme.colorScheme)
+private fun rememberHeatmapColors(): HeatmapColors {
+    val colorScheme = MaterialTheme.colorScheme
+    return remember(colorScheme.surfaceContainerHighest, colorScheme.primary) {
+        StatsChartTokens.heatmapColors(colorScheme)
+    }
+}
 
 @Composable
 private fun rememberHeatmapTextPaint(density: androidx.compose.ui.unit.Density, textColor: Int): Paint {

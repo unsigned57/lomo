@@ -16,6 +16,10 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import com.lomo.ui.theme.AppShapes
@@ -51,19 +55,31 @@ fun TagDistributionChart(slices: ImmutableList<ChartTagSlice>, modifier: Modifie
     val bars = remember(slices) {
         resolveTagDistributionBars(slices)
     }
-    val barColor = MaterialTheme.colorScheme.primary
+    val colorScheme = MaterialTheme.colorScheme
+    val barColor = colorScheme.primary
     val componentMotion = LocalLomoMotion.current.component
+    val cornerRadiusPx = with(LocalDensity.current) { AppShapes.Small.topStart.toPx(Size.Unspecified, this) }
+    val barColors = remember(bars, colorScheme.surfaceContainerHighest, barColor) {
+        bars.map { bar ->
+            StatsChartTokens.tagBarColor(
+                colorScheme = colorScheme,
+                baseColor = barColor,
+                fraction = bar.fraction,
+            )
+        }
+    }
 
     Column(
         modifier = modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(AppSpacing.Small),
     ) {
-        for (bar in bars) {
-            val animatedFraction by animateFloatAsState(
+        bars.forEachIndexed { index, bar ->
+            val animatedFractionState = animateFloatAsState(
                 targetValue = bar.fraction,
                 animationSpec = componentMotion.defaultSpatialSpec(),
                 label = "TagDistributionBarFraction",
             )
+            val resolvedBarColor = barColors[index]
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
@@ -72,7 +88,7 @@ fun TagDistributionChart(slices: ImmutableList<ChartTagSlice>, modifier: Modifie
                 Text(
                     text = "#${bar.slice.name}",
                     style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurface,
+                    color = colorScheme.onSurface,
                     modifier = Modifier.weight(TAG_NAME_WEIGHT),
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
@@ -82,27 +98,22 @@ fun TagDistributionChart(slices: ImmutableList<ChartTagSlice>, modifier: Modifie
                         .weight(TAG_BAR_WEIGHT)
                         .height(StatsChartTokens.TagBarHeight)
                         .clip(AppShapes.Small)
-                        .background(MaterialTheme.colorScheme.surfaceContainerHighest),
-                    contentAlignment = Alignment.CenterStart,
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth(animatedFraction)
-                            .height(StatsChartTokens.TagBarHeight)
-                            .clip(AppShapes.Small)
-                            .background(
-                                StatsChartTokens.tagBarColor(
-                                    colorScheme = MaterialTheme.colorScheme,
-                                    baseColor = barColor,
-                                    fraction = bar.fraction,
-                                ),
-                            ),
-                    )
-                }
+                        .background(colorScheme.surfaceContainerHighest)
+                        .drawBehind {
+                            val fillWidth = size.width * animatedFractionState.value
+                            if (fillWidth > 0f) {
+                                drawRoundRect(
+                                    color = resolvedBarColor,
+                                    size = Size(fillWidth, size.height),
+                                    cornerRadius = CornerRadius(cornerRadiusPx, cornerRadiusPx),
+                                )
+                            }
+                        },
+                )
                 Text(
                     text = bar.slice.count.toString(),
                     style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    color = colorScheme.onSurfaceVariant,
                     textAlign = TextAlign.End,
                     modifier = Modifier.weight(TAG_COUNT_WEIGHT),
                 )

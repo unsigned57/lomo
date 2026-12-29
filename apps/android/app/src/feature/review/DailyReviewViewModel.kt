@@ -7,7 +7,6 @@ import com.lomo.app.feature.common.appWhileSubscribed
 import com.lomo.app.feature.common.newMemoOperationId
 import com.lomo.app.feature.common.reportUserFailure
 import com.lomo.app.feature.main.MemoUiModel
-import com.lomo.app.feature.main.mapToUiModels
 import com.lomo.app.feature.memo.MemoEditorUpdateSubmission
 import com.lomo.app.feature.preferences.AppPreferencesState
 import com.lomo.app.provider.MediaLocations
@@ -23,10 +22,12 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import java.util.concurrent.atomic.AtomicLong
 
 sealed interface DailyReviewScreenState {
     data object Loading : DailyReviewScreenState
@@ -69,6 +70,7 @@ class DailyReviewViewModel(
             },
         )
     private var loadJob: Job? = null
+    private val nextSessionGeneration = AtomicLong(0L)
 
     val appPreferences: StateFlow<AppPreferencesState> = notes.appConfigStateProvider.appPreferences
 
@@ -79,39 +81,71 @@ class DailyReviewViewModel(
     val imageMap: StateFlow<MediaLocations> = notes.imageMapProvider.imageMap
 
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
-    private val mappedMemos: StateFlow<List<MemoUiModel>> =
-        reviewData.map { publication ->
-            when (publication) {
-                is DailyReviewData.Loaded -> publication.memos
-                DailyReviewData.Loading, is DailyReviewData.Failed -> emptyList()
+    private val mappedBatch: StateFlow<MappedReviewBatch> =
+        combine(
+            reviewData.map { publication ->
+                when (publication) {
+                    is DailyReviewData.Loaded -> publication.sessionGeneration to publication.memos
+                    DailyReviewData.Loading, is DailyReviewData.Failed -> 0L to emptyList()
+                }
+            }.distinctUntilChanged(),
+            com.lomo.app.feature.main.memoMedia(
+                rootDirectory,
+                imageDirectory,
+                notes.imageMapProvider.imageMap,
+            ),
+            ::Pair,
+        ).map { (batch, media) ->
+            val (generation, memos) = batch
+            if (generation == 0L || memos.isEmpty()) {
+                MappedReviewBatch(generation, emptyList())
+            } else {
+                MappedReviewBatch(
+                    generation = generation,
+                    memos = notes.memoUiMapper.mapToUiModels(
+                        memos = memos,
+                        rootPath = media.rootDirectory,
+                        imagePath = media.imageDirectory,
+                        imageMap = media.imageMap,
+                    ),
+                )
             }
-        }
-            .mapToUiModels(
-                rootDirectory = rootDirectory,
-                imageDirectory = imageDirectory,
-                imageMap = notes.imageMapProvider.imageMap,
-                memoUiMapper = notes.memoUiMapper,
-            ).stateIn(viewModelScope, appWhileSubscribed(), emptyList())
+        }.stateIn(viewModelScope, appWhileSubscribed(), MappedReviewBatch(0L, emptyList()))
 
     val uiState: StateFlow<DailyReviewScreenState> =
-        combine(reviewData, mappedMemos, _errorMessage) { publication, mapped, snackbar ->
+        combine(reviewData, mappedBatch, _errorMessage) { publication, batch, snackbar ->
             when (publication) {
                 DailyReviewData.Loading -> DailyReviewScreenState.Loading
 
                 is DailyReviewData.Failed -> publication.failure
 
                 is DailyReviewData.Loaded -> {
-                    if (publication.memos.map { it.id } != mapped.map { it.memo.id }) {
+                    if (publication.sessionGeneration != batch.generation) {
                         DailyReviewScreenState.Loading
-                    } else {
+                    } else if (publication.memos.isEmpty()) {
                         DailyReviewScreenState.Ready(
-                            memos = mapped,
+                            memos = emptyList(),
                             isLoadingMore = publication.isLoadingMore,
-                            pageIndex = publication.localPageIndex,
+                            pageIndex = 0,
                             firstPageIndex = publication.firstPageIndex,
                             errorMessage = snackbar,
                             options = publication.session.options,
                         )
+                    } else {
+                        val mappedById = batch.memos.associateBy { it.memo.id }
+                        val visibleMemos = publication.memos.mapNotNull { mappedById[it.id] }
+                        if (visibleMemos.isEmpty()) {
+                            DailyReviewScreenState.Loading
+                        } else {
+                            DailyReviewScreenState.Ready(
+                                memos = visibleMemos,
+                                isLoadingMore = publication.isLoadingMore,
+                                pageIndex = publication.localPageIndex.coerceIn(0, visibleMemos.lastIndex),
+                                firstPageIndex = publication.firstPageIndex,
+                                errorMessage = snackbar,
+                                options = publication.session.options,
+                            )
+                        }
                     }
                 }
             }
@@ -126,6 +160,7 @@ class DailyReviewViewModel(
 
     private fun loadDailyReview(options: DailyReviewOptions? = null) {
         loadJob?.cancel()
+        val generation = nextSessionGeneration.incrementAndGet()
         loadJob =
             viewModelScope.launch {
                 reviewData.value = DailyReviewData.Loading
@@ -139,7 +174,7 @@ class DailyReviewViewModel(
                     if (session != restored) {
                         dailyReviewSessionUseCase.updateCurrentPage(session.seed, 0, session.options)
                     }
-                    restoreWindow(session)
+                    restoreWindow(session, generation)
                 }.onFailure { throwable ->
                     reviewData.value = DailyReviewData.Failed(
                         DailyReviewScreenState.Failed("Failed to load daily review", throwable),
@@ -150,7 +185,7 @@ class DailyReviewViewModel(
             }
     }
 
-    private suspend fun restoreWindow(session: DailyReviewSession): DailyReviewData.Loaded {
+    private suspend fun restoreWindow(session: DailyReviewSession, generation: Long): DailyReviewData.Loaded {
         var source = DailyReviewCollectionSource.fromSession(session)
         var firstPageIndex = 0
         var memos = emptyList<Memo>()
@@ -171,6 +206,7 @@ class DailyReviewViewModel(
             dailyReviewSessionUseCase.updateCurrentPage(session.seed, restoredIndex, session.options)
         }
         return DailyReviewData.Loaded(
+            sessionGeneration = generation,
             memos = memos,
             session = session.copy(pageIndex = restoredIndex),
             source = source,
@@ -325,10 +361,13 @@ class DailyReviewViewModel(
     }
 }
 
+private data class MappedReviewBatch(val generation: Long, val memos: List<MemoUiModel>)
+
 private sealed interface DailyReviewData {
     data object Loading : DailyReviewData
     data class Failed(val failure: DailyReviewScreenState.Failed) : DailyReviewData
     data class Loaded(
+        val sessionGeneration: Long,
         val memos: List<Memo>,
         val session: DailyReviewSession,
         val source: DailyReviewCollectionSource,

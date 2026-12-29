@@ -23,8 +23,10 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawWithContent
@@ -73,7 +75,7 @@ fun StatisticsScreen(
     viewModel: StatisticsViewModel = injectedKoinViewModel(),
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
-    val appPreferences by viewModel.appPreferences.collectAsStateWithLifecycle()
+    val calendarHeatmapThresholds by viewModel.calendarHeatmapThresholds.collectAsStateWithLifecycle()
     val shareImageEvents by viewModel.shareImageEvents.collectAsStateWithLifecycle()
     val shareErrorMessage by viewModel.shareErrorMessage.collectAsStateWithLifecycle()
     val haptic = LocalAppHapticFeedback.current
@@ -82,15 +84,24 @@ fun StatisticsScreen(
     val scrollBehavior = TopAppBarDefaults.pinnedScrollBehavior()
     val screenshotLayer = rememberGraphicsLayer()
     val shareScope = rememberCoroutineScope()
+    var pendingCapture by remember { mutableStateOf<kotlinx.coroutines.CompletableDeferred<Unit>?>(null) }
     val shareCurrentPage: () -> Unit = {
-        haptic.medium()
-        shareScope.launch {
-            try {
-                viewModel.shareStatisticsImage(captureStatisticsPngSource(screenshotLayer))
-            } catch (error: CancellationException) {
-                throw error
-            } catch (error: Exception) {
-                viewModel.reportShareFailure(error)
+        if (pendingCapture == null) {
+            haptic.medium()
+            shareScope.launch {
+                val captured = kotlinx.coroutines.CompletableDeferred<Unit>()
+                pendingCapture = captured
+                try {
+                    captured.await()
+                    androidx.compose.runtime.withFrameNanos { }
+                    viewModel.shareStatisticsImage(captureStatisticsPngSource(screenshotLayer))
+                } catch (error: CancellationException) {
+                    throw error
+                } catch (error: Exception) {
+                    viewModel.reportShareFailure(error)
+                } finally {
+                    pendingCapture = null
+                }
             }
         }
     }
@@ -153,8 +164,9 @@ fun StatisticsScreen(
                     is StatisticsScreenState.Ready -> {
                         StatisticsContent(
                             stats = state.statistics,
-                            calendarHeatmapThresholds = appPreferences.calendarHeatmapThresholds,
+                            calendarHeatmapThresholds = calendarHeatmapThresholds,
                             screenshotLayer = screenshotLayer,
+                            pendingCaptureProvider = { pendingCapture },
                         )
                     }
                 }
@@ -209,6 +221,7 @@ private fun StatisticsContent(
     stats: MemoStatistics,
     calendarHeatmapThresholds: CalendarHeatmapThresholds,
     screenshotLayer: androidx.compose.ui.graphics.layer.GraphicsLayer,
+    pendingCaptureProvider: () -> kotlinx.coroutines.CompletableDeferred<Unit>?,
 ) {
     val scrollState = rememberScrollState()
     val screenshotBackgroundColor = MaterialTheme.colorScheme.surface
@@ -225,11 +238,17 @@ private fun StatisticsContent(
             Modifier
                 .fillMaxWidth()
                 .drawWithContent {
-                    screenshotLayer.record {
-                        drawRect(screenshotBackgroundColor)
-                        this@drawWithContent.drawContent()
+                    val capture = pendingCaptureProvider()
+                    if (capture != null) {
+                        screenshotLayer.record {
+                            drawRect(screenshotBackgroundColor)
+                            this@drawWithContent.drawContent()
+                        }
+                        drawLayer(screenshotLayer)
+                        capture.complete(Unit)
+                    } else {
+                        drawContent()
                     }
-                    drawLayer(screenshotLayer)
                 }
                 .padding(horizontal = AppSpacing.Medium, vertical = AppSpacing.Medium),
             verticalArrangement = Arrangement.spacedBy(AppSpacing.Medium),

@@ -37,6 +37,7 @@ import com.lomo.app.benchmark.BenchmarkAnchorContract
 import com.lomo.app.feature.image.ImageViewerRequest
 import com.lomo.app.feature.image.createImageViewerRequest
 import com.lomo.app.feature.main.MemoUiModel
+import com.lomo.app.feature.main.rememberMemoListItemKey
 import com.lomo.app.feature.memo.memoMenuState
 import com.lomo.app.presentation.markdown.MemoMarkdownMediaAdapter
 import com.lomo.app.util.injectedKoinViewModel
@@ -51,8 +52,6 @@ import com.lomo.ui.component.common.LomoListRenderWindow
 import com.lomo.ui.component.common.LomoModalBottomSheet
 import com.lomo.ui.component.common.LomoTextButton
 import com.lomo.ui.component.common.SkeletonMemoItem
-import com.lomo.ui.component.common.computeExitRenderKeyWindow
-import com.lomo.ui.component.common.computeItemKeyWindow
 import com.lomo.ui.component.common.lomoListItemExitPhaseMotion
 import com.lomo.ui.component.common.lomoListItemMotion
 import com.lomo.ui.component.common.rememberLomoListExitState
@@ -258,7 +257,8 @@ private fun TrashScreenContent(
     onNavigateToImage: (ImageViewerRequest) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val isEmpty = trashIsEmpty(pagedItems.itemCount, renderList.map { it.exitPhase })
+    val exitPhases = androidx.compose.runtime.remember(renderList) { renderList.map { it.exitPhase } }
+    val isEmpty = trashIsEmpty(pagedItems.itemCount, exitPhases)
     Box(modifier = modifier.fillMaxSize()) {
         com.lomo.ui.component.common.LomoStateContent(
             state = isEmpty,
@@ -312,29 +312,22 @@ private fun TrashMemoList(
     modifier: Modifier = Modifier,
 ) {
     val renderWindow = remember(snapshotMemos, renderList, overlayIdle, snapshotStartIndex, pagedItems.itemCount) {
-        LomoListRenderWindow(
-            sourceItemCount = pagedItems.itemCount,
-            startIndex = snapshotStartIndex,
-            sourceKeys = snapshotMemos.map { it.memo.id },
-            renderKeys = if (overlayIdle) snapshotMemos.map { it.memo.id } else renderList.map { it.item.memo.id },
-        )
-    }
-    val totalItemCount = renderWindow.itemCount
-    val uniqueKeys =
-        remember(overlayIdle, snapshotStartIndex, snapshotMemos, renderList, pagedItems.itemSnapshotList) {
-            if (overlayIdle) {
-                computeItemKeyWindow(
-                    snapshotStartIndex = snapshotStartIndex,
-                    keys = snapshotMemos.map { uiModel -> uiModel.memo.id },
-                )
-            } else {
-                computeExitRenderKeyWindow(
-                    snapshotStartIndex = snapshotStartIndex,
-                    renderList = renderList,
-                    itemKey = { uiModel -> uiModel.memo.id },
-                )
-            }
+        if (overlayIdle) {
+            null
+        } else {
+            LomoListRenderWindow(
+                sourceItemCount = pagedItems.itemCount,
+                startIndex = snapshotStartIndex,
+                sourceKeys = snapshotMemos.map { it.memo.id },
+                renderKeys = renderList.map { it.item.memo.id },
+            )
         }
+    }
+    val totalItemCount = renderWindow?.itemCount ?: pagedItems.itemCount
+    val visibleRows = remember(overlayIdle, snapshotMemos, renderList) {
+        if (overlayIdle) snapshotMemos else renderList.map { it.snapshotMemo }
+    }
+    val itemKey = rememberMemoListItemKey(snapshotStartIndex, visibleRows)
     LazyColumn(
         state = listState,
         contentPadding = PaddingValues(TRASH_LIST_CONTENT_PADDING),
@@ -343,9 +336,19 @@ private fun TrashMemoList(
     ) {
         items(
             count = totalItemCount,
-            key = { index -> uniqueKeys.keyAt(index) },
+            key = itemKey,
+            contentType = { index ->
+                val loadedIndex = index - snapshotStartIndex
+                val hasItem = if (overlayIdle) {
+                    loadedIndex in snapshotMemos.indices
+                } else {
+                    loadedIndex in renderList.indices || loadedIndex in snapshotMemos.indices
+                }
+                if (hasItem) "memo" else "skeleton"
+            },
         ) { index ->
-            renderWindow.sourceIndexAt(index)?.let { sourceIndex -> pagedItems[sourceIndex] }
+            val sourceIndex = if (renderWindow == null) index else renderWindow.sourceIndexAt(index)
+            if (sourceIndex != null) pagedItems[sourceIndex]
             val loadedIndex = index - snapshotStartIndex
             val entry = if (overlayIdle) null else renderList.getOrNull(loadedIndex)
             val uiModel = entry?.item ?: snapshotMemos.getOrNull(loadedIndex)
@@ -364,7 +367,7 @@ private fun TrashMemoList(
                         .lomoListItemMotion(
                             this,
                             animateAppearance = false,
-                            animatePlacement = overlayIdle && !listState.isScrollInProgress,
+                            animatePlacement = overlayIdle,
                         )
                         .fillMaxWidth(),
                 )

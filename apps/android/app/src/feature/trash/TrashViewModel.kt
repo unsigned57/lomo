@@ -11,7 +11,6 @@ import com.lomo.app.feature.common.memoPages
 import com.lomo.app.feature.common.newMemoOperationId
 import com.lomo.app.feature.main.MemoUiMapper
 import com.lomo.app.feature.main.MemoUiModel
-import com.lomo.app.feature.main.mapPage
 import com.lomo.app.feature.main.memoMedia
 import com.lomo.app.provider.MediaResolver
 import com.lomo.domain.model.EngineDiagnosticsRecorder
@@ -47,7 +46,8 @@ class TrashViewModel(
     )
     private val deleted = authority.memoPages(viewModelScope) { memoTrashUseCase.getDeletedMemosPagingSource() }
     val pagedUiMemos: Flow<PagingData<MemoUiModel>> =
-        combine(media, deleted, memoUiMapper::mapPage).cachedIn(viewModelScope)
+        combine(media, deleted, memoUiMapper::mapPage)
+            .cachedIn(viewModelScope)
 
     private val actions = MemoCollectionActions(diagnostics, viewModelScope) { memo ->
         memoUiMapper.mapToUiModel(

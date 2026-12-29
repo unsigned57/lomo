@@ -2,11 +2,13 @@ package com.lomo.app.feature.statistics
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.lomo.app.feature.common.APP_FLOW_STOP_TIMEOUT_MILLIS
 import com.lomo.app.feature.common.PendingUiEvent
 import com.lomo.app.feature.common.UiEventEnqueueResult
 import com.lomo.app.feature.common.UiEventQueueCoordinator
 import com.lomo.app.feature.common.reportUserFailure
 import com.lomo.app.feature.preferences.AppPreferencesState
+import com.lomo.domain.model.CalendarHeatmapThresholds
 import com.lomo.domain.model.EngineDiagnosticsRecorder
 import com.lomo.domain.model.MemoStatistics
 import com.lomo.domain.usecase.MemoStatisticsUseCase
@@ -16,11 +18,14 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import timber.log.Timber
 
@@ -46,6 +51,15 @@ class StatisticsViewModel(
     private val _shareErrorMessage = MutableStateFlow<String?>(null)
     val shareErrorMessage: StateFlow<String?> = _shareErrorMessage.asStateFlow()
     val appPreferences: StateFlow<AppPreferencesState> = appConfigStateProvider.appPreferences
+    val calendarHeatmapThresholds: StateFlow<CalendarHeatmapThresholds> =
+        appConfigStateProvider.appPreferences
+            .map { it.calendarHeatmapThresholds }
+            .distinctUntilChanged()
+            .stateIn(
+                scope = viewModelScope,
+                started = SharingStarted.WhileSubscribed(APP_FLOW_STOP_TIMEOUT_MILLIS),
+                initialValue = appConfigStateProvider.appPreferences.value.calendarHeatmapThresholds,
+            )
     private val statisticsCollectionAttempt = MutableStateFlow(0)
 
     init {

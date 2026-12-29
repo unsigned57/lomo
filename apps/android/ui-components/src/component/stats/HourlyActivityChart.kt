@@ -97,7 +97,7 @@ fun HourlyActivityChart(hourlyDistribution: ImmutableMap<Int, Int>, modifier: Mo
             chartHeightPx = chartHeightPx,
             labelAreaHeight = labelAreaHeight,
             totalHeight = totalHeight,
-            entranceProgress = entrance.value,
+            entranceProgress = { entrance.value },
             colors = colors,
             textPaint = textPaint,
             selectedHit = selectedHit,
@@ -127,13 +127,16 @@ private fun HourlyActivityCanvas(
     chartHeightPx: Float,
     labelAreaHeight: Float,
     totalHeight: Float,
-    entranceProgress: Float,
+    entranceProgress: () -> Float,
     colors: BarChartColors,
     textPaint: Paint,
     selectedHit: HourlyBarHit?,
     density: androidx.compose.ui.unit.Density,
     onSelect: (HourlyBarHit?, Offset) -> Unit,
 ) {
+    val labelWidths = remember(textPaint) {
+        FloatArray(HourAxis.HoursInDay) { hour -> textPaint.measureText(HOUR_LABELS[hour]) }
+    }
     Canvas(
         modifier = Modifier
             .fillMaxWidth()
@@ -181,7 +184,7 @@ private fun HourlyActivityCanvas(
             )
 
             if (count > 0 && maxCount > 0) {
-                val fillHeight = (count.toFloat() / maxCount) * chartHeightPx * entranceProgress
+                val fillHeight = (count.toFloat() / maxCount) * chartHeightPx * entranceProgress()
                 val fillColor = resolveBarColor(count, maxCount, colors)
                 drawRoundRect(
                     color = fillColor,
@@ -202,8 +205,8 @@ private fun HourlyActivityCanvas(
             }
 
             if (hour % HourAxis.LabelInterval == 0) {
-                val label = "${hour}h"
-                val textWidth = textPaint.measureText(label)
+                val label = HOUR_LABELS[hour]
+                val textWidth = labelWidths[hour]
                 drawContext.canvas.nativeCanvas.drawText(
                     label,
                     x + barWidth / 2 - textWidth / 2,
@@ -214,6 +217,8 @@ private fun HourlyActivityCanvas(
         }
     }
 }
+
+private val HOUR_LABELS = Array(HourAxis.HoursInDay) { hour -> "${hour}h" }
 
 private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawHourlyYAxisLabels(
     maxCount: Int,
@@ -331,7 +336,12 @@ internal data class BarChartColors(
 )
 
 @Composable
-private fun rememberBarChartColors(): BarChartColors = StatsChartTokens.barChartColors(MaterialTheme.colorScheme)
+private fun rememberBarChartColors(): BarChartColors {
+    val colorScheme = MaterialTheme.colorScheme
+    return remember(colorScheme.surfaceContainerHighest, colorScheme.primary) {
+        StatsChartTokens.barChartColors(colorScheme)
+    }
+}
 
 @Composable
 private fun rememberBarChartTextPaint(density: androidx.compose.ui.unit.Density, textColor: Int): Paint {

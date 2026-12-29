@@ -27,6 +27,7 @@ import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.paging.CombinedLoadStates
 import androidx.paging.LoadState
 import androidx.paging.compose.LazyPagingItems
 import androidx.paging.compose.collectAsLazyPagingItems
@@ -61,24 +62,19 @@ private val TAG_FILTER_ICON_SIZE = 18.dp
 private val TAG_FILTER_LIST_PADDING = 16.dp
 private val TAG_FILTER_LIST_BOTTOM_PADDING = 88.dp
 
-internal enum class TagFilterContentState {
+private enum class TagFilterContentState {
     Loading,
     Empty,
     Error,
     List,
 }
 
-internal fun resolveTagFilterContentState(itemCount: Int, refreshState: LoadState): TagFilterContentState = when {
+private fun resolveTagFilterContentState(itemCount: Int, loads: CombinedLoadStates): TagFilterContentState = when {
     itemCount > 0 -> TagFilterContentState.List
-
-    refreshState is LoadState.Loading -> TagFilterContentState.Loading
-
-    refreshState is LoadState.Error -> TagFilterContentState.Error
-
-    refreshState is LoadState.NotLoading && !refreshState.endOfPaginationReached ->
-        TagFilterContentState.Loading
-
-    else -> TagFilterContentState.Empty
+    loads.refresh is LoadState.Loading -> TagFilterContentState.Loading
+    loads.refresh is LoadState.Error -> TagFilterContentState.Error
+    loads.append.endOfPaginationReached && loads.prepend.endOfPaginationReached -> TagFilterContentState.Empty
+    else -> TagFilterContentState.Loading
 }
 
 @OptIn(ExperimentalMaterial3Api::class, androidx.compose.foundation.ExperimentalFoundationApi::class)
@@ -124,20 +120,28 @@ fun TagFilterScreen(
         )
 
     val editorSurface =
-        existingMemoEditorSurface(
-            session =
-            MemoEditorSessionState(
-                imageDirectory = imageDirectory,
-                ownerDraftId = collection.ownerDraftId,
-                rootPath = rootDirectory,
-                imageMap = imageMap,
-            ),
-            toolbarToolOrder = appPreferences.inputToolbarToolOrder,
-            onUpdateMemo = collection::submitMemoUpdate,
-            submissionState = collection.editorSubmissionState,
-            onSaveImages = collection::saveImages,
-            onToolbarOrderChanged = collection.updateInputToolbarToolOrder,
-        )
+        remember(
+            imageDirectory,
+            collection,
+            rootDirectory,
+            imageMap,
+            appPreferences.inputToolbarToolOrder,
+        ) {
+            existingMemoEditorSurface(
+                session =
+                MemoEditorSessionState(
+                    imageDirectory = imageDirectory,
+                    ownerDraftId = collection.ownerDraftId,
+                    rootPath = rootDirectory,
+                    imageMap = imageMap,
+                ),
+                toolbarToolOrder = appPreferences.inputToolbarToolOrder,
+                onUpdateMemo = collection::submitMemoUpdate,
+                submissionState = collection.editorSubmissionState,
+                onSaveImages = collection::saveImages,
+                onToolbarOrderChanged = collection.updateInputToolbarToolOrder,
+            )
+        }
 
     MemoInteractionHost(
         menuCommandHandler = memoMenuCommandHandler,
@@ -273,7 +277,7 @@ private fun TagFilterScreenContent(
     modifier: Modifier = Modifier,
 ) {
     val listState = rememberLazyListState()
-    val contentState = resolveTagFilterContentState(pagedItems.itemCount, pagedItems.loadState.refresh)
+    val contentState = resolveTagFilterContentState(pagedItems.itemCount, pagedItems.loadState)
     Box(modifier = modifier.fillMaxSize()) {
         LomoStateContent(
             state = contentState,

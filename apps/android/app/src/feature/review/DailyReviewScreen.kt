@@ -2,7 +2,6 @@ package com.lomo.app.feature.review
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
@@ -32,6 +31,7 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.lomo.app.R
 import com.lomo.app.benchmark.BenchmarkAnchorContract
@@ -330,6 +330,8 @@ private fun DailyReviewScreenContent(
     }
 }
 
+private const val DAILY_REVIEW_PREFETCH_LOOKAHEAD = 3
+
 @Composable
 private fun DailyReviewPager(
     memos: ImmutableList<com.lomo.app.feature.main.MemoUiModel>,
@@ -348,18 +350,28 @@ private fun DailyReviewPager(
     val pagerState = rememberPagerState(initialPage = restoredPageIndex, pageCount = { memos.size })
     val currentRestoredPage by rememberUpdatedState(restoredPageIndex)
     val memoIds = remember(memos) { memos.map { it.memo.id } }
-    LaunchedEffect(memoIds) {
-        val targetPage = currentRestoredPage.coerceIn(0, memoIds.lastIndex)
-        if (pagerState.currentPage != targetPage) {
-            pagerState.scrollToPage(targetPage)
+    val lastFirstPageIndex = remember { intArrayOf(firstPageIndex) }
+    val lastCurrentMemoId = remember { arrayOf<String?>(memoIds.getOrNull(restoredPageIndex)) }
+    LaunchedEffect(memoIds, firstPageIndex) {
+        val currentId = memoIds.getOrNull(pagerState.currentPage)
+        val isTailAppend = firstPageIndex == lastFirstPageIndex[0] &&
+            currentId != null &&
+            currentId == lastCurrentMemoId[0]
+        lastFirstPageIndex[0] = firstPageIndex
+        if (!isTailAppend) {
+            val targetPage = currentRestoredPage.coerceIn(0, memoIds.lastIndex)
+            if (pagerState.currentPage != targetPage) {
+                pagerState.scrollToPage(targetPage)
+            }
         }
         snapshotFlow { pagerState.settledPage }.collect { page ->
             if (page in memoIds.indices) {
+                lastCurrentMemoId[0] = memoIds[page]
                 if (page != currentRestoredPage) {
                     haptic.light()
                     onPageChanged(page)
                 }
-                if (page == memoIds.lastIndex) {
+                if (page >= (memoIds.lastIndex - DAILY_REVIEW_PREFETCH_LOOKAHEAD).coerceAtLeast(0)) {
                     onRequestMore()
                 }
             }
@@ -370,6 +382,7 @@ private fun DailyReviewPager(
         HorizontalPager(
             state = pagerState,
             key = { memos[it].memo.id },
+            beyondViewportPageCount = 1,
             contentPadding = PaddingValues(horizontal = AppSpacing.Large),
             pageSpacing = AppSpacing.Medium,
             modifier =
@@ -425,12 +438,18 @@ private fun DailyReviewPagerPage(
             state = scrollState,
             modifier = Modifier.fillMaxSize(),
         ) {
-            BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+            val density = androidx.compose.ui.platform.LocalDensity.current
+            var viewportHeightPx by remember { androidx.compose.runtime.mutableIntStateOf(0) }
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .onSizeChanged { viewportHeightPx = it.height },
+            ) {
                 Column(
                     modifier =
                     Modifier
                         .fillMaxWidth()
-                        .heightIn(min = maxHeight)
+                        .heightIn(min = with(density) { viewportHeightPx.toDp() })
                         .padding(bottom = AppSpacing.ExtraLarge)
                         .verticalScroll(scrollState),
                     verticalArrangement = Arrangement.Center,
