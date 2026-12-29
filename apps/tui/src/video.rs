@@ -75,7 +75,7 @@ impl Probe {
     }
 }
 
-pub(crate) fn poster(
+pub fn poster(
     runtime: &TuiRuntime,
     request: &ImageRequest,
     token: &CancelToken,

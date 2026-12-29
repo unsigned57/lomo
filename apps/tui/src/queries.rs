@@ -532,7 +532,7 @@ fn review_cards(runtime: &TuiRuntime) -> Result<Vec<MemoCard>, TuiError> {
         .collect()
 }
 
-pub(crate) fn load_list_page(
+pub fn load_list_page(
     runtime: &TuiRuntime,
     cursor: &ListCursor,
     backward: bool,

@@ -1,7 +1,7 @@
 # Local iteration package: wraps the workspace build, no network fetch.
 # Loop: just build tui release && (cd apps/tui/packaging/arch/lomo-local && makepkg -efi)
 pkgname=lomo-local
-pkgver=0.1.0.r604.g4203a11c
+pkgver=0.1.0.r786.g28f0141a
 pkgrel=1
 pkgdesc="Terminal-first markdown notes app (TUI) — local worktree build"
 arch=('x86_64')

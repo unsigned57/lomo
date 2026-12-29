@@ -382,11 +382,11 @@ pub fn write_draft(path: &Path, content: &str) -> Result<(), TuiError> {
 
 /// Atomic durable write shared by drafts and `config.toml` installs: fsync the
 /// temp file, rename over the target, fsync the directory.
-pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), TuiError> {
+pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), TuiError> {
     atomic_write_with(path, |file| Ok(file.write_all(bytes)?))
 }
 
-pub(crate) fn atomic_write_with(
+pub fn atomic_write_with(
     path: &Path,
     write: impl FnOnce(&mut fs::File) -> Result<(), TuiError>,
 ) -> Result<(), TuiError> {

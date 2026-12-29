@@ -124,7 +124,7 @@ fn wrap_line(
 /// The rendered text of one styled grapheme — tab expansion and control
 /// escaping included — so callers counting wrapped output see the same
 /// graphemes `wrap_line` emitted.
-pub(crate) fn printable(grapheme: &str) -> Cow<'_, str> {
+pub fn printable(grapheme: &str) -> Cow<'_, str> {
     if grapheme == "\t" {
         Cow::Borrowed("    ")
     } else if grapheme.chars().any(char::is_control) {
@@ -201,12 +201,7 @@ pub fn cursor_position(prefix: &str, width: u16) -> (usize, usize) {
 /// Resolves the byte offset on `target` visual row closest in display column to `(row, col)`
 /// in a single O(G) pass over `text`.
 #[must_use]
-pub(crate) fn move_cursor_row(
-    text: &str,
-    cursor_byte: usize,
-    width: u16,
-    delta: i32,
-) -> Option<usize> {
+pub fn move_cursor_row(text: &str, cursor_byte: usize, width: u16, delta: i32) -> Option<usize> {
     let prefix = text.get(..cursor_byte).unwrap_or(text);
     let (cur_row, cur_col) = cursor_position(prefix, width);
     let target = cur_row.saturating_add_signed(delta as isize);
