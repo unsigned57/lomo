@@ -1,5 +1,8 @@
 package com.lomo.data.reminder
 
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
+
 /**
  * Applies a Rust-owned rolling-window alarm plan through [AlarmSchedulePort] only.
  *
@@ -88,33 +91,40 @@ internal constructor(
         val plannedMode = port.plannedMode()
         var unchangedCount = 0
         val scheduled = mutableListOf<AlarmScheduleResult>()
-        for (alarm in alarms) {
-            require(alarm.occurrenceId.isNotBlank()) { "Reminder occurrence identity must not be blank" }
-            val recorded = known[alarm.occurrenceId]
-            if (recorded != null && recorded.matchesPlan(alarm, plannedMode)) {
-                unchangedCount += 1
-                continue
-            }
-            // behavior-contract: loop-io-ok: no bulk alarm schedule API; each iteration is one occurrence
-            val result =
-                port.schedule(
-                    AlarmScheduleRequest(
-                        occurrenceId = alarm.occurrenceId,
-                        triggerAtUtcMillis = alarm.triggerAtUtcMillis,
+        val newlyScheduled = LinkedHashMap<String, ReminderExecutionLedger.ScheduledOccurrence>()
+        try {
+            for (alarm in alarms) {
+                require(alarm.occurrenceId.isNotBlank()) { "Reminder occurrence identity must not be blank" }
+                val recorded = known[alarm.occurrenceId]
+                if (recorded != null && recorded.matchesPlan(alarm, plannedMode)) {
+                    unchangedCount += 1
+                    continue
+                }
+                // behavior-contract: loop-io-ok: no bulk alarm schedule API; each iteration is one occurrence
+                val result =
+                    port.schedule(
+                        AlarmScheduleRequest(
+                            occurrenceId = alarm.occurrenceId,
+                            triggerAtUtcMillis = alarm.triggerAtUtcMillis,
+                            memoId = alarm.memoId,
+                            reminderId = alarm.reminderId,
+                        ),
+                    )
+                scheduled += result
+                newlyScheduled[alarm.occurrenceId] =
+                    ReminderExecutionLedger.ScheduledOccurrence(
                         memoId = alarm.memoId,
                         reminderId = alarm.reminderId,
-                    ),
-                )
-            scheduled += result
-            ledger.recordScheduled(
-                alarm.occurrenceId,
-                ReminderExecutionLedger.ScheduledOccurrence(
-                    memoId = alarm.memoId,
-                    reminderId = alarm.reminderId,
-                    triggerAtUtcMillis = alarm.triggerAtUtcMillis,
-                    mode = result.mode,
-                ),
-            )
+                        triggerAtUtcMillis = alarm.triggerAtUtcMillis,
+                        mode = result.mode,
+                    )
+            }
+        } finally {
+            if (newlyScheduled.isNotEmpty()) {
+                withContext(NonCancellable) {
+                    ledger.recordScheduledBatch(newlyScheduled)
+                }
+            }
         }
         return RollingWindowApplyResult(
             scheduled = scheduled,

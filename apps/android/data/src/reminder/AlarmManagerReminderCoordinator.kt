@@ -39,16 +39,16 @@ class AlarmManagerReminderCoordinator(
         reminderPreferences.updateReminderInterval(interval)
     }
 
-    override suspend fun syncForMemo(memoId: String) {
+    override suspend fun syncForMemo(memoId: String) = withContext(dispatcherProvider.io) {
         val alarms = withSnoozeRecovery { queryRustPlan(System.currentTimeMillis()) }
         rollingWindow.applyPlanForMemos(setOf(memoId), alarms).reportOutcome("syncForMemo($memoId)")
     }
 
-    override suspend fun cancelForMemo(memoId: String, reminderIds: Set<String>) {
+    override suspend fun cancelForMemo(memoId: String, reminderIds: Set<String>) = withContext(dispatcherProvider.io) {
         rollingWindow.cancelForMemo(memoId, reminderIds)
     }
 
-    override suspend fun rebuildAll() {
+    override suspend fun rebuildAll() = withContext(dispatcherProvider.io) {
         val alarms = withSnoozeRecovery { queryRustPlan(System.currentTimeMillis()) }
         // A reboot or force-stop can remove OS alarms while the ledger survives. A full
         // restoration must re-register the plan, rather than treating ledger equality as
@@ -62,7 +62,7 @@ class AlarmManagerReminderCoordinator(
      * occurrence is scheduled from durable state rather than a Kotlin-side ad-hoc alarm. The
      * deadline instant is computed on the owner clock from the validated duration preference.
      */
-    override suspend fun snooze(memoId: String, reminderId: String) {
+    override suspend fun snooze(memoId: String, reminderId: String) = withContext(dispatcherProvider.io) {
         val interval = reminderPreferences.reminderInterval.first()
         withSnoozeRecovery { storePort.snoozeReminder(reminderId, interval) }
         syncForMemo(memoId)

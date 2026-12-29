@@ -56,6 +56,7 @@ internal class ReminderExecutionLedger(
 
     private val entries = ConcurrentHashMap<String, ScheduledOccurrence>()
     private val loadMutex = Mutex()
+    private val persistMutex = Mutex()
     private val loaded = AtomicBoolean(false)
 
     /** All scheduled occurrences keyed by durable occurrence id. */
@@ -65,9 +66,16 @@ internal class ReminderExecutionLedger(
     }
 
     suspend fun recordScheduled(occurrenceId: String, occurrence: ScheduledOccurrence) {
-        require(occurrenceId.isNotBlank()) { "Reminder occurrence identity must not be blank" }
+        recordScheduledBatch(mapOf(occurrenceId to occurrence))
+    }
+
+    suspend fun recordScheduledBatch(newEntries: Map<String, ScheduledOccurrence>) {
+        if (newEntries.isEmpty()) return
+        newEntries.keys.forEach { occurrenceId ->
+            require(occurrenceId.isNotBlank()) { "Reminder occurrence identity must not be blank" }
+        }
         ensureLoaded()
-        entries[occurrenceId] = occurrence
+        entries.putAll(newEntries)
         persist()
     }
 
@@ -123,13 +131,15 @@ internal class ReminderExecutionLedger(
     }
 
     private suspend fun persist() {
-        withContext(dispatcherProvider.io) {
-            val file = File(rootDir, FILE_NAME)
-            val tmp = File(rootDir, "$FILE_NAME.tmp")
-            tmp.writeText(json.encodeToString(LedgerEnvelope(entries = entries.toMap())))
-            if (!tmp.renameTo(file)) {
-                tmp.copyTo(file, overwrite = true)
-                tmp.delete()
+        persistMutex.withLock {
+            withContext(dispatcherProvider.io) {
+                val file = File(rootDir, FILE_NAME)
+                val tmp = File(rootDir, "$FILE_NAME.tmp")
+                tmp.writeText(json.encodeToString(LedgerEnvelope(entries = entries.toMap())))
+                if (!tmp.renameTo(file)) {
+                    tmp.copyTo(file, overwrite = true)
+                    tmp.delete()
+                }
             }
         }
     }
