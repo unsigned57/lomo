@@ -15,6 +15,8 @@ import com.lomo.domain.model.identityField
 import com.lomo.domain.model.secretField
 import com.lomo.domain.repository.EngineReadinessRepository
 import com.lomo.domain.repository.SecuritySessionPolicy
+import com.lomo.domain.usecase.DispatcherProvider
+import kotlinx.coroutines.withContext
 import timber.log.Timber
 
 /** Resolves credentials only after authorization and engine startup, for the lifetime of this work. */
@@ -26,13 +28,14 @@ class RustSyncWorker(
     private val securitySessionPolicy: SecuritySessionPolicy,
     private val engineReadiness: EngineReadinessRepository,
     private val deferredLockStore: DeferredLockWorkStore,
+    private val dispatcherProvider: DispatcherProvider = DispatcherProvider.Default,
 ) : CoroutineWorker(appContext, workerParams) {
-    override suspend fun doWork(): Result {
+    override suspend fun doWork(): Result = withContext(dispatcherProvider.io) {
         Timber.d("%s started", WORKER_NAME)
         val request = resolveWorkRequest(inputData)
         val invalid = validateInputs(request)
         if (invalid != null) {
-            return invalid
+            return@withContext invalid
         }
         when (val authorization = securitySessionPolicy.authorizeCredentialRead()) {
             is CredentialReadAuthorization.Denied -> {
@@ -42,7 +45,7 @@ class RustSyncWorker(
                     authorization.reason,
                 )
                 if (!request.coldAudit) deferredLockStore.save(inputData)
-                return Result.success()
+                return@withContext Result.success()
             }
 
             CredentialReadAuthorization.Authorized -> Unit
@@ -51,10 +54,10 @@ class RustSyncWorker(
         val settled = engineReadiness.requestEngineStart()
         if (settled !is EngineReadiness.Ready) {
             Timber.i("%s deferred: engine settled at %s", WORKER_NAME, settled::class.simpleName)
-            return resultFor(RemoteSyncRetryDisposition.Transient)
+            return@withContext resultFor(RemoteSyncRetryDisposition.Transient)
         }
 
-        return try {
+        try {
             runLeasedWork(request)
         } catch (failure: RemoteSyncBoundaryFailure) {
             Timber.e(

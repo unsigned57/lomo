@@ -8,6 +8,8 @@ import com.lomo.domain.model.EngineReadiness
 import com.lomo.domain.model.EngineRetryDisposition
 import com.lomo.domain.repository.EngineReadinessRepository
 import com.lomo.domain.repository.WorkspaceStateResolver
+import com.lomo.domain.usecase.DispatcherProvider
+import kotlinx.coroutines.withContext
 import timber.log.Timber
 
 class SyncWorker(
@@ -15,16 +17,17 @@ class SyncWorker(
     workerParams: WorkerParameters,
     private val workspace: WorkspaceStateResolver,
     private val engineReadiness: EngineReadinessRepository,
+    private val dispatcherProvider: DispatcherProvider = DispatcherProvider.Default,
 ) : CoroutineWorker(appContext, workerParams) {
-    override suspend fun doWork(): Result {
+    override suspend fun doWork(): Result = withContext(dispatcherProvider.io) {
         Timber.d("%s started", WORKER_NAME)
         when (val readiness = engineReadiness.requestEngineStart()) {
             EngineReadiness.Ready -> Unit
 
-            EngineReadiness.Opening -> return retryOrFailure(MAX_START_ATTEMPTS)
+            EngineReadiness.Opening -> return@withContext retryOrFailure(MAX_START_ATTEMPTS)
 
             is EngineReadiness.ReadOnlyRecovery -> {
-                return if (readiness.retryDisposition == EngineRetryDisposition.TRANSIENT) {
+                return@withContext if (readiness.retryDisposition == EngineRetryDisposition.TRANSIENT) {
                     retryOrFailure(MAX_START_ATTEMPTS)
                 } else {
                     skipWorkResult(WORKER_NAME, readiness.code)
@@ -33,9 +36,9 @@ class SyncWorker(
 
             EngineReadiness.AwaitingWorkspaceSelection,
             EngineReadiness.ShuttingDown,
-            -> return skipWorkResult(WORKER_NAME, readiness::class.simpleName)
+            -> return@withContext skipWorkResult(WORKER_NAME, readiness::class.simpleName)
         }
-        return runNonFatalCatching<Result> {
+        runNonFatalCatching<Result> {
             workspace.refreshMemos()
             successWorkResult(WORKER_NAME)
         }.getOrElse { error ->

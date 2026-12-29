@@ -16,6 +16,8 @@ import com.lomo.domain.model.GitMediaSyncProvider
 import com.lomo.domain.model.SyncBackendType
 import com.lomo.domain.model.identityField
 import com.lomo.domain.model.secretField
+import com.lomo.domain.usecase.DispatcherProvider
+import kotlinx.coroutines.withContext
 import timber.log.Timber
 
 /** WorkManager receives a destination and field names. Only the worker can acquire a secret lease. */
@@ -25,12 +27,13 @@ class RustSyncScheduler(
     private val workspaceRoot: WorkspaceFilesystemRoot,
     private val policyPlanner: RustSyncWorkPolicyPlanner = RustSyncWorkPolicyPlanner(),
     private val identityMaterial: SecretMaterialSource,
+    private val dispatcherProvider: DispatcherProvider = DispatcherProvider.Default,
 ) {
     private val workManager by workManager
 
-    suspend fun reschedule() {
-        val stored = dataStore.syncPreferences() ?: return
-        val plan = resolveAutoSchedulePlan(stored) ?: return
+    suspend fun reschedule() = withContext(dispatcherProvider.io) {
+        val stored = dataStore.syncPreferences() ?: return@withContext
+        val plan = resolveAutoSchedulePlan(stored) ?: return@withContext
         workManager.enqueueSyncScheduledWork<RustSyncWorker>(
             policyPlanner.planAutoSchedule(plan.interval),
             plan.cycleInput,
@@ -54,7 +57,7 @@ class RustSyncScheduler(
             SyncBackendType.NONE,
             SyncBackendType.INBOX,
             -> {
-                cancel()
+                cancelNow()
                 null
             }
 
@@ -90,21 +93,21 @@ class RustSyncScheduler(
         val autoEnabled = autoSync.first
         val interval = autoSync.second
         if (!autoEnabled) {
-            cancel()
+            cancelNow()
             return null
         }
 
         val root = workspaceRoot.absolutePathOrNull().orEmpty()
         if (root.isBlank()) {
             Timber.w("RustSyncScheduler skip schedule: no Direct workspace root")
-            cancel()
+            cancelNow()
             return null
         }
 
         val cycleInput = cycleInput(stored, backend, root)
         if (cycleInput == null) {
             Timber.w("RustSyncScheduler skip schedule: incomplete backend config backend=%s", backend)
-            cancel()
+            cancelNow()
             return null
         }
         return AutoSchedulePlan(backend = backend, interval = interval, cycleInput = cycleInput)
@@ -133,7 +136,11 @@ class RustSyncScheduler(
 
     private data class AutoSchedulePlan(val backend: SyncBackendType, val interval: String, val cycleInput: Data)
 
-    fun cancel() {
+    suspend fun cancel() = withContext(dispatcherProvider.io) {
+        cancelNow()
+    }
+
+    private fun cancelNow() {
         RustSyncWorker.cancelTargets().forEach(workManager::cancelUniqueWork)
         Timber.d("Rust remote sync cancelled")
     }
@@ -146,26 +153,27 @@ class RustSyncScheduler(
      * [com.lomo.data.engine.sync.RustSyncCycleStatusStore]. Rejections carry the real skip
      * reason instead of silently returning.
      */
-    internal suspend fun enqueueOneShot(provider: CredentialProvider): SyncAdmission {
-        val root = workspaceRoot.absolutePathOrNull().orEmpty()
-        if (root.isBlank()) {
-            Timber.w("RustSyncScheduler one-shot skipped: no Direct workspace root")
-            return SyncAdmission.NO_DIRECT_ROOT
-        }
-        val stored = dataStore.syncPreferences() ?: return SyncAdmission.NOT_CONFIGURED
-        val backend = SyncBackendType.fromStorageValue(StoredSettings.syncBackendType.read(stored))
-        if (backend != provider.backend) {
-            Timber.w("RustSyncScheduler one-shot skipped: requested backend is not active")
-            return SyncAdmission.NOT_CONFIGURED
-        }
-        val cycleInput =
-            cycleInput(stored, backend, root) ?: run {
-                Timber.w("RustSyncScheduler one-shot skipped: incomplete backend config")
-                return SyncAdmission.NOT_CONFIGURED
+    internal suspend fun enqueueOneShot(provider: CredentialProvider): SyncAdmission =
+        withContext(dispatcherProvider.io) {
+            val root = workspaceRoot.absolutePathOrNull().orEmpty()
+            if (root.isBlank()) {
+                Timber.w("RustSyncScheduler one-shot skipped: no Direct workspace root")
+                return@withContext SyncAdmission.NO_DIRECT_ROOT
             }
-        workManager.enqueueSync(RustSyncWorker.ONESHOT_WORK_NAME, cycleInput)
-        return SyncAdmission.ACCEPTED
-    }
+            val stored = dataStore.syncPreferences() ?: return@withContext SyncAdmission.NOT_CONFIGURED
+            val backend = SyncBackendType.fromStorageValue(StoredSettings.syncBackendType.read(stored))
+            if (backend != provider.backend) {
+                Timber.w("RustSyncScheduler one-shot skipped: requested backend is not active")
+                return@withContext SyncAdmission.NOT_CONFIGURED
+            }
+            val cycleInput =
+                cycleInput(stored, backend, root) ?: run {
+                    Timber.w("RustSyncScheduler one-shot skipped: incomplete backend config")
+                    return@withContext SyncAdmission.NOT_CONFIGURED
+                }
+            workManager.enqueueSync(RustSyncWorker.ONESHOT_WORK_NAME, cycleInput)
+            SyncAdmission.ACCEPTED
+        }
 }
 
 internal fun WorkManager.enqueueSync(name: String, input: Data) {

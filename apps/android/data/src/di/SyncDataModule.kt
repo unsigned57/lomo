@@ -97,6 +97,7 @@ val syncDataModule = module {
             remoteSync = get<RemoteSyncRepository>(),
             suggestionPort = get(),
             configSource = get(),
+            dispatcherProvider = get(),
         )
     }
     single<com.lomo.data.engine.sync.RemoteSyncConfigSource> {
@@ -126,6 +127,7 @@ val syncDataModule = module {
             workspaceRoot = get(),
             policyPlanner = get(),
             identityMaterial = get(),
+            dispatcherProvider = get(),
         )
     }
     single<DeferredLockWorkStore> {

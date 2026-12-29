@@ -14,7 +14,9 @@ import com.lomo.domain.model.RemoteSyncOverview
 import com.lomo.domain.model.RemoteSyncSessionProgress
 import com.lomo.domain.model.SyncBackendType
 import com.lomo.domain.repository.RemoteSyncCenterRepository
+import com.lomo.domain.usecase.DispatcherProvider
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withContext
 import java.nio.charset.CharacterCodingException
 import java.nio.charset.CodingErrorAction
 import java.nio.charset.StandardCharsets
@@ -23,11 +25,12 @@ class RemoteSyncCenterRepositoryAdapter(
     private val remoteSync: SyncControl,
     private val suggestionPort: SyncConflictSuggestionPort,
     private val configSource: RemoteSyncConfigSource,
+    private val dispatcherProvider: DispatcherProvider = DispatcherProvider.Default,
 ) : RemoteSyncCenterRepository {
-    override suspend fun overview(workspaceRoot: String): RemoteSyncOverview {
+    override suspend fun overview(workspaceRoot: String): RemoteSyncOverview = withContext(dispatcherProvider.io) {
         val status = mapBoundary { remoteSync.cycleStatus(workspaceRoot) }
         val backend = configSource.backendType()
-        return RemoteSyncOverview(
+        RemoteSyncOverview(
             session = status.toSessionProgress(),
             backend = backend.toRemoteSyncBackendLabel(),
             attentionCount = status.openConflictCount,
@@ -37,7 +40,9 @@ class RemoteSyncCenterRepositoryAdapter(
     }
 
     override suspend fun requestCancel(workspaceRoot: String): RemoteSyncSessionProgress =
-        mapBoundary { remoteSync.requestCancel(workspaceRoot).toSessionProgress() }
+        withContext(dispatcherProvider.io) {
+            mapBoundary { remoteSync.requestCancel(workspaceRoot).toSessionProgress() }
+        }
 
     override fun listConflicts(workspaceRoot: String, cursor: Int, limit: Int): RemoteSyncConflictPage = mapBoundary {
         remoteSync.listConflicts(workspaceRoot, cursor, limit)

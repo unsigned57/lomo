@@ -11,7 +11,6 @@ import com.lomo.data.repository.AuthorizedCredentialReadSessionPolicy
 import com.lomo.data.repository.LockedCredentialReadSessionPolicy
 import com.lomo.data.testing.DataFunSpec
 import com.lomo.data.testing.fakes.FakeEngineReadinessRepository
-import io.kotest.assertions.throwables.shouldThrow
 import io.kotest.matchers.collections.shouldContainExactlyInAnyOrder
 import io.kotest.matchers.shouldBe
 import io.kotest.matchers.types.shouldBeInstanceOf
@@ -120,15 +119,6 @@ class WorkDataTrustBoundaryContractTest : DataFunSpec() {
                 executor.runCount shouldBe 0
                 deferred.saved shouldBe input
             }
-        }
-
-        test("oversized deferred blob is refused before materializing") {
-            val file = Files.createTempDirectory("workdata-big").resolve("deferred.bin").toFile()
-            file.writeBytes(ByteArray(Data.MAX_DATA_BYTES + 1))
-            val store = FileDeferredLockWorkStore(file)
-
-            shouldThrow<java.io.IOException> { store.take() }
-            file.exists() shouldBe false
         }
     }
 

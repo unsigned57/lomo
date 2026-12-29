@@ -22,6 +22,7 @@ class CoreSyncScheduler(private val context: Context) {
                     Constraints
                         .Builder()
                         .setRequiresCharging(true)
+                        .setRequiresDeviceIdle(true)
                         .build(),
                 ).build()
 

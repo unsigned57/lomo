@@ -100,13 +100,23 @@ class RustSyncCycleStatusStore(
 
     private fun pollLoop(): Flow<Observation> = flow {
         while (currentCoroutineContext().isActive) {
-            emit(Observation(workspaceRootPath(), runNonFatalCatching { refresh() }))
-            delay(POLL_INTERVAL_MS)
+            val result = runNonFatalCatching { refresh() }
+            emit(Observation(workspaceRootPath(), result))
+            val intervalMs =
+                result.fold(
+                    onSuccess = { status ->
+                        if (status?.phase == RUNNING_PHASE) POLL_INTERVAL_MS else IDLE_POLL_INTERVAL_MS
+                    },
+                    onFailure = { IDLE_POLL_INTERVAL_MS },
+                )
+            delay(intervalMs)
         }
     }
 
     companion object {
         private const val POLL_INTERVAL_MS: Long = 2_000
+        private const val IDLE_POLL_INTERVAL_MS: Long = 15_000
+        private const val RUNNING_PHASE: String = "running"
         private const val MAX_CONCURRENT_SWITCH_RETRIES: Int = 2
         private val CONCURRENT_SWITCH_CODES = setOf(
             "sync_local_pull_requires_direct_workspace",

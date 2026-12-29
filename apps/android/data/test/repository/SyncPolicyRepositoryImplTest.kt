@@ -11,7 +11,6 @@ import com.lomo.domain.repository.SyncStateResetRepository
 import io.kotest.core.spec.style.FunSpec
 import io.kotest.matchers.shouldBe
 import io.mockk.coEvery
-import io.mockk.every
 import io.mockk.mockk
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.runTest
@@ -19,7 +18,7 @@ import kotlinx.coroutines.test.runTest
 private fun recordingIdentityReset(events: MutableList<String>): SyncIdentityResetPolicy = SyncIdentityResetPolicy(
     scheduler =
     mockk<RustSyncScheduler>().also {
-        every { it.cancel() } answers { events += "cancel" }
+        coEvery { it.cancel() } answers { events += "cancel" }
     },
     deferredLockStore =
     object : DeferredLockWorkStore {

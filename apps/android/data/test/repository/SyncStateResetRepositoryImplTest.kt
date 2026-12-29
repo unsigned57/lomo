@@ -1,7 +1,7 @@
 package com.lomo.data.repository
 
+import com.lomo.data.engine.sync.RemoteSyncCycleRequest
 import com.lomo.data.engine.sync.RemoteSyncRepository
-import com.lomo.data.engine.sync.newGitTarget
 import com.lomo.data.sync.pendingreview.FileBackedPendingReviewTable
 import com.lomo.data.sync.pendingreview.PendingSyncReviewRecord
 import com.lomo.data.testing.DataFunSpec
@@ -11,6 +11,7 @@ import com.lomo.data.testing.workspaceTest
 import com.lomo.domain.repository.EngineReadinessRepository
 import com.lomo.domain.repository.SyncStateResetRepository
 import io.kotest.matchers.shouldBe
+import java.io.File
 
 class SyncStateResetRepositoryImplTest : DataFunSpec() {
     init {
@@ -51,4 +52,24 @@ class SyncStateResetRepositoryImplTest : DataFunSpec() {
             }
         }
     }
+}
+
+private fun newGitTarget(notes: File, remote: File): RemoteSyncCycleRequest {
+    requireNotNull(remote.parentFile).git("init", "--bare", "--initial-branch=main", "--template=", remote.path)
+    return RemoteSyncCycleRequest(
+        workspaceRoot = notes.path,
+        backendKind = "git",
+        endpointUrl = remote.path,
+        gitBranch = "main",
+        gitAuthorName = "Lomo",
+        gitAuthorEmail = "fixture@lomo.local",
+        remoteDatasetId = "workspace-tests",
+    )
+}
+
+private fun File.git(vararg arguments: String): ByteArray {
+    val process = ProcessBuilder("git", *arguments).directory(this).redirectErrorStream(true).start()
+    val output = process.inputStream.use { it.readBytes() }
+    check(process.waitFor() == 0) { output.decodeToString() }
+    return output
 }
