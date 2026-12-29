@@ -390,7 +390,7 @@ pub struct ImagePreviewDto {
     pub width: u32,
     pub height: u32,
     pub thumbhash: Vec<u8>,
-    pub webp: Vec<u8>,
+    pub bytes: Vec<u8>,
 }
 
 /// One-shot host descriptor transport for SAF file handles.
@@ -466,20 +466,20 @@ impl crate::LomoEngine {
     }
 }
 
-const fn image_preview_tier(grid: bool) -> lomo_store::ImagePreviewTier {
+const fn image_preview_tier(grid: bool) -> lomo_application::ImagePreviewTier {
     if grid {
-        lomo_store::ImagePreviewTier::Grid
+        lomo_application::ImagePreviewTier::Grid
     } else {
-        lomo_store::ImagePreviewTier::Preview
+        lomo_application::ImagePreviewTier::Preview
     }
 }
 
-fn image_preview_to_ffi(preview: lomo_store::CachedImagePreview) -> ImagePreviewDto {
+fn image_preview_to_ffi(preview: lomo_application::ImagePreview) -> ImagePreviewDto {
     ImagePreviewDto {
         content_blake3: preview.metadata.content_blake3,
         width: preview.metadata.width,
         height: preview.metadata.height,
         thumbhash: preview.metadata.thumbhash,
-        webp: preview.webp,
+        bytes: preview.bytes,
     }
 }

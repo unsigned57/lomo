@@ -1,4 +1,4 @@
-use std::{fs::File, path::Path, time::UNIX_EPOCH};
+use std::{fs::File, path::Path, sync::Arc, time::UNIX_EPOCH};
 
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
@@ -6,7 +6,7 @@ use std::os::unix::fs::MetadataExt;
 use std::os::windows::fs::MetadataExt;
 
 use lomo_core::LomoError;
-use lomo_store::{CachedImagePreview, ImagePreviewTier};
+use lomo_media::{ImagePreview, ImagePreviewTier};
 
 use crate::{WorkspaceSession, error::storage};
 
@@ -20,7 +20,7 @@ impl WorkspaceSession {
         source_key: &str,
         source_path: &Path,
         tier: ImagePreviewTier,
-    ) -> Result<CachedImagePreview, LomoError> {
+    ) -> Result<ImagePreview, LomoError> {
         let source = File::open(source_path)
             .map_err(|error| storage("image_preview_open", error.to_string()))?;
         self.image_preview_from_file(source_key, source, tier)
@@ -35,29 +35,21 @@ impl WorkspaceSession {
         source_key: &str,
         mut source: File,
         tier: ImagePreviewTier,
-    ) -> Result<CachedImagePreview, LomoError> {
+    ) -> Result<ImagePreview, LomoError> {
         let (size, source_key_version) = image_source_cache_key(&source)?;
         let now = i64::try_from(lomo_media::wall_clock_ms())
             .map_err(|error| storage("image_preview_clock", error.to_string()))?;
-        if let Some(hit) = self.with_store_mut(|store| {
-            store.cached_image_preview(source_key, size, &source_key_version, tier, now)
-        })? {
+        if let Some(metadata) = self.with_reader(|reader| {
+            reader.lookup_media_index(source_key, size, &source_key_version)
+        })? && let Some(bytes) =
+            self.thumbnail_cache()?
+                .read(&metadata.content_blake3, tier, now)?
+        {
             verify_image_source_cache_key(&source, size, &source_key_version)?;
-            return Ok(hit);
+            return Ok(ImagePreview { metadata, bytes });
         }
 
-        let _decode_guard = self
-            .image_preview_lock
-            .lock()
-            .map_err(|error| storage("image_preview_lock", error.to_string()))?;
-        if let Some(hit) = self.with_store_mut(|store| {
-            store.cached_image_preview(source_key, size, &source_key_version, tier, now)
-        })? {
-            verify_image_source_cache_key(&source, size, &source_key_version)?;
-            return Ok(hit);
-        }
-
-        let derived = lomo_media::derive_image(&mut source)?;
+        let derived = lomo_media::derive_image_tier(&mut source, tier)?;
         verify_image_source_cache_key(&source, size, &source_key_version)?;
         if derived.metadata.size_bytes != size {
             return Err(storage(
@@ -65,16 +57,33 @@ impl WorkspaceSession {
                 "source changed while previewing",
             ));
         }
-        self.with_store_mut(|store| {
-            store.cache_image_preview(source_key, &source_key_version, &derived, now)
+        self.thumbnail_cache()?.put_tier(
+            &derived.metadata.content_blake3,
+            tier,
+            &derived.bytes,
+            now,
+        )?;
+        self.store.write(|store| {
+            store.upsert_media_index(source_key, &source_key_version, &derived.metadata)
         })?;
-        Ok(CachedImagePreview {
-            metadata: derived.metadata,
-            webp: match tier {
-                ImagePreviewTier::Grid => derived.grid_webp,
-                ImagePreviewTier::Preview => derived.preview_webp,
-            },
-        })
+        Ok(derived)
+    }
+
+    // Only the fallible first open needs this lease. The store serializes ledger changes,
+    // while content-addressed reads and private staging can run on independent workers.
+    fn thumbnail_cache(&self) -> Result<Arc<lomo_store::ThumbnailCache>, LomoError> {
+        let mut guard = self
+            .thumbnail_cache
+            .lock()
+            .map_err(|error| storage("thumbnail_cache_lock_poisoned", error.to_string()))?;
+        if let Some(cache) = guard.as_ref() {
+            return Ok(Arc::clone(cache));
+        }
+        let db_path = lomo_store::database_path(&self.config.cache_dir);
+        let cache = Arc::new(lomo_store::ThumbnailCache::open(&db_path)?);
+        *guard = Some(Arc::clone(&cache));
+        drop(guard);
+        Ok(cache)
     }
 }
 

@@ -11,7 +11,7 @@ import kotlin.coroutines.CoroutineContext
 
 private const val MIB = 1024L * 1024L
 private const val MEMORY_CACHE_HEAP_DIVISOR = 4
-private const val LOMO_IMAGE_MEMORY_CACHE_BYTES = 32L * MIB
+private const val LOMO_IMAGE_MEMORY_CACHE_BYTES = 128L * MIB
 internal const val LOMO_IMAGE_LOADER_IO_PARALLELISM: Int = 4
 internal const val LOMO_IMAGE_DISK_CACHE_BYTES: Long = 32L * MIB
 internal const val LOMO_IMAGE_DISK_CACHE_DIRECTORY_NAME: String = "image_cache"

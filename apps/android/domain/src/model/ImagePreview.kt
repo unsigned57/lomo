@@ -13,5 +13,5 @@ class ImagePreview(
     val width: Int,
     val height: Int,
     val thumbHash: ByteArray,
-    val webp: ByteArray,
+    val bytes: ByteArray,
 )

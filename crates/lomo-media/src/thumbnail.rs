@@ -4,19 +4,42 @@ use exif::{DateTime, Error as ExifError, In, Reader, Tag, Value};
 use fast_image_resize::{FilterType, ResizeAlg, ResizeOptions, Resizer};
 use image::{
     DynamicImage, GrayImage, ImageDecoder, ImageEncoder, ImageFormat, ImageReader, Limits,
-    RgbImage, codecs::webp::WebPEncoder, metadata::Orientation,
+    RgbImage, codecs::jpeg::JpegEncoder, codecs::webp::WebPEncoder, metadata::Orientation,
 };
 use jpeg_decoder::{CodingProcess, Decoder as JpegDecoder, PixelFormat};
 use lomo_core::LomoError;
 
 use crate::error::{storage, validation};
 
-const GRID_SIZE: u32 = 320;
-const PREVIEW_SIZE: u32 = 1_024;
 const HASH_SIZE: u32 = 32;
+const JPEG_QUALITY: u8 = 82;
 const MAX_IMAGE_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_DECODE_BYTES: u64 = 192 * 1024 * 1024;
 const MAX_DIMENSION: u32 = 32_768;
+
+/// Target thumbnail tier for single-tier derivation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImagePreviewTier {
+    Grid,
+    Preview,
+}
+
+impl ImagePreviewTier {
+    #[must_use]
+    pub const fn longest_edge(self) -> u16 {
+        match self {
+            Self::Grid => 320,
+            Self::Preview => 1024,
+        }
+    }
+}
+
+/// A single display tier. Opaque images use JPEG and transparent images retain alpha in WebP.
+#[derive(Debug)]
+pub struct ImagePreview {
+    pub metadata: ImageMetadata,
+    pub bytes: Vec<u8>,
+}
 
 /// Content identity and display geometry derived from one original image.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -27,14 +50,6 @@ pub struct ImageMetadata {
     pub height: u32,
     pub orientation: u8,
     pub thumbhash: Vec<u8>,
-}
-
-/// Both encoded display tiers derived from a single decode.
-#[derive(Debug)]
-pub struct ImageDerivatives {
-    pub metadata: ImageMetadata,
-    pub grid_webp: Vec<u8>,
-    pub preview_webp: Vec<u8>,
 }
 
 /// Average display color from the DC terms of a projected `ThumbHash`.
@@ -56,11 +71,46 @@ pub fn thumbhash_placeholder_argb(hash: &[u8]) -> Option<u32> {
     Some(u32::from_be_bytes(channels))
 }
 
-/// Builds both thumbnail tiers from a seekable original, keeping original bytes off the FFI wire.
+/// Builds only the requested thumbnail tier from a seekable original.
 ///
 /// # Errors
 /// Rejects unsupported, oversized, and corrupt images and surfaces input or encoding failures.
-pub fn derive_image<R: Read + Seek>(mut source: R) -> Result<ImageDerivatives, LomoError> {
+pub fn derive_image_tier<R: Read + Seek>(
+    source: R,
+    tier: ImagePreviewTier,
+) -> Result<ImagePreview, LomoError> {
+    let PreparedImage {
+        metadata,
+        oriented,
+        mut resizer,
+    } = decode_and_prepare(source, tier.longest_edge())?;
+    let hash = if oriented.width().max(oriented.height()) <= HASH_SIZE {
+        oriented.to_rgba8()
+    } else {
+        let size = fitted_size(oriented.width(), oriented.height(), HASH_SIZE);
+        resize(&mut resizer, &oriented, size)?.into_rgba8()
+    };
+    let thumbhash =
+        thumbhash::rgba_to_thumb_hash(hash.width() as usize, hash.height() as usize, hash.as_raw());
+    Ok(ImagePreview {
+        metadata: ImageMetadata {
+            thumbhash,
+            ..metadata
+        },
+        bytes: encode_derivative(oriented)?,
+    })
+}
+
+struct PreparedImage {
+    metadata: ImageMetadata,
+    oriented: DynamicImage,
+    resizer: Resizer,
+}
+
+fn decode_and_prepare<R: Read + Seek>(
+    mut source: R,
+    target_edge: u16,
+) -> Result<PreparedImage, LomoError> {
     let size_bytes = source
         .seek(SeekFrom::End(0))
         .map_err(|error| input_error(&error))?;
@@ -80,7 +130,10 @@ pub fn derive_image<R: Read + Seek>(mut source: R) -> Result<ImageDerivatives, L
         height,
         transform,
         pixels,
-    } = decode_image(reader)?;
+    } = decode_image(reader, target_edge)?;
+    // Reduced JPEG dimensions round up independently. Use the original aspect ratio
+    // to size the tier, then rotate the finished pixels and their display geometry.
+    let target = fitted_size(width, height, u32::from(target_edge));
     let orientation = transform.to_exif();
     let (width, height) = if orientation >= 5 {
         (height, width)
@@ -88,33 +141,27 @@ pub fn derive_image<R: Read + Seek>(mut source: R) -> Result<ImageDerivatives, L
         (width, height)
     };
     let mut resizer = Resizer::new();
-    let mut preview = {
-        if pixels.width().max(pixels.height()) <= PREVIEW_SIZE {
-            pixels
-        } else {
-            let reduced = shrink(&mut resizer, &pixels, PREVIEW_SIZE)?;
-            drop(pixels);
-            reduced
-        }
+    let mut oriented = if (pixels.width(), pixels.height()) == target {
+        pixels
+    } else {
+        let reduced = resize(&mut resizer, &pixels, target)?;
+        drop(pixels);
+        reduced
     };
     let content_hash = source.finish().map_err(|error| input_error(&error))?;
     resizer.reset_internal_buffers();
-    preview.apply_orientation(transform);
-    let grid = shrink(&mut resizer, &preview, GRID_SIZE)?;
-    let hash = shrink(&mut resizer, &grid, HASH_SIZE)?.into_rgba8();
-    let thumbhash =
-        thumbhash::rgba_to_thumb_hash(hash.width() as usize, hash.height() as usize, hash.as_raw());
-    Ok(ImageDerivatives {
+    oriented.apply_orientation(transform);
+    Ok(PreparedImage {
         metadata: ImageMetadata {
             content_blake3: content_hash.to_hex().to_string(),
             size_bytes,
             width,
             height,
             orientation,
-            thumbhash,
+            thumbhash: Vec::new(),
         },
-        grid_webp: webp(grid)?,
-        preview_webp: webp(preview)?,
+        oriented,
+        resizer,
     })
 }
 
@@ -125,10 +172,13 @@ struct DecodedImage {
     pixels: DynamicImage,
 }
 
-fn decode_image<R: BufRead + Seek>(mut reader: ImageReader<R>) -> Result<DecodedImage, LomoError> {
+fn decode_image<R: BufRead + Seek>(
+    mut reader: ImageReader<R>,
+    target_edge: u16,
+) -> Result<DecodedImage, LomoError> {
     if reader.format() == Some(ImageFormat::Jpeg) {
         let mut input = reader.into_inner();
-        if let Some(decoded) = decode_reduced_jpeg(&mut input)? {
+        if let Some(decoded) = decode_reduced_jpeg(&mut input, target_edge)? {
             return Ok(decoded);
         }
         input.rewind().map_err(|error| input_error(&error))?;
@@ -161,7 +211,10 @@ fn decode_image<R: BufRead + Seek>(mut reader: ImageReader<R>) -> Result<Decoded
     })
 }
 
-fn decode_reduced_jpeg(source: impl Read) -> Result<Option<DecodedImage>, LomoError> {
+fn decode_reduced_jpeg(
+    source: impl Read,
+    target_edge: u16,
+) -> Result<Option<DecodedImage>, LomoError> {
     let jpeg_error =
         |error: &jpeg_decoder::Error| validation("image_preview_decode", &error.to_string());
     let mut decoder = JpegDecoder::new(source);
@@ -182,18 +235,16 @@ fn decode_reduced_jpeg(source: impl Read) -> Result<Option<DecodedImage>, LomoEr
             "JPEG dimensions exceed the preview budget",
         ));
     }
-    if longest <= PREVIEW_SIZE
+    if longest <= u32::from(target_edge)
         || info.coding_process != CodingProcess::DctSequential
         || !matches!(info.pixel_format, PixelFormat::RGB24 | PixelFormat::L8)
     {
         return Ok(None);
     }
-    let reduced_target = |axis: u32| -> Result<u16, LomoError> {
-        u16::try_from((axis * PREVIEW_SIZE / longest).max(1))
-            .map_err(|error| validation("image_preview_decode_size", &error.to_string()))
-    };
+    // jpeg-decoder stops when either axis reaches its requested size. A rounded
+    // short edge can satisfy that check while the long edge is still too small.
     let (scaled_width, scaled_height) = decoder
-        .scale(reduced_target(width)?, reduced_target(height)?)
+        .scale(target_edge, target_edge)
         .map_err(|error| jpeg_error(&error))?;
     let budget = usize::try_from(MAX_DECODE_BYTES)
         .map_err(|error| validation("image_preview_decode_size", &error.to_string()))?;
@@ -300,17 +351,22 @@ impl<R: Seek> Seek for DigestedImageSource<R> {
     }
 }
 
-fn shrink(
+fn fitted_size(width: u32, height: u32, limit: u32) -> (u32, u32) {
+    let longest = width.max(height);
+    if longest <= limit {
+        return (width, height);
+    }
+    (
+        (width * limit / longest).max(1),
+        (height * limit / longest).max(1),
+    )
+}
+
+fn resize(
     resizer: &mut Resizer,
     image: &DynamicImage,
-    limit: u32,
+    (width, height): (u32, u32),
 ) -> Result<DynamicImage, LomoError> {
-    let longest = image.width().max(image.height());
-    if longest <= limit {
-        return Ok(image.clone());
-    }
-    let width = (image.width() * limit / longest).max(1);
-    let height = (image.height() * limit / longest).max(1);
     let mut target = DynamicImage::new(width, height, image.color());
     let options =
         ResizeOptions::new().resize_alg(ResizeAlg::SuperSampling(FilterType::Bilinear, 2));
@@ -351,18 +407,43 @@ pub fn image_capture_date(source: impl Read + Seek) -> Result<Option<(u16, u8, u
     Ok(None)
 }
 
-fn webp(image: DynamicImage) -> Result<Vec<u8>, LomoError> {
-    let image = image.into_rgba8();
+fn encode_derivative(image: DynamicImage) -> Result<Vec<u8>, LomoError> {
     let mut bytes = Vec::new();
-    WebPEncoder::new_lossless(&mut bytes)
-        .write_image(
-            image.as_raw(),
-            image.width(),
-            image.height(),
-            image::ExtendedColorType::Rgba8,
-        )
-        .map_err(|error| storage("image_preview_encode", &error.to_string()))?;
+    if has_transparency(&image) {
+        let rgba = image.into_rgba8();
+        WebPEncoder::new_lossless(&mut bytes)
+            .write_image(
+                rgba.as_raw(),
+                rgba.width(),
+                rgba.height(),
+                image::ExtendedColorType::Rgba8,
+            )
+            .map_err(|error| storage("image_preview_encode", &error.to_string()))?;
+    } else {
+        let rgb = image.into_rgb8();
+        JpegEncoder::new_with_quality(&mut bytes, JPEG_QUALITY)
+            .encode(
+                rgb.as_raw(),
+                rgb.width(),
+                rgb.height(),
+                image::ExtendedColorType::Rgb8,
+            )
+            .map_err(|error| storage("image_preview_encode", &error.to_string()))?;
+    }
     Ok(bytes)
+}
+
+fn has_transparency(image: &DynamicImage) -> bool {
+    if !image.color().has_alpha() {
+        return false;
+    }
+    if let Some(rgba) = image.as_rgba8() {
+        return rgba.pixels().any(|pixel| pixel.0[3] < u8::MAX);
+    }
+    if let Some(luma_alpha) = image.as_luma_alpha8() {
+        return luma_alpha.pixels().any(|pixel| pixel.0[1] < u8::MAX);
+    }
+    image.to_rgba8().pixels().any(|pixel| pixel.0[3] < u8::MAX)
 }
 
 fn input_error(error: &io::Error) -> LomoError {

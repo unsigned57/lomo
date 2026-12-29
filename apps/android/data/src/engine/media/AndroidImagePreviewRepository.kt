@@ -16,12 +16,14 @@ import kotlinx.coroutines.withContext
 import java.io.FileNotFoundException
 import java.io.IOException
 
+private const val IMAGE_PREVIEW_IO_PARALLELISM = 4
+
 internal class AndroidImagePreviewRepository(
     private val resolver: ContentResolver,
     private val bridge: MediaNativeBridge,
     dispatcherProvider: DispatcherProvider,
 ) : ImagePreviewRepository {
-    private val io = dispatcherProvider.io.limitedParallelism(1)
+    private val io = dispatcherProvider.io.limitedParallelism(IMAGE_PREVIEW_IO_PARALLELISM)
 
     override suspend fun load(location: StorageLocation, tier: ImagePreviewTier): ImagePreview? = withContext(io) {
         val uri = location.raw.toUri()
@@ -46,7 +48,7 @@ internal class AndroidImagePreviewRepository(
             width = result.width.toInt(),
             height = result.height.toInt(),
             thumbHash = result.thumbhash,
-            webp = result.webp,
+            bytes = result.bytes,
         )
     }
 

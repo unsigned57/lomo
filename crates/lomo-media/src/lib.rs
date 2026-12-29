@@ -43,7 +43,8 @@ pub use stage::{
 };
 
 pub use thumbnail::{
-    ImageDerivatives, ImageMetadata, derive_image, image_capture_date, thumbhash_placeholder_argb,
+    ImageMetadata, ImagePreview, ImagePreviewTier, derive_image_tier, image_capture_date,
+    thumbhash_placeholder_argb,
 };
 
 use lomo_core::{ErrorCategory, LomoError};

@@ -3,11 +3,11 @@ package com.lomo.ui.component.image
 import androidx.compose.foundation.Image
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.key
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.ColorFilter
@@ -16,6 +16,8 @@ import androidx.compose.ui.graphics.painter.Painter
 import androidx.compose.ui.layout.ContentScale
 import coil3.compose.AsyncImagePainter
 import coil3.compose.rememberAsyncImagePainter
+
+private class LastImage(var painter: Painter? = null)
 
 /**
  * Remembers the most recent painter that successfully resolved for [modelKey].
@@ -31,14 +33,13 @@ import coil3.compose.rememberAsyncImagePainter
  */
 @Composable
 fun rememberRetainedSuccessPainter(modelKey: Any?, state: AsyncImagePainter.State): Painter? {
-    var retained by remember(modelKey) { mutableStateOf<Painter?>(null) }
-    val successPainter = (state as? AsyncImagePainter.State.Success)?.painter
-    LaunchedEffect(modelKey, successPainter) {
-        if (successPainter != null) {
-            retained = successPainter
-        }
+    val retained = remember(modelKey) { LastImage() }
+    val success = (state as? AsyncImagePainter.State.Success)?.painter
+    if (success != null && retained.painter !== success) {
+        // State transitions drive composition. Caching the painter needs no second recomposition.
+        SideEffect { retained.painter = success }
     }
-    return retained
+    return success ?: retained.painter
 }
 
 /**
@@ -59,14 +60,15 @@ fun RetainedAsyncImage(
     alignment: Alignment = Alignment.Center,
     alpha: Float = DefaultAlpha,
     colorFilter: ColorFilter? = null,
+    retentionKey: Any? = model,
     onState: ((AsyncImagePainter.State) -> Unit)? = null,
 ) {
-    val painter = rememberAsyncImagePainter(model)
-    val state by painter.state.collectAsState()
-    val retainedSuccessPainter = rememberRetainedSuccessPainter(modelKey = model, state = state)
-
-    LaunchedEffect(state) {
-        onState?.invoke(state)
+    val identity = if (model == null) null else retentionKey
+    val painter = key(identity) { rememberAsyncImagePainter(model) }
+    val state by key(identity) { painter.state.collectAsState() }
+    val retainedSuccessPainter = rememberRetainedSuccessPainter(identity, state)
+    if (onState != null) {
+        LaunchedEffect(identity, state) { onState(state) }
     }
 
     val source =

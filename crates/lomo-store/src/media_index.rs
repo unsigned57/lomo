@@ -1,11 +1,10 @@
 use lomo_core::LomoError;
-use lomo_media::{ImageDerivatives, ImageMetadata};
+use lomo_media::ImageMetadata;
 use rusqlite::{OptionalExtension, params};
 
 use crate::{
     Store,
-    error::{from_sqlite, storage, validation},
-    thumbnail_cache::ThumbnailCache,
+    error::{from_sqlite, validation},
 };
 
 pub const MEDIA_INDEX_DDL: &str = r"
@@ -201,102 +200,70 @@ pub fn lookup_locations(
     Ok(matches)
 }
 
-/// Selects the encoded thumbnail sent across the presentation boundary.
-#[derive(Clone, Copy)]
-pub enum ImagePreviewTier {
-    Grid,
-    Preview,
-}
-
-/// A projected image record and the requested WebP tier.
-pub struct CachedImagePreview {
-    pub metadata: ImageMetadata,
-    pub webp: Vec<u8>,
+/// Looks up cached image metadata by source witness on any readable SQLite connection.
+///
+/// # Errors
+/// Returns projection errors if SQLite cannot query `media_index`.
+pub fn lookup_media_index(
+    connection: &rusqlite::Connection,
+    source_key: &str,
+    size: u64,
+    source_stamp: &str,
+) -> Result<Option<ImageMetadata>, LomoError> {
+    connection
+        .query_row(
+            "SELECT content_blake3, width, height, orientation, thumbhash
+             FROM media_index WHERE source_key = ?1 AND size_bytes = ?2 AND source_stamp = ?3",
+            params![source_key, sqlite_size(size)?, source_stamp],
+            |row| {
+                Ok(ImageMetadata {
+                    content_blake3: row.get(0)?,
+                    size_bytes: size,
+                    width: row.get(1)?,
+                    height: row.get(2)?,
+                    orientation: row.get(3)?,
+                    thumbhash: row.get(4)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(|error| from_sqlite(&error))
 }
 
 impl Store {
-    /// Retrieves the cached derivative only when its source witness matches.
+    /// Records observed image metadata without holding the store lock during thumbnail file I/O.
     ///
     /// # Errors
-    /// Returns projection errors if SQLite cannot read or touch the entry.
-    pub fn cached_image_preview(
-        &mut self,
-        source_key: &str,
-        size: u64,
-        source_stamp: &str,
-        tier: ImagePreviewTier,
-        now_ms: i64,
-    ) -> Result<Option<CachedImagePreview>, LomoError> {
-        let hit = self
-            .opened
-            .connection
-            .query_row(
-                "SELECT content_blake3, width, height, orientation, thumbhash
-                 FROM media_index WHERE source_key = ?1 AND size_bytes = ?2 AND source_stamp = ?3",
-                params![source_key, sqlite_size(size)?, source_stamp],
-                |row| {
-                    Ok(ImageMetadata {
-                        content_blake3: row.get(0)?,
-                        size_bytes: size,
-                        width: row.get(1)?,
-                        height: row.get(2)?,
-                        orientation: row.get(3)?,
-                        thumbhash: row.get(4)?,
-                    })
-                },
-            )
-            .optional()
-            .map_err(|error| from_sqlite(&error))?;
-        let Some(metadata) = hit else {
-            return Ok(None);
-        };
-        let webp = self
-            .thumbnail_cache()?
-            .read(&metadata.content_blake3, tier, now_ms)?;
-        Ok(webp.map(|webp| CachedImagePreview { metadata, webp }))
-    }
-
-    /// Publishes both generated tiers under a quota-bound claim and records observed metadata.
-    ///
-    /// # Errors
-    /// Returns projection errors if either the cache write or quota enforcement fails.
-    pub fn cache_image_preview(
+    /// Returns projection errors if SQLite cannot upsert `media_index`.
+    pub fn upsert_media_index(
         &mut self,
         source_key: &str,
         source_stamp: &str,
-        derived: &ImageDerivatives,
-        now_ms: i64,
+        facts: &ImageMetadata,
     ) -> Result<(), LomoError> {
-        self.thumbnail_cache()?.put(derived, now_ms)?;
-        let facts = &derived.metadata;
-        self.opened.connection.execute(
-            "INSERT INTO media_index
-             (source_key, size_bytes, source_stamp, content_blake3, width, height, orientation, thumbhash)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-             ON CONFLICT(source_key) DO UPDATE SET size_bytes = excluded.size_bytes,
-                 source_stamp = excluded.source_stamp, content_blake3 = excluded.content_blake3,
-                 width = excluded.width, height = excluded.height, orientation = excluded.orientation,
-                 thumbhash = excluded.thumbhash",
-            params![source_key, sqlite_size(facts.size_bytes)?, source_stamp, facts.content_blake3, facts.width,
-                    facts.height, facts.orientation, facts.thumbhash],
-        ).map(|_| ()).map_err(|error| from_sqlite(&error))
-    }
-
-    fn thumbnail_cache(&mut self) -> Result<&mut ThumbnailCache, LomoError> {
-        let present = self
-            .thumbnail_cache
-            .as_ref()
-            .map(ThumbnailCache::catalog_exists)
-            .transpose()?;
-        if present != Some(true) {
-            self.thumbnail_cache = Some(ThumbnailCache::open(&self.opened.database_path)?);
-        }
-        self.thumbnail_cache.as_mut().ok_or_else(|| {
-            storage(
-                "thumbnail_cache_missing",
-                "thumbnail catalogue did not open",
+        self.opened
+            .connection
+            .execute(
+                "INSERT INTO media_index
+                 (source_key, size_bytes, source_stamp, content_blake3, width, height, orientation, thumbhash)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                 ON CONFLICT(source_key) DO UPDATE SET size_bytes = excluded.size_bytes,
+                     source_stamp = excluded.source_stamp, content_blake3 = excluded.content_blake3,
+                     width = excluded.width, height = excluded.height, orientation = excluded.orientation,
+                     thumbhash = excluded.thumbhash",
+                params![
+                    source_key,
+                    sqlite_size(facts.size_bytes)?,
+                    source_stamp,
+                    facts.content_blake3,
+                    facts.width,
+                    facts.height,
+                    facts.orientation,
+                    facts.thumbhash
+                ],
             )
-        })
+            .map(|_| ())
+            .map_err(|error| from_sqlite(&error))
     }
 }
 

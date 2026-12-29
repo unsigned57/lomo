@@ -10,8 +10,8 @@ mod tests {
 
     use lomo_core::ErrorCategory;
     use lomo_store::{
-        ImagePreviewTier, MediaLocation, OpenIntegrityMode, STORE_SCHEMA_VERSION, SafDocCacheEntry,
-        SafDocCacheStore, SafProjectionRebuild, Store, open_store, open_store_with_integrity,
+        MediaLocation, OpenIntegrityMode, STORE_SCHEMA_VERSION, SafDocCacheEntry, SafDocCacheStore,
+        SafProjectionRebuild, Store, open_store, open_store_with_integrity,
     };
     use rusqlite::Connection;
     use tempfile::tempdir;
@@ -89,7 +89,7 @@ mod tests {
         let store = Store::open(dir.path()).expect("new store");
         let db_path = store.open_info().database_path;
         drop(store);
-        let raw = Connection::open(db_path).expect("open raw database");
+        let raw = Connection::open(&db_path).expect("open raw database");
         raw.execute_batch(
             "DROP TABLE media_index; DROP TABLE IF EXISTS media_thumbnail; DROP TABLE IF EXISTS media_thumbnail_quota;
              PRAGMA user_version = 24;",
@@ -106,31 +106,79 @@ mod tests {
             orientation: 6,
             thumbhash: vec![2, 3],
         };
-        let image = lomo_media::ImageDerivatives {
-            metadata,
-            grid_webp: vec![11],
-            preview_webp: vec![22],
-        };
+        let thumbnails = lomo_store::ThumbnailCache::open(&db_path).expect("open cache");
+        let tiers = [
+            (lomo_media::ImagePreviewTier::Grid, [11]),
+            (lomo_media::ImagePreviewTier::Preview, [22]),
+        ];
+        for (tier, bytes) in tiers {
+            thumbnails
+                .put_tier(&metadata.content_blake3, tier, &bytes, 1)
+                .expect("publish tier");
+        }
         store
-            .cache_image_preview("images/photo.jpg", "99", &image, 1)
-            .expect("cache preview");
+            .upsert_media_index("images/photo.jpg", "99", &metadata)
+            .expect("record source witness");
+        drop(thumbnails);
         drop(store);
 
-        let mut store = Store::open(dir.path()).expect("reopen projection");
-        let grid = store
-            .cached_image_preview("images/photo.jpg", 100, "99", ImagePreviewTier::Grid, 2)
-            .expect("query grid")
-            .expect("grid was persisted");
-        assert_eq!(grid.metadata, image.metadata);
-        assert_eq!(grid.webp, vec![11]);
-        let preview = store
-            .cached_image_preview("images/photo.jpg", 100, "99", ImagePreviewTier::Preview, 3)
-            .expect("query preview")
-            .expect("preview was persisted");
-        assert_eq!(preview.webp, vec![22]);
+        let reader = lomo_store::StoreReader::open(dir.path()).expect("reopen projection");
+        let observed = reader
+            .lookup_media_index("images/photo.jpg", 100, "99")
+            .expect("query image metadata")
+            .expect("source was persisted");
+        assert_eq!(observed, metadata);
+        let reopened = lomo_store::ThumbnailCache::open(&db_path).expect("reopen cache");
+        for (tier, bytes) in tiers {
+            let result = reopened
+                .read(&observed.content_blake3, tier, 2)
+                .expect("query requested preview tier")
+                .expect("tier was persisted");
+            assert_eq!(result, bytes);
+        }
+        drop(reopened);
+        // The previous cache could index a low-resolution JPEG under both tier keys.
+        // An upgrade must reject those bytes even when the replacement has the same length.
+        let catalog = Connection::open(db_path.with_file_name("thumbs").join("index.db"))
+            .expect("open derivative catalog");
+        catalog
+            .pragma_update(None, "user_version", 2)
+            .expect("restore v2 catalog");
+        drop(catalog);
+        let upgraded = lomo_store::ThumbnailCache::open(&db_path).expect("upgrade derivatives");
+        for (tier, _) in tiers {
+            assert!(
+                upgraded
+                    .read(&metadata.content_blake3, tier, 3)
+                    .expect("read legacy preview")
+                    .is_none()
+            );
+        }
+        let grid = lomo_media::ImagePreviewTier::Grid;
+        upgraded
+            .put_tier(&metadata.content_blake3, grid, &[33], 4)
+            .expect("publish current grid");
+        drop(upgraded);
+        let current = lomo_store::ThumbnailCache::open(&db_path).expect("reopen current catalog");
+        assert_eq!(
+            current
+                .read(&metadata.content_blake3, grid, 5)
+                .expect("read new grid"),
+            Some(vec![33])
+        );
         assert!(
-            store
-                .cached_image_preview("images/photo.jpg", 100, "101", ImagePreviewTier::Grid, 4)
+            current
+                .read(
+                    &metadata.content_blake3,
+                    lomo_media::ImagePreviewTier::Preview,
+                    5
+                )
+                .expect("read absent preview")
+                .is_none()
+        );
+        assert!(
+            reader
+                .lookup_media_index("images/photo.jpg", 100, "101")
                 .expect("query changed source")
                 .is_none()
         );

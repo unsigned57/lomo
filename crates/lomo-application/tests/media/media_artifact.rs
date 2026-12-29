@@ -55,7 +55,7 @@ mod tests {
             .expect("stat original")
             .modified()
             .expect("mtime");
-        let tier = lomo_store::ImagePreviewTier::Grid;
+        let tier = lomo_application::ImagePreviewTier::Grid;
         let original = ctx
             .session
             .image_preview("image.png", &path, tier)

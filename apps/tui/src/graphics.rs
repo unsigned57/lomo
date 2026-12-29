@@ -377,7 +377,7 @@ pub fn load_image(
         .session
         .image_preview_from_file(path.as_str(), file, tier)?;
     prepare_image(
-        &preview.webp,
+        &preview.bytes,
         request.columns,
         request.rows,
         &request.picker,
