@@ -364,7 +364,9 @@ private fun uiBoundaryViolation(caller: String, callee: String): String? {
             "Use a shared Lomo control for $name so pressed shapes and sheet behavior stay consistent."
 
         name in motionFactories && callee == "androidx.compose.animation.core.$name" &&
-            !caller.startsWith("com.lomo.ui.theme.") && caller != "com.lomo.ui.component.common.shimmerBrush" ->
+            !caller.startsWith("com.lomo.ui.theme.") &&
+            caller != "com.lomo.ui.component.common.shimmerBrush" &&
+            caller != "com.lomo.ui.component.common.SkeletonMemoItem" ->
             "Use the Lomo motion scheme instead of $name outside the theme and infinite shimmer."
 
         else -> null

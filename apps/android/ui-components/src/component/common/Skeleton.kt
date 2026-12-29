@@ -21,9 +21,11 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.unit.dp
 import com.lomo.ui.theme.AppShapes
 
@@ -67,7 +69,45 @@ fun shimmerBrush(showShimmer: Boolean = true, targetValue: Float = DEFAULT_SHIMM
 }
 
 @Composable
-fun SkeletonMemoItem(modifier: Modifier = Modifier, brush: Brush = shimmerBrush()) {
+fun SkeletonMemoItem(modifier: Modifier = Modifier, brush: Brush? = null) {
+    val colorScheme = MaterialTheme.colorScheme
+    val shimmerColors = androidx.compose.runtime.remember(colorScheme) {
+        listOf(
+            SkeletonTokens.shimmerHighlightColor(colorScheme),
+            colorScheme.surfaceContainerHighest,
+            SkeletonTokens.shimmerHighlightColor(colorScheme),
+        )
+    }
+    val shimmerModifier = if (brush != null) {
+        Modifier.background(brush)
+    } else {
+        val transition = rememberInfiniteTransition(label = "shimmer")
+        val translateState = transition.animateFloat(
+            initialValue = 0f,
+            targetValue = DEFAULT_SHIMMER_TARGET,
+            animationSpec = infiniteRepeatable(
+                animation = tween(SHIMMER_DURATION_MILLIS),
+                repeatMode = RepeatMode.Restart,
+            ),
+            label = "shimmer",
+        )
+        Modifier
+            .clip(AppShapes.ExtraSmall)
+            .drawWithCache {
+                val baseBrush = Brush.linearGradient(
+                    colors = shimmerColors,
+                    start = Offset(-DEFAULT_SHIMMER_TARGET, -DEFAULT_SHIMMER_TARGET),
+                    end = Offset.Zero,
+                )
+                onDrawBehind {
+                    val offset = translateState.value
+                    drawRect(color = shimmerColors[0])
+                    translate(left = offset, top = offset) {
+                        drawRect(brush = baseBrush, topLeft = Offset(-offset, -offset), size = size)
+                    }
+                }
+            }
+    }
     Card(
         modifier = modifier.fillMaxWidth(),
         shape = AppShapes.Medium, // Match MemoCard shape
@@ -84,7 +124,7 @@ fun SkeletonMemoItem(modifier: Modifier = Modifier, brush: Brush = shimmerBrush(
                     Modifier
                         .size(width = 80.dp, height = 14.dp)
                         .clip(SkeletonTokens.LineShape)
-                        .background(brush),
+                        .then(shimmerModifier),
                 )
             }
 
@@ -95,7 +135,7 @@ fun SkeletonMemoItem(modifier: Modifier = Modifier, brush: Brush = shimmerBrush(
                     .fillMaxWidth(PRIMARY_CONTENT_WIDTH_FRACTION)
                     .height(16.dp)
                     .clip(SkeletonTokens.LineShape)
-                    .background(brush),
+                    .then(shimmerModifier),
             )
             Box(
                 modifier =
@@ -103,7 +143,7 @@ fun SkeletonMemoItem(modifier: Modifier = Modifier, brush: Brush = shimmerBrush(
                     .fillMaxWidth(SECONDARY_CONTENT_WIDTH_FRACTION)
                     .height(16.dp)
                     .clip(SkeletonTokens.LineShape)
-                    .background(brush),
+                    .then(shimmerModifier),
             )
 
             // Footer (Actions)
@@ -116,14 +156,14 @@ fun SkeletonMemoItem(modifier: Modifier = Modifier, brush: Brush = shimmerBrush(
                     Modifier
                         .size(24.dp)
                         .clip(SkeletonTokens.ActionShape)
-                        .background(brush),
+                        .then(shimmerModifier),
                 )
                 Box(
                     modifier =
                     Modifier
                         .size(24.dp)
                         .clip(SkeletonTokens.ActionShape)
-                        .background(brush),
+                        .then(shimmerModifier),
                 )
             }
         }

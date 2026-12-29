@@ -1,32 +1,35 @@
 package com.lomo.ui.component.common
 
-/** One coordinate transform for retained rows, source accesses and placeholder ranks. */
+import androidx.compose.runtime.Immutable
+
+/** Only retained exits change the mapping between lazy list ranks and the paging source. */
+@Immutable
 class LomoListRenderWindow(
     sourceItemCount: Int,
-    val startIndex: Int,
+    private val startIndex: Int,
     sourceKeys: List<String>,
     renderKeys: List<String>,
 ) {
-    private val sourceRanks = sourceKeys.mapIndexed { index, key -> key to startIndex + index }.toMap()
-    private val renderedSourceRanks = renderKeys.map { sourceRanks[it] }
     private val retainedCount = renderKeys.size - sourceKeys.size
     val itemCount: Int = sourceItemCount + retainedCount
+    private val renderedSourceRanks: List<Int?>
 
     init {
         require(startIndex >= 0 && sourceItemCount >= startIndex + sourceKeys.size) {
             "Source window must fit inside the source item count"
         }
-        require(retainedCount >= 0 && renderKeys.toSet().containsAll(sourceKeys)) {
+        val ranks = HashMap<String, Int>(sourceKeys.size)
+        sourceKeys.forEachIndexed { index, key -> ranks[key] = startIndex + index }
+        require(retainedCount >= 0 && renderKeys.toSet().containsAll(ranks.keys)) {
             "Exit presentation must retain every source row"
         }
+        renderedSourceRanks = renderKeys.map { ranks[it] }
     }
 
-    fun sourceIndexAt(renderIndex: Int): Int? {
-        if (renderIndex !in 0 until itemCount) return null
-        return when {
-            renderIndex < startIndex -> renderIndex
-            renderIndex < startIndex + renderedSourceRanks.size -> renderedSourceRanks[renderIndex - startIndex]
-            else -> renderIndex - retainedCount
-        }
+    fun sourceIndexAt(renderIndex: Int): Int? = when {
+        renderIndex !in 0 until itemCount -> null
+        renderIndex < startIndex -> renderIndex
+        renderIndex < startIndex + renderedSourceRanks.size -> renderedSourceRanks[renderIndex - startIndex]
+        else -> renderIndex - retainedCount
     }
 }

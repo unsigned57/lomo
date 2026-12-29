@@ -14,7 +14,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -55,8 +54,8 @@ import kotlinx.collections.immutable.persistentListOf
 import kotlinx.collections.immutable.toImmutableList
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import timber.log.Timber
@@ -98,11 +97,6 @@ internal fun MainScreen(
     RecoveryDiagnosticExportEffect(
         diagnosticBindings = mainBindings.diagnosticExport,
         snackbarHostState = hostState.snackbarHostState,
-    )
-    MainScreenVisiblePreviewPrefetchEffect(
-        listState = hostState.listState,
-        pagedUiMemos = resolvedPagedUiMemos,
-        onPrefetchPreviews = viewModel::prefetchVisiblePreviews,
     )
     val unknownErrorMessage = stringResource(R.string.error_unknown)
     val memoNotFoundMessage = stringResource(R.string.main_list_focus_memo_missing)
@@ -154,7 +148,6 @@ internal fun MainScreen(
         conflictController = conflictViewModel.dialogController,
         stateBindings = conflictStateViewModel.hostBindings,
     )
-    MainScreenFullyDrawnEffect(pagedUiMemos = resolvedPagedUiMemos)
     MainScreenContentHost(
         screenState = screenState,
         pagedUiMemos = resolvedPagedUiMemos,
@@ -226,41 +219,6 @@ private fun RecoveryDiagnosticExportEffect(
         pendingReport = event.payload
         launcher.launch(event.payload.fileName)
         diagnosticBindings.onConsumeDiagnosticExport(event.id)
-    }
-}
-
-@Composable
-private fun MainScreenVisiblePreviewPrefetchEffect(
-    listState: androidx.compose.foundation.lazy.LazyListState,
-    pagedUiMemos: LazyPagingItems<MemoUiModel>,
-    onPrefetchPreviews: suspend (List<Memo>) -> Unit,
-) {
-    val latestOnPrefetch by rememberUpdatedState(onPrefetchPreviews)
-    LaunchedEffect(listState, pagedUiMemos) {
-        snapshotFlow {
-            val layoutInfo = listState.layoutInfo
-            val first = listState.firstVisibleItemIndex
-            val count = layoutInfo.visibleItemsInfo.size
-            Triple(first, count, pagedUiMemos.itemCount)
-        }.distinctUntilChanged()
-            .collectLatest { (firstVisible, visibleCount, _) ->
-                val snapshot = pagedUiMemos.itemSnapshotList
-                val snapshotSize = snapshot.size
-                if (snapshotSize == 0) return@collectLatest
-                val windowStart = firstVisible.coerceIn(0, snapshotSize - 1)
-                val windowEnd =
-                    (firstVisible + maxOf(visibleCount, DEFAULT_MAIN_LIST_PAGE_SIZE) + 16)
-                        .coerceAtMost(snapshotSize)
-                val windowMemos =
-                    buildList {
-                        for (index in windowStart until windowEnd) {
-                            snapshot.getOrNull(index)?.let { add(it.memo) }
-                        }
-                    }
-                if (windowMemos.isNotEmpty()) {
-                    latestOnPrefetch(windowMemos)
-                }
-            }
     }
 }
 
@@ -384,7 +342,6 @@ private fun MainScreenPendingNewMemoCreationEffect(
 internal data class MainScreenUiSnapshot(
     val searchQuery: String,
     val memoListFilter: MemoListFilter,
-    val sidebarUiState: SidebarViewModel.SidebarUiState,
     val calendarHeatmapThresholds: CalendarHeatmapThresholds,
     val showInputHints: Boolean,
     val doubleTapEditEnabled: Boolean,
@@ -520,7 +477,9 @@ private fun MainScreenEventEffectsSurface(
         is ImageLocationSnapshot.Unavailable -> stringResource(R.string.image_directory_scan_failed)
         ImageLocationSnapshot.Loading, is ImageLocationSnapshot.Ready -> null
     }
-    val editor by editorBindings.state.collectAsStateWithLifecycle()
+    val editorErrorMessage by remember(editorBindings) {
+        editorBindings.state.map { it.errorMessage }.distinctUntilChanged()
+    }.collectAsStateWithLifecycle(initialValue = null)
     val recordingErrorMessage by recordingErrorFlow.collectAsStateWithLifecycle()
     val sharedContentEvents by eventFlows.sharedContentEvents.collectAsStateWithLifecycle()
     val pendingSharedImageEvents by eventFlows.pendingSharedImageEvents.collectAsStateWithLifecycle()
@@ -590,7 +549,7 @@ private fun MainScreenEventEffectsSurface(
         pendingSharedImageEvents = remember(pendingSharedImageEvents) { pendingSharedImageEvents.toImmutableList() },
         imageDirectory = imageDirectory,
         errorMessage = errorMessage ?: imageLocationError,
-        editorErrorMessage = editor.errorMessage,
+        editorErrorMessage = editorErrorMessage,
         recordingErrorMessage = recordingErrorMessage,
         snackbarHostState = snackbarHostState,
         unknownErrorMessage = unknownErrorMessage,

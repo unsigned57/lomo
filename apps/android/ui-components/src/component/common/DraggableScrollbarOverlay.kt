@@ -17,7 +17,6 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.systemGestureExclusion
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.MotionScheme
 import androidx.compose.runtime.Composable
@@ -136,10 +135,12 @@ internal fun BoxScope.DraggableScrollbarOverlay(
             isScrollInProgress = isScrollInProgress,
             recentlyScrolled = recentlyScrolled,
         )
-    val thumbWidth by rememberAnimatedThumbWidth(isThumbDragged = isThumbDragged)
-    val thumbAlpha by rememberDraggableScrollbarThumbAlpha(visualState = visualState)
+    val thumbWidthState = rememberAnimatedThumbWidth(isThumbDragged = isThumbDragged)
+    val thumbAlphaState = rememberDraggableScrollbarThumbAlpha(visualState = visualState)
     val thumbColor = MaterialTheme.colorScheme.onSurface
     val haptics = LocalAppHapticFeedback.current
+    val lastSettledOffsetHolder = remember { FloatArray(1) }
+    val snapNextIdleSettlement = remember { booleanArrayOf(false) }
 
     AnimatedVisibility(
         visible = visible,
@@ -155,32 +156,17 @@ internal fun BoxScope.DraggableScrollbarOverlay(
         exit = draggableScrollbarFadeOutTransition(componentMotion),
     ) {
         val resolvedThumbExtentPx = thumbExtentPx.coerceIn(0f, trackHeightPx)
-        val directOffsetPx = {
-            resolveScrollbarThumbMetrics(
-                trackExtentPx = trackHeightPx,
-                thumbExtentPx = thumbExtentPx,
-                scrollFraction = thumbFraction(),
-            ).thumbOffsetPx
-        }
-        // Keep the settled animatable synchronized with direct scroll/drag motion so drag release
-        // glides from the finger's exact offset with a non-overshooting layout spring.
-        val settledOffsetPx by rememberScrollbarThumbOffset(
-            targetOffsetPx = {
-                if (isThumbDragged) draggedThumbOffsetPx else directOffsetPx()
-            },
+        val displayedThumbOffsetPx = rememberDraggableScrollbarDisplayedOffset(
+            trackHeightPx = trackHeightPx,
+            thumbExtentPx = thumbExtentPx,
+            isThumbDragged = isThumbDragged,
+            isScrollInProgress = isScrollInProgress,
+            draggedThumbOffsetPx = draggedThumbOffsetPx,
+            thumbFraction = thumbFraction,
+            lastSettledOffsetHolder = lastSettledOffsetHolder,
+            snapNextIdleSettlement = snapNextIdleSettlement,
             animationSpec = layoutMotion.fastSpatialSpec(),
-            snapToTarget = { isThumbDragged || isScrollInProgress },
         )
-        // Read offsets in draw/layout so scroll motion never recomposes the overlay or host.
-        val displayedThumbOffsetPx = {
-            resolveDisplayedThumbOffsetPx(
-                isThumbDragged = isThumbDragged,
-                isScrollInProgress = isScrollInProgress,
-                draggedThumbOffsetPx = draggedThumbOffsetPx,
-                directThumbOffsetPx = directOffsetPx(),
-                settledThumbOffsetPx = settledOffsetPx,
-            )
-        }
         Box(
             modifier =
             Modifier.draggableScrollbarTrackModifier(
@@ -192,10 +178,10 @@ internal fun BoxScope.DraggableScrollbarOverlay(
                 if (size.height <= 0f || size.width <= 0f) {
                     return@Canvas
                 }
-                val thumbWidthPx = thumbWidth.toPx()
+                val thumbWidthPx = thumbWidthState.value.toPx()
                 val cornerPx = thumbWidthPx / 2f
                 drawRoundRect(
-                    color = thumbColor.copy(alpha = thumbAlpha),
+                    color = thumbColor.copy(alpha = thumbAlphaState.value),
                     topLeft = Offset(size.width - thumbWidthPx, displayedThumbOffsetPx()),
                     size = Size(thumbWidthPx, resolvedThumbExtentPx.coerceAtMost(size.height)),
                     cornerRadius = CornerRadius(cornerPx, cornerPx),
@@ -219,6 +205,70 @@ internal fun BoxScope.DraggableScrollbarOverlay(
                 )
             }
         }
+    }
+}
+
+@Composable
+private fun rememberDraggableScrollbarDisplayedOffset(
+    trackHeightPx: Float,
+    thumbExtentPx: Float,
+    isThumbDragged: Boolean,
+    isScrollInProgress: Boolean,
+    draggedThumbOffsetPx: Float,
+    thumbFraction: () -> Float,
+    lastSettledOffsetHolder: FloatArray,
+    snapNextIdleSettlement: BooleanArray,
+    animationSpec: AnimationSpec<Float>,
+): () -> Float {
+    val directOffsetPx = {
+        resolveScrollbarThumbMetrics(
+            trackExtentPx = trackHeightPx,
+            thumbExtentPx = thumbExtentPx,
+            scrollFraction = thumbFraction(),
+        ).thumbOffsetPx
+    }
+    // During free scrolling, avoid emitting per-pixel commands into Animatable.snapTo
+    // (which contends on MutatorMutex); directOffsetPx drives draw/layout directly and the
+    // first idle tick after scrolling snaps straight to directOffsetPx instead of springing
+    // back from the stale pre-scroll position.
+    val settledOffsetPx by rememberScrollbarThumbOffset(
+        targetOffsetPx = {
+            when {
+                isThumbDragged -> {
+                    snapNextIdleSettlement[0] = true
+                    draggedThumbOffsetPx.also { lastSettledOffsetHolder[0] = it }
+                }
+
+                isScrollInProgress -> {
+                    snapNextIdleSettlement[0] = true
+                    lastSettledOffsetHolder[0]
+                }
+
+                else -> directOffsetPx().also { lastSettledOffsetHolder[0] = it }
+            }
+        },
+        animationSpec = animationSpec,
+        snapToTarget = {
+            when {
+                isThumbDragged || isScrollInProgress -> true
+
+                snapNextIdleSettlement[0] -> {
+                    snapNextIdleSettlement[0] = false
+                    true
+                }
+
+                else -> false
+            }
+        },
+    )
+    return {
+        resolveDisplayedThumbOffsetPx(
+            isThumbDragged = isThumbDragged,
+            isScrollInProgress = isScrollInProgress || snapNextIdleSettlement[0],
+            draggedThumbOffsetPx = draggedThumbOffsetPx,
+            directThumbOffsetPx = directOffsetPx(),
+            settledThumbOffsetPx = settledOffsetPx,
+        )
     }
 }
 
@@ -257,7 +307,6 @@ private fun Modifier.draggableScrollbarThumbDragModifier(
         .offset { IntOffset(x = 0, y = thumbOffsetRef.value().roundToInt()) }
         .width(DraggableScrollbarTokens.TouchTargetWidth)
         .height(thumbHeight)
-        .systemGestureExclusion()
         .onGloballyPositioned { thumbCoordinates = it }
         .pointerInput(Unit) {
             awaitEachGesture {

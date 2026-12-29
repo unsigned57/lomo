@@ -37,12 +37,14 @@ import com.lomo.app.feature.memo.memoMenuPreferences
 import com.lomo.app.feature.memo.rememberMemoEditorController
 import com.lomo.domain.model.Memo
 import com.lomo.domain.model.MemoListFilter
-import kotlinx.collections.immutable.toImmutableList
+import com.lomo.ui.benchmark.LocalBenchmarkAnchorConfig
+import kotlinx.collections.immutable.persistentListOf
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import java.time.LocalDate
 
@@ -78,7 +80,6 @@ internal fun collectMainScreenUiSnapshot(
 ): MainScreenUiSnapshot {
     val searchQuery by sidebarBindings.searchQuery.collectAsStateWithLifecycle()
     val memoListFilter by mainFlows.memoListFilter.collectAsStateWithLifecycle()
-    val sidebarUiState by sidebarBindings.sidebarUiState.collectAsStateWithLifecycle()
     val appPreferences by mainFlows.appPreferences.collectAsStateWithLifecycle()
     val uiState by mainFlows.uiState.collectAsStateWithLifecycle()
     val pendingNewMemoCreationEvents by mainFlows.pendingNewMemoCreationEvents.collectAsStateWithLifecycle()
@@ -87,7 +88,6 @@ internal fun collectMainScreenUiSnapshot(
     return MainScreenUiSnapshot(
         searchQuery = searchQuery,
         memoListFilter = memoListFilter,
-        sidebarUiState = sidebarUiState,
         calendarHeatmapThresholds = appPreferences.calendarHeatmapThresholds,
         showInputHints = appPreferences.showInputHints,
         doubleTapEditEnabled = appPreferences.doubleTapEditEnabled,
@@ -149,18 +149,27 @@ internal fun MainScreenDraftAutosaveEffect(
     editorController: com.lomo.app.feature.memo.MemoEditorController,
     onSaveDraft: (String) -> Unit,
 ) {
-    LaunchedEffect(editorController) {
+    val traceRequests = LocalBenchmarkAnchorConfig.current.enabled
+    LaunchedEffect(editorController, traceRequests) {
         snapshotFlow {
             // A pending save owns the text. A late autosave must not recreate its cleared draft.
             val creating = editorController.isVisible && editorController.editingMemo == null
             if (creating && editorController.submission.canDismiss) {
-                editorController.inputValue.text
+                editorController.inputState.text.toString()
             } else {
                 null
             }
         }.debounce(DRAFT_AUTOSAVE_DEBOUNCE_MILLIS)
             .filterNotNull()
-            .collect { text -> onSaveDraft(text) }
+            .collect { text ->
+                // Mark the request after debounce. The asynchronous write can finish later.
+                if (traceRequests) android.os.Trace.beginSection("lomoDraftSaveRequest_${text.length}")
+                try {
+                    onSaveDraft(text)
+                } finally {
+                    if (traceRequests) android.os.Trace.endSection()
+                }
+            }
     }
 }
 
@@ -208,10 +217,9 @@ internal fun MainScreenContentHost(
     lanShareEnabled: Boolean,
     expandCoordinator: MemoListExpandCoordinator? = null,
 ) {
-    val allTags =
-        remember(screenState.sidebarUiState.tags) {
-            screenState.sidebarUiState.tags.map { it.name }.sorted().toImmutableList()
-        }
+    val allTags by remember(sidebarBindings) {
+        sidebarBindings.sidebarUiState.map { it.sortedTagNames }.distinctUntilChanged()
+    }.collectAsStateWithLifecycle(initialValue = persistentListOf())
 
     val onRequireMediaDirectory =
         remember(hostState.editorController, onNavigateToSettings) {
@@ -240,6 +248,7 @@ internal fun MainScreenContentHost(
     ) { showMenu, openEditor ->
         MainScreenNavigationContent(
             screenState = screenState,
+            sidebarUiStateFlow = sidebarBindings.sidebarUiState,
             pagedUiMemos = pagedUiMemos,
             hostState = hostState,
             contentBindings = contentBindings,
@@ -266,6 +275,7 @@ internal fun MainScreenContentHost(
 @Composable
 private fun MainScreenNavigationContent(
     screenState: MainScreenUiSnapshot,
+    sidebarUiStateFlow: StateFlow<SidebarViewModel.SidebarUiState>,
     pagedUiMemos: LazyPagingItems<MemoUiModel>,
     hostState: MainScreenHostState,
     contentBindings: MainContentHostBindings,
@@ -338,6 +348,7 @@ private fun MainScreenNavigationContent(
     ) { actions ->
         MainScreenNavigationRender(
             screenState = screenState,
+            sidebarUiStateFlow = sidebarUiStateFlow,
             pagedUiMemos = pagedUiMemos,
             hostState = hostState,
             listBindings = contentBindings.listRender,
@@ -375,16 +386,40 @@ private fun MainScreenNavigationContent(
  */
 @Composable
 internal fun MainScreenSessionRestoreEffect(sessionRestore: MainSessionRestoreBindings, listState: LazyListState) {
-    // This effect is the only reader and writer of the durable snapshot, so it owns the state.
-    val sessionSnapshot =
-        rememberSaveable(stateSaver = mainListSessionSnapshotSaver) {
-            mutableStateOf(MainListSessionSnapshot.Empty)
-        }
+    // Capture scroll position lazily during save instead of writing a snapshot on every scroll pixel.
+    val restoreSettledHolder = remember { booleanArrayOf(false) }
     val mount by sessionRestore.mount.collectAsStateWithLifecycle()
     val workspacePath = mount.location?.raw
     val searchQuery by sessionRestore.searchQuery.collectAsStateWithLifecycle()
     val memoListFilter by sessionRestore.memoListFilter.collectAsStateWithLifecycle()
     var restoreSettled by remember { mutableStateOf(false) }
+    val lazySaver = remember(listState) {
+        androidx.compose.runtime.saveable.Saver<
+            androidx.compose.runtime.MutableState<MainListSessionSnapshot>,
+            List<Any?>,
+            >(
+            save = { state ->
+                val base = state.value
+                val snapshot = if (restoreSettledHolder[0] && base.workspacePath != null) {
+                    base.copy(
+                        anchorIndex = listState.firstVisibleItemIndex,
+                        anchorOffset = listState.firstVisibleItemScrollOffset,
+                    )
+                } else {
+                    base
+                }
+                with(mainListSessionSnapshotSaver) { save(snapshot) }
+            },
+            restore = { saved ->
+                mutableStateOf(
+                    mainListSessionSnapshotSaver.restore(saved) ?: MainListSessionSnapshot.Empty,
+                )
+            },
+        )
+    }
+    val sessionSnapshot = rememberSaveable(saver = lazySaver) {
+        mutableStateOf(MainListSessionSnapshot.Empty)
+    }
 
     LaunchedEffect(workspacePath) {
         val path = workspacePath ?: return@LaunchedEffect
@@ -410,6 +445,7 @@ internal fun MainScreenSessionRestoreEffect(sessionRestore: MainSessionRestoreBi
 
             MainListSessionRestoreAction.Wait -> Unit
         }
+        restoreSettledHolder[0] = true
         restoreSettled = true
     }
 
@@ -423,23 +459,6 @@ internal fun MainScreenSessionRestoreEffect(sessionRestore: MainSessionRestoreBi
             sessionSnapshot.value =
                 snapshot.copy(searchQuery = searchQuery, filter = memoListFilter)
         }
-    }
-
-    LaunchedEffect(restoreSettled, workspacePath, listState) {
-        val path = workspacePath ?: return@LaunchedEffect
-        if (!restoreSettled) return@LaunchedEffect
-        snapshotFlow {
-            listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset
-        }.distinctUntilChanged()
-            .collect { (index, offset) ->
-                val snapshot = sessionSnapshot.value
-                if (snapshot.workspacePath == path &&
-                    (snapshot.anchorIndex != index || snapshot.anchorOffset != offset)
-                ) {
-                    sessionSnapshot.value =
-                        snapshot.copy(anchorIndex = index, anchorOffset = offset)
-                }
-            }
     }
 }
 

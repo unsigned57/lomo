@@ -63,6 +63,9 @@ private fun Modifier.lomoListItemPhaseMotionInternal(
     onExitSettled: () -> Unit,
     isHeld: Boolean,
 ): Modifier {
+    if (!isEntering && !isHeld && exitPhase == null) {
+        return this
+    }
     val motionSpecs = rememberLomoListItemMotionSpecs()
     val isExitAnimationRunning = exitPhase == LomoListExitPhase.Exiting
     val isExitHidden = exitPhase == LomoListExitPhase.Hidden

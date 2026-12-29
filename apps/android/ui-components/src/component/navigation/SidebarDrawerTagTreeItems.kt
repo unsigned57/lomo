@@ -338,16 +338,17 @@ private fun rememberTagClick(fullPath: String, onTagClick: (String) -> Unit): ()
     }
 }
 
+private val TAG_GUIDELINE_DASH_EFFECT =
+    PathEffect.dashPathEffect(
+        floatArrayOf(4f, 4f), // 4px line, 4px gap
+        0f,
+    )
+
 private fun Modifier.drawTagGuidelines(level: Int, color: Color): Modifier = drawBehind {
     // If level > 0, draw vertical dashed guidelines for hierarchy
     if (level > 0) {
         val stepPx = SidebarDrawerTokens.TagRowStartPadding.toPx()
         val startOffsetPx = stepPx / 2f
-        val dashPathEffect =
-            PathEffect.dashPathEffect(
-                floatArrayOf(4f, 4f), // 4px line, 4px gap
-                0f,
-            )
 
         for (i in 0 until level) {
             val x = startOffsetPx + i * stepPx
@@ -356,7 +357,7 @@ private fun Modifier.drawTagGuidelines(level: Int, color: Color): Modifier = dra
                 start = Offset(x, 0f),
                 end = Offset(x, size.height),
                 strokeWidth = 1.dp.toPx(),
-                pathEffect = dashPathEffect,
+                pathEffect = TAG_GUIDELINE_DASH_EFFECT,
             )
         }
     }

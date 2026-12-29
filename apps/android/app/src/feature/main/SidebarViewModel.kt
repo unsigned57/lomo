@@ -34,6 +34,7 @@ class SidebarViewModel(
         val stats: SidebarStats = SidebarStats(),
         val memoCountByDate: ImmutableMap<LocalDate, Int> = persistentMapOf(),
         val tags: ImmutableList<SidebarTag> = persistentListOf(),
+        val sortedTagNames: ImmutableList<String> = persistentListOf(),
         val rootTagOrder: ImmutableList<String> = persistentListOf(),
     )
 
@@ -57,6 +58,7 @@ class SidebarViewModel(
                     .sortedWith(compareByDescending<MemoTagCount> { it.count }.thenBy { it.name })
                     .map { tagCount -> SidebarTag(name = tagCount.name, count = tagCount.count) }
                     .toImmutableList(),
+                sortedTagNames = summary.tagCounts.map { it.name }.sorted().toImmutableList(),
                 rootTagOrder = tagOrder.toImmutableList(),
             )
         }.flowOn(dispatcherProvider.default)

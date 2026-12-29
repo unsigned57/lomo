@@ -57,7 +57,6 @@ class MainViewModelDependencies(
     val mainMemoListQueryUseCase: MainMemoListQueryUseCase,
     val sidebarStateHolder: MainSidebarStateHolder,
     val versionHistoryCoordinator: MainVersionHistoryCoordinator,
-    val galleryImages: com.lomo.app.feature.gallery.GalleryImageProjection,
     val workspaceCoordinator: MainWorkspaceCoordinator,
     val completeReminder: MarkReminderDoneUseCase,
     val dispatcherProvider: com.lomo.domain.usecase.DispatcherProvider,
@@ -181,7 +180,6 @@ class MainViewModel(notes: EditableMemoCollectionDependencies, dependencies: Mai
                 scope = viewModelScope,
                 mainMemoListQueryUseCase = mainMemoListQueryUseCase,
                 memoUiMapper = memoUiMapper,
-                galleryImages = dependencies.galleryImages,
                 searchQuery = searchQuery,
                 memoListFilter = memoListFilter,
                 mount = workspaceCoordinator.mount,
@@ -252,10 +250,6 @@ class MainViewModel(notes: EditableMemoCollectionDependencies, dependencies: Mai
 
     internal fun galleryReelPagedUiItems(anchorMemoId: String, scope: kotlinx.coroutines.CoroutineScope) =
         memoListStateHolder.galleryReelPagedUiItems(anchorMemoId, scope)
-
-    suspend fun prefetchVisiblePreviews(memos: List<com.lomo.domain.model.Memo>) {
-        memoUiMapper.prefetchPreviews(memos)
-    }
 
     init {
         viewModelScope.launch {

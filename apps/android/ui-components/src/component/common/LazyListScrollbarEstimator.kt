@@ -225,6 +225,128 @@ internal class LazyListScrollbarEstimator {
             visibleItems = snapshot.visibleItems,
         )
     }
+
+    /** Allocation-free scroll fraction for high-frequency scroll frames; full metrics are built on drag only. */
+    fun estimateScrollFraction(
+        layoutInfo: LazyListLayoutInfo,
+        canScrollBackward: Boolean,
+        canScrollForward: Boolean,
+        totalItemsCountOverride: Int? = null,
+    ): Float? {
+        val visibleItems = layoutInfo.visibleItemsInfo
+        val totalItemsCount =
+            resolveEffectiveTotalItemsCount(
+                snapshotTotalItemsCount = layoutInfo.totalItemsCount,
+                totalItemsCountOverride = totalItemsCountOverride,
+            )
+        val rawViewportSize = (layoutInfo.viewportEndOffset - layoutInfo.viewportStartOffset).coerceAtLeast(0)
+        if (visibleItems.isEmpty() || rawViewportSize <= 0 || totalItemsCount <= 0) {
+            return null
+        }
+        val effectiveForward = canScrollForward || totalItemsCount > layoutInfo.totalItemsCount
+        if (!canScrollBackward && !effectiveForward) {
+            return null
+        }
+        val beforePadding = layoutInfo.beforeContentPadding.coerceAtLeast(0)
+        val afterPadding = layoutInfo.afterContentPadding.coerceAtLeast(0)
+        val candidateStart = layoutInfo.viewportStartOffset + beforePadding
+        val candidateEnd = layoutInfo.viewportEndOffset - afterPadding
+        val startOffset = if (candidateEnd > candidateStart) candidateStart else layoutInfo.viewportStartOffset
+        val endOffset = if (candidateEnd > candidateStart) candidateEnd else layoutInfo.viewportEndOffset
+        val itemSpacing = layoutInfo.mainAxisItemSpacing.coerceAtLeast(0)
+
+        val firstVisible = findFirstContentLayoutItem(visibleItems, startOffset, totalItemsCount, itemSpacing)
+        val firstStridePx =
+            resolveLayoutItemStridePx(
+                firstVisible.index,
+                firstVisible.size,
+                totalItemsCount,
+                itemSpacing,
+            )
+        val firstScrolledPx = (startOffset - firstVisible.offset).coerceIn(0, firstStridePx)
+        val firstProgress =
+            firstVisible.index.coerceAtLeast(0).toFloat() + firstScrolledPx.toFloat() / firstStridePx.toFloat()
+
+        val lastVisible = findLastContentLayoutItem(visibleItems, endOffset)
+        val lastStridePx = resolveLayoutItemStridePx(lastVisible.index, lastVisible.size, totalItemsCount, itemSpacing)
+        val lastVisiblePx = (endOffset - lastVisible.offset).coerceIn(0, lastStridePx)
+        val lastProgress =
+            lastVisible.index.coerceAtLeast(0).toFloat() + lastVisiblePx.toFloat() / lastStridePx.toFloat()
+
+        val itemsAbove = firstProgress.coerceAtLeast(0f)
+        val itemsBelow = (totalItemsCount.toFloat() - lastProgress).coerceAtLeast(0f)
+        val scrollableSpan = itemsAbove + itemsBelow
+        val rawFraction =
+            if (scrollableSpan <= SCROLLABLE_SPAN_EPSILON) {
+                if (!canScrollBackward) 0f else 1f
+            } else {
+                (itemsAbove / scrollableSpan).coerceIn(0f, 1f)
+            }
+        return resolveLazyListThumbFractionAtBoundaries(
+            rawFraction = rawFraction,
+            canScrollBackward = canScrollBackward,
+            canScrollForward = effectiveForward,
+        )
+    }
+}
+
+private fun resolveLayoutItemStridePx(index: Int, size: Int, totalItemsCount: Int, itemSpacing: Int): Int {
+    val trailingSpacing = if (index < totalItemsCount - 1) itemSpacing else 0
+    return (size + trailingSpacing).coerceAtLeast(1)
+}
+
+private fun findFirstContentLayoutItem(
+    visibleItems: List<androidx.compose.foundation.lazy.LazyListItemInfo>,
+    contentStartOffset: Int,
+    totalItemsCount: Int,
+    itemSpacing: Int,
+): androidx.compose.foundation.lazy.LazyListItemInfo {
+    for (i in visibleItems.indices) {
+        val item = visibleItems[i]
+        val stride =
+            resolveLayoutItemStridePx(
+                item.index,
+                item.size,
+                totalItemsCount,
+                itemSpacing,
+            )
+        if (item.size > 0 && item.offset + stride > contentStartOffset) {
+            return item
+        }
+    }
+    for (i in visibleItems.indices) {
+        val item = visibleItems[i]
+        val stride =
+            resolveLayoutItemStridePx(
+                item.index,
+                item.size,
+                totalItemsCount,
+                itemSpacing,
+            )
+        if (item.offset + stride > contentStartOffset) {
+            return item
+        }
+    }
+    return visibleItems.last()
+}
+
+private fun findLastContentLayoutItem(
+    visibleItems: List<androidx.compose.foundation.lazy.LazyListItemInfo>,
+    contentEndOffset: Int,
+): androidx.compose.foundation.lazy.LazyListItemInfo {
+    for (i in visibleItems.lastIndex downTo 0) {
+        val item = visibleItems[i]
+        if (item.size > 0 && item.offset < contentEndOffset) {
+            return item
+        }
+    }
+    for (i in visibleItems.lastIndex downTo 0) {
+        val item = visibleItems[i]
+        if (item.offset < contentEndOffset) {
+            return item
+        }
+    }
+    return visibleItems.first()
 }
 
 private data class ContentViewportBounds(val startOffset: Int, val endOffset: Int)

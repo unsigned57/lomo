@@ -2,6 +2,9 @@ package com.lomo.app.feature.main
 
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.ui.Modifier
+import com.lomo.app.benchmark.BenchmarkAnchorContract
+import com.lomo.ui.benchmark.benchmarkAnchor
 import com.lomo.ui.component.common.LomoButton
 import com.lomo.ui.icon.LomoIcons
 import com.lomo.ui.util.LocalAppHapticFeedback
@@ -17,6 +20,7 @@ internal fun MainEmptyState(searchQuery: String, hasDirectory: Boolean, onSettin
         icon = content.icon,
         title = content.title,
         description = content.subtitle,
+        modifier = Modifier.benchmarkAnchor(BenchmarkAnchorContract.MAIN_EMPTY),
         action =
         if (!hasDirectory) {
             { MainEmptyStateSettingsAction(onSettings = onSettings) }

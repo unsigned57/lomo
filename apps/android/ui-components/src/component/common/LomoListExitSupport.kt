@@ -142,6 +142,10 @@ internal class IncrementalSourceKeyTracker<T>(private val itemKey: (T) -> String
         previousKeys = next
         return next.toSet()
     }
+
+    fun reset() {
+        previousKeys = null
+    }
 }
 
 /**
@@ -170,10 +174,19 @@ fun <T, R> rememberLomoListExitState(
     val activeExits by registry.entries.collectAsStateWithLifecycle()
     val overlayIdle = activeExits.isEmpty()
     val keyTracker = remember(itemKey) { IncrementalSourceKeyTracker(itemKey) }
-    val sourceKeys = remember(allItems) { keyTracker.keysFor(allItems) }
+    val sourceKeys = remember(allItems, overlayIdle) {
+        if (overlayIdle) {
+            keyTracker.reset()
+            emptySet()
+        } else {
+            keyTracker.keysFor(allItems)
+        }
+    }
 
-    LaunchedEffect(sourceKeys, activeExits) {
-        registry.updateSourceKeys(sourceKeys)
+    if (!overlayIdle) {
+        LaunchedEffect(sourceKeys, activeExits) {
+            registry.updateSourceKeys(sourceKeys)
+        }
     }
 
     val renderList =
@@ -211,44 +224,3 @@ fun <T, R> rememberLomoListExitState(
         )
     }
 }
-
-private const val DUPLICATE_RENDER_KEY_MARKER = "\u0000dup-"
-
-fun uniqueMemoListRenderKeys(baseKeys: List<String>): List<String> = HashSet<String>(baseKeys.size).let { seen ->
-    baseKeys.mapIndexed { index, base ->
-        if (seen.add(base)) {
-            base
-        } else {
-            var candidate = "$base$DUPLICATE_RENDER_KEY_MARKER$index"
-            while (!seen.add(candidate)) {
-                candidate += DUPLICATE_RENDER_KEY_MARKER
-            }
-            candidate
-        }
-    }
-}
-
-/**
- * Unique LazyColumn keys for the materialized window only. Unloaded ranks use a formula keyed by
- * absolute index, so placeholder-backed `itemCount` never allocates an O(library) key list.
- */
-data class ExitRenderKeyWindow(val startIndex: Int, val keys: ImmutableList<String>) {
-    fun keyAt(index: Int): String = keys.getOrNull(index - startIndex) ?: "placeholder-$index"
-}
-
-fun computeItemKeyWindow(snapshotStartIndex: Int, keys: List<String>): ExitRenderKeyWindow {
-    require(snapshotStartIndex >= 0) { "snapshotStartIndex must be non-negative" }
-    return ExitRenderKeyWindow(
-        startIndex = snapshotStartIndex,
-        keys = uniqueMemoListRenderKeys(keys).toImmutableList(),
-    )
-}
-
-fun <T> computeExitRenderKeyWindow(
-    snapshotStartIndex: Int,
-    renderList: ImmutableList<LomoListExitRenderEntry<T>>,
-    itemKey: (T) -> String,
-): ExitRenderKeyWindow = computeItemKeyWindow(
-    snapshotStartIndex = snapshotStartIndex,
-    keys = List(renderList.size) { offset -> itemKey(renderList[offset].snapshotMemo) },
-)

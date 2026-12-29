@@ -14,14 +14,12 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
-import androidx.compose.material3.LinearWavyProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.material3.pulltorefresh.PullToRefreshDefaults
 import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
-import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -35,10 +33,14 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
 import androidx.paging.compose.LazyPagingItems
 import com.lomo.app.R
+import com.lomo.app.benchmark.BenchmarkAnchorContract
 import com.lomo.app.feature.image.ImageViewerRequest
 import com.lomo.app.feature.memo.MemoMenuSelection
 import com.lomo.domain.model.Memo
+import com.lomo.ui.benchmark.LocalBenchmarkAnchorConfig
+import com.lomo.ui.benchmark.benchmarkAnchor
 import com.lomo.ui.component.common.EnterAnimationRegistry
+import com.lomo.ui.component.common.ExpressiveContainedLoadingIndicator
 import com.lomo.ui.component.common.LomoListEnterState
 import com.lomo.ui.component.common.LomoListExitRenderEntry
 import com.lomo.ui.component.common.LomoListRenderWindow
@@ -53,7 +55,9 @@ import com.lomo.ui.theme.adaptiveContentWidth
 import com.lomo.ui.util.LocalAppHapticFeedback
 import kotlinx.collections.immutable.ImmutableList
 import kotlinx.collections.immutable.ImmutableSet
+import kotlinx.collections.immutable.PersistentMap
 import kotlinx.collections.immutable.persistentSetOf
+import kotlinx.collections.immutable.toImmutableList
 import kotlinx.collections.immutable.toPersistentSet
 
 @Immutable
@@ -87,9 +91,9 @@ internal fun MemoListContent(
     onTagClick: (String) -> Unit,
     onImageClick: (ImageViewerRequest) -> Unit,
     onShowMemoMenu: (MemoMenuSelection) -> Unit,
-    enterAnimationRegistry: EnterAnimationRegistry = EnterAnimationRegistry(),
+    enterAnimationRegistry: EnterAnimationRegistry = remember { EnterAnimationRegistry() },
     exitAnimationRegistry: com.lomo.ui.component.common.ExitAnimationRegistry<MemoUiModel> =
-        com.lomo.ui.component.common.ExitAnimationRegistry(),
+        remember { com.lomo.ui.component.common.ExitAnimationRegistry() },
     onMemoDoubleClick: (Memo) -> Unit = {},
     doubleTapEditEnabled: Boolean = true,
     freeTextCopyEnabled: Boolean = false,
@@ -102,15 +106,8 @@ internal fun MemoListContent(
     val rawLoadedSnapshot =
         remember(itemSnapshotList) {
             MemoListLoadedSnapshot(
-                startIndex = itemSnapshotList.placeholdersBefore,
-                memos = itemSnapshotList.items,
-            )
-        }
-    val preloadWindow =
-        remember(rawLoadedSnapshot) {
-            FeedImagePreloadWindow(
-                placeholdersBefore = rawLoadedSnapshot.startIndex,
-                memos = rawLoadedSnapshot.memos,
+                placeholdersBefore = itemSnapshotList.placeholdersBefore,
+                memos = PagingSnapshotRows(itemSnapshotList.items),
             )
         }
     var expandedMemoIds by rememberSaveable(saver = expandedMemoIdsSaver()) {
@@ -134,7 +131,7 @@ internal fun MemoListContent(
         }
 
     MemoListPreloadEffect(
-        loadedWindow = preloadWindow,
+        loadedWindow = rawLoadedSnapshot,
         listState = listState,
     )
 
@@ -202,9 +199,9 @@ internal fun MemoListContent(
 @Composable
 private fun MemoPagedListColumn(
     pagedMemos: LazyPagingItems<MemoUiModel>,
-    rawLoadedSnapshot: MemoListLoadedSnapshot<MemoUiModel>,
+    rawLoadedSnapshot: MemoListLoadedSnapshot,
     expandedMemoIds: ImmutableSet<String>,
-    expandStates: Map<String, MemoExpandEntry>,
+    expandStates: PersistentMap<String, MemoExpandEntry>,
     onExpandRetry: (String) -> Unit,
     onExpandedMemoChange: (String, Boolean) -> Unit,
     exitAnimationRegistry: com.lomo.ui.component.common.ExitAnimationRegistry<MemoUiModel>,
@@ -222,7 +219,7 @@ private fun MemoPagedListColumn(
     onShowMemoMenu: (MemoMenuSelection) -> Unit,
 ) {
     val snapshotMemos = rawLoadedSnapshot.memos
-    val snapshotStartIndex = rawLoadedSnapshot.startIndex
+    val snapshotStartIndex = rawLoadedSnapshot.placeholdersBefore
 
     val exitState =
         rememberLomoListExitState(
@@ -236,7 +233,7 @@ private fun MemoPagedListColumn(
             if (exitState.overlayIdle) {
                 snapshotMemos
             } else {
-                exitState.renderList.map { it.item }
+                exitState.renderList.map { it.item }.toImmutableList()
             }
         }
 
@@ -250,15 +247,19 @@ private fun MemoPagedListColumn(
             isProvisional = { it.memo.isPending },
         )
 
-    val renderWindow = remember(rawLoadedSnapshot, visiblePagedMemos, pagedMemos.itemCount) {
-        LomoListRenderWindow(
-            sourceItemCount = pagedMemos.itemCount,
-            startIndex = snapshotStartIndex,
-            sourceKeys = snapshotMemos.map { it.memo.id },
-            renderKeys = visiblePagedMemos.map { it.memo.id },
-        )
+    val renderWindow = remember(exitState.overlayIdle, rawLoadedSnapshot, visiblePagedMemos, pagedMemos.itemCount) {
+        if (exitState.overlayIdle) {
+            null
+        } else {
+            LomoListRenderWindow(
+                sourceItemCount = pagedMemos.itemCount,
+                startIndex = snapshotStartIndex,
+                sourceKeys = snapshotMemos.map { it.memo.id },
+                renderKeys = visiblePagedMemos.map { it.memo.id },
+            )
+        }
     }
-    val listItemCount = renderWindow.itemCount
+    val listItemCount = renderWindow?.itemCount ?: pagedMemos.itemCount
     val scrollbarItemCount = listItemCount
     val materializedItemCount =
         materializedMemoListItemCount(
@@ -299,12 +300,12 @@ private fun MemoPagedListColumn(
 @Composable
 private fun MemoPagedLazyColumn(
     pagedMemos: LazyPagingItems<MemoUiModel>,
-    visiblePagedMemos: List<MemoUiModel>,
+    visiblePagedMemos: ImmutableList<MemoUiModel>,
     renderList: ImmutableList<LomoListExitRenderEntry<MemoUiModel>>,
     visiblePagedMemoStartIndex: Int,
     renderedItemCount: Int,
     expandedMemoIds: ImmutableSet<String>,
-    expandStates: Map<String, MemoExpandEntry>,
+    expandStates: PersistentMap<String, MemoExpandEntry>,
     overlayIdle: Boolean,
     listState: LazyListState,
     scrollbarEnabled: Boolean,
@@ -312,16 +313,11 @@ private fun MemoPagedLazyColumn(
     actions: MemoPagedListActions,
     onItemExitSettled: (String) -> Unit,
     enterState: LomoListEnterState,
-    renderWindow: LomoListRenderWindow,
+    renderWindow: LomoListRenderWindow?,
     listContentPadding: PaddingValues?,
 ) {
     val horizontalContentPadding = resolveMemoListHorizontalContentPadding(scrollbarEnabled)
-    val renderKeys =
-        rememberMemoListRenderKeys(
-            visiblePagedMemoStartIndex = visiblePagedMemoStartIndex,
-            visiblePagedMemos = visiblePagedMemos,
-            pagedMemos = pagedMemos,
-        )
+    val itemKey = rememberMemoListItemKey(visiblePagedMemoStartIndex, visiblePagedMemos)
     val contentPadding =
         listContentPadding
             ?: PaddingValues(
@@ -333,9 +329,7 @@ private fun MemoPagedLazyColumn(
                     .asPaddingValues()
                     .calculateBottomPadding() + MEMO_LIST_BOTTOM_PADDING,
             )
-    val placementEnabled by remember(overlayIdle, enterState.structuralMotionActive, listState) {
-        derivedStateOf { overlayIdle && !enterState.structuralMotionActive && !listState.isScrollInProgress }
-    }
+    val placementEnabled = overlayIdle && !enterState.structuralMotionActive
     LazyColumn(
         state = listState,
         contentPadding = contentPadding,
@@ -344,7 +338,7 @@ private fun MemoPagedLazyColumn(
     ) {
         items(
             count = renderedItemCount,
-            key = { index -> renderKeys.keyAt(index) },
+            key = itemKey,
             contentType = { index ->
                 memoListItemContentType(
                     index = index,
@@ -354,75 +348,75 @@ private fun MemoPagedLazyColumn(
                 )
             },
         ) { index ->
+            val sourceIndex = if (renderWindow == null) index else renderWindow.sourceIndexAt(index)
+            if (sourceIndex != null) pagedMemos[sourceIndex]
+            val entry = if (overlayIdle) null else renderList.getOrNull(index - visiblePagedMemoStartIndex)
+            val previewModel = entry?.item
+                ?: memoListItemAt(
+                    index = index,
+                    visiblePagedMemoStartIndex = visiblePagedMemoStartIndex,
+                    visiblePagedMemos = visiblePagedMemos,
+                    pagedMemos = pagedMemos,
+                )
+            if (previewModel == null) {
+                MemoPagedListPlaceholderRow()
+                return@items
+            }
+            val memoId = previewModel.memo.id
+            val anchoredAfterKey = if (index > 0) {
+                if (overlayIdle) {
+                    memoListItemAt(
+                        index = index - 1,
+                        visiblePagedMemoStartIndex = visiblePagedMemoStartIndex,
+                        visiblePagedMemos = visiblePagedMemos,
+                        pagedMemos = pagedMemos,
+                    )?.run { memo.id }
+                } else {
+                    renderList.getOrNull(index - visiblePagedMemoStartIndex - 1)?.run { item.memo.id }
+                }
+            } else {
+                null
+            }
             MemoPagedListRow(
                 lazyItemScope = this,
-                index = index,
-                pagedMemos = pagedMemos,
-                renderList = renderList,
-                visiblePagedMemos = visiblePagedMemos,
-                overlayIdle = overlayIdle,
-                expandStates = expandStates,
+                sourceIndex = sourceIndex,
+                previewModel = previewModel,
+                exitEntry = entry,
+                anchoredAfterKey = anchoredAfterKey,
+                expandRequested = memoId in expandedMemoIds,
+                expandEntry = expandStates[memoId],
                 onExpandRetry = actions.onExpandRetry,
-                visiblePagedMemoStartIndex = visiblePagedMemoStartIndex,
-                expandedMemoIds = expandedMemoIds,
                 displayConfig = displayConfig,
                 actions = actions,
                 onItemExitSettled = onItemExitSettled,
-                enterState = enterState,
-                renderWindow = renderWindow,
+                isEntering = memoId in enterState.enteringIds,
+                isHeld = memoId in enterState.heldIds,
+                onEnterSettled = enterState.onEnterSettled,
                 placementEnabled = placementEnabled,
             )
         }
     }
 }
 
-@OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 private fun MemoPagedListRow(
     lazyItemScope: androidx.compose.foundation.lazy.LazyItemScope,
-    index: Int,
-    pagedMemos: LazyPagingItems<MemoUiModel>,
-    renderList: ImmutableList<LomoListExitRenderEntry<MemoUiModel>>,
-    visiblePagedMemos: List<MemoUiModel>,
-    overlayIdle: Boolean,
-    expandStates: Map<String, MemoExpandEntry>,
+    sourceIndex: Int?,
+    previewModel: MemoUiModel,
+    exitEntry: LomoListExitRenderEntry<MemoUiModel>?,
+    anchoredAfterKey: String?,
+    expandRequested: Boolean,
+    expandEntry: MemoExpandEntry?,
     onExpandRetry: (String) -> Unit,
-    visiblePagedMemoStartIndex: Int,
-    expandedMemoIds: ImmutableSet<String>,
     displayConfig: MemoPagedListDisplayConfig,
     actions: MemoPagedListActions,
     onItemExitSettled: (String) -> Unit,
-    enterState: LomoListEnterState,
-    renderWindow: LomoListRenderWindow,
+    isEntering: Boolean,
+    isHeld: Boolean,
+    onEnterSettled: (String) -> Unit,
     placementEnabled: Boolean,
 ) {
-    renderWindow.sourceIndexAt(index)?.let { sourceIndex -> pagedMemos[sourceIndex] }
-    val entry =
-        if (overlayIdle) {
-            null
-        } else {
-            renderList.getOrNull(index - visiblePagedMemoStartIndex)
-        }
-    val previewModel =
-        entry?.item
-            ?: memoListItemAt(
-                index = index,
-                visiblePagedMemoStartIndex = visiblePagedMemoStartIndex,
-                visiblePagedMemos = visiblePagedMemos,
-                pagedMemos = pagedMemos,
-            )
-
-    if (previewModel == null) {
-        MemoPagedListPlaceholderRow()
-        return
-    }
-
     val memoId = previewModel.memo.id
-    val expandRequested = memoId in expandedMemoIds
-    val expandEntry = expandStates[memoId]
-    // Only an active expansion may present a confirmed full snapshot. During refresh the old
-    // full body preserves geometry, with task actions disabled until the new snapshot arrives.
-    // A collapsed row always presents its bounded preview, including during refresh.
     val uiModel =
         expandedRowSourceModel(
             previewModel = previewModel,
@@ -431,32 +425,12 @@ private fun MemoPagedListRow(
         )
     val cardExpanded = expandRequested &&
         (expandEntry is MemoExpandEntry.Expanded || expandEntry is MemoExpandEntry.Refreshing)
-    // The expanded Full snapshot's predicate legitimately reports no affordance, but the row's
-    // contract is the preview's truncation verdict plus any live expansion session — see
-    // expandedRowCardModel.
     val cardUiModel =
         expandedRowCardModel(
             uiModel = uiModel,
             affordanceRequired = cardExpanded || previewModel.shouldShowExpand,
         )
-
-    val anchoredAfterKey = if (index > 0) {
-        if (overlayIdle) {
-            memoListItemAt(
-                index = index - 1,
-                visiblePagedMemoStartIndex = visiblePagedMemoStartIndex,
-                visiblePagedMemos = visiblePagedMemos,
-                pagedMemos = pagedMemos,
-            )?.run { memo.id }
-        } else {
-            renderList.getOrNull(index - visiblePagedMemoStartIndex - 1)?.run { item.memo.id }
-        }
-    } else {
-        null
-    }
-
-    val exitPhase = entry?.exitPhase
-    val isEntering = memoId in enterState.enteringIds
+    val exitPhase = exitEntry?.exitPhase
     val rowModifier =
         Modifier.lomoListItemMotion(
             lazyItemScope,
@@ -464,12 +438,17 @@ private fun MemoPagedListRow(
             animatePlacement = placementEnabled,
         ).adaptiveContentWidth(MemoFeedMaxWidth).lomoListItemPhaseMotion(
             isEntering = isEntering,
-            isHeld = memoId in enterState.heldIds,
-            onEnterSettled = { enterState.onEnterSettled(memoId) },
+            isHeld = isHeld,
+            onEnterSettled = { onEnterSettled(memoId) },
             exitPhase = exitPhase,
-            onExitSettled = { onItemExitSettled((entry?.snapshotMemo ?: previewModel).memo.id) },
+            onExitSettled = { onItemExitSettled((exitEntry?.snapshotMemo ?: previewModel).memo.id) },
         )
-    Column(modifier = rowModifier) {
+    val measuredRow = if (LocalBenchmarkAnchorConfig.current.enabled && sourceIndex != null) {
+        rowModifier.benchmarkAnchor(BenchmarkAnchorContract.memoPosition(sourceIndex))
+    } else {
+        rowModifier
+    }
+    Column(modifier = measuredRow) {
         MemoPagedListItem(
             uiModel = cardUiModel,
             isExpanded = cardExpanded,
@@ -492,12 +471,7 @@ private fun MemoPagedListRow(
                 MemoExpandEntry.Loading,
                 null,
                 ->
-                    LinearWavyProgressIndicator(
-                        modifier =
-                        Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = MEMO_LIST_ITEM_SPACING),
-                    )
+                    ExpressiveContainedLoadingIndicator(modifier = Modifier.fillMaxWidth())
 
                 is MemoExpandEntry.Refreshing,
                 is MemoExpandEntry.Expanded,
@@ -552,7 +526,7 @@ private fun MemoPagedListItem(
 @Composable
 private fun PagedMemoLazyColumn(
     pagedMemos: LazyPagingItems<MemoUiModel>,
-    visiblePagedMemos: List<MemoUiModel>,
+    visiblePagedMemos: ImmutableList<MemoUiModel>,
     renderList: ImmutableList<LomoListExitRenderEntry<MemoUiModel>>,
     overlayIdle: Boolean,
     snapshotStartIndex: Int,
@@ -560,7 +534,7 @@ private fun PagedMemoLazyColumn(
     scrollbarItemCount: Int,
     scrollTargetItemCount: Int,
     expandedMemoIds: ImmutableSet<String>,
-    expandStates: Map<String, MemoExpandEntry>,
+    expandStates: PersistentMap<String, MemoExpandEntry>,
     onExpandRetry: (String) -> Unit,
     listState: LazyListState,
     scrollbarEnabled: Boolean,
@@ -576,7 +550,7 @@ private fun PagedMemoLazyColumn(
     onExpandedMemoChange: (String, Boolean) -> Unit,
     onItemExitSettled: (String) -> Unit,
     enterState: LomoListEnterState,
-    renderWindow: LomoListRenderWindow,
+    renderWindow: LomoListRenderWindow?,
 ) {
     val displayConfig =
         remember(doubleTapEditEnabled, freeTextCopyEnabled) {

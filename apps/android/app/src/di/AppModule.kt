@@ -137,7 +137,6 @@ val appModule = module {
     factory { LanShareUiCoordinator(get()) }
     factory { GitMediaSyncUseCase(get()) }
     factory { WorkspaceLayoutUseCase(get(), get()) }
-    factory { com.lomo.app.feature.gallery.GalleryImageProjection(get()) }
     factory { WorkspaceMirrorUseCase(get()) }
     single { AppUpdateChecker(get()) }
     single {

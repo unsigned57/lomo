@@ -2,12 +2,10 @@ package com.lomo.app.feature.main
 
 import androidx.paging.PagingData
 import androidx.paging.cachedIn
-import androidx.paging.map
 import com.lomo.app.feature.common.LoadingAwarePagingSource
 import com.lomo.app.feature.common.appWhileSubscribed
 import com.lomo.app.feature.common.memoPages
 import com.lomo.app.feature.common.memoPagingConfig
-import com.lomo.app.feature.gallery.GalleryImageProjection
 import com.lomo.app.feature.gallery.GalleryUiItem
 import com.lomo.app.provider.MediaLocations
 import com.lomo.domain.model.GalleryMemo
@@ -30,9 +28,6 @@ import kotlinx.coroutines.withContext
 
 private const val SEARCH_DEBOUNCE_MILLIS = 150L
 
-// First presentation maps one page; placeholders retain absolute ranks and prefetch extends it.
-internal const val DEFAULT_MAIN_LIST_PAGE_SIZE = 20
-
 sealed interface GalleryUiMemosState {
     data object Loading : GalleryUiMemosState
 
@@ -44,7 +39,6 @@ internal data class MainMemoListStateHolderDependencies(
     val scope: CoroutineScope,
     val mainMemoListQueryUseCase: MainMemoListQueryUseCase,
     val memoUiMapper: MemoUiMapper,
-    val galleryImages: GalleryImageProjection,
     val searchQuery: StateFlow<String>,
     val memoListFilter: StateFlow<MemoListFilter>,
     val mount: StateFlow<WorkspaceMount>,
@@ -58,7 +52,6 @@ internal class MainMemoListStateHolder(dependencies: MainMemoListStateHolderDepe
     private val scope = dependencies.scope
     private val mainMemoListQueryUseCase = dependencies.mainMemoListQueryUseCase
     private val memoUiMapper = dependencies.memoUiMapper
-    private val galleryImages = dependencies.galleryImages
     private val searchQuery = dependencies.searchQuery
     private val memoListFilter = dependencies.memoListFilter
     private val mount = dependencies.mount
@@ -96,7 +89,7 @@ internal class MainMemoListStateHolder(dependencies: MainMemoListStateHolderDepe
     private val mappingInput = memoMedia(rootDirectory, imageDirectory, imageMap)
     private val memoPages = combine(mount, mainMemoQueryInput) { session, input ->
         session.admittedAuthority?.let { AuthorizedMemoQueryInput(it, input) }
-    }.memoPages(scope, memoPagingConfig(initialLoadSize = DEFAULT_MAIN_LIST_PAGE_SIZE)) { input ->
+    }.memoPages(scope) { input ->
         LoadingAwarePagingSource(
             delegate = mainMemoListQueryUseCase.getMainListPagingSource(input.query),
             onPageLoaded = { memos -> prefetchMedia(memos.asSequence().flatMap(Memo::imageUrls)) },
@@ -104,13 +97,14 @@ internal class MainMemoListStateHolder(dependencies: MainMemoListStateHolderDepe
     }
 
     val pagedUiMemos: Flow<PagingData<MemoUiModel>> =
-        combine(mappingInput, memoPages, memoUiMapper::mapPage).cachedIn(scope)
+        combine(mappingInput, memoPages, memoUiMapper::mapPage)
+            .cachedIn(scope)
 
     private fun galleryPageFlow(pagerScope: CoroutineScope, anchorMemoId: String?) = mount
         .map { it.admittedAuthority }
         .memoPages(
             scope = pagerScope,
-            config = memoPagingConfig(initialLoadSize = DEFAULT_MAIN_LIST_PAGE_SIZE, enablePlaceholders = false),
+            config = memoPagingConfig(enablePlaceholders = false),
             initialKey = anchorMemoId,
         ) {
             LoadingAwarePagingSource(
@@ -122,7 +116,7 @@ internal class MainMemoListStateHolder(dependencies: MainMemoListStateHolderDepe
     private suspend fun prefetchMedia(destinations: Sequence<String>) = withContext(mediaDispatcher) {
         val imageRoot = imageDirectory.value
         if (!imageRoot.isNullOrBlank()) {
-            imageMap.value.prefetch(destinations.flatMap(::imageLocationQueries), imageRoot != rootDirectory.value)
+            imageMap.value.prefetch(destinations.flatMap(::imageLocationQueries))
         }
     }
 
@@ -137,30 +131,8 @@ internal class MainMemoListStateHolder(dependencies: MainMemoListStateHolderDepe
     fun galleryReelPagedUiItems(anchorMemoId: String, pagerScope: CoroutineScope): Flow<PagingData<GalleryUiItem>> =
         mapGalleryPages(galleryPageFlow(pagerScope, anchorMemoId)).cachedIn(pagerScope)
 
-    private fun mapGalleryPages(pages: Flow<PagingData<GalleryMemo>>) = combine(
-        mappingInput,
-        pages,
-    ) { currentMappingInput, pagingData ->
-        pagingData.map { item ->
-            val images = memoUiMapper.resolveProjectedImageUrls(
-                imageUrls = item.imageUrls,
-                rootPath = currentMappingInput.rootDirectory,
-                imagePath = currentMappingInput.imageDirectory,
-                imageMap = currentMappingInput.imageMap,
-            )
-            GalleryUiItem(
-                memoId = item.id,
-                timestamp = item.timestamp,
-                updatedAt = item.updatedAt,
-                dateKey = item.dateKey,
-                timePart = item.timePart,
-                imageUrls = images,
-                isPinned = item.isPinned,
-                layoutBandId = item.layoutBandId,
-                primaryImageGeometry = galleryImages.resolve(images.firstOrNull(), item.primaryImageGeometry),
-            )
-        }
-    }
+    private fun mapGalleryPages(pages: Flow<PagingData<GalleryMemo>>) =
+        combine(mappingInput, pages, memoUiMapper::mapGalleryPage)
 }
 
 private data class AuthorizedMemoQueryInput(val authority: WorkspaceAuthority, val query: MemoQuerySpec)

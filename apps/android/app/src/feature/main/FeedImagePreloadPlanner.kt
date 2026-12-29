@@ -2,10 +2,11 @@ package com.lomo.app.feature.main
 
 import com.lomo.app.feature.image.FeedImagePreloadSize
 import com.lomo.app.feature.image.ImagePreloadSpec
+import kotlinx.collections.immutable.ImmutableList
 
 internal data class FeedImagePreloadPlan(val startRequests: List<ImagePreloadSpec>, val cancelUrls: Set<String>)
 
-internal data class FeedImagePreloadWindow(val placeholdersBefore: Int, val memos: List<MemoUiModel>) {
+internal data class MemoListLoadedSnapshot(val placeholdersBefore: Int, val memos: ImmutableList<MemoUiModel>) {
     init {
         require(placeholdersBefore >= 0) { "placeholdersBefore must be non-negative." }
         require(memos.size <= Int.MAX_VALUE - placeholdersBefore) { "Loaded window exceeds index range." }
@@ -28,14 +29,14 @@ internal class FeedImagePreloadPlanner(
         require(maxActiveRequests > 0) { "maxActiveRequests must be positive." }
     }
 
-    fun planStartup(loadedWindow: FeedImagePreloadWindow, preloadSize: FeedImagePreloadSize): FeedImagePreloadPlan =
+    fun planStartup(loadedWindow: MemoListLoadedSnapshot, preloadSize: FeedImagePreloadSize): FeedImagePreloadPlan =
         planForMemos(
             memos = loadedWindow.memos.asSequence().take(startupMemoCount),
             preloadSize = preloadSize,
         )
 
     fun planViewport(
-        loadedWindow: FeedImagePreloadWindow,
+        loadedWindow: MemoListLoadedSnapshot,
         firstVisible: Int,
         visibleCount: Int,
         preloadSize: FeedImagePreloadSize,
@@ -76,7 +77,7 @@ internal class FeedImagePreloadPlanner(
     }
 
     private fun planForIndices(
-        loadedWindow: FeedImagePreloadWindow,
+        loadedWindow: MemoListLoadedSnapshot,
         indices: Iterable<Int>,
         preloadSize: FeedImagePreloadSize,
     ): FeedImagePreloadPlan = planForMemos(

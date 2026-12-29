@@ -1,24 +1,11 @@
 package com.lomo.app.feature.main
 
+import androidx.collection.MutableScatterSet
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.paging.compose.LazyPagingItems
-import com.lomo.ui.component.common.uniqueMemoListRenderKeys
 import kotlinx.collections.immutable.ImmutableList
-import kotlinx.collections.immutable.toPersistentList
-
-internal fun memoListItemKey(
-    index: Int,
-    visiblePagedMemoStartIndex: Int,
-    visiblePagedMemos: List<MemoUiModel>,
-    pagedMemos: LazyPagingItems<MemoUiModel>,
-): String = memoListItemAt(
-    index = index,
-    visiblePagedMemoStartIndex = visiblePagedMemoStartIndex,
-    visiblePagedMemos = visiblePagedMemos,
-    pagedMemos = pagedMemos,
-)?.run { memo.id }
-    ?: "$PAGING_PLACEHOLDER_KEY_PREFIX$index"
+import kotlinx.collections.immutable.persistentMapOf
 
 internal fun memoListItemContentType(
     index: Int,
@@ -41,51 +28,55 @@ internal fun memoListItemAt(
 ): MemoUiModel? = visiblePagedMemos.getOrNull(index - visiblePagedMemoStartIndex)
     ?: if (index < pagedMemos.itemCount) pagedMemos.peek(index) else null
 
-internal data class MemoListRenderKeyWindow(val startIndex: Int, val keys: ImmutableList<String>) {
-    fun keyAt(index: Int): String = keys.getOrNull(index - startIndex) ?: "$PAGING_PLACEHOLDER_KEY_PREFIX$index"
-}
-
-internal fun memoListRenderKeyWindow(startIndex: Int, windowItemKeys: List<String>): MemoListRenderKeyWindow {
-    require(startIndex >= 0) { "startIndex must be non-negative" }
-    return MemoListRenderKeyWindow(
-        startIndex = startIndex,
-        keys = uniqueMemoListRenderKeys(windowItemKeys).toPersistentList(),
-    )
-}
-
 internal fun materializedMemoListItemCount(placeholdersBefore: Int, loadedCount: Int): Int {
     require(placeholdersBefore >= 0) { "placeholdersBefore must be non-negative" }
     require(loadedCount >= 0) { "loadedCount must be non-negative" }
     return placeholdersBefore + loadedCount
 }
 
-/**
- * Unique LazyColumn keys for the materialized window. Unloaded ranks stay formulaic so a
- * placeholder-backed `itemCount` never allocates an O(library) key list.
- */
-@Composable
-internal fun rememberMemoListRenderKeys(
-    visiblePagedMemoStartIndex: Int,
-    visiblePagedMemos: List<MemoUiModel>,
-    pagedMemos: LazyPagingItems<MemoUiModel>,
-): MemoListRenderKeyWindow = remember(visiblePagedMemos, visiblePagedMemoStartIndex, pagedMemos.itemSnapshotList) {
-    memoListRenderKeyWindow(
-        startIndex = visiblePagedMemoStartIndex,
-        windowItemKeys =
-        List(visiblePagedMemos.size) { offset ->
-            memoListItemKey(
-                index = visiblePagedMemoStartIndex + offset,
-                visiblePagedMemoStartIndex = visiblePagedMemoStartIndex,
-                visiblePagedMemos = visiblePagedMemos,
-                pagedMemos = pagedMemos,
-            )
-        },
-    )
-}
+private const val DUPLICATE_RENDER_KEY_MARKER = "\u0000dup-"
 
 /**
- * Materialized paging window handed to the list. The item list is consumed as a read-only view —
- * Paging's snapshot list is already a detached copy, so copying it again per generation would make
- * every page append O(loaded).
+ * Read IDs directly from Paging's detached snapshot. A page overlap can briefly repeat an ID.
+ * Only those positions need a synthetic key, and unloaded ranks use the absolute position.
  */
-internal data class MemoListLoadedSnapshot<T>(val startIndex: Int, val memos: List<T>)
+@Composable
+internal fun rememberMemoListItemKey(startIndex: Int, rows: List<MemoUiModel>): (Int) -> String {
+    val seen = remember { MutableScatterSet<String>() }
+    val duplicates = remember(rows) {
+        var overrides = persistentMapOf<Int, String>()
+        rows.forEachIndexed { offset, row ->
+            val id = row.memo.id
+            if (!seen.add(id)) {
+                var candidate = "$id$DUPLICATE_RENDER_KEY_MARKER$offset"
+                while (!seen.add(candidate)) candidate += DUPLICATE_RENDER_KEY_MARKER
+                overrides = overrides.putting(offset, candidate)
+            }
+        }
+        seen.clear()
+        overrides
+    }
+    return remember(rows, startIndex, duplicates) {
+        { index: Int ->
+            val offset = index - startIndex
+            if (offset !in rows.indices) {
+                "$PAGING_PLACEHOLDER_KEY_PREFIX$index"
+            } else {
+                val id = rows[offset].memo.id
+                if (duplicates.isEmpty()) id else duplicates[offset] ?: id
+            }
+        }
+    }
+}
+
+/** Paging owns this detached, read-only list. Share the same storage across page consumers. */
+internal class PagingSnapshotRows<T>(private val items: List<T>) :
+    AbstractList<T>(),
+    ImmutableList<T> {
+    override val size: Int get() = items.size
+
+    override fun get(index: Int): T = items[index]
+
+    override fun subList(fromIndex: Int, toIndex: Int): ImmutableList<T> =
+        PagingSnapshotRows(items.subList(fromIndex, toIndex))
+}

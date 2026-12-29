@@ -194,21 +194,29 @@ private fun BoxScope.LazyListScrollbar(
     val estimator = remember { LazyListScrollbarEstimator() }
     val totalItemsOverrideState = rememberUpdatedState(totalItemsCountOverride)
     val scrollTargetItemsOverrideState = rememberUpdatedState(scrollTargetItemsCountOverride)
-    val lazyMetricsState =
+    val scrollFractionState =
         remember(state, estimator) {
             derivedStateOf {
-                estimator.update(
-                    snapshot =
-                    state.layoutInfo.toLazyListScrollbarSnapshot(
-                        canScrollBackward = state.canScrollBackward,
-                        canScrollForward = state.canScrollForward,
-                    ),
+                estimator.estimateScrollFraction(
+                    layoutInfo = state.layoutInfo,
+                    canScrollBackward = state.canScrollBackward,
+                    canScrollForward = state.canScrollForward,
                     totalItemsCountOverride = totalItemsOverrideState.value,
-                    scrollTargetItemsCountOverride = scrollTargetItemsOverrideState.value,
                 )
             }
         }
-    val canScroll by remember(lazyMetricsState) { derivedStateOf { lazyMetricsState.value != null } }
+    val canScroll by remember(scrollFractionState) { derivedStateOf { scrollFractionState.value != null } }
+    val computeMetrics = {
+        estimator.update(
+            snapshot =
+            state.layoutInfo.toLazyListScrollbarSnapshot(
+                canScrollBackward = state.canScrollBackward,
+                canScrollForward = state.canScrollForward,
+            ),
+            totalItemsCountOverride = totalItemsOverrideState.value,
+            scrollTargetItemsCountOverride = scrollTargetItemsOverrideState.value,
+        )
+    }
     val dragSession = remember(state) { LazyListScrollbarDragSession() }
     val interaction =
         rememberDraggableScrollbarInteractionState(
@@ -221,7 +229,7 @@ private fun BoxScope.LazyListScrollbar(
         if (!interaction.isThumbDragged) return@LaunchedEffect
         val anchor = dragSession.anchor ?: return@LaunchedEffect
         val heldFraction = dragSession.lastFraction ?: return@LaunchedEffect
-        val metrics = lazyMetricsState.value ?: return@LaunchedEffect
+        val metrics = computeMetrics() ?: return@LaunchedEffect
         val target =
             anchor.targetForFraction(
                 fraction = heldFraction,
@@ -236,10 +244,10 @@ private fun BoxScope.LazyListScrollbar(
         isThumbDragged = interaction.isThumbDragged,
         isScrollInProgress = state.isScrollInProgress,
         recentlyScrolled = interaction.recentlyScrolled,
-        thumbFraction = { lazyMetricsState.value?.scrollFraction ?: 0f },
+        thumbFraction = { scrollFractionState.value ?: 0f },
         thumbExtentPx = thumbExtentPx,
         onThumbFractionChanged = { fraction ->
-            val metrics = lazyMetricsState.value ?: return@DraggableScrollbarOverlay
+            val metrics = computeMetrics() ?: return@DraggableScrollbarOverlay
             val anchor = dragSession.anchor ?: metrics.createDragAnchor().also { dragSession.anchor = it }
             dragSession.lastFraction = fraction
             val target =
@@ -252,7 +260,7 @@ private fun BoxScope.LazyListScrollbar(
         },
         onDragStateChanged = { dragging ->
             if (dragging) {
-                dragSession.begin(lazyMetricsState.value?.createDragAnchor())
+                dragSession.begin(computeMetrics()?.createDragAnchor())
             } else {
                 dragSession.end()
             }

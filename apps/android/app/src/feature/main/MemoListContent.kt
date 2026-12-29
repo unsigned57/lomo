@@ -34,14 +34,11 @@ import com.lomo.app.feature.memo.MemoCardEntry
 import com.lomo.app.feature.memo.MemoMenuSelection
 import com.lomo.domain.model.Memo
 import kotlinx.coroutines.flow.collectLatest
-import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlin.math.roundToInt
 
-private const val PRELOAD_SIGNATURE_HASH_MULTIPLIER = 31
 private const val FEED_MARKDOWN_IMAGE_PRELOAD_RATIO = 16f / 9f
 private const val FEED_MARKDOWN_IMAGE_PRELOAD_MIN_WIDTH_PX = 96
 private const val FEED_MARKDOWN_IMAGE_PRELOAD_MAX_WIDTH_PX = 1080
-private const val FEED_STARTUP_PRELOAD_SIGNATURE_MEMO_COUNT = 6
 private val MEMO_CARD_HORIZONTAL_CONTENT_PADDING = 24.dp
 
 internal val MEMO_LIST_HORIZONTAL_PADDING = 16.dp
@@ -62,7 +59,7 @@ internal fun resolveMemoListHorizontalContentPadding(scrollbarEnabled: Boolean):
     )
 
 @Composable
-internal fun MemoListPreloadEffect(loadedWindow: FeedImagePreloadWindow, listState: LazyListState) {
+internal fun MemoListPreloadEffect(loadedWindow: MemoListLoadedSnapshot, listState: LazyListState) {
     val context = LocalContext.current
     val density = LocalDensity.current
     val fallbackViewportWidthPx = LocalWindowInfo.current.containerSize.width
@@ -74,14 +71,6 @@ internal fun MemoListPreloadEffect(loadedWindow: FeedImagePreloadWindow, listSta
         }
     val preloadPlanner = remember { FeedImagePreloadPlanner() }
     val activePreloads = remember { mutableMapOf<String, Disposable>() }
-    val startupPreloadMemoSignature =
-        remember(loadedWindow) {
-            loadedWindow.memos.take(FEED_STARTUP_PRELOAD_SIGNATURE_MEMO_COUNT)
-                .fold(0) { acc, memo ->
-                    PRELOAD_SIGNATURE_HASH_MULTIPLIER * acc + memo.memo.id.hashCode()
-                }
-        }
-
     DisposableEffect(activePreloads, preloadPlanner) {
         onDispose {
             activePreloads.values.forEach(Disposable::dispose)
@@ -90,49 +79,50 @@ internal fun MemoListPreloadEffect(loadedWindow: FeedImagePreloadWindow, listSta
         }
     }
 
+    val currentLoadedWindow by androidx.compose.runtime.rememberUpdatedState(loadedWindow)
     LaunchedEffect(
         listState,
         context,
         preloadPlanner,
         fallbackViewportWidthPx,
         preloadHorizontalInsetPx,
-        startupPreloadMemoSignature,
-        loadedWindow,
     ) {
         snapshotFlow {
-            FeedImageViewport(
-                firstVisible = listState.firstVisibleItemIndex,
-                visibleCount = listState.layoutInfo.visibleItemsInfo.size,
-                viewportWidthPx = listState.layoutInfo.viewportSize.width,
+            Pair(
+                FeedImageViewport(
+                    firstVisible = listState.firstVisibleItemIndex,
+                    visibleCount = listState.layoutInfo.visibleItemsInfo.size,
+                    viewportWidthPx = listState.layoutInfo.viewportSize.width,
+                ),
+                currentLoadedWindow,
             )
-        }.distinctUntilChanged()
-            .collectLatest { viewport ->
-                val preloadSize =
-                    resolveFeedImagePreloadSize(
-                        viewportWidthPx = viewport.viewportWidthPx.takeIf { widthPx -> widthPx > 0 }
-                            ?: fallbackViewportWidthPx,
-                        horizontalInsetPx = preloadHorizontalInsetPx,
-                    )
-                val plan =
-                    if (viewport.visibleCount == 0) {
-                        preloadPlanner.planStartup(
-                            loadedWindow = loadedWindow,
-                            preloadSize = preloadSize,
-                        )
-                    } else {
-                        preloadPlanner.planViewport(
-                            loadedWindow = loadedWindow,
-                            firstVisible = viewport.firstVisible,
-                            visibleCount = viewport.visibleCount,
-                            preloadSize = preloadSize,
-                        )
-                    }
-                applyFeedImagePreloadPlan(
-                    context = context,
-                    activePreloads = activePreloads,
-                    plan = plan,
+        }.collectLatest { (viewport, activeWindow) ->
+            val preloadSize =
+                resolveFeedImagePreloadSize(
+                    viewportWidthPx = viewport.viewportWidthPx.takeIf { widthPx -> widthPx > 0 }
+                        ?: fallbackViewportWidthPx,
+                    horizontalInsetPx = preloadHorizontalInsetPx,
                 )
-            }
+            val plan =
+                if (viewport.visibleCount == 0) {
+                    preloadPlanner.planStartup(
+                        loadedWindow = activeWindow,
+                        preloadSize = preloadSize,
+                    )
+                } else {
+                    preloadPlanner.planViewport(
+                        loadedWindow = activeWindow,
+                        firstVisible = viewport.firstVisible,
+                        visibleCount = viewport.visibleCount,
+                        preloadSize = preloadSize,
+                    )
+                }
+            applyFeedImagePreloadPlan(
+                context = context,
+                activePreloads = activePreloads,
+                plan = plan,
+            )
+        }
     }
 }
 

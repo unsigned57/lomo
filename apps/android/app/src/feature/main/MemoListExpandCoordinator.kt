@@ -69,12 +69,15 @@ internal class MemoListExpandCoordinator(
     maxConcurrentLoads: Int = DEFAULT_MAX_CONCURRENT_EXPAND_LOADS,
     private val maxExpandedBodyBytes: Long = DEFAULT_MAX_EXPANDED_BODY_BYTES,
 ) {
-    private class Tracked(
-        val request: MemoExpandRequest,
-        var entry: MemoExpandEntry,
-        var job: Job?,
-        var touchedAt: Long,
-    )
+    private class Tracked(val request: MemoExpandRequest, entry: MemoExpandEntry, var job: Job?, var touchedAt: Long) {
+        var bodyBytes: Long = computeBodyBytes(entry)
+            private set
+        var entry: MemoExpandEntry = entry
+            set(value) {
+                field = value
+                bodyBytes = computeBodyBytes(value)
+            }
+    }
 
     private val lock = Any()
     private val tracked = LinkedHashMap<String, Tracked>()
@@ -236,7 +239,7 @@ internal class MemoListExpandCoordinator(
     }
 
     private fun evictOverflow() {
-        var expandedBytes = tracked.values.sumOf { bodyBytes(it.entry) }
+        var expandedBytes = tracked.values.sumOf { it.bodyBytes }
         if (expandedBytes <= maxExpandedBodyBytes) return
         // Only snapshots for rows no longer requested are reclaimable. A still-desired Expanded
         // row must keep its snapshot — evicting it would drop the states key while the UI still
@@ -249,15 +252,9 @@ internal class MemoListExpandCoordinator(
                 .sortedBy { it.value.touchedAt }
         for ((memoId, trackedEntry) in evictionOrder) {
             if (expandedBytes <= maxExpandedBodyBytes) break
-            expandedBytes -= bodyBytes(trackedEntry.entry)
+            expandedBytes -= trackedEntry.bodyBytes
             tracked.remove(memoId)
         }
-    }
-
-    private fun bodyBytes(entry: MemoExpandEntry): Long = when (entry) {
-        is MemoExpandEntry.Expanded -> entry.model.memo.content.encodeToByteArray().size.toLong()
-        is MemoExpandEntry.Refreshing -> entry.previous.memo.content.encodeToByteArray().size.toLong()
-        else -> 0L
     }
 
     private fun publish() {
@@ -268,6 +265,11 @@ internal class MemoListExpandCoordinator(
     }
 
     private companion object {
+        private fun computeBodyBytes(entry: MemoExpandEntry): Long = when (entry) {
+            is MemoExpandEntry.Expanded -> entry.model.memo.content.encodeToByteArray().size.toLong()
+            is MemoExpandEntry.Refreshing -> entry.previous.memo.content.encodeToByteArray().size.toLong()
+            else -> 0L
+        }
         private const val DEFAULT_MAX_CONCURRENT_EXPAND_LOADS = 4
         private const val DEFAULT_MAX_EXPANDED_BODY_BYTES = 4L * 1024 * 1024
         private const val UNRESOLVED_REVISION = Long.MIN_VALUE

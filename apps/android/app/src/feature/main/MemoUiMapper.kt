@@ -1,7 +1,11 @@
 package com.lomo.app.feature.main
 
 import androidx.collection.LruCache
+import androidx.paging.PagingData
+import androidx.paging.map
+import com.lomo.app.feature.gallery.GalleryUiItem
 import com.lomo.app.provider.MediaLocations
+import com.lomo.domain.model.GalleryMemo
 import com.lomo.domain.model.Memo
 import com.lomo.domain.model.MemoContentKind
 import com.lomo.domain.model.MemoPreviewRenderRequest
@@ -12,6 +16,7 @@ import com.lomo.domain.repository.MarkdownWorkspaceRepository
 import com.lomo.domain.usecase.DispatcherProvider
 import com.lomo.ui.component.card.buildMemoCardCollapsedSummary
 import kotlinx.collections.immutable.toImmutableList
+import kotlinx.coroutines.asExecutor
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.withContext
@@ -22,6 +27,9 @@ class MemoUiMapper(
     private val workspaceAuthorityProvider: () -> WorkspaceAuthority? = { null },
 ) {
     private val backgroundDispatcher = dispatcherProvider.default
+    private val ioDispatcher = dispatcherProvider.io
+    private val renderDispatcher = ioDispatcher.limitedParallelism(RENDER_PARALLELISM)
+    private val pageExecutor = renderDispatcher.asExecutor()
 
     private val imageContentResolver = MemoUiImageContentResolver()
 
@@ -29,30 +37,46 @@ class MemoUiMapper(
     private val rawRenderCache = LruCache<RawRenderCacheKey, CachedRawRenderDocument>(DEFAULT_CACHE_SIZE)
     private val cachedModels = LruCache<String, CachedMemoUiModel>(DEFAULT_CACHE_SIZE)
 
-    suspend fun prefetchPreviews(memos: List<Memo>) {
-        val authority = workspaceAuthorityProvider()
-        // The batch API returns documents by ID. Distinct versions of one ID must render independently.
-        val pending = memos.filter { memo ->
-            memo.contentKind == MemoContentKind.Preview &&
-                memo.previewRenderState is MemoPreviewRenderState.OnDemand &&
-                memo.contentRevision != null &&
-                rawRenderCache[buildRawRenderKey(memo, authority)]?.exactContent != memo.content
-        }.distinctBy { Triple(it.id, it.contentRevision, it.content) }
-            .groupBy(Memo::id).values.mapNotNull { it.singleOrNull() }
-        if (pending.isEmpty()) return
-        val requests = pending.map { memo ->
-            MemoPreviewRenderRequest(
-                memoId = memo.id,
-                contentRevision = checkNotNull(memo.contentRevision),
-                expectedBodyPreview = memo.content,
-                contentKind = memo.contentKind,
-            )
+    // Paging dispatches each page event once. Mapping may probe uncached attachment locations.
+    internal fun mapPage(media: MemoMedia, page: PagingData<Memo>): PagingData<MemoUiModel> =
+        page.map(pageExecutor) { memo ->
+            mapCachedModelInBackground(memo, media.rootDirectory, media.imageDirectory, media.imageMap)
         }
-        val rendered = markdownWorkspaceRepository.loadMemoPreviews(requests)
-        if (workspaceAuthorityProvider() != authority) return
-        for (memo in pending) {
-            val document = rendered[memo.id] ?: continue
-            rawRenderCache.put(buildRawRenderKey(memo, authority), CachedRawRenderDocument(memo.content, document))
+
+    suspend fun prefetchPreviews(memos: List<Memo>) {
+        if (memos.none { memo ->
+                memo.contentKind == MemoContentKind.Preview &&
+                    memo.previewRenderState is MemoPreviewRenderState.OnDemand &&
+                    memo.contentRevision != null
+            }
+        ) {
+            return
+        }
+        withContext(backgroundDispatcher) {
+            val authority = workspaceAuthorityProvider()
+            // The batch API returns documents by ID. Distinct versions of one ID must render independently.
+            val pending = memos.filter { memo ->
+                memo.contentKind == MemoContentKind.Preview &&
+                    memo.previewRenderState is MemoPreviewRenderState.OnDemand &&
+                    memo.contentRevision != null &&
+                    rawRenderCache[buildRawRenderKey(memo, authority)]?.exactContent != memo.content
+            }.distinctBy { Triple(it.id, it.contentRevision, it.content) }
+                .groupBy(Memo::id).values.mapNotNull { it.singleOrNull() }
+            if (pending.isEmpty()) return@withContext
+            val requests = pending.map { memo ->
+                MemoPreviewRenderRequest(
+                    memoId = memo.id,
+                    contentRevision = checkNotNull(memo.contentRevision),
+                    expectedBodyPreview = memo.content,
+                    contentKind = memo.contentKind,
+                )
+            }
+            val rendered = markdownWorkspaceRepository.loadMemoPreviews(requests)
+            if (workspaceAuthorityProvider() != authority) return@withContext
+            for (memo in pending) {
+                val document = rendered[memo.id] ?: continue
+                rawRenderCache.put(buildRawRenderKey(memo, authority), CachedRawRenderDocument(memo.content, document))
+            }
         }
     }
 
@@ -66,13 +90,17 @@ class MemoUiMapper(
         rootPath: String?,
         imagePath: String?,
         imageMap: MediaLocations,
-    ): List<MemoUiModel> = withContext(backgroundDispatcher) {
+    ): List<MemoUiModel> = withContext(renderDispatcher) {
         prefetchPreviews(memos)
-        val initial = backgroundDispatcher.limitedParallelism(2)
+        prefetchMissingImageLocations(
+            imageUrls = memos.flatMap(Memo::imageUrls),
+            imagePath = imagePath,
+            imageMap = imageMap,
+        )
         fun render(memo: Memo) = mapCachedModelInBackground(memo, rootPath, imagePath, imageMap)
         val results = ArrayList<MemoUiModel>(memos.size)
         val first = memos.take(INITIAL_PARALLEL_PRECOMPUTE_COUNT)
-        results += first.map { memo -> async(initial) { render(memo) } }.awaitAll()
+        results += first.map { memo -> async { render(memo) } }.awaitAll()
         for (i in first.size until memos.size) results += render(memos[i])
         results
     }
@@ -87,9 +115,24 @@ class MemoUiMapper(
         if (memo.imageUrls.isEmpty()) {
             val inputs = memo.renderInputs(rootPath, imagePath, imageMap, workspaceAuthorityProvider())
             cachedModels[memo.id]?.reuseFor(memo, inputs)?.let { return it }
+        } else {
+            prefetchMissingImageLocations(memo.imageUrls, imagePath, imageMap)
         }
-        return withContext(backgroundDispatcher) {
+        return withContext(renderDispatcher) {
             mapCachedModelInBackground(memo, rootPath, imagePath, imageMap)
+        }
+    }
+
+    private suspend fun prefetchMissingImageLocations(
+        imageUrls: List<String>,
+        imagePath: String?,
+        imageMap: MediaLocations,
+    ) {
+        if (imagePath.isNullOrBlank() || imageUrls.isEmpty()) return
+        val queries = imageUrls.flatMap(::imageLocationQueries)
+        if (queries.isEmpty() || !imageMap.hasMissing(queries)) return
+        withContext(ioDispatcher) {
+            imageMap.prefetch(queries.asSequence())
         }
     }
 
@@ -161,14 +204,28 @@ class MemoUiMapper(
      * Resolves gallery image URLs against workspace/image-directory storage without parsing or
      * rendering Markdown.
      */
-    suspend fun resolveProjectedImageUrls(
-        imageUrls: List<String>,
-        rootPath: String?,
-        imagePath: String?,
-        imageMap: MediaLocations,
-    ): kotlinx.collections.immutable.ImmutableList<String> = withContext(backgroundDispatcher) {
-        imageContentResolver.resolveProjectedImageUrls(imageUrls, rootPath, imagePath, imageMap)
-    }
+    // Mapping a page must never open or decode every source. Coil requests only visible
+    // and preheated tiles. Projected geometry is valid for the exact resolved source.
+    internal fun mapGalleryPage(media: MemoMedia, page: PagingData<GalleryMemo>): PagingData<GalleryUiItem> =
+        page.map(pageExecutor) { item ->
+            val images = imageContentResolver.resolveProjectedImageUrls(
+                item.imageUrls,
+                media.rootDirectory,
+                media.imageDirectory,
+                media.imageMap,
+            )
+            GalleryUiItem(
+                memoId = item.id,
+                timestamp = item.timestamp,
+                updatedAt = item.updatedAt,
+                dateKey = item.dateKey,
+                timePart = item.timePart,
+                imageUrls = images,
+                isPinned = item.isPinned,
+                layoutBandId = item.layoutBandId,
+                primaryImageGeometry = item.primaryImageGeometry?.takeIf { it.sourceKey == images.firstOrNull() },
+            )
+        }
 
     private fun resolveRawRenderDocument(memo: Memo, authority: WorkspaceAuthority?): MarkdownRenderDocument {
         val key = buildRawRenderKey(memo, authority)
@@ -181,6 +238,7 @@ class MemoUiMapper(
     }
 
     private companion object {
+        private const val RENDER_PARALLELISM = 2
         private const val INITIAL_PARALLEL_PRECOMPUTE_COUNT = 6
         private const val DEFAULT_CACHE_SIZE = 512
     }

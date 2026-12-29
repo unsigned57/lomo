@@ -1,7 +1,5 @@
 package com.lomo.app.feature.main
 
-import androidx.paging.PagingData
-import androidx.paging.map
 import com.lomo.app.provider.MediaLocations
 import com.lomo.domain.model.Memo
 import kotlinx.coroutines.flow.Flow
@@ -13,9 +11,6 @@ internal data class MemoMedia(val rootDirectory: String?, val imageDirectory: St
 
 internal fun memoMedia(root: Flow<String?>, images: Flow<String?>, locations: Flow<MediaLocations>): Flow<MemoMedia> =
     combine(root, images, locations, ::MemoMedia).distinctUntilChanged()
-
-internal fun MemoUiMapper.mapPage(media: MemoMedia, page: PagingData<Memo>): PagingData<MemoUiModel> =
-    page.map { memo -> mapToUiModel(memo, media.rootDirectory, media.imageDirectory, media.imageMap) }
 
 @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
 internal fun Flow<List<Memo>>.mapToUiModels(

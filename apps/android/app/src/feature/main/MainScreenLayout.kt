@@ -1,5 +1,6 @@
 package com.lomo.app.feature.main
 
+import androidx.activity.compose.ReportDrawn
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.background
@@ -47,6 +48,7 @@ import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.Constraints
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.paging.CombinedLoadStates
 import androidx.paging.LoadState
 import androidx.paging.compose.LazyPagingItems
 import com.lomo.app.R
@@ -65,12 +67,14 @@ import com.lomo.ui.theme.AppShapes
 import com.lomo.ui.theme.AppSpacing
 import com.lomo.ui.theme.LocalLomoMotion
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.StateFlow
 import java.time.LocalDate
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun MainScreenNavigationRender(
     screenState: MainScreenUiSnapshot,
+    sidebarUiStateFlow: StateFlow<SidebarViewModel.SidebarUiState>,
     pagedUiMemos: LazyPagingItems<MemoUiModel>,
     hostState: MainScreenHostState,
     listBindings: MainListRenderBindings,
@@ -88,7 +92,7 @@ internal fun MainScreenNavigationRender(
 ) {
     MainScreenRenderHost(
         sidebar = hostState.sidebar,
-        sidebarUiState = screenState.sidebarUiState,
+        sidebarUiStateFlow = sidebarUiStateFlow,
         calendarHeatmapThresholds = screenState.calendarHeatmapThresholds,
         actions = actions,
         snackbarHostState = hostState.snackbarHostState,
@@ -125,7 +129,7 @@ internal fun MainScreenNavigationRender(
 @Composable
 internal fun MainScreenRenderHost(
     sidebar: MainSidebarState,
-    sidebarUiState: SidebarViewModel.SidebarUiState,
+    sidebarUiStateFlow: StateFlow<SidebarViewModel.SidebarUiState>,
     calendarHeatmapThresholds: CalendarHeatmapThresholds,
     actions: MainScreenActions,
     snackbarHostState: SnackbarHostState,
@@ -161,7 +165,7 @@ internal fun MainScreenRenderHost(
         sidebarContent = { containerColor ->
             MainScreenSidebarContent(
                 containerColor = containerColor,
-                sidebarUiState = sidebarUiState,
+                sidebarUiStateFlow = sidebarUiStateFlow,
                 calendarHeatmapThresholds = calendarHeatmapThresholds,
                 actions = actions,
                 onHeatmapDateLongPress = onHeatmapDateLongPress,
@@ -332,12 +336,13 @@ private fun MainModalSidebarLayout(
 @Composable
 private fun MainScreenSidebarContent(
     containerColor: Color,
-    sidebarUiState: SidebarViewModel.SidebarUiState,
+    sidebarUiStateFlow: StateFlow<SidebarViewModel.SidebarUiState>,
     calendarHeatmapThresholds: CalendarHeatmapThresholds,
     actions: MainScreenActions,
     onHeatmapDateLongPress: (LocalDate) -> Unit,
     onTagReorder: (List<String>) -> Unit,
 ) {
+    val sidebarUiState by sidebarUiStateFlow.collectAsStateWithLifecycle()
     val today = remember(sidebarUiState.stats.dayCount) { LocalDate.now() }
     SidebarDrawer(
         stats = sidebarUiState.stats,
@@ -397,6 +402,7 @@ internal fun MainScreenBody(
         }
 
         uiState is MainViewModel.MainScreenState.NoDirectory -> {
+            ReportDrawn()
             MainEmptyState(
                 searchQuery = searchQuery,
                 hasDirectory = false,
@@ -409,6 +415,7 @@ internal fun MainScreenBody(
         }
 
         uiState is MainViewModel.MainScreenState.ReadOnlyRecovery && !uiState.retainedProjection -> {
+            ReportDrawn()
             EngineReadOnlyRecoveryScreen(
                 code = uiState.code,
                 onRetry = onRetryEngine,
@@ -491,7 +498,7 @@ private fun MainReadyContent(
     val resolvedState =
         resolvePagedMainReadyContentState(
             itemCount = pagedUiMemos.itemCount,
-            refreshState = pagedUiMemos.loadState.refresh,
+            loads = pagedUiMemos.loadState,
             hasActiveExits = hasActiveExits,
         )
     var readyContentState by remember { mutableStateOf(resolvedState) }
@@ -505,6 +512,11 @@ private fun MainReadyContent(
             delay(delayMillis)
         }
         readyContentState = resolvedState
+    }
+    // The list also hosts the initial skeleton. Only report a populated list or
+    // the empty/error surface actually selected for this frame.
+    if (readyContentState != MainReadyContentState.List || pagedUiMemos.itemCount > 0) {
+        ReportDrawn()
     }
     Crossfade(
         targetState = readyContentState,
@@ -597,21 +609,27 @@ private fun RetainedProjectionRecoveryBanner(retryEnabled: Boolean, onRetryEngin
     }
 }
 
-internal enum class MainReadyContentState {
+private enum class MainReadyContentState {
     Empty,
     List,
     Error,
 }
 
-internal fun resolvePagedMainReadyContentState(
+private fun resolvePagedMainReadyContentState(
     itemCount: Int,
-    refreshState: LoadState,
+    loads: CombinedLoadStates,
     hasActiveExits: Boolean,
 ): MainReadyContentState = when {
     hasActiveExits -> MainReadyContentState.List
+
     itemCount > 0 -> MainReadyContentState.List
-    refreshState is LoadState.NotLoading && !refreshState.endOfPaginationReached -> MainReadyContentState.List
-    refreshState is LoadState.Loading -> MainReadyContentState.List
-    refreshState is LoadState.Error -> MainReadyContentState.Error
-    else -> MainReadyContentState.Empty
+
+    loads.refresh is LoadState.Error -> MainReadyContentState.Error
+
+    loads.refresh is LoadState.Loading -> MainReadyContentState.List
+
+    // Paging reports the ends on the directional loads, never on a refresh.
+    loads.append.endOfPaginationReached && loads.prepend.endOfPaginationReached -> MainReadyContentState.Empty
+
+    else -> MainReadyContentState.List
 }
