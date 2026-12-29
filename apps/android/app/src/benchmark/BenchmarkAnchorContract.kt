@@ -5,10 +5,13 @@ import java.util.Locale
 object BenchmarkAnchorContract {
     const val APP_ROOT = "benchmark_app_root"
     const val MAIN_ROOT = "benchmark_main_root"
+    const val MAIN_EMPTY = "benchmark_main_empty"
     const val MAIN_DRAWER_BUTTON = "benchmark_main_drawer_button"
     const val MAIN_SEARCH_BUTTON = "benchmark_main_search_button"
     const val MAIN_FILTER_BUTTON = "benchmark_main_filter_button"
     const val MAIN_CREATE_FAB = "benchmark_main_create_fab"
+    const val MEMO_PINNED_BADGE = "benchmark_memo_pinned_badge"
+    const val TASK_ROW = "benchmark_task_row"
     const val TASK_CHECKBOX = "benchmark_task_checkbox"
 
     const val SETTINGS_ROOT = "benchmark_settings_root"
@@ -19,11 +22,13 @@ object BenchmarkAnchorContract {
     const val SEARCH_ROOT = "benchmark_search_root"
     const val SEARCH_INPUT = "benchmark_search_input"
     const val SEARCH_CLEAR = "benchmark_search_clear"
+    const val SEARCH_MODE_TOGGLE = "benchmark_search_mode_toggle"
 
     const val TAG_ROOT = "benchmark_tag_root"
     const val TRASH_ROOT = "benchmark_trash_root"
     const val DAILY_REVIEW_ROOT = "benchmark_daily_review_root"
     const val GALLERY_ROOT = "benchmark_gallery_root"
+    const val GALLERY_IMAGE_READY = "benchmark_gallery_image_ready"
     const val STATISTICS_ROOT = "benchmark_statistics_root"
 
     const val SETTINGS_SYNC_CENTER = "benchmark_settings_sync_center"
@@ -48,7 +53,6 @@ object BenchmarkAnchorContract {
     const val INPUT_EDITOR = "benchmark_input_editor"
     const val REFERENCE_SEARCH = "benchmark_reference_search"
     const val REFERENCE_RESULTS = "benchmark_reference_results"
-    const val REFERENCE_SUGGESTIONS = "benchmark_reference_suggestions"
     const val INPUT_EDITOR_EXPAND = "benchmark_input_editor_expand"
     const val INPUT_SUBMIT = "benchmark_input_submit"
 
@@ -104,6 +108,10 @@ object BenchmarkAnchorContract {
     fun drawerTag(path: String): String = "benchmark_drawer_tag_${sanitizeToken(path)}"
 
     fun galleryCell(memoId: String): String = "benchmark_gallery_cell_${sanitizeToken(memoId)}"
+
+    fun fuzzyResultsReady(queryLength: Int): String = "benchmark_search_fuzzy_ready_$queryLength"
+
+    fun memoPosition(index: Int): String = "benchmark_memo_position_$index"
 
     fun memoCard(memoId: String, isPending: Boolean): String = if (isPending) {
         "benchmark_memo_pending_${sanitizeToken(memoId)}"

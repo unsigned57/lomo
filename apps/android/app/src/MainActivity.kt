@@ -12,6 +12,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -19,6 +20,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontFamily
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -32,6 +34,8 @@ import com.lomo.app.feature.preferences.AppPreferencesState
 import com.lomo.app.media.VideoPlaybackSession
 import com.lomo.app.util.activityKoinViewModel
 import com.lomo.app.util.injectedKoinViewModel
+import com.lomo.domain.model.ColorSource
+import com.lomo.domain.model.ContrastLevel
 import com.lomo.domain.model.SecuritySessionState
 import com.lomo.domain.model.obscuresRecents
 import com.lomo.domain.repository.LanShareService
@@ -200,6 +204,33 @@ class MainActivity : AppCompatActivity() {
     }
 }
 
+private data class RootPreferences(
+    val themeMode: String,
+    val colorSource: ColorSource,
+    val contrastLevel: ContrastLevel,
+    val pureBlackDark: Boolean,
+    val customFontFamily: FontFamily,
+    val typography: TypographyScales,
+    val hapticFeedbackEnabled: Boolean,
+    val isHydrated: Boolean,
+)
+
+private fun AppPreferencesState.rootPreferences() = RootPreferences(
+    themeMode = themeMode.value,
+    colorSource = colorSource,
+    contrastLevel = contrastLevel,
+    pureBlackDark = pureBlackDark,
+    customFontFamily = customFontFamily,
+    typography = TypographyScales(
+        fontSizeScale = typographyFontSizeScale,
+        lineHeightScale = typographyLineHeightScale,
+        letterSpacingScale = typographyLetterSpacingScale,
+        paragraphSpacingScale = typographyParagraphSpacingScale,
+    ),
+    hapticFeedbackEnabled = hapticFeedbackEnabled,
+    isHydrated = isHydrated,
+)
+
 @Composable
 private fun MainActivityScreen(
     audioPlayerController: AudioPlayerController,
@@ -213,7 +244,8 @@ private fun MainActivityScreen(
     onPendingLaunchCommandConsumed: (Long) -> Unit,
     viewModel: MainViewModel = injectedKoinViewModel(),
 ) {
-    val appPreferences by viewModel.appPreferences.collectAsStateWithLifecycle()
+    val preferences = viewModel.appPreferences.collectAsStateWithLifecycle()
+    val appPreferences by remember(preferences) { derivedStateOf { preferences.value.rootPreferences() } }
     val session by securitySessionPolicy.observe().collectAsStateWithLifecycle()
     val appLockUiState =
         rememberAppLockUiState(
@@ -230,12 +262,12 @@ private fun MainActivityScreen(
     }
     ApplyRecentsObscure(obscure = session.obscuresRecents())
 
-    WithActivityForegroundEntry { foregroundEntryId ->
+    WithActivityForegroundEntry { foregroundEntryIdState ->
         MainActivityRoot(
             appPreferences = appPreferences,
             session = session,
             appLockUiState = appLockUiState,
-            foregroundEntryId = foregroundEntryId,
+            foregroundEntryIdState = foregroundEntryIdState,
             pendingLaunchCommands = pendingLaunchCommands,
             onPendingLaunchCommandConsumed = onPendingLaunchCommandConsumed,
             pendingLaunchNavigation = pendingLaunchNavigation,
@@ -260,11 +292,13 @@ internal val LocalCameraReturn = androidx.compose.runtime.staticCompositionLocal
 }
 
 @Composable
-private fun WithActivityForegroundEntry(content: @Composable (Long) -> Unit) {
+private fun WithActivityForegroundEntry(content: @Composable (androidx.compose.runtime.State<Long>) -> Unit) {
     val lifecycleOwner = LocalLifecycleOwner.current
     val lifecycle = lifecycleOwner.lifecycle
-    var foregroundEntryState by remember(lifecycleOwner) {
-        mutableStateOf(ForegroundEntryPolicy.initialState(lifecycle.currentState))
+    val initialState = remember(lifecycleOwner) { ForegroundEntryPolicy.initialState(lifecycle.currentState) }
+    var foregroundEntryState = remember(lifecycleOwner) { initialState }
+    val entryIdState = remember(lifecycleOwner) {
+        androidx.compose.runtime.mutableLongStateOf(initialState.entryId)
     }
 
     androidx.compose.runtime.DisposableEffect(lifecycleOwner) {
@@ -275,6 +309,7 @@ private fun WithActivityForegroundEntry(content: @Composable (Long) -> Unit) {
                         state = foregroundEntryState,
                         event = event,
                     )
+                entryIdState.longValue = foregroundEntryState.entryId
             }
         lifecycle.addObserver(observer)
         onDispose { lifecycle.removeObserver(observer) }
@@ -283,20 +318,21 @@ private fun WithActivityForegroundEntry(content: @Composable (Long) -> Unit) {
         {
             if (!lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)) {
                 foregroundEntryState = ForegroundEntryPolicy.cameraResult(foregroundEntryState)
+                entryIdState.longValue = foregroundEntryState.entryId
             }
         }
     }
     CompositionLocalProvider(LocalCameraReturn provides onCameraReturn) {
-        content(foregroundEntryState.entryId)
+        content(entryIdState)
     }
 }
 
 @Composable
 private fun MainActivityRoot(
-    appPreferences: AppPreferencesState,
+    appPreferences: RootPreferences,
     session: SecuritySessionState,
     appLockUiState: AppLockUiState,
-    foregroundEntryId: Long,
+    foregroundEntryIdState: androidx.compose.runtime.State<Long>,
     pendingLaunchCommands: ImmutableList<PendingLaunchCommand>,
     onPendingLaunchCommandConsumed: (Long) -> Unit,
     pendingLaunchNavigation: PendingLaunchNavigationRequest?,
@@ -306,13 +342,6 @@ private fun MainActivityRoot(
     shareServiceManager: LanShareService,
     currentUiMode: Int,
 ) {
-    val typographyScales =
-        TypographyScales(
-            fontSizeScale = appPreferences.typographyFontSizeScale,
-            lineHeightScale = appPreferences.typographyLineHeightScale,
-            letterSpacingScale = appPreferences.typographyLetterSpacingScale,
-            paragraphSpacingScale = appPreferences.typographyParagraphSpacingScale,
-        )
     val storageFailureMessage =
         if (session is SecuritySessionState.StorageFailure) {
             stringResource(R.string.app_lock_error_preference_unreadable)
@@ -320,15 +349,15 @@ private fun MainActivityRoot(
             null
         }
     LomoTheme(
-        themeMode = appPreferences.themeMode.value,
+        themeMode = appPreferences.themeMode,
         colorSource = appPreferences.colorSource,
         contrastLevel = appPreferences.contrastLevel,
         pureBlackDark = appPreferences.pureBlackDark,
         fontFamily = appPreferences.customFontFamily,
-        typographyScales = typographyScales,
+        typographyScales = appPreferences.typography,
         currentUiMode = currentUiMode,
+        isPreferencesHydrated = appPreferences.isHydrated,
     ) {
-        androidx.activity.compose.ReportDrawnWhen { !appLockUiState.isGateVisible }
         com.lomo.ui.util.ProvideAppHapticFeedback(enabled = appPreferences.hapticFeedbackEnabled) {
             DispatchPendingLaunchCommands(
                 session = session,
@@ -358,7 +387,7 @@ private fun MainActivityRoot(
                     )
                 } else {
                     UnlockedAppRoot(
-                        foregroundEntryId = foregroundEntryId,
+                        foregroundEntryIdState = foregroundEntryIdState,
                         pendingLaunchCommands = pendingLaunchCommands,
                         pendingLaunchNavigation = pendingLaunchNavigation,
                         onConsumeLaunchNavigation = onConsumeLaunchNavigation,
@@ -373,7 +402,7 @@ private fun MainActivityRoot(
 
 @Composable
 private fun UnlockedAppRoot(
-    foregroundEntryId: Long,
+    foregroundEntryIdState: androidx.compose.runtime.State<Long>,
     pendingLaunchCommands: ImmutableList<PendingLaunchCommand>,
     pendingLaunchNavigation: PendingLaunchNavigationRequest?,
     onConsumeLaunchNavigation: (Long) -> Unit,
@@ -395,12 +424,14 @@ private fun UnlockedAppRoot(
         LocalBenchmarkAnchorConfig provides
             BenchmarkAnchorConfig(
                 enabled = AppBuildInfo.benchmarkAnchorsEnabled(context),
+                pinnedBadge = BenchmarkAnchorContract.MEMO_PINNED_BADGE,
+                taskRow = BenchmarkAnchorContract.TASK_ROW,
                 taskCheckbox = BenchmarkAnchorContract.TASK_CHECKBOX,
             ),
     ) {
         LomoAppRoot(
             shareServiceManager = shareServiceManager,
-            foregroundEntryId = foregroundEntryId,
+            foregroundEntryIdState = foregroundEntryIdState,
             suppressForegroundAutoInput =
             pendingLaunchCommands.isNotEmpty() || pendingLaunchNavigation != null,
             pendingLaunchNavigation = pendingLaunchNavigation,

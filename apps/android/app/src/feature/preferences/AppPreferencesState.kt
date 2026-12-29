@@ -54,11 +54,12 @@ data class AppPreferencesState(
     val typographyLineHeightScale: Float,
     val typographyLetterSpacingScale: Float,
     val typographyParagraphSpacingScale: Float,
+    val isHydrated: Boolean = true,
 ) {
     companion object {
         fun defaults(): AppPreferencesState = AppPreferenceSnapshot
             .defaults()
-            .toAppPreferencesState(null)
+            .toAppPreferencesState(null, isHydrated = false)
     }
 }
 
@@ -69,7 +70,10 @@ fun AppPreferencesSnapshotRepository.observeAppPreferences(customFontHost: Custo
         snapshot.toAppPreferencesState(family)
     }
 
-private fun AppPreferenceSnapshot.toAppPreferencesState(family: FontFamily?): AppPreferencesState = AppPreferencesState(
+private fun AppPreferenceSnapshot.toAppPreferencesState(
+    family: FontFamily?,
+    isHydrated: Boolean = true,
+): AppPreferencesState = AppPreferencesState(
     themeMode = themeMode,
     pureBlackDark = pureBlackDark,
     calendarHeatmapThresholds = calendarHeatmapThresholds,
@@ -99,4 +103,5 @@ private fun AppPreferenceSnapshot.toAppPreferencesState(family: FontFamily?): Ap
     typographyLineHeightScale = typographyLineHeightScale,
     typographyLetterSpacingScale = typographyLetterSpacingScale,
     typographyParagraphSpacingScale = typographyParagraphSpacingScale,
+    isHydrated = isHydrated,
 )

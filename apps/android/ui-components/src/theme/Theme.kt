@@ -4,9 +4,8 @@ import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
 import android.os.Build
-import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.AnimationSpec
-import androidx.compose.animation.core.snap
+import androidx.compose.animation.core.animate
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.text.selection.LocalTextSelectionColors
 import androidx.compose.material3.ColorScheme
@@ -14,12 +13,12 @@ import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialExpressiveTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
-import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
@@ -47,63 +46,6 @@ internal fun shouldAnimateThemeColorTransition(
     else -> false
 }
 
-private data class AnimatedCoreColors(
-    val primary: Color,
-    val onPrimary: Color,
-    val primaryContainer: Color,
-    val onPrimaryContainer: Color,
-    val inversePrimary: Color,
-    val secondary: Color,
-    val onSecondary: Color,
-    val secondaryContainer: Color,
-    val onSecondaryContainer: Color,
-    val tertiary: Color,
-    val onTertiary: Color,
-    val tertiaryContainer: Color,
-    val onTertiaryContainer: Color,
-    val background: Color,
-    val onBackground: Color,
-    val error: Color,
-    val onError: Color,
-    val errorContainer: Color,
-    val onErrorContainer: Color,
-)
-
-private data class AnimatedSurfaceColors(
-    val surface: Color,
-    val onSurface: Color,
-    val surfaceVariant: Color,
-    val onSurfaceVariant: Color,
-    val surfaceTint: Color,
-    val inverseSurface: Color,
-    val inverseOnSurface: Color,
-    val outline: Color,
-    val outlineVariant: Color,
-    val scrim: Color,
-    val surfaceBright: Color,
-    val surfaceContainer: Color,
-    val surfaceContainerHigh: Color,
-    val surfaceContainerHighest: Color,
-    val surfaceContainerLow: Color,
-    val surfaceContainerLowest: Color,
-    val surfaceDim: Color,
-)
-
-private data class AnimatedFixedColors(
-    val primaryFixed: Color,
-    val primaryFixedDim: Color,
-    val onPrimaryFixed: Color,
-    val onPrimaryFixedVariant: Color,
-    val secondaryFixed: Color,
-    val secondaryFixedDim: Color,
-    val onSecondaryFixed: Color,
-    val onSecondaryFixedVariant: Color,
-    val tertiaryFixed: Color,
-    val tertiaryFixedDim: Color,
-    val onTertiaryFixed: Color,
-    val onTertiaryFixedVariant: Color,
-)
-
 @Composable
 fun LomoTheme(
     themeMode: ThemeMode = ThemeMode.SYSTEM,
@@ -113,6 +55,7 @@ fun LomoTheme(
     fontFamily: FontFamily = FontFamily.SansSerif,
     typographyScales: TypographyScales = TypographyScales(),
     currentUiMode: Int? = null,
+    isPreferencesHydrated: Boolean = true,
     content: @Composable () -> Unit,
 ) {
     LomoThemeContainer(
@@ -124,6 +67,7 @@ fun LomoTheme(
         typographyScales = typographyScales,
         currentUiMode = currentUiMode,
         animateColors = true,
+        isPreferencesHydrated = isPreferencesHydrated,
         applyWindowBars = true,
         content = content,
     )
@@ -149,6 +93,7 @@ fun LomoStaticTheme(
         typographyScales = typographyScales,
         currentUiMode = currentUiMode,
         animateColors = false,
+        isPreferencesHydrated = false,
         applyWindowBars = false,
         content = content,
     )
@@ -164,27 +109,27 @@ private fun LomoThemeContainer(
     typographyScales: TypographyScales,
     currentUiMode: Int?,
     animateColors: Boolean,
+    isPreferencesHydrated: Boolean,
     applyWindowBars: Boolean,
     content: @Composable () -> Unit,
 ) {
     val context = LocalContext.current
     val darkTheme = resolveDarkTheme(themeMode, currentUiMode, isSystemInDarkTheme())
-    var previousDarkTheme by remember(themeMode) { mutableStateOf<Boolean?>(null) }
 
-    val targetColorScheme = resolveLomoColorScheme(context, colorSource, darkTheme, contrastLevel)
-        .withPureBlackSurfaces(isDark = darkTheme, enabled = pureBlackDark)
+    val targetColorScheme =
+        remember(context, colorSource, darkTheme, contrastLevel, pureBlackDark) {
+            resolveLomoColorScheme(context, colorSource, darkTheme, contrastLevel)
+                .withPureBlackSurfaces(isDark = darkTheme, enabled = pureBlackDark)
+        }
 
     val lomoMotion = rememberLomoMotion()
     val colorScheme =
-        if (animateColors) {
-            animateColorSchemeAsState(
-                targetColorScheme = targetColorScheme,
-                animationSpec =
-                if (shouldAnimateThemeColorTransition(themeMode, previousDarkTheme, darkTheme)) {
-                    lomoMotion.component.defaultEffectsSpec()
-                } else {
-                    snap()
-                },
+        if (animateColors && isPreferencesHydrated) {
+            rememberAnimatedScheme(
+                target = targetColorScheme,
+                themeMode = themeMode,
+                darkTheme = darkTheme,
+                animationSpec = lomoMotion.component.defaultEffectsSpec(),
             )
         } else {
             targetColorScheme
@@ -204,9 +149,8 @@ private fun LomoThemeContainer(
     if (applyWindowBars) {
         val view = LocalView.current
         if (!view.isInEditMode) {
-            val activity = view.context.findActivity()
-            SideEffect {
-                previousDarkTheme = darkTheme
+            val activity = remember(view) { view.context.findActivity() }
+            LaunchedEffect(activity, view, darkTheme) {
                 activity?.window?.let { window ->
                     val controller = WindowCompat.getInsetsController(window, view)
                     controller.isAppearanceLightStatusBars = !darkTheme
@@ -217,11 +161,12 @@ private fun LomoThemeContainer(
     }
 
     val iconFontSet = rememberLomoIconFontSet()
+    val textSelectionColors = remember(colorScheme) { memoTextSelectionColors(colorScheme) }
 
     // Apply the expressive motion scheme globally so that composables such as ModalBottomSheet
     // (memo menu) inherit the scheme directly and avoid a costly nested MaterialTheme on first use.
     CompositionLocalProvider(
-        LocalTextSelectionColors provides memoTextSelectionColors(colorScheme),
+        LocalTextSelectionColors provides textSelectionColors,
         LocalLomoMotion provides lomoMotion,
         LocalLomoIconFontSet provides iconFontSet,
         LocalIconFont provides iconFontSet.outlined,
@@ -250,6 +195,7 @@ fun LomoTheme(
     fontFamily: FontFamily = FontFamily.SansSerif,
     typographyScales: TypographyScales = TypographyScales(),
     currentUiMode: Int? = null,
+    isPreferencesHydrated: Boolean = true,
     content: @Composable () -> Unit,
 ) {
     LomoTheme(
@@ -260,161 +206,87 @@ fun LomoTheme(
         fontFamily = fontFamily,
         typographyScales = typographyScales,
         currentUiMode = currentUiMode,
+        isPreferencesHydrated = isPreferencesHydrated,
         content = content,
     )
 }
 
+/** The first hydrated scheme is already the displayed value. Palette changes share one
+ * animation clock and an interrupted change continues from the last displayed colors.
+ */
 @Composable
-fun animateColorSchemeAsState(targetColorScheme: ColorScheme, animationSpec: AnimationSpec<Color>): ColorScheme {
-    val coreColors = animatedCoreColors(targetColorScheme, animationSpec)
-    val surfaceColors = animatedSurfaceColors(targetColorScheme, animationSpec)
-    val fixedColors = animatedFixedColors(targetColorScheme, animationSpec)
-
-    return ColorScheme(
-        primary = coreColors.primary,
-        onPrimary = coreColors.onPrimary,
-        primaryContainer = coreColors.primaryContainer,
-        onPrimaryContainer = coreColors.onPrimaryContainer,
-        inversePrimary = coreColors.inversePrimary,
-        secondary = coreColors.secondary,
-        onSecondary = coreColors.onSecondary,
-        secondaryContainer = coreColors.secondaryContainer,
-        onSecondaryContainer = coreColors.onSecondaryContainer,
-        tertiary = coreColors.tertiary,
-        onTertiary = coreColors.onTertiary,
-        tertiaryContainer = coreColors.tertiaryContainer,
-        onTertiaryContainer = coreColors.onTertiaryContainer,
-        background = coreColors.background,
-        onBackground = coreColors.onBackground,
-        surface = surfaceColors.surface,
-        onSurface = surfaceColors.onSurface,
-        surfaceVariant = surfaceColors.surfaceVariant,
-        onSurfaceVariant = surfaceColors.onSurfaceVariant,
-        surfaceTint = surfaceColors.surfaceTint,
-        inverseSurface = surfaceColors.inverseSurface,
-        inverseOnSurface = surfaceColors.inverseOnSurface,
-        error = coreColors.error,
-        onError = coreColors.onError,
-        errorContainer = coreColors.errorContainer,
-        onErrorContainer = coreColors.onErrorContainer,
-        outline = surfaceColors.outline,
-        outlineVariant = surfaceColors.outlineVariant,
-        scrim = surfaceColors.scrim,
-        surfaceBright = surfaceColors.surfaceBright,
-        surfaceContainer = surfaceColors.surfaceContainer,
-        surfaceContainerHigh = surfaceColors.surfaceContainerHigh,
-        surfaceContainerHighest = surfaceColors.surfaceContainerHighest,
-        surfaceContainerLow = surfaceColors.surfaceContainerLow,
-        surfaceContainerLowest = surfaceColors.surfaceContainerLowest,
-        surfaceDim = surfaceColors.surfaceDim,
-        primaryFixed = fixedColors.primaryFixed,
-        primaryFixedDim = fixedColors.primaryFixedDim,
-        onPrimaryFixed = fixedColors.onPrimaryFixed,
-        onPrimaryFixedVariant = fixedColors.onPrimaryFixedVariant,
-        secondaryFixed = fixedColors.secondaryFixed,
-        secondaryFixedDim = fixedColors.secondaryFixedDim,
-        onSecondaryFixed = fixedColors.onSecondaryFixed,
-        onSecondaryFixedVariant = fixedColors.onSecondaryFixedVariant,
-        tertiaryFixed = fixedColors.tertiaryFixed,
-        tertiaryFixedDim = fixedColors.tertiaryFixedDim,
-        onTertiaryFixed = fixedColors.onTertiaryFixed,
-        onTertiaryFixedVariant = fixedColors.onTertiaryFixedVariant,
-    )
-}
-
-@Composable
-private fun animatedCoreColors(
-    targetColorScheme: ColorScheme,
-    animationSpec: AnimationSpec<Color>,
-): AnimatedCoreColors = withAnimatedColor(animationSpec) { animateColor ->
-    AnimatedCoreColors(
-        primary = animateColor(targetColorScheme.primary, "primary"),
-        onPrimary = animateColor(targetColorScheme.onPrimary, "onPrimary"),
-        primaryContainer = animateColor(targetColorScheme.primaryContainer, "primaryContainer"),
-        onPrimaryContainer = animateColor(targetColorScheme.onPrimaryContainer, "onPrimaryContainer"),
-        inversePrimary = animateColor(targetColorScheme.inversePrimary, "inversePrimary"),
-        secondary = animateColor(targetColorScheme.secondary, "secondary"),
-        onSecondary = animateColor(targetColorScheme.onSecondary, "onSecondary"),
-        secondaryContainer = animateColor(targetColorScheme.secondaryContainer, "secondaryContainer"),
-        onSecondaryContainer = animateColor(targetColorScheme.onSecondaryContainer, "onSecondaryContainer"),
-        tertiary = animateColor(targetColorScheme.tertiary, "tertiary"),
-        onTertiary = animateColor(targetColorScheme.onTertiary, "onTertiary"),
-        tertiaryContainer = animateColor(targetColorScheme.tertiaryContainer, "tertiaryContainer"),
-        onTertiaryContainer = animateColor(targetColorScheme.onTertiaryContainer, "onTertiaryContainer"),
-        background = animateColor(targetColorScheme.background, "background"),
-        onBackground = animateColor(targetColorScheme.onBackground, "onBackground"),
-        error = animateColor(targetColorScheme.error, "error"),
-        onError = animateColor(targetColorScheme.onError, "onError"),
-        errorContainer = animateColor(targetColorScheme.errorContainer, "errorContainer"),
-        onErrorContainer = animateColor(targetColorScheme.onErrorContainer, "onErrorContainer"),
-    )
-}
-
-@Composable
-private fun animatedSurfaceColors(
-    targetColorScheme: ColorScheme,
-    animationSpec: AnimationSpec<Color>,
-): AnimatedSurfaceColors = withAnimatedColor(animationSpec) { animateColor ->
-    AnimatedSurfaceColors(
-        surface = animateColor(targetColorScheme.surface, "surface"),
-        onSurface = animateColor(targetColorScheme.onSurface, "onSurface"),
-        surfaceVariant = animateColor(targetColorScheme.surfaceVariant, "surfaceVariant"),
-        onSurfaceVariant = animateColor(targetColorScheme.onSurfaceVariant, "onSurfaceVariant"),
-        surfaceTint = animateColor(targetColorScheme.surfaceTint, "surfaceTint"),
-        inverseSurface = animateColor(targetColorScheme.inverseSurface, "inverseSurface"),
-        inverseOnSurface = animateColor(targetColorScheme.inverseOnSurface, "inverseOnSurface"),
-        outline = animateColor(targetColorScheme.outline, "outline"),
-        outlineVariant = animateColor(targetColorScheme.outlineVariant, "outlineVariant"),
-        scrim = animateColor(targetColorScheme.scrim, "scrim"),
-        surfaceBright = animateColor(targetColorScheme.surfaceBright, "surfaceBright"),
-        surfaceContainer = animateColor(targetColorScheme.surfaceContainer, "surfaceContainer"),
-        surfaceContainerHigh = animateColor(targetColorScheme.surfaceContainerHigh, "surfaceContainerHigh"),
-        surfaceContainerHighest =
-        animateColor(
-            targetColorScheme.surfaceContainerHighest,
-            "surfaceContainerHighest",
-        ),
-        surfaceContainerLow = animateColor(targetColorScheme.surfaceContainerLow, "surfaceContainerLow"),
-        surfaceContainerLowest = animateColor(targetColorScheme.surfaceContainerLowest, "surfaceContainerLowest"),
-        surfaceDim = animateColor(targetColorScheme.surfaceDim, "surfaceDim"),
-    )
-}
-
-@Composable
-private fun animatedFixedColors(
-    targetColorScheme: ColorScheme,
-    animationSpec: AnimationSpec<Color>,
-): AnimatedFixedColors = withAnimatedColor(animationSpec) { animateColor ->
-    AnimatedFixedColors(
-        primaryFixed = animateColor(targetColorScheme.primaryFixed, "primaryFixed"),
-        primaryFixedDim = animateColor(targetColorScheme.primaryFixedDim, "primaryFixedDim"),
-        onPrimaryFixed = animateColor(targetColorScheme.onPrimaryFixed, "onPrimaryFixed"),
-        onPrimaryFixedVariant = animateColor(targetColorScheme.onPrimaryFixedVariant, "onPrimaryFixedVariant"),
-        secondaryFixed = animateColor(targetColorScheme.secondaryFixed, "secondaryFixed"),
-        secondaryFixedDim = animateColor(targetColorScheme.secondaryFixedDim, "secondaryFixedDim"),
-        onSecondaryFixed = animateColor(targetColorScheme.onSecondaryFixed, "onSecondaryFixed"),
-        onSecondaryFixedVariant =
-        animateColor(
-            targetColorScheme.onSecondaryFixedVariant,
-            "onSecondaryFixedVariant",
-        ),
-        tertiaryFixed = animateColor(targetColorScheme.tertiaryFixed, "tertiaryFixed"),
-        tertiaryFixedDim = animateColor(targetColorScheme.tertiaryFixedDim, "tertiaryFixedDim"),
-        onTertiaryFixed = animateColor(targetColorScheme.onTertiaryFixed, "onTertiaryFixed"),
-        onTertiaryFixedVariant = animateColor(targetColorScheme.onTertiaryFixedVariant, "onTertiaryFixedVariant"),
-    )
-}
-
-@Composable
-private inline fun <T> withAnimatedColor(
-    animationSpec: AnimationSpec<Color>,
-    block: (@Composable (Color, String) -> Color) -> T,
-): T {
-    val animateColor: @Composable (Color, String) -> Color = { targetColor, label ->
-        animateColorAsState(targetColor, animationSpec, label = label).value
+private fun rememberAnimatedScheme(
+    target: ColorScheme,
+    themeMode: ThemeMode,
+    darkTheme: Boolean,
+    animationSpec: AnimationSpec<Float>,
+): ColorScheme {
+    var displayed by remember { mutableStateOf(target) }
+    var previousDarkTheme by remember(themeMode) { mutableStateOf<Boolean?>(null) }
+    LaunchedEffect(target, themeMode, darkTheme) {
+        val transition = shouldAnimateThemeColorTransition(themeMode, previousDarkTheme, darkTheme)
+        previousDarkTheme = darkTheme
+        val from = displayed
+        if (from != target && transition) {
+            animate(0f, 1f, animationSpec = animationSpec) { fraction, _ ->
+                displayed = blendScheme(from, target, fraction.coerceIn(0f, 1f))
+            }
+        }
+        displayed = target
     }
-    return block(animateColor)
+    return displayed
 }
+
+private fun blendScheme(from: ColorScheme, to: ColorScheme, t: Float): ColorScheme = ColorScheme(
+    primary = lerp(from.primary, to.primary, t),
+    onPrimary = lerp(from.onPrimary, to.onPrimary, t),
+    primaryContainer = lerp(from.primaryContainer, to.primaryContainer, t),
+    onPrimaryContainer = lerp(from.onPrimaryContainer, to.onPrimaryContainer, t),
+    inversePrimary = lerp(from.inversePrimary, to.inversePrimary, t),
+    secondary = lerp(from.secondary, to.secondary, t),
+    onSecondary = lerp(from.onSecondary, to.onSecondary, t),
+    secondaryContainer = lerp(from.secondaryContainer, to.secondaryContainer, t),
+    onSecondaryContainer = lerp(from.onSecondaryContainer, to.onSecondaryContainer, t),
+    tertiary = lerp(from.tertiary, to.tertiary, t),
+    onTertiary = lerp(from.onTertiary, to.onTertiary, t),
+    tertiaryContainer = lerp(from.tertiaryContainer, to.tertiaryContainer, t),
+    onTertiaryContainer = lerp(from.onTertiaryContainer, to.onTertiaryContainer, t),
+    background = lerp(from.background, to.background, t),
+    onBackground = lerp(from.onBackground, to.onBackground, t),
+    surface = lerp(from.surface, to.surface, t),
+    onSurface = lerp(from.onSurface, to.onSurface, t),
+    surfaceVariant = lerp(from.surfaceVariant, to.surfaceVariant, t),
+    onSurfaceVariant = lerp(from.onSurfaceVariant, to.onSurfaceVariant, t),
+    surfaceTint = lerp(from.surfaceTint, to.surfaceTint, t),
+    inverseSurface = lerp(from.inverseSurface, to.inverseSurface, t),
+    inverseOnSurface = lerp(from.inverseOnSurface, to.inverseOnSurface, t),
+    error = lerp(from.error, to.error, t),
+    onError = lerp(from.onError, to.onError, t),
+    errorContainer = lerp(from.errorContainer, to.errorContainer, t),
+    onErrorContainer = lerp(from.onErrorContainer, to.onErrorContainer, t),
+    outline = lerp(from.outline, to.outline, t),
+    outlineVariant = lerp(from.outlineVariant, to.outlineVariant, t),
+    scrim = lerp(from.scrim, to.scrim, t),
+    surfaceBright = lerp(from.surfaceBright, to.surfaceBright, t),
+    surfaceContainer = lerp(from.surfaceContainer, to.surfaceContainer, t),
+    surfaceContainerHigh = lerp(from.surfaceContainerHigh, to.surfaceContainerHigh, t),
+    surfaceContainerHighest = lerp(from.surfaceContainerHighest, to.surfaceContainerHighest, t),
+    surfaceContainerLow = lerp(from.surfaceContainerLow, to.surfaceContainerLow, t),
+    surfaceContainerLowest = lerp(from.surfaceContainerLowest, to.surfaceContainerLowest, t),
+    surfaceDim = lerp(from.surfaceDim, to.surfaceDim, t),
+    primaryFixed = lerp(from.primaryFixed, to.primaryFixed, t),
+    primaryFixedDim = lerp(from.primaryFixedDim, to.primaryFixedDim, t),
+    onPrimaryFixed = lerp(from.onPrimaryFixed, to.onPrimaryFixed, t),
+    onPrimaryFixedVariant = lerp(from.onPrimaryFixedVariant, to.onPrimaryFixedVariant, t),
+    secondaryFixed = lerp(from.secondaryFixed, to.secondaryFixed, t),
+    secondaryFixedDim = lerp(from.secondaryFixedDim, to.secondaryFixedDim, t),
+    onSecondaryFixed = lerp(from.onSecondaryFixed, to.onSecondaryFixed, t),
+    onSecondaryFixedVariant = lerp(from.onSecondaryFixedVariant, to.onSecondaryFixedVariant, t),
+    tertiaryFixed = lerp(from.tertiaryFixed, to.tertiaryFixed, t),
+    tertiaryFixedDim = lerp(from.tertiaryFixedDim, to.tertiaryFixedDim, t),
+    onTertiaryFixed = lerp(from.onTertiaryFixed, to.onTertiaryFixed, t),
+    onTertiaryFixedVariant = lerp(from.onTertiaryFixedVariant, to.onTertiaryFixedVariant, t),
+)
 
 private tailrec fun Context.findActivity(): Activity? = when (this) {
     is Activity -> this

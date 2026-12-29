@@ -42,7 +42,7 @@ private const val LOMO_APP_ROOT_HAZE_KEY = "lomo-app-root"
 internal fun LomoAppRoot(
     shareServiceManager: LanShareService,
     modifier: Modifier = Modifier,
-    foregroundEntryId: Long = 0L,
+    foregroundEntryIdState: androidx.compose.runtime.State<Long>? = null,
     suppressForegroundAutoInput: Boolean = false,
     pendingLaunchNavigation: PendingLaunchNavigationRequest? = null,
     onConsumeLaunchNavigation: (Long) -> Unit = {},
@@ -91,7 +91,7 @@ internal fun LomoAppRoot(
                 LomoNavHost(
                     lanShareEnabled = lanShareEnabled,
                     navController = rememberNavController(),
-                    foregroundEntryId = foregroundEntryId,
+                    foregroundEntryIdState = foregroundEntryIdState,
                     suppressForegroundAutoInput = suppressForegroundAutoInput,
                     pendingLaunchNavigation = pendingLaunchNavigation,
                     onConsumeLaunchNavigation = onConsumeLaunchNavigation,
