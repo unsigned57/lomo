@@ -179,6 +179,7 @@ private object FullWindowPopupPositionProvider : PopupPositionProvider {
 
 @Composable
 internal fun RadialSubActionOverlay(
+    focusable: Boolean,
     subActions: ImmutableList<ActionItemUi>,
     visible: Boolean,
     canInteract: Boolean,
@@ -186,9 +187,50 @@ internal fun RadialSubActionOverlay(
     onSelectSubAction: (ActionItemUi) -> Unit,
     onDismiss: () -> Unit,
     onDismissSettled: () -> Unit,
+    minBottomInsetPx: Float = 0f,
+) {
+    val currentOnDismiss by rememberUpdatedState(onDismiss)
+    Popup(
+        popupPositionProvider = FullWindowPopupPositionProvider,
+        onDismissRequest = { if (canInteract) currentOnDismiss() },
+        properties =
+        PopupProperties(
+            focusable = focusable,
+            dismissOnBackPress = focusable,
+            dismissOnClickOutside = false,
+            clippingEnabled = false,
+        ),
+    ) {
+        RadialSubActionOverlayLayer(
+            subActions = subActions,
+            visible = visible,
+            canInteract = canInteract,
+            originInScreen = originInScreen,
+            onSelectSubAction = onSelectSubAction,
+            onDismiss = onDismiss,
+            onDismissSettled = onDismissSettled,
+            minBottomInsetPx = minBottomInsetPx,
+        )
+    }
+}
+
+@Composable
+private fun RadialSubActionOverlayLayer(
+    subActions: ImmutableList<ActionItemUi>,
+    visible: Boolean,
+    canInteract: Boolean,
+    originInScreen: Offset?,
+    onSelectSubAction: (ActionItemUi) -> Unit,
+    onDismiss: () -> Unit,
+    onDismissSettled: () -> Unit,
+    minBottomInsetPx: Float = 0f,
 ) {
     val windowSizePx = LocalWindowInfo.current.containerSize
-    val arcLayout = rememberRadialArcLayout(subActionCount = subActions.size, windowSizePx = windowSizePx)
+    val arcLayout = rememberRadialArcLayout(
+        subActionCount = subActions.size,
+        windowSizePx = windowSizePx,
+        minBottomInsetPx = minBottomInsetPx,
+    )
     val spatialProgress = remember { Animatable(0f) }
     val effectsAlpha = remember { Animatable(0f) }
     val currentMotionScheme by rememberUpdatedState(LocalLomoMotion.current.component)
@@ -205,41 +247,33 @@ internal fun RadialSubActionOverlay(
         )
     }
 
-    Popup(
-        popupPositionProvider = FullWindowPopupPositionProvider,
-        onDismissRequest = { if (canInteract) currentOnDismiss() },
-        properties =
-        PopupProperties(
-            focusable = true,
-            dismissOnBackPress = true,
-            dismissOnClickOutside = false,
-            clippingEnabled = false,
-        ),
-    ) {
-        RadialOverlayContent(
-            windowSizePx = windowSizePx,
-            arcLayout = arcLayout,
-            subActions = subActions,
-            originInScreen = originInScreen,
-            spatialProgress = spatialProgress.value,
-            effectsAlpha = effectsAlpha.value,
-            onSelectSubAction = { subAction -> if (canInteract) currentOnSelectSubAction(subAction) },
-            onDismiss = { if (canInteract) currentOnDismiss() },
-        )
-    }
+    RadialOverlayContent(
+        windowSizePx = windowSizePx,
+        arcLayout = arcLayout,
+        subActions = subActions,
+        originInScreen = originInScreen,
+        spatialProgress = { spatialProgress.value },
+        effectsAlpha = { effectsAlpha.value },
+        onSelectSubAction = { subAction -> if (canInteract) currentOnSelectSubAction(subAction) },
+        onDismiss = { if (canInteract) currentOnDismiss() },
+    )
 }
 
 @Composable
-private fun rememberRadialArcLayout(subActionCount: Int, windowSizePx: IntSize): RadialArcLayout {
+private fun rememberRadialArcLayout(
+    subActionCount: Int,
+    windowSizePx: IntSize,
+    minBottomInsetPx: Float = 0f,
+): RadialArcLayout {
     val density = LocalDensity.current
     val safeDrawing = WindowInsets.safeDrawing
     val viewport =
-        remember(windowSizePx, density, safeDrawing) {
+        remember(windowSizePx, density, safeDrawing, minBottomInsetPx) {
             RadialArcViewport(
                 widthPx = windowSizePx.width.toFloat(),
                 heightPx = windowSizePx.height.toFloat(),
                 topInsetPx = safeDrawing.getTop(density).toFloat(),
-                bottomInsetPx = safeDrawing.getBottom(density).toFloat(),
+                bottomInsetPx = maxOf(safeDrawing.getBottom(density).toFloat(), minBottomInsetPx),
             )
         }
     val preferredRadiusDp =
@@ -271,8 +305,8 @@ private fun RadialOverlayContent(
     arcLayout: RadialArcLayout,
     subActions: ImmutableList<ActionItemUi>,
     originInScreen: Offset?,
-    spatialProgress: Float,
-    effectsAlpha: Float,
+    spatialProgress: () -> Float,
+    effectsAlpha: () -> Float,
     onSelectSubAction: (ActionItemUi) -> Unit,
     onDismiss: () -> Unit,
 ) {
@@ -309,14 +343,10 @@ private fun RadialOverlayContent(
         arcLayout.items.forEachIndexed { index, position ->
             val targetCenter =
                 Offset(arcLayout.centerXPx + position.offsetXPx, arcLayout.anchorCenterYPx + position.offsetYPx)
-            val animatedCenter =
-                Offset(
-                    x = lerp(startOrigin.x, targetCenter.x, spatialProgress),
-                    y = lerp(startOrigin.y, targetCenter.y, spatialProgress),
-                )
             RadialSubActionItem(
                 action = subActions[index],
-                centerInOverlay = animatedCenter,
+                startOrigin = startOrigin,
+                targetCenter = targetCenter,
                 spatialProgress = spatialProgress,
                 effectsAlpha = effectsAlpha,
                 onClick = { onSelectSubAction(subActions[index]) },
@@ -326,28 +356,34 @@ private fun RadialOverlayContent(
 }
 
 @Composable
-private fun RadialOverlayScrim(effectsAlpha: Float, onDismiss: () -> Unit) {
+private fun RadialOverlayScrim(effectsAlpha: () -> Float, onDismiss: () -> Unit) {
     val hazeState = LocalLomoHazeState.current
-    val blurSpec = resolveRadialOverlayBlurSpec(effectsAlpha = effectsAlpha, colorScheme = MaterialTheme.colorScheme)
+    val colorScheme = MaterialTheme.colorScheme
+    val blurSpec = remember(colorScheme) {
+        resolveRadialOverlayBlurSpec(effectsAlpha = 1f, colorScheme = colorScheme)
+    }
+    val hazeStyle = remember(blurSpec.blurRadius, blurSpec.tintColor) {
+        HazeBlurStyle {
+            blurRadius(blurSpec.blurRadius)
+            alpha(1f)
+            colorEffects(listOf(HazeColorEffect.tint(blurSpec.tintColor)))
+            fallbackColorEffect(HazeColorEffect.tint(blurSpec.tintColor))
+        }
+    }
     val scrimModifier =
         if (hazeState != null) {
             Modifier.hazeBlur(
                 input = HazeInput.Sources(hazeState),
-                style =
-                HazeBlurStyle {
-                    blurRadius(blurSpec.blurRadius)
-                    alpha(blurSpec.alpha)
-                    colorEffects(listOf(HazeColorEffect.tint(blurSpec.tintColor)))
-                    fallbackColorEffect(HazeColorEffect.tint(blurSpec.tintColor))
-                },
+                style = hazeStyle,
             )
         } else {
-            Modifier.background(blurSpec.fallbackTintColor)
+            Modifier.background(blurSpec.tintColor)
         }
     Box(
         modifier =
         Modifier
             .fillMaxSize()
+            .graphicsLayer { alpha = effectsAlpha().coerceIn(0f, 1f) }
             .then(scrimModifier)
             .clickable(
                 interactionSource = remember { MutableInteractionSource() },
@@ -362,8 +398,8 @@ private fun RadialOverlayScrim(effectsAlpha: Float, onDismiss: () -> Unit) {
 private fun RadialCloseAnchorPill(
     centerXPx: Float,
     centerYPx: Float,
-    spatialProgress: Float,
-    effectsAlpha: Float,
+    spatialProgress: () -> Float,
+    effectsAlpha: () -> Float,
     onDismiss: () -> Unit,
 ) {
     val density = LocalDensity.current
@@ -390,8 +426,8 @@ private fun RadialCloseAnchorPill(
                 )
             }
             .graphicsLayer {
-                alpha = effectsAlpha.coerceIn(0f, 1f)
-                val scale = (RADIAL_ANCHOR_MIN_SCALE + RADIAL_ANCHOR_SCALE_DELTA * spatialProgress).coerceAtLeast(0f)
+                alpha = effectsAlpha().coerceIn(0f, 1f)
+                val scale = (RADIAL_ANCHOR_MIN_SCALE + RADIAL_ANCHOR_SCALE_DELTA * spatialProgress()).coerceAtLeast(0f)
                 scaleX = scale
                 scaleY = scale
             },
@@ -408,9 +444,10 @@ private fun RadialCloseAnchorPill(
 @Composable
 private fun RadialSubActionItem(
     action: ActionItemUi,
-    centerInOverlay: Offset,
-    spatialProgress: Float,
-    effectsAlpha: Float,
+    startOrigin: Offset,
+    targetCenter: Offset,
+    spatialProgress: () -> Float,
+    effectsAlpha: () -> Float,
     onClick: () -> Unit,
 ) {
     val density = LocalDensity.current
@@ -423,14 +460,15 @@ private fun RadialSubActionItem(
         Modifier
             .width(ActionSheetTokens.RadialItemSpanWidth)
             .offset {
+                val progress = spatialProgress()
                 IntOffset(
-                    x = (centerInOverlay.x - itemHalfSpanPx).roundToInt(),
-                    y = (centerInOverlay.y - circleRadiusPx).roundToInt(),
+                    x = (lerp(startOrigin.x, targetCenter.x, progress) - itemHalfSpanPx).roundToInt(),
+                    y = (lerp(startOrigin.y, targetCenter.y, progress) - circleRadiusPx).roundToInt(),
                 )
             }
             .graphicsLayer {
-                alpha = effectsAlpha.coerceIn(0f, 1f)
-                val scale = (RADIAL_ITEM_MIN_SCALE + RADIAL_ITEM_SCALE_DELTA * spatialProgress).coerceAtLeast(0f)
+                alpha = effectsAlpha().coerceIn(0f, 1f)
+                val scale = (RADIAL_ITEM_MIN_SCALE + RADIAL_ITEM_SCALE_DELTA * spatialProgress()).coerceAtLeast(0f)
                 scaleX = scale
                 scaleY = scale
             },

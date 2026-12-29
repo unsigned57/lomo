@@ -6,7 +6,7 @@ import androidx.compose.ui.platform.SoftwareKeyboardController
 internal data class InputSheetLifecycleState(
     val sessionState: InputSheetSessionState,
     val sheetState: InputSheetState,
-    val inputText: String,
+    val inputState: androidx.compose.foundation.text.input.TextFieldState,
     /** Preview hides the source text, so it withdraws the caret and keyboard. */
     val editorAcceptsFocus: Boolean,
     val focusRequester: FocusRequester,

@@ -531,6 +531,7 @@
     <string name="main_filter_content_state_excluded">None</string>
     <string name="search_filter_open">Filter results</string>
     <string name="search_filter_active_cd">Filter applied</string>
+    <string name="cd_memo_editor_capture">Capture</string>
     <string name="cd_memo_editor_take_photo">Take Photo</string>
     <string name="cd_memo_editor_add_image">Add photos or videos</string>
     <string name="memo_record_video">Record video</string>
@@ -624,14 +625,12 @@
     <string name="reference_original">Original note</string>
     <string name="reference_choices">This link matches several notes. Choose one to open.</string>
     <string name="reference_missing">Original note not found</string>
-    <string name="reference_recent_memos">Recent notes</string>
     <string name="reference_search_results">Matching notes</string>
     <string name="reference_insert_link">Insert link</string>
     <string name="reference_insert_quote">Quote text</string>
     <string name="reference_loading">Loading references…</string>
     <string name="reference_choices_title">Matching notes</string>
     <string name="reference_missing_item">This note is unavailable.</string>
-    <string name="reference_search_more">Search all</string>
     <string name="reference_picker_hint">Find a note to link…</string>
     <string name="reference_quoting_label">Quoted from %1$s</string>
     <string name="reference_remove_quote">Remove quote</string>

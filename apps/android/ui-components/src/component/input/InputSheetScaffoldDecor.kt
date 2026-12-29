@@ -6,7 +6,6 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
-import androidx.compose.foundation.background
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Box
@@ -16,6 +15,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.MotionScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.input.pointer.pointerInput
@@ -35,12 +35,13 @@ internal fun InputSheetFocusParkingTarget(focusParkingRequester: FocusRequester)
 }
 
 @Composable
-internal fun InputSheetDismissScrim(scrimAlpha: Float, enabled: Boolean = true, onRequestDismiss: () -> Unit) {
+internal fun InputSheetDismissScrim(scrimAlpha: () -> Float, enabled: Boolean = true, onRequestDismiss: () -> Unit) {
+    val scrimColor = MaterialTheme.colorScheme.scrim
     Box(
         modifier =
         Modifier
             .fillMaxSize()
-            .background(MaterialTheme.colorScheme.scrim.copy(alpha = scrimAlpha))
+            .drawBehind { drawRect(scrimColor.copy(alpha = scrimAlpha())) }
             .pointerInput(enabled) {
                 if (enabled) {
                     detectTapGestures(onTap = { onRequestDismiss() })

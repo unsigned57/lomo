@@ -1,5 +1,6 @@
 package com.lomo.ui.component.input
 
+import androidx.compose.runtime.State
 import androidx.compose.ui.text.input.TextFieldValue
 import com.lomo.ui.component.markdown.MarkdownRenderState
 import com.lomo.ui.icon.LomoIcons
@@ -63,6 +64,7 @@ data class InputToolbarTool(
     val tintRole: InputToolbarToolTintRole = InputToolbarToolTintRole.Default,
     val placement: InputToolbarToolPlacement = InputToolbarToolPlacement.Primary,
     val requiredPermission: String? = null,
+    val subTools: ImmutableList<InputToolbarTool> = persistentListOf(),
 )
 
 data class InputEditorCapabilities(val toolbarTools: ImmutableList<InputToolbarTool>)
@@ -76,7 +78,7 @@ data class InputEditorRecordingState(
 
 data class InputEditorSurfaceState(
     val inputState: androidx.compose.foundation.text.input.TextFieldState,
-    val previewState: MarkdownRenderState,
+    val previewState: State<MarkdownRenderState>,
     val focusRequestToken: Long = 0L,
     val isExpanded: Boolean = false,
     val displayMode: InputEditorDisplayMode = InputEditorDisplayMode.Edit,
@@ -88,6 +90,7 @@ data class InputEditorSurfaceState(
     val actionBadges: ImmutableList<InputEditorActionBadge> = persistentListOf(),
     val links: ImmutableList<InputEditorLink> = persistentListOf(),
     val hiddenTextRanges: ImmutableList<androidx.compose.ui.text.TextRange> = persistentListOf(),
+    val annotationsSourceText: String? = null,
     val inputTransformation: androidx.compose.foundation.text.input.InputTransformation? = null,
     val canSubmitWhenTextBlank: Boolean = false,
 ) {

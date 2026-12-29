@@ -73,7 +73,7 @@ internal fun resolveCandidateLocationProviders(
 }
 
 /**
- * Behavior Contract: foreground one-shot direct coordinate acquisition.
+ * Foreground one-shot direct coordinate acquisition.
  * Valid fresh caches insert immediately. Older caches within the existing two-hour fallback
  * window allow one second of refresh; a cold start retains the eight-second limit for active high-accuracy
  * updates. Every provider listener is released on success, timeout, cancellation or provider loss.

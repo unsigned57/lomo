@@ -28,6 +28,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.onSizeChanged
@@ -81,15 +82,19 @@ internal fun QuickBallGesture.labelRes(): Int = when (this) {
 }
 
 @Composable
-internal fun quickBallLabels(config: QuickBallConfig): ImmutableMap<QuickBallGesture, String> =
-    QuickBallGesture.entries.associateWith { gesture ->
+internal fun quickBallLabels(config: QuickBallConfig): ImmutableMap<QuickBallGesture, String> {
+    val entries = QuickBallGesture.entries.map { gesture ->
         val action = stringResource(config.action(gesture).labelRes())
         if (gesture == QuickBallGesture.TAP) {
             action
         } else {
             stringResource(R.string.quick_ball_binding, stringResource(gesture.labelRes()), action)
         }
-    }.toImmutableMap()
+    }
+    return remember(config, entries) {
+        QuickBallGesture.entries.zip(entries).toMap().toImmutableMap()
+    }
+}
 
 internal fun QuickBallAction.icon(): LomoIcons = when (this) {
     QuickBallAction.NEW_MEMO -> LomoIcons.Add

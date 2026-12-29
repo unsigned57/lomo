@@ -1,7 +1,6 @@
 package com.lomo.ui.component.input
 
 import androidx.compose.animation.animateColorAsState
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.Orientation
 import androidx.compose.foundation.gestures.draggable
@@ -15,12 +14,15 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Stable
+import androidx.compose.runtime.State
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -41,11 +43,9 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
 import com.lomo.ui.benchmark.benchmarkAnchor
-import com.lomo.ui.component.common.ElevatedCapsuleTokens
 import com.lomo.ui.component.common.LomoIconButton
 import com.lomo.ui.component.common.lomoCompactInteractiveHeight
 import com.lomo.ui.generated.resources.Res
@@ -55,12 +55,10 @@ import com.lomo.ui.generated.resources.input_mode_edit
 import com.lomo.ui.generated.resources.input_mode_preview
 import com.lomo.ui.icon.LomoIcon
 import com.lomo.ui.icon.LomoIcons
-import com.lomo.ui.theme.AppShapes
 import com.lomo.ui.theme.AppSpacing
 import com.lomo.ui.theme.LocalLomoMotion
 import com.lomo.ui.util.AppHapticFeedback
 import kotlinx.collections.immutable.ImmutableList
-import kotlinx.collections.immutable.persistentListOf
 import org.jetbrains.compose.resources.stringResource
 import kotlin.math.roundToInt
 
@@ -68,6 +66,51 @@ import kotlin.math.roundToInt
 @Stable
 private class InputEditorTextMetrics {
     var contentHeightPx by mutableIntStateOf(0)
+}
+
+private data class InputEditorTextSignals(val isInputEmpty: Boolean, val styleSample: String)
+
+@Composable
+private fun rememberInputEditorTextSignals(surface: InputEditorSurfaceState): InputEditorTextSignals {
+    val inputState = surface.inputState
+    val hidden = surface.hiddenTextRanges
+    val annotationsSourceText = surface.annotationsSourceText
+    // Ranges belong to the parser snapshot. During the edit debounce the IME may have
+    // already removed a reminder. Never apply the old offsets to the new buffer.
+    val fullyHiddenText = remember(hidden, annotationsSourceText) {
+        if (hidden.isEmpty()) {
+            null
+        } else {
+            val source = requireNotNull(annotationsSourceText) { "Hidden metadata requires its source text" }
+            source.takeIf { inputEditorVisibleText(it, hidden).isEmpty() }
+        }
+    }
+    val isInputEmpty by remember(inputState, fullyHiddenText) {
+        derivedStateOf {
+            val current = inputState.text
+            current.isEmpty() || (fullyHiddenText != null && fullyHiddenText.contentEquals(current))
+        }
+    }
+    val hasNonLatinScript by remember(inputState) {
+        derivedStateOf {
+            val text = inputState.text
+            var detected = false
+            for (i in 0 until text.length) {
+                if (text[i].code >= 0x2E80) {
+                    detected = true
+                    break
+                }
+            }
+            detected
+        }
+    }
+    val styleSample =
+        when {
+            hasNonLatinScript -> "\u4e2d"
+            isInputEmpty -> ""
+            else -> "a"
+        }
+    return InputEditorTextSignals(isInputEmpty = isInputEmpty, styleSample = styleSample)
 }
 
 @Composable
@@ -79,26 +122,16 @@ internal fun InputEditorPanel(
 ) {
     val motion = presentation.motion
     val expansion = motion.expansion
-    val search = presentation.slots.picker as? InputSheetPicker.Search
-    val field = search?.query ?: presentation.surface.inputState
-    val inputValue = if (search == null) {
-        presentation.inputValue
-    } else {
-        TextFieldValue(
-            field.text.toString(),
-            field.selection,
-            field.composition,
-        )
-    }
-    val hintText = search?.hint ?: presentation.hintText
-    val hidden = if (search == null) presentation.surface.hiddenTextRanges else persistentListOf()
-    val visibleText = remember(inputValue.text, hidden) { inputEditorVisibleText(inputValue.text, hidden) }
-    val (inputTextStyle, hintTextStyle) = rememberInputEditorTextStyles(visibleText, hintText)
+    val hintText = presentation.hintText
+    val hidden = presentation.surface.hiddenTextRanges
+    val inputState = presentation.surface.inputState
+    val signals = rememberInputEditorTextSignals(presentation.surface)
+    val (inputTextStyle, hintTextStyle) = rememberInputEditorTextStyles(signals.styleSample, hintText)
     val chrome =
         rememberInputEditorChrome(
             isExpanded = presentation.surface.isExpanded,
             displayMode = motion.displayMode,
-            inputText = visibleText,
+            inputText = if (signals.isInputEmpty) "" else "x",
             hintText = hintText,
         )
     val toolbarTools =
@@ -107,35 +140,25 @@ internal fun InputEditorPanel(
             showTagSelector = presentation.showTagSelector,
         )
     val headerEndTools = rememberInputHeaderTools(toolbarTools)
-    val density = LocalDensity.current
-    val canvasBounds =
-        remember(inputTextStyle, density) {
-            val paddingPx = with(density) { (InputSheetTokens.EditorContainerPaddingVertical * 2).roundToPx() }
-            val minPx = resolveMemoInputMinimumContentHeightPx(inputTextStyle, density) + paddingPx
-            val maxPx = resolveMemoInputMaximumContentHeightPx(inputTextStyle, density) + paddingPx
-            InputEditorCanvasBounds(compactMinPx = minPx, compactMaxPx = maxOf(minPx, maxPx))
-        }
+    val canvasBounds = rememberInputEditorCanvasBounds(inputTextStyle)
     val textMetrics = remember { InputEditorTextMetrics() }
 
     InputEditorPanelLayout(
         expansion = expansion,
         canvasBounds = canvasBounds,
         textMetrics = textMetrics,
-        picker = presentation.slots.picker,
         header = {
-            if (search == null) {
-                Column(modifier = Modifier.fillMaxWidth()) {
-                    InputEditorHeader(
-                        chrome = chrome,
-                        expansion = expansion,
-                        badges = presentation.surface.actionBadges,
-                        headerEndTools = headerEndTools,
-                        callbacks = callbacks,
-                        benchmarkExpandTag = benchmarkTags.expand,
-                        haptic = haptic,
-                    )
-                    presentation.slots.topAttachment?.invoke()
-                }
+            Column(modifier = Modifier.fillMaxWidth()) {
+                InputEditorHeader(
+                    chrome = chrome,
+                    expansion = expansion,
+                    surface = presentation.surface,
+                    headerEndTools = headerEndTools,
+                    callbacks = callbacks,
+                    benchmarkExpandTag = benchmarkTags.expand,
+                    haptic = haptic,
+                )
+                presentation.slots.topAttachment?.invoke()
             }
         },
         canvas = {
@@ -145,40 +168,33 @@ internal fun InputEditorPanel(
                 state =
                 InputEditorTextFieldState(
                     showsPlaceholder = chrome.showsPlaceholder,
-                    search = search,
-                    inputValue = inputValue,
                     hintText = hintText,
                     focusRequester = presentation.focusRequester,
                     textStyle = inputTextStyle,
                     placeholderTextStyle = hintTextStyle,
-                    benchmarkEditorTag = search?.benchmarkTag ?: benchmarkTags.editor,
-                    links = if (search == null) presentation.surface.links else persistentListOf(),
+                    benchmarkEditorTag = benchmarkTags.editor,
+                    links = presentation.surface.links,
                     hiddenTextRanges = hidden,
-                    inputState = field,
-                    inputTransformation = if (search == null) presentation.surface.inputTransformation else null,
+                    annotationsSourceText = presentation.surface.annotationsSourceText,
+                    inputState = inputState,
+                    inputTransformation = presentation.surface.inputTransformation,
                 ),
                 previewState = presentation.surface.previewState,
                 onContentHeightChanged = { textMetrics.contentHeightPx = it },
             )
         },
         footer = {
-            if (search != null) {
-                search.content()
-            } else {
-                InputEditorFooter(
-                    presentation = presentation,
-                    callbacks = callbacks,
-                    chrome = chrome,
-                    toolbarTools = toolbarTools,
-                    benchmarkSubmitTag = benchmarkTags.submit,
-                    haptic = haptic,
-                )
-            }
+            InputEditorFooter(
+                presentation = presentation,
+                callbacks = callbacks,
+                chrome = chrome,
+                toolbarTools = toolbarTools,
+                benchmarkSubmitTag = benchmarkTags.submit,
+                haptic = haptic,
+            )
         },
     )
 }
-
-private data class InputEditorCanvasBounds(val compactMinPx: Int, val compactMaxPx: Int)
 
 /**
  * Header, canvas and footer stacked by one measure policy that reads the live expansion: the canvas
@@ -190,44 +206,36 @@ private fun InputEditorPanelLayout(
     expansion: InputSheetExpansionState,
     canvasBounds: InputEditorCanvasBounds,
     textMetrics: InputEditorTextMetrics,
-    picker: InputSheetPicker?,
     header: @Composable () -> Unit,
     canvas: @Composable () -> Unit,
     footer: @Composable () -> Unit,
 ) {
-    val searching = picker is InputSheetPicker.Search
-    val reserveField = picker != null
+    // The IME, badges and expanded tool tray can exceed a landscape window. Keep the
+    // field scrollable in its own bounds and let the panel scroll only for the excess.
+    var viewportHeight by remember { mutableIntStateOf(0) }
     val measurePolicy =
-        remember(expansion, canvasBounds, textMetrics, searching, reserveField) {
+        remember(expansion, canvasBounds, textMetrics) {
             MultiContentMeasurePolicy { (headerSlot, canvasSlot, footerSlot), constraints ->
                 val horizontalPx = InputSheetTokens.PanelHorizontalPadding.roundToPx()
-                val gapPx = InputSheetTokens.HeaderCanvasGap.roundToPx()
-                val bottomPx = InputSheetTokens.PanelBottomPadding.roundToPx()
                 val innerWidth = (constraints.maxWidth - horizontalPx * 2).coerceAtLeast(0)
+                val viewport = viewportHeight
                 val slotConstraints =
-                    Constraints(minWidth = innerWidth, maxWidth = innerWidth, maxHeight = constraints.maxHeight)
-                check(constraints.hasBoundedHeight) { "The input sheet panel morphs inside its bounded window" }
+                    Constraints(minWidth = innerWidth, maxWidth = innerWidth, maxHeight = viewport)
                 val headers = headerSlot.map { it.measure(slotConstraints) }
-                val available = (constraints.maxHeight - headers.sumOf { it.height } - gapPx - bottomPx).coerceAtLeast(
-                    0,
-                )
-                val fieldHeight = if (searching) 56.dp.roundToPx() else canvasBounds.compactMinPx
-                val footerHeight = (available - fieldHeight).coerceAtLeast(0)
-                val footerConstraints = if (reserveField) {
-                    slotConstraints.copy(maxHeight = footerHeight)
-                } else {
-                    slotConstraints
-                }
-                val footers = footerSlot.map { it.measure(footerConstraints) }
-                val chromeHeight = headers.sumOf { it.height } + gapPx + footers.sumOf { it.height } + bottomPx
-                val availablePx = constraints.maxHeight - chromeHeight
+                val footers = footerSlot.map { it.measure(slotConstraints) }
+                val controls = headers.sumOf { it.height } + footers.sumOf { it.height }
+                val spare = (viewport - controls - canvasBounds.singleLinePx).coerceAtLeast(0)
+                val gapPx = minOf(InputSheetTokens.HeaderCanvasGap.roundToPx(), spare)
+                val bottomPx = minOf(InputSheetTokens.PanelBottomPadding.roundToPx(), spare - gapPx)
+                val chromeHeight = controls + gapPx + bottomPx
+                val availablePx = maxOf(canvasBounds.singleLinePx, viewport - chromeHeight)
                 // Read during the morph so a text change re-runs this layout with the new natural height.
                 val contentPx = textMetrics.contentHeightPx
                 val range =
                     resolveInputEditorCanvasHeightRange(
-                        expansion = if (searching) 0f else expansion.fraction,
-                        compactMinPx = fieldHeight,
-                        compactMaxPx = if (searching) fieldHeight else canvasBounds.compactMaxPx,
+                        expansion = expansion.fraction,
+                        compactMinPx = canvasBounds.compactMinPx,
+                        compactMaxPx = canvasBounds.compactMaxPx,
                         contentPx = contentPx,
                         availablePx = availablePx,
                     )
@@ -269,7 +277,14 @@ private fun InputEditorPanelLayout(
         }
     Layout(
         contents = listOf(header, canvas, footer),
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier
+            .fillMaxWidth()
+            .layout { measurable, constraints ->
+                check(constraints.hasBoundedHeight) { "The input sheet requires a bounded window" }
+                viewportHeight = constraints.maxHeight
+                val placeable = measurable.measure(constraints)
+                layout(placeable.width, placeable.height) { placeable.place(0, 0) }
+            }.verticalScroll(rememberScrollState()),
         measurePolicy = measurePolicy,
     )
 }
@@ -282,7 +297,7 @@ private fun InputEditorPanelLayout(
 private fun InputEditorHeader(
     chrome: InputEditorChrome,
     expansion: InputSheetExpansionState,
-    badges: ImmutableList<InputEditorActionBadge>,
+    surface: InputEditorSurfaceState,
     headerEndTools: ImmutableList<InputToolbarTool>,
     callbacks: InputEditorPanelCallbacks,
     benchmarkExpandTag: String?,
@@ -335,9 +350,9 @@ private fun InputEditorHeader(
                         )
                     }
                 }
-                if (compactChromePresent && badges.isNotEmpty()) {
+                if (compactChromePresent && surface.actionBadges.isNotEmpty()) {
                     Box(modifier = Modifier.revealFromTop { 1f - expansion.fraction }) {
-                        InputEditorActionBadgesContent(badges = badges, onEditorCommand = callbacks.onEditorCommand)
+                        InputEditorActionBadgesContent(surface, callbacks.onEditorCommand)
                     }
                 }
             }
@@ -356,11 +371,11 @@ private fun InputEditorHeader(
             }
         }
         // The long form has room for a dedicated metadata row under the mode switch.
-        if (longFormChromePresent && badges.isNotEmpty()) {
+        if (longFormChromePresent && surface.actionBadges.isNotEmpty()) {
             Box(modifier = Modifier.revealFromTop { expansion.fraction }) {
                 Column {
                     Spacer(modifier = Modifier.height(AppSpacing.ExtraSmall))
-                    InputEditorActionBadgesContent(badges = badges, onEditorCommand = callbacks.onEditorCommand)
+                    InputEditorActionBadgesContent(surface, callbacks.onEditorCommand)
                 }
             }
         }
@@ -481,32 +496,28 @@ private fun InputEditorCanvas(
     chrome: InputEditorChrome,
     motion: InputSheetMotion,
     state: InputEditorTextFieldState,
-    previewState: com.lomo.ui.component.markdown.MarkdownRenderState,
+    previewState: State<com.lomo.ui.component.markdown.MarkdownRenderState>,
     onContentHeightChanged: (Int) -> Unit,
 ) {
     val displayProgress = motion.displayProgress
     val previewPresent by remember(displayProgress) { derivedStateOf { displayProgress.value > 0f } }
-    val search = state.search
-    val colors = MaterialTheme.colorScheme
     Surface(
         modifier = Modifier.fillMaxWidth(),
-        shape = if (search == null) InputSheetTokens.EditorCanvasShape else AppShapes.Full,
-        color = colors.surfaceContainerHigh,
-        shadowElevation = if (search == null) 0.dp else 6.dp,
-        border = if (search == null) null else BorderStroke(1.dp, ElevatedCapsuleTokens.outline(colors)),
+        shape = InputSheetTokens.EditorCanvasShape,
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
     ) {
         Box(propagateMinConstraints = true) {
             InputEditorTextField(
                 enabled = chrome.editorAcceptsFocus,
                 state = state,
-                placeholderAlpha = { if (search == null) chrome.hintAlpha(motion.expansion.fraction) else 1f },
+                placeholderAlpha = { chrome.hintAlpha(motion.expansion.fraction) },
                 onContentHeightChanged = onContentHeightChanged,
                 modifier = Modifier.graphicsLayer { alpha = 1f - displayProgress.value },
             )
             if (previewPresent || chrome.displayMode == InputEditorDisplayMode.Preview) {
                 InputEditorPreviewContent(
-                    inputText = state.inputValue.text,
-                    renderState = previewState,
+                    inputText = state.inputState.text.toString(),
+                    renderState = previewState.value,
                     modifier = Modifier.matchParentSize().graphicsLayer { alpha = displayProgress.value },
                 )
             }

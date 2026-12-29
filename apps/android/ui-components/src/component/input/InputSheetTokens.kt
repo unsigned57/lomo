@@ -46,6 +46,7 @@ internal object InputSheetTokens {
     val DragHandleHeight = 4.dp
     val PreviewShape = AppShapes.LargeIncreased
     val PreviewHorizontalPadding = 16.dp
+    val SearchBarHeight = 56.dp
     val EditorContainerPaddingHorizontal = 16.dp
     val EditorContainerPaddingVertical = 12.dp
 

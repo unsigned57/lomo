@@ -3,6 +3,7 @@ package com.lomo.app.feature.memo
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.lomo.app.feature.common.MemoImageImporter
+import com.lomo.app.feature.common.appWhileSubscribed
 import com.lomo.app.feature.common.reportUserFailure
 import com.lomo.app.util.runSuspendCatching
 import com.lomo.domain.model.DraftId
@@ -20,6 +21,9 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.flow.updateAndGet
 import kotlinx.coroutines.launch
@@ -134,6 +138,11 @@ class MemoEditorViewModel(
     internal val hostBindings: MemoEditorHostBindings =
         MemoEditorHostBindings(
             state = state,
+            draftId =
+            state
+                .map { it.draftId }
+                .distinctUntilChanged()
+                .stateIn(viewModelScope, appWhileSubscribed(), state.value.draftId),
             submissions = submissions,
             actions =
             MemoEditorHostActions(

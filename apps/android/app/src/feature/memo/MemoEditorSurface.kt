@@ -90,6 +90,7 @@ data class MemoEditorSurface(
 )
 
 object MemoEditorToolbarActionIds {
+    val capture = InputToolbarActionId("capture")
     val video = InputToolbarActionId("video")
     val camera = InputToolbarActionId("camera")
     val image = InputToolbarActionId("image")
@@ -107,10 +108,8 @@ object MemoEditorToolbarActionIds {
 }
 
 fun defaultMemoEditorToolbarOrder(): List<InputToolbarActionId> = listOf(
-    MemoEditorToolbarActionIds.camera,
-    MemoEditorToolbarActionIds.video,
+    MemoEditorToolbarActionIds.capture,
     MemoEditorToolbarActionIds.image,
-    MemoEditorToolbarActionIds.record,
     MemoEditorToolbarActionIds.tag,
     MemoEditorToolbarActionIds.reference,
     MemoEditorToolbarActionIds.backfill,
@@ -130,13 +129,39 @@ fun memoEditorToolbarToolMetadata(
 ): ImmutableList<InputToolbarTool> = defaultMemoEditorToolbarOrder()
     .asSequence()
     .filter { actionId -> actionId in availableActions }
-    .map { actionId ->
-        memoEditorToolbarTool(
-            actionId = actionId,
-            canUndo = canUndo,
-            canRedo = canRedo,
-            canBackfill = canBackfill,
-        )
+    .mapNotNull { actionId ->
+        if (actionId == MemoEditorToolbarActionIds.capture) {
+            val subTools = listOf(
+                MemoEditorToolbarActionIds.camera,
+                MemoEditorToolbarActionIds.record,
+                MemoEditorToolbarActionIds.video,
+            ).filter { it in availableActions }
+                .map { subId ->
+                    memoEditorToolbarTool(
+                        actionId = subId,
+                        canUndo = canUndo,
+                        canRedo = canRedo,
+                        canBackfill = canBackfill,
+                    )
+                }.toImmutableList()
+            if (subTools.isEmpty()) {
+                null
+            } else {
+                toolbarTool(
+                    actionId = actionId,
+                    contentDescriptionRes = R.string.cd_memo_editor_capture,
+                    icon = LomoIcons.PhotoCamera,
+                    subTools = subTools,
+                )
+            }
+        } else {
+            memoEditorToolbarTool(
+                actionId = actionId,
+                canUndo = canUndo,
+                canRedo = canRedo,
+                canBackfill = canBackfill,
+            )
+        }
     }.toImmutableList()
 
 fun unsupportedMemoEditorCommand(command: InputEditorCommand): Nothing =
@@ -181,8 +206,12 @@ fun existingMemoEditorSurface(
 )
 
 fun memoEditorToolbarTools(recording: Boolean): ImmutableSet<InputToolbarActionId> {
-    val tools = defaultMemoEditorToolbarOrder().toPersistentSet()
-    return if (recording) tools else tools.removing(MemoEditorToolbarActionIds.record)
+    val subTools = buildList {
+        add(MemoEditorToolbarActionIds.camera)
+        if (recording) add(MemoEditorToolbarActionIds.record)
+        add(MemoEditorToolbarActionIds.video)
+    }
+    return (defaultMemoEditorToolbarOrder() + subTools).toPersistentSet()
 }
 
 private fun memoEditorToolbarTool(
@@ -311,6 +340,7 @@ private fun toolbarTool(
     tintRole: InputToolbarToolTintRole = InputToolbarToolTintRole.Default,
     placement: InputToolbarToolPlacement = InputToolbarToolPlacement.Primary,
     requiredPermission: String? = null,
+    subTools: ImmutableList<InputToolbarTool> = persistentListOf(),
 ): InputToolbarTool = InputToolbarTool(
     id = actionId,
     icon = icon,
@@ -320,4 +350,5 @@ private fun toolbarTool(
     tintRole = tintRole,
     placement = placement,
     requiredPermission = requiredPermission,
+    subTools = subTools,
 )

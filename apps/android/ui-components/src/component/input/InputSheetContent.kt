@@ -18,10 +18,10 @@ internal fun InputSheetContent(params: InputSheetContentParams) {
                 params.sessionState.showTagSelector = !params.sessionState.showTagSelector
 
             InputEditorCommand.InsertTodo ->
-                params.callbacks.onInputValueChange(buildTodoInsertionValue(params.inputValue))
+                params.callbacks.onInputValueChange(buildTodoInsertionValue(surface.inputValue))
 
             InputEditorCommand.InsertUnderline ->
-                params.callbacks.onInputValueChange(buildUnderlineInsertionValue(params.inputValue))
+                params.callbacks.onInputValueChange(buildUnderlineInsertionValue(surface.inputValue))
 
             else -> params.callbacks.commands.dispatch(command)
         }
@@ -34,11 +34,12 @@ internal fun InputSheetContent(params: InputSheetContentParams) {
             showDiscardDialog = params.sessionState.showDiscardDialog,
             surface = surface,
             motion = params.motion,
-            inputValue = params.inputValue,
             hintText = params.hintText,
             showTagSelector = params.sessionState.showTagSelector,
             focusRequester = params.focusRequester,
+            searchFocusRequester = params.searchFocusRequester,
             focusParkingRequester = params.focusParkingRequester,
+            radialOverlay = params.radialOverlay,
         ),
         callbacks =
         InputSheetBodyCallbacks(
@@ -48,10 +49,9 @@ internal fun InputSheetContent(params: InputSheetContentParams) {
                 params.sessionState.showDiscardDialog = false
                 params.dismissSheet()
             },
-            onTextChange = params.handleTextChange,
             onTagSelected = { tag ->
                 params.haptic.medium()
-                params.callbacks.onInputValueChange(buildTagInsertionValue(params.inputValue, tag))
+                params.callbacks.onInputValueChange(buildTagInsertionValue(surface.inputValue, tag))
                 params.sessionState.showTagSelector = false
             },
             onExpandedChange = params.callbacks.onExpandedChange,
@@ -59,12 +59,9 @@ internal fun InputSheetContent(params: InputSheetContentParams) {
             onEditorCommand = ::dispatchEditorCommand,
             onToolbarOrderChanged = params.callbacks.onToolbarOrderChanged,
             onSubmit = {
-                if (params.inputValue.text.isNotBlank() || params.state.surface.canSubmitWhenTextBlank) {
-                    params.submitWithLock(
-                        params.inputValue.text.trim(),
-                        params.inputValue.text,
-                        params.inputValue.text,
-                    )
+                val text = surface.inputState.text.toString()
+                if (text.isNotBlank() || params.state.surface.canSubmitWhenTextBlank) {
+                    params.submitWithLock(text)
                 }
             },
         ),
@@ -92,11 +89,14 @@ private fun InputSheetBody(
 
     InputSheetScaffold(
         isSheetVisible = state.isSheetVisible,
-        searching = slots.picker is InputSheetPicker.Search,
+        picker = slots.picker,
+        searchFocusRequester = state.searchFocusRequester,
         expansion = state.motion.expansion,
         onRequestDismiss = callbacks.onRequestDismiss,
         benchmarkRootTag = benchmarkTags.root,
         focusParkingRequester = state.focusParkingRequester,
+        radialOverlay = state.radialOverlay,
+        haptic = haptic,
     ) {
         // Size is only animated while switching panels; a panel's own morph passes straight through.
         AnimatedContent(
@@ -127,17 +127,16 @@ private fun InputSheetBody(
                     presentation =
                     InputEditorPanelState(
                         motion = state.motion,
-                        inputValue = state.inputValue,
                         hintText = state.hintText,
                         availableTags = state.surface.availableTags,
                         showTagSelector = state.showTagSelector,
                         focusRequester = state.focusRequester,
                         surface = state.surface,
                         slots = slots,
+                        radialOverlay = state.radialOverlay,
                     ),
                     callbacks =
                     InputEditorPanelCallbacks(
-                        onTextChange = callbacks.onTextChange,
                         onTagSelected = callbacks.onTagSelected,
                         onExpandedChange = callbacks.onExpandedChange,
                         onDisplayModeChange = callbacks.onDisplayModeChange,

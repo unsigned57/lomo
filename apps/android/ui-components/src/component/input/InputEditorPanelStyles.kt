@@ -3,6 +3,8 @@ package com.lomo.ui.component.input
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.TextStyle
 import com.lomo.ui.text.scriptAwareFor
 import com.lomo.ui.theme.memoEditorTextStyle
 import com.lomo.ui.theme.memoHintTextStyle
@@ -63,4 +65,21 @@ internal fun rememberInputEditorChrome(
 @Composable
 internal fun rememberInputHeaderTools(tools: ImmutableList<InputToolbarTool>) = remember(tools) {
     tools.filter { it.placement == InputToolbarToolPlacement.HeaderEnd }.toImmutableList()
+}
+
+internal data class InputEditorCanvasBounds(val singleLinePx: Int, val compactMinPx: Int, val compactMaxPx: Int)
+
+@Composable
+internal fun rememberInputEditorCanvasBounds(inputTextStyle: TextStyle): InputEditorCanvasBounds {
+    val density = LocalDensity.current
+    return remember(inputTextStyle, density) {
+        val paddingPx = with(density) { (InputSheetTokens.EditorContainerPaddingVertical * 2).roundToPx() }
+        val minPx = resolveMemoInputMinimumContentHeightPx(inputTextStyle, density) + paddingPx
+        val maxPx = resolveMemoInputMaximumContentHeightPx(inputTextStyle, density) + paddingPx
+        InputEditorCanvasBounds(
+            singleLinePx = resolveMemoInputMinimumContentHeightPx(inputTextStyle, density, minLines = 1) + paddingPx,
+            compactMinPx = minPx,
+            compactMaxPx = maxOf(minPx, maxPx),
+        )
+    }
 }

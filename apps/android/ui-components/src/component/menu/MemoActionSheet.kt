@@ -134,6 +134,7 @@ fun MemoActionSheet(
 
     if (expandedParent != null) {
         RadialSubActionOverlay(
+            focusable = true,
             subActions = expandedParent.subActions,
             visible = radialState.targetVisible,
             canInteract = radialState.canInteract,

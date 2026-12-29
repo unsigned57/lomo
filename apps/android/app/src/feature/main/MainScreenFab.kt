@@ -45,17 +45,19 @@ internal fun MainQuickBall(
     }
     val motion = LocalLomoMotion.current.component
     val appearance = androidx.compose.animation.core.updateTransition(visible, label = "FabVisibility")
-    val appearanceFraction by appearance.animateFloat(
+    val appearanceFractionState = appearance.animateFloat(
         transitionSpec = { if (targetState) motion.defaultSpatialSpec() else motion.fastSpatialSpec() },
         label = "FabAppearance",
     ) { shown -> if (shown) 1f else 0f }
     if (appearance.currentState || appearance.targetState) {
+        val labels = quickBallLabels(config)
+        val icons = remember(config) { quickBallIcons(config) }
         GestureBall(
-            labels = quickBallLabels(config),
-            icons = quickBallIcons(config),
+            labels = labels,
+            icons = icons,
             onGesture = { gesture -> if (visible) execute(config.action(gesture)) },
             modifier = Modifier.benchmarkAnchor(BenchmarkAnchorContract.MAIN_CREATE_FAB),
-            appearanceFraction = appearanceFraction,
+            appearanceFraction = { appearanceFractionState.value },
         )
     }
     if (menuVisible) {

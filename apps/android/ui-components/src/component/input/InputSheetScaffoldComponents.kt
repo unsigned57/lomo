@@ -31,27 +31,35 @@ import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.offset
 import com.lomo.ui.benchmark.benchmarkAnchorRoot
+import com.lomo.ui.component.common.LocalLomoHazeState
 import com.lomo.ui.component.common.LomoSheetTokens
 import com.lomo.ui.theme.LocalLomoMotion
+import com.lomo.ui.util.AppHapticFeedback
+import dev.chrisbanes.haze.hazeSource
 
 private const val INPUT_SHEET_BACK_SCALE_REDUCTION = 0.04f
+private const val INPUT_SHEET_HAZE_Z_INDEX = 1f
+private const val INPUT_SHEET_HAZE_KEY = "lomo-input-sheet"
 
 /**
- * Window-level host of the input sheet: scrim, focus parking target and the morphing surface.
- * The sheet overlays its whole window, so geometry is resolved against the window width.
+ * Window-level host of the input sheet: scrim, focus parking target, morphing editor surface,
+ * decoupled picker overlay, and in-window radial sub-action overlay.
  */
 @Composable
 internal fun InputSheetScaffold(
     isSheetVisible: Boolean,
-    searching: Boolean,
+    picker: InputSheetPicker?,
+    searchFocusRequester: FocusRequester,
     expansion: InputSheetExpansionState,
     onRequestDismiss: () -> Unit,
     benchmarkRootTag: String?,
     focusParkingRequester: FocusRequester,
+    radialOverlay: InputSheetRadialOverlayController,
+    haptic: AppHapticFeedback,
     content: @Composable () -> Unit,
 ) {
     val motionScheme = LocalLomoMotion.current.layout
-    val scrimAlpha by animateFloatAsState(
+    val scrimAlphaState = animateFloatAsState(
         targetValue = if (isSheetVisible) InputSheetTokens.ScrimAlpha else 0f,
         animationSpec = motionScheme.defaultEffectsSpec(),
         label = "InputSheetScrimAlpha",
@@ -59,7 +67,7 @@ internal fun InputSheetScaffold(
     Box(modifier = Modifier.fillMaxSize()) {
         InputSheetFocusParkingTarget(focusParkingRequester = focusParkingRequester)
         InputSheetDismissScrim(
-            scrimAlpha = scrimAlpha,
+            scrimAlpha = { scrimAlphaState.value },
             enabled = isSheetVisible,
             onRequestDismiss = onRequestDismiss,
         )
@@ -70,18 +78,24 @@ internal fun InputSheetScaffold(
             exit = inputSheetVisibilityExitTransition(motionScheme),
         ) {
             InputSheetSurface(
-                searching = searching,
                 expansion = expansion,
                 benchmarkRootTag = benchmarkRootTag,
                 content = content,
             )
         }
+        InputSheetPickerOverlay(
+            picker = picker,
+            focusRequester = searchFocusRequester,
+        )
+        InputSheetRadialOverlayHost(
+            controller = radialOverlay,
+            haptic = haptic,
+        )
     }
 }
 
 @Composable
 private fun InputSheetSurface(
-    searching: Boolean,
     expansion: InputSheetExpansionState,
     benchmarkRootTag: String?,
     content: @Composable () -> Unit,
@@ -91,20 +105,26 @@ private fun InputSheetSurface(
     val windowWidthPx = LocalWindowInfo.current.containerSize.width
     val statusBarTopPx = WindowInsets.statusBars.getTop(density)
     val geometry =
-        remember(windowWidthPx, statusBarTopPx, density, searching) {
+        remember(windowWidthPx, statusBarTopPx, density) {
             with(density) {
-                val forms = resolveInputSheetGeometry(
+                resolveInputSheetGeometry(
                     containerWidth = windowWidthPx.toDp(),
                     statusBarTop = statusBarTopPx.toDp(),
                 )
-                if (searching) forms.copy(compact = forms.expanded) else forms
             }
         }
-    val surfaceColor = if (searching) {
-        MaterialTheme.colorScheme.surface
-    } else {
-        LomoSheetTokens.containerColor(MaterialTheme.colorScheme)
-    }
+    val surfaceColor = LomoSheetTokens.containerColor(MaterialTheme.colorScheme)
+    val hazeState = LocalLomoHazeState.current
+    val hazeModifier =
+        if (hazeState != null) {
+            Modifier.hazeSource(
+                state = hazeState,
+                zIndex = INPUT_SHEET_HAZE_Z_INDEX,
+                key = INPUT_SHEET_HAZE_KEY,
+            )
+        } else {
+            Modifier
+        }
     Box(
         modifier = Modifier.fillMaxSize(),
         contentAlignment = Alignment.BottomCenter,
@@ -116,6 +136,7 @@ private fun InputSheetSurface(
                 .benchmarkAnchorRoot(benchmarkRootTag)
                 .inputSheetSurfaceLayer(expansion, geometry, backProgress)
                 .background(surfaceColor)
+                .then(hazeModifier)
                 .pointerInput(Unit) { detectTapGestures(onTap = { }) }
                 .inputSheetContentTopInset(expansion, geometry)
                 .windowInsetsPadding(WindowInsets.ime.union(WindowInsets.navigationBars)),
@@ -156,7 +177,13 @@ private fun Modifier.inputSheetSurfaceLayer(
     transformOrigin = TransformOrigin.Center
     translationY = InputSheetTokens.BackPreviewTravel.toPx() * back
     val radius = geometry.at(expansion.fraction).cornerRadius
-    shape = RoundedCornerShape(topStart = radius, topEnd = radius)
+    val currentShape = shape
+    if (currentShape !is RoundedCornerShape || currentShape.topStart != androidx.compose.foundation.shape.CornerSize(
+            radius,
+        )
+    ) {
+        shape = RoundedCornerShape(topStart = radius, topEnd = radius)
+    }
     clip = true
 }
 

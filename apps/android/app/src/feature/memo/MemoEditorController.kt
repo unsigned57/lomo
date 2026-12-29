@@ -6,6 +6,8 @@ import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
+import androidx.compose.runtime.State
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -64,14 +66,8 @@ internal constructor() {
     val editingMemo: Memo?
         get() = editingSession?.run { snapshot.memo }
 
-    var inputValue: TextFieldValue
+    val inputValue: TextFieldValue
         get() = TextFieldValue(inputState.text.toString(), inputState.selection, inputState.composition)
-        private set(value) {
-            inputState.edit {
-                replace(0, length, value.text)
-                selection = value.selection
-            }
-        }
 
     var mode by mutableStateOf(MemoEditorMode.Compact)
         private set
@@ -84,11 +80,8 @@ internal constructor() {
     var pendingQuote: PendingMemoQuote? by mutableStateOf(null)
         internal set
 
-    val canUndo: Boolean
-        get() = inputState.undoState.canUndo
-
-    val canRedo: Boolean
-        get() = inputState.undoState.canRedo
+    internal val canUndo by derivedStateOf { inputState.undoState.canUndo }
+    internal val canRedo by derivedStateOf { inputState.undoState.canRedo }
 
     fun openForCreate(initialText: String = "") = open(null, initialText)
 
@@ -97,7 +90,7 @@ internal constructor() {
     private fun open(session: MemoEditSession?, content: String) {
         submission.reset()
         editingSession = session
-        inputValue = TextFieldValue(content, TextRange(content.length))
+        updateInputValue(TextFieldValue(content, TextRange(content.length)))
         inputState.undoState.clearHistory()
         mode = MemoEditorMode.Compact
         displayMode = InputEditorDisplayMode.Edit
@@ -107,9 +100,12 @@ internal constructor() {
         focusRequestToken += 1L
     }
 
-    fun updateInputValue(value: TextFieldValue) {
-        val processedValue = autoContinueListMarker(inputValue, value) ?: value
-        inputValue = processedValue
+    /** Commands supply a complete edit. Keyboard list continuation belongs to the input transformation. */
+    internal fun updateInputValue(value: TextFieldValue) {
+        inputState.edit {
+            replace(0, length, value.text)
+            selection = value.selection
+        }
     }
 
     fun undo() {
@@ -158,7 +154,7 @@ internal constructor() {
     private fun resetSession() {
         isVisible = false
         editingSession = null
-        inputValue = TextFieldValue("")
+        updateInputValue(TextFieldValue(""))
         inputState.undoState.clearHistory()
         mode = MemoEditorMode.Compact
         displayMode = InputEditorDisplayMode.Edit
@@ -173,6 +169,7 @@ internal fun MemoEditorController.cancelBackfillSelection() {
 }
 
 private fun MemoEditorController.removeText(command: InputEditorCommand.RemoveText) {
+    if (inputValue.text != command.sourceText) return
     updateInputValue(
         com.lomo.ui.component.input.removeInputTextRange(inputValue, command.sourceText, command.range),
     )
@@ -217,11 +214,15 @@ fun MemoEditorSheetHost(
             repository = markdownWorkspaceRepository,
             session = session,
         )
+    val inputTransformation = remember(contentState) {
+        memoEditorInputTransformation { contentState.value }
+    }
     val sheetState =
-        buildMemoEditorSheetState(
+        rememberMemoEditorSheetState(
             controller = controller,
             surface = surface,
             contentState = contentState,
+            inputTransformation = inputTransformation,
         )
     val editorCommandHandler =
         rememberMemoEditorCommandHandler(
@@ -265,7 +266,6 @@ fun MemoEditorSheetHost(
                 controller = controller,
                 state = contentState,
                 manual = showReferenceSearch,
-                onExpand = { showReferenceSearch = true },
                 onClose = { showReferenceSearch = false },
             ),
         ),
@@ -361,26 +361,37 @@ private fun MemoEditorAuxDialogs(
     }
 }
 
-private fun buildMemoEditorSheetState(
+@Composable
+private fun rememberMemoEditorSheetState(
     controller: MemoEditorController,
     surface: MemoEditorSurface,
-    contentState: MemoEditorContentState,
+    contentState: State<MemoEditorContentState>,
+    inputTransformation: androidx.compose.foundation.text.input.InputTransformation,
 ): InputSheetState {
     val session = surface.session
-    val annotations = if (contentState.sourceText == controller.inputValue.text) {
-        contentState.annotations
-    } else {
-        MemoEditorAnnotations()
-    }
+    // A plain text edit changes the render document. Only the preview and an active
+    // reference picker need that document. The rest of the sheet observes annotation changes.
+    val annotations by remember(contentState) { derivedStateOf { contentState.value.annotations } }
+    val preview = remember(contentState) { derivedStateOf { contentState.value.renderState } }
     val reminders = annotations.reminders
+    val annotationSource = if (reminders.isEmpty() && annotations.links.isEmpty()) {
+        null
+    } else {
+        contentState.value.sourceText
+    }
+    val order = surface.capabilities.toolbarToolOrder
+    val available = surface.capabilities.toolbarActions
+    val canUndo = controller.canUndo
+    val canRedo = controller.canRedo
+    val canBackfill = controller.editingMemo == null
+    val capabilities = remember(available, canUndo, canRedo, canBackfill) {
+        InputEditorCapabilities(memoEditorToolbarToolMetadata(available, canUndo, canRedo, canBackfill))
+    }
     return InputSheetState(
         surface = InputEditorSurfaceState(
             inputState = controller.inputState,
-            inputTransformation = memoEditorInputTransformation(
-                controller.inputValue.text,
-                reminders.map { it.range },
-            ),
-            previewState = contentState.renderState,
+            inputTransformation = inputTransformation,
+            previewState = preview,
             focusRequestToken = controller.focusRequestToken,
             isExpanded = controller.mode == MemoEditorMode.Expanded,
             displayMode = controller.displayMode,
@@ -392,22 +403,15 @@ private fun buildMemoEditorSheetState(
                 amplitude = session.recordingAmplitude,
             ),
             hints = session.hints,
-            toolbarOrder =
-            surface.capabilities.toolbarToolOrder.mapNotNull { id ->
-                com.lomo.ui.component.input.InputToolbarActionId.fromPersistedId(id)
-            }.toImmutableList(),
-            capabilities =
-            InputEditorCapabilities(
-                toolbarTools =
-                memoEditorToolbarToolMetadata(
-                    availableActions = surface.capabilities.toolbarActions,
-                    canUndo = controller.canUndo,
-                    canRedo = controller.canRedo,
-                    canBackfill = controller.editingMemo == null,
-                ),
-            ),
+            toolbarOrder = remember(order) {
+                order.mapNotNull { id ->
+                    com.lomo.ui.component.input.InputToolbarActionId.fromPersistedId(id)
+                }.toImmutableList()
+            },
+            capabilities = capabilities,
             links = annotations.links,
-            hiddenTextRanges = com.lomo.ui.component.input.mergeInputHiddenRanges(reminders.map { it.range }),
+            hiddenTextRanges = annotations.hiddenRanges,
+            annotationsSourceText = annotationSource,
             canSubmitWhenTextBlank = controller.pendingQuote != null,
             actionBadges = buildList {
                 controller.backfillSelection.timestampMillis?.let { timestampMillis ->
@@ -428,7 +432,7 @@ private fun buildMemoEditorSheetState(
                         InputEditorActionBadge(
                             text = reminder.label,
                             icon = LomoIcons.Notifications,
-                            command = InputEditorCommand.RemoveText(controller.inputValue.text, reminder.range),
+                            command = InputEditorCommand.RemoveText(checkNotNull(annotationSource), reminder.range),
                             benchmarkTag = BenchmarkAnchorContract.INPUT_REMINDER_BADGE,
                         ),
                     )

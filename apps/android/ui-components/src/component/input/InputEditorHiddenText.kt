@@ -46,15 +46,17 @@ internal class InputEditorHiddenText(
     private val alias: State<SpanStyle>,
 ) : OutputTransformation {
     override fun TextFieldBuffer.transformOutput() {
+        val hiddenRanges = ranges.value
+        val linkList = links.value
+        if (hiddenRanges.isEmpty() && linkList.isEmpty()) return
         // A newer input snapshot stays raw until its owner render projection arrives.
         val source = sourceText.value
-        val hiddenRanges = ranges.value
-        if (asCharSequence().toString() != source) return
+        if (!source.contentEquals(asCharSequence())) return
         validateHiddenRanges(source, hiddenRanges)
         hiddenRanges.asReversed().forEach { replace(it.start, it.end, "") }
         var removed = 0
         var index = 0
-        for ((range, label) in links.value) {
+        for ((range, label) in linkList) {
             while (index < hiddenRanges.size && hiddenRanges[index].end <= range.start) {
                 removed += hiddenRanges[index++].length
             }

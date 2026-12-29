@@ -520,6 +520,7 @@
     <string name="main_filter_content_state_excluded">不含</string>
     <string name="search_filter_open">筛选结果</string>
     <string name="search_filter_active_cd">已应用筛选</string>
+    <string name="cd_memo_editor_capture">拍摄与录音</string>
     <string name="cd_memo_editor_take_photo">拍照</string>
     <string name="cd_memo_editor_add_image">添加图片或视频</string>
     <string name="memo_record_video">录像</string>
@@ -612,14 +613,12 @@
     <string name="reference_original">原笔记</string>
     <string name="reference_choices">此链接对应多条笔记，请选择要查看的原文。</string>
     <string name="reference_missing">未找到原笔记</string>
-    <string name="reference_recent_memos">最近笔记</string>
     <string name="reference_search_results">匹配笔记</string>
     <string name="reference_insert_link">插入链接</string>
     <string name="reference_insert_quote">引用原文</string>
     <string name="reference_loading">正在加载引用…</string>
     <string name="reference_choices_title">选择笔记</string>
     <string name="reference_missing_item">该笔记已不可用。</string>
-    <string name="reference_search_more">展开搜索</string>
     <string name="reference_picker_hint">搜索要关联的笔记…</string>
     <string name="reference_quoting_label">引用自 %1$s</string>
     <string name="reference_remove_quote">取消引用</string>

@@ -26,14 +26,17 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import com.lomo.ui.benchmark.benchmarkAnchor
@@ -52,29 +55,36 @@ import kotlinx.collections.immutable.ImmutableList
 import kotlinx.collections.immutable.toImmutableList
 
 @Composable
-internal fun InputEditorToolbar(
-    state: InputEditorToolbarState,
-    callbacks: InputEditorToolbarCallbacks,
-    modifier: Modifier = Modifier,
-) {
+private fun rememberToolbarPermissionDispatcher(
+    onEditorCommand: (InputEditorCommand) -> Unit,
+): (InputToolbarTool) -> Unit {
     var pendingPermissionCommand by remember { mutableStateOf<InputEditorCommand?>(null) }
     val permissionLauncher =
         rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { isGranted ->
             val command = pendingPermissionCommand
             pendingPermissionCommand = null
             if (isGranted) {
-                command?.let(callbacks.onEditorCommand)
+                command?.let(onEditorCommand)
             }
         }
-    val dispatchToolClick: (InputToolbarTool) -> Unit = { tool ->
+    return { tool ->
         val requiredPermission = tool.requiredPermission
         if (requiredPermission != null) {
             pendingPermissionCommand = tool.command
             permissionLauncher.launch(requiredPermission)
         } else {
-            callbacks.onEditorCommand(tool.command)
+            onEditorCommand(tool.command)
         }
     }
+}
+
+@Composable
+internal fun InputEditorToolbar(
+    state: InputEditorToolbarState,
+    callbacks: InputEditorToolbarCallbacks,
+    modifier: Modifier = Modifier,
+) {
+    val dispatchToolClick = rememberToolbarPermissionDispatcher(callbacks.onEditorCommand)
 
     val primaryTools =
         remember(state.tools) {
@@ -90,6 +100,26 @@ internal fun InputEditorToolbar(
         }
     var showSecondaryTray by remember { mutableStateOf(false) }
     val motionScheme = LocalLomoMotion.current.layout
+    val radialOverlay = state.radialOverlay
+    val toolCentersInScreen = remember { HashMap<InputToolbarActionId, Offset>() }
+    LaunchedEffect(state.enabled, radialOverlay) {
+        if (!state.enabled) radialOverlay.closeImmediately()
+    }
+    val handlePrimaryToolClick: (InputToolbarTool) -> Unit = { tool ->
+        when {
+            tool.subTools.size > 1 -> radialOverlay.open(
+                InputToolbarRadialRequest(
+                    tool = tool,
+                    originInScreen = toolCentersInScreen[tool.id],
+                    onDispatchTool = dispatchToolClick,
+                ),
+            )
+
+            tool.subTools.size == 1 -> dispatchToolClick(tool.subTools.first())
+
+            else -> dispatchToolClick(tool)
+        }
+    }
 
     Column(
         modifier = modifier.fillMaxWidth(),
@@ -130,7 +160,8 @@ internal fun InputEditorToolbar(
                     hasSecondaryTools = secondaryTools.isNotEmpty(),
                     isSecondaryTrayExpanded = showSecondaryTray,
                     onToggleSecondaryTray = { showSecondaryTray = !showSecondaryTray },
-                    onToolClick = dispatchToolClick,
+                    onToolClick = handlePrimaryToolClick,
+                    onToolCenterMeasured = { id, center -> toolCentersInScreen[id] = center },
                     haptic = state.haptic,
                 )
             }
@@ -152,6 +183,7 @@ private fun InputToolbarPrimaryToolsRow(
     isSecondaryTrayExpanded: Boolean,
     onToggleSecondaryTray: () -> Unit,
     onToolClick: (InputToolbarTool) -> Unit,
+    onToolCenterMeasured: (InputToolbarActionId, Offset) -> Unit,
     haptic: AppHapticFeedback,
 ) {
     Row(
@@ -168,7 +200,12 @@ private fun InputToolbarPrimaryToolsRow(
                 enabled = enabled && tool.enabled,
                 onToolClick = onToolClick,
                 haptic = haptic,
-                modifier = Modifier.weight(1f),
+                modifier = Modifier
+                    .weight(1f)
+                    .onGloballyPositioned { coords ->
+                        val localCenter = Offset(coords.size.width / 2f, coords.size.height / 2f)
+                        onToolCenterMeasured(tool.id, coords.localToScreen(localCenter))
+                    },
             )
         }
         if (hasSecondaryTools) {

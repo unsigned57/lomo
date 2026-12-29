@@ -17,6 +17,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalLocale
 import androidx.compose.ui.unit.dp
 import com.lomo.ui.component.common.LomoFilledIconButton
@@ -103,11 +104,14 @@ fun VoiceRecordingPanel(
 
 @Composable
 private fun RecordingAmplitudeBar(width: Float) {
+    val maxWidth = (MIN_WAVEFORM_WIDTH + WAVEFORM_WIDTH_RANGE).toFloat()
+    val scaleFraction = (width / maxWidth).coerceIn(0f, 1f)
     Box(
         modifier =
         Modifier
-            .width(width.dp)
+            .width(maxWidth.dp)
             .height(InputSheetTokens.RecordingWaveformHeight)
+            .graphicsLayer { scaleX = scaleFraction }
             .background(MaterialTheme.colorScheme.primary, AppShapes.ExtraSmall),
     )
 }

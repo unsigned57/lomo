@@ -18,6 +18,7 @@ internal data class MemoEditorHostActions(
 @Stable
 internal data class MemoEditorHostBindings(
     val state: StateFlow<MemoEditorScreenState>,
+    val draftId: StateFlow<DraftId>,
     val submissions: MemoEditorCommitCoordinator,
     val actions: MemoEditorHostActions,
 )

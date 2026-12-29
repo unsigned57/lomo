@@ -33,7 +33,11 @@ import com.lomo.ui.theme.AppShapes
 import com.lomo.ui.theme.LocalLomoMotion
 
 @Composable
-fun LomoModeCapsule(modifier: Modifier = Modifier, appearanceFraction: Float = 1f, content: @Composable () -> Unit) {
+fun LomoModeCapsule(
+    modifier: Modifier = Modifier,
+    appearanceFraction: () -> Float = { 1f },
+    content: @Composable () -> Unit,
+) {
     Surface(
         shape = AppShapes.Full,
         color = MaterialTheme.colorScheme.surfaceContainerHigh,
@@ -47,12 +51,13 @@ fun LomoModeCapsule(modifier: Modifier = Modifier, appearanceFraction: Float = 1
         modifier =
         modifier
             .graphicsLayer {
-                val opacity = appearanceFraction.coerceIn(0f, 1f)
+                val fraction = appearanceFraction()
+                val opacity = fraction.coerceIn(0f, 1f)
                 shadowElevation = 8.dp.toPx() * opacity
                 shape = AppShapes.Full
                 alpha = opacity
                 compositingStrategy = CompositingStrategy.ModulateAlpha
-                scaleX = CAPSULE_ENTER_SCALE + (1f - CAPSULE_ENTER_SCALE) * appearanceFraction
+                scaleX = CAPSULE_ENTER_SCALE + (1f - CAPSULE_ENTER_SCALE) * fraction
                 scaleY = scaleX
             }
             .selectableGroup(),

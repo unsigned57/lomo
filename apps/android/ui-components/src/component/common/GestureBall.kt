@@ -1,7 +1,8 @@
 package com.lomo.ui.component.common
 
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.VectorConverter
 import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.animateOffsetAsState
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Box
@@ -13,6 +14,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -36,6 +38,7 @@ import com.lomo.ui.icon.LomoIcons
 import com.lomo.ui.theme.LocalLomoMotion
 import com.lomo.ui.util.LocalAppHapticFeedback
 import kotlinx.collections.immutable.ImmutableMap
+import kotlinx.coroutines.launch
 
 /** A fixed-footprint Material FAB with directional gestures and keyboard/accessibility actions. */
 @Composable
@@ -44,7 +47,7 @@ fun GestureBall(
     icons: ImmutableMap<QuickBallGesture, LomoIcons>,
     onGesture: (QuickBallGesture) -> Unit,
     modifier: Modifier = Modifier,
-    appearanceFraction: Float = 1f,
+    appearanceFraction: () -> Float = { 1f },
 ) {
     val haptic = LocalAppHapticFeedback.current
     val latestHaptic by rememberUpdatedState(haptic)
@@ -56,46 +59,44 @@ fun GestureBall(
     val latestCommitGesture by rememberUpdatedState(commitGesture)
     var candidate by remember { mutableStateOf<QuickBallGesture?>(null) }
     var pressed by remember { mutableStateOf(false) }
-    var displacement by remember { mutableStateOf(Offset.Zero) }
+    val displacementAnimatable = remember { Animatable(Offset.Zero, Offset.VectorConverter) }
+    val dragScope = rememberCoroutineScope()
 
     val motion = LocalLomoMotion.current.component
     val ballShape = FloatingActionButtonDefaults.shape
     val maximumTravel = with(LocalDensity.current) { 24.dp.toPx() }
-    val scale by animateFloatAsState(
+    val scaleState = animateFloatAsState(
         targetValue = if (pressed) BALL_PRESSED_SCALE else 1f,
         animationSpec = motion.fastSpatialSpec(),
         label = "FabPressScale",
     )
-    val travel by animateOffsetAsState(
-        targetValue = Offset(
-            displacement.x.coerceIn(-maximumTravel, maximumTravel),
-            displacement.y.coerceIn(-maximumTravel, maximumTravel),
-        ),
-        animationSpec = motion.fastSpatialSpec(),
-        label = "FabGestureTravel",
-    )
+    val customActionList = rememberGestureBallCustomActions(labels) { gesture -> latestCommitGesture(gesture) }
     Box(modifier.size(56.dp), contentAlignment = Alignment.Center) {
         FloatingActionButton(
             onClick = { latestCommitGesture(QuickBallGesture.TAP) },
             modifier = Modifier
                 .size(56.dp)
-                .semantics {
-                    role = Role.Button
-                    onLongClick(labels.getValue(QuickBallGesture.LONG_PRESS)) {
-                        latestCommitGesture(QuickBallGesture.LONG_PRESS)
-                        true
-                    }
-                    customActions = QuickBallGesture.entries.filter { it != QuickBallGesture.TAP }.map { gesture ->
-                        CustomAccessibilityAction(labels.getValue(gesture)) {
-                            latestCommitGesture(gesture)
-                            true
-                        }
-                    }
-                }
-                .pointerInput(Unit) {
+                .gestureBallSemantics(
+                    longPressLabel = labels.getValue(QuickBallGesture.LONG_PRESS),
+                    customActionList = customActionList,
+                    onLongPress = { latestCommitGesture(QuickBallGesture.LONG_PRESS) },
+                )
+                .pointerInput(maximumTravel, motion) {
                     recognizeBallGestures(
                         onPress = { pressed = it },
-                        onDisplacement = { displacement = it },
+                        onDisplacement = { raw ->
+                            val clamped = Offset(
+                                raw.x.coerceIn(-maximumTravel, maximumTravel),
+                                raw.y.coerceIn(-maximumTravel, maximumTravel),
+                            )
+                            dragScope.launch {
+                                if (raw == Offset.Zero) {
+                                    displacementAnimatable.animateTo(Offset.Zero, motion.fastSpatialSpec())
+                                } else {
+                                    displacementAnimatable.snapTo(clamped)
+                                }
+                            }
+                        },
                         onCandidate = { next ->
                             if (next != null && next != candidate) {
                                 if (next == QuickBallGesture.LONG_PRESS) {
@@ -110,13 +111,15 @@ fun GestureBall(
                     )
                 }
                 .graphicsLayer {
-                    val opacity = appearanceFraction.coerceIn(0f, 1f)
+                    val currentAppearance = appearanceFraction()
+                    val opacity = currentAppearance.coerceIn(0f, 1f)
                     shadowElevation = 6.dp.toPx() * opacity
                     shape = ballShape
                     alpha = opacity
                     compositingStrategy = androidx.compose.ui.graphics.CompositingStrategy.ModulateAlpha
-                    scaleX = scale * (BALL_ENTER_SCALE + (1f - BALL_ENTER_SCALE) * appearanceFraction)
+                    scaleX = scaleState.value * (BALL_ENTER_SCALE + (1f - BALL_ENTER_SCALE) * currentAppearance)
                     scaleY = scaleX
+                    val travel = displacementAnimatable.value
                     translationX = travel.x * BALL_DRAG_FOLLOW_FRACTION
                     translationY = travel.y * BALL_DRAG_FOLLOW_FRACTION
                 },
@@ -145,7 +148,33 @@ fun GestureBall(
     }
 }
 
+private fun Modifier.gestureBallSemantics(
+    longPressLabel: String,
+    customActionList: List<CustomAccessibilityAction>,
+    onLongPress: () -> Unit,
+): Modifier = semantics {
+    role = Role.Button
+    onLongClick(longPressLabel) {
+        onLongPress()
+        true
+    }
+    customActions = customActionList
+}
+
 private const val BALL_ENTER_SCALE = 0.8f
+
+@Composable
+private fun rememberGestureBallCustomActions(
+    labels: ImmutableMap<QuickBallGesture, String>,
+    onCommit: (QuickBallGesture) -> Unit,
+): List<CustomAccessibilityAction> = remember(labels, onCommit) {
+    QuickBallGesture.entries.filter { it != QuickBallGesture.TAP }.map { gesture ->
+        CustomAccessibilityAction(labels.getValue(gesture)) {
+            onCommit(gesture)
+            true
+        }
+    }
+}
 
 private suspend fun PointerInputScope.recognizeBallGestures(
     onPress: (Boolean) -> Unit,

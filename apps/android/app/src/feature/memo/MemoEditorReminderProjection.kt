@@ -5,6 +5,7 @@ import com.lomo.domain.model.markdown.MarkdownRenderBlock
 import com.lomo.domain.model.markdown.MarkdownRenderDocument
 import com.lomo.domain.model.markdown.MarkdownRenderInline
 import com.lomo.ui.component.input.InputEditorLink
+import com.lomo.ui.component.input.mergeInputHiddenRanges
 import com.lomo.ui.component.markdown.MarkdownRenderState
 import kotlinx.collections.immutable.ImmutableList
 import kotlinx.collections.immutable.persistentListOf
@@ -23,7 +24,13 @@ internal data class MemoEditorContentState(
 internal data class MemoEditorAnnotations(
     val reminders: ImmutableList<MemoEditorReminderChip> = persistentListOf(),
     val links: ImmutableList<InputEditorLink> = persistentListOf(),
-)
+) {
+    val hiddenRanges: ImmutableList<TextRange> = if (reminders.isEmpty()) {
+        persistentListOf()
+    } else {
+        mergeInputHiddenRanges(reminders.map { it.range })
+    }
+}
 
 /** Convert parser spans once. Styling a Wiki label never rewrites the target or moves the caret. */
 internal fun projectMemoEditorAnnotations(

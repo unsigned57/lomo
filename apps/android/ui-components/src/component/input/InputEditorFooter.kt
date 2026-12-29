@@ -5,13 +5,15 @@ import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -29,13 +31,12 @@ internal fun InputEditorFooter(
     benchmarkSubmitTag: String?,
     haptic: AppHapticFeedback,
 ) {
-    Column(modifier = Modifier.fillMaxWidth()) {
-        val picker = presentation.slots.picker
-        if (chrome.formattingInteractive && picker is InputSheetPicker.Suggestions) {
-            Box(Modifier.weight(1f, fill = false)) {
-                picker.content()
-            }
+    val isSubmitEnabled by remember(presentation.surface.inputState, presentation.surface.canSubmitWhenTextBlank) {
+        derivedStateOf {
+            presentation.surface.canSubmitWhenTextBlank || presentation.surface.inputState.text.isNotBlank()
         }
+    }
+    Column(modifier = Modifier.fillMaxWidth()) {
         InputEditorTagSelector(
             availableTags = presentation.availableTags,
             showTagSelector = presentation.showTagSelector && chrome.formattingInteractive,
@@ -45,12 +46,12 @@ internal fun InputEditorFooter(
         InputEditorToolbar(
             state =
             InputEditorToolbarState(
-                isSubmitEnabled =
-                presentation.inputValue.text.isNotBlank() || presentation.surface.canSubmitWhenTextBlank,
+                isSubmitEnabled = isSubmitEnabled,
                 enabled = chrome.formattingInteractive,
                 tools = toolbarTools,
                 benchmarkSubmitTag = benchmarkSubmitTag,
                 haptic = haptic,
+                radialOverlay = presentation.radialOverlay,
             ),
             callbacks =
             InputEditorToolbarCallbacks(
