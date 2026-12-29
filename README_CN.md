@@ -171,17 +171,17 @@ just ci
 
 日常小改动用能直接验证结果的检查即可。具体范围见[验证规则](quality/README.md#gate-selection-and-evidence)。
 
-目录职责和成品位置见[目录说明](docs/project-layout.md)。
+目录职责和成品位置见[质量与目录说明](quality/README.md#directory-layout-generated-outputs-and-cache-retention)。
 
 `native-bindings/src` 与 native `.so` 都是可再生、被忽略的构建产物。构建必须支持干净检出，
 也支持并保留已有本地编辑。签名 release 使用 `just build android release`，必须提供[发布规范](quality/release.md)中的 keystore 配置。
 
 生产 FFI 身份为 `native-bindings` / `com.lomo.nativebridge` / `liblomo_native_jni.so`。
-能力测试材料见 [fixtures](fixtures/README.md)，模块权威以[架构规范](ARCHITECTURE.md)为准。
-[文档索引](docs/README.md)列出了各文档的唯一职责。
+能力测试材料见 [fixtures](fixtures/README.md)，模块权威以[架构规范](ARCHITECTURE.md)为准，
+工程契约索引见 [AGENTS.md](AGENTS.md)。
 
 Android Studio 仍可用于编辑和设备调试，但仓库门禁与 native 生成必须使用上述命令。
-针对 redroid 容器设备的无头 UI 调试与流程复现见 [Android UI test](quality/android-uitest.md)。
+针对 redroid 容器设备的无头 UI 调试与流程复现见 [E2E 与性能说明](quality/e2e-and-perf.md)。
 
 </details>
 

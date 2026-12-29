@@ -172,7 +172,7 @@ just ci
 For routine changes, use the focused check that shows the result. See
 [verification by change](quality/README.md#gate-selection-and-evidence).
 
-See the [directory map](docs/project-layout.md) for source ownership and packaged outputs.
+See [Quality & layout](quality/README.md#directory-layout-generated-outputs-and-cache-retention) for source ownership and packaged outputs.
 
 `native-bindings/src` and native `.so` files are generated build outputs. Builds must work from a
 clean checkout; existing local edits are also supported and must be preserved. Signed release builds
@@ -180,11 +180,11 @@ use `just build android release` and require the keystore configuration in [Rele
 
 Production FFI identity is `native-bindings` / `com.lomo.nativebridge` / `liblomo_native_jni.so`.
 Capability fixtures live in [fixtures](fixtures/README.md); module authority lives in
-[Architecture](ARCHITECTURE.md). The [documentation index](docs/README.md) maps each document to its owner.
+[Architecture](ARCHITECTURE.md); agent and engineering contracts are indexed in [AGENTS.md](AGENTS.md).
 
 Android Studio may still be used for editing and device work, but repository verification and
 native generation must use the commands above. For headless UI debugging and flow reproduction
-against the redroid container device, see [Android UI test](quality/android-uitest.md).
+against the redroid container device, see [E2E UI tests & benchmarks](quality/e2e-and-perf.md).
 
 </details>
 

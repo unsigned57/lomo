@@ -22,7 +22,7 @@ internal class MockedStatefulCollaboratorRule(config: Config) :
         reportElement(
             expression,
             "Stateful collaborator '$simpleName' must be a hand-written Fake*, not a mockk(). " +
-                "See quality/testing/kotlin-test-style.md and testing/fakes/ under the owning module.",
+                "See quality/testing.md and testing/fakes/ under the owning module.",
         )
     }
 

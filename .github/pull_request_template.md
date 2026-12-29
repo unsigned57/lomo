@@ -5,19 +5,11 @@
 
 ## Architecture Impact
 
-For an architecture-sensitive change; otherwise write "not applicable".
+Write "not applicable" if unchanged; otherwise state owner, contract effect, boundary impact under `ARCHITECTURE.md`, and any explicit exception.
 
-- Owning module/crate and path:
-- Existing contract reused or changed:
-- Dependency/authority effect under `ARCHITECTURE.md`:
-- Explicit boundary exception and evidence, if any:
+## Evidence & Verification
 
-## Evidence
-
-- What behavior was checked and what happened. For test-first changes, include the failing observation and passing result. For test cleanup, include what still covers the important behavior. See `quality/testing/meaningful-tests.md`.
-
-## Verification
-
-- Checks and results under `quality/README.md#gate-selection-and-evidence`, if separate from the evidence above:
-- Remaining verification, if any:
-- Dependency Decision, if applicable: candidates/versions, sources, reasons and validation evidence:
+- Describe the observed result. Include failing and passing observations for fixes or the surviving suite for test cleanup.
+- For new permanent tests only, explain the guarantee, coverage gap, regression caught and independent basis for the expected result (`quality/testing.md#when-to-add-a-test`).
+- Gates run and results (`quality/README.md#gate-selection-and-evidence`):
+- Remaining verification / Dependency Decision (if applicable):

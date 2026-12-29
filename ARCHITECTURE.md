@@ -14,6 +14,7 @@ This document defines the immutable architecture and authority model for Lomo. I
 - `app`: UI screens, navigation, and state presentation. Business code consumes domain contracts; reusable UI comes from `ui-components`. The composition root packages `data` as a runtime-only dependency, without a compile-time dependency on its implementations. The app manifest owns APK permissions and OS component registrations, including data-owned background receivers and services; these declarative runtime registrations do not create a Kotlin compile dependency. Data activities/application classes remain forbidden in the app manifest. UI/framework dependencies do not confer domain or storage authority.
 - `ui-components`: Pure, reusable presentation components without business logic or platform integration.
 - `native-bindings`: Generated Kotlin/JNI declarations. Build output only; never committed.
+- `quality/detekt-rules`: Custom Detekt architecture and test-style rules enforcing Kotlin boundaries. Ships no product code and holds no domain authority.
 - `benchmark`: Standalone Gradle instrumented-test harness (AndroidX Macrobenchmark) measuring the installed debug APK through `just build android benchmark`. Not an Amper module, ships no product code and holds no domain authority.
 
 ### Rust Crates (`crates/`)
@@ -28,14 +29,18 @@ This document defines the immutable architecture and authority model for Lomo. I
 - `lomo-platform-fs`: Host filesystem implementation of the core `PlatformActionExecutor` protocol for desktop targets (Linux, macOS, Windows). Owns root capabilities bound to pinned directory anchors, SHA-256 checked atomic file I/O, process file locks, local file handle transfer, and directory change observation. Per-OS mechanisms live in this crate; its domain evidence contract stays shared. It contains no application, SQLite, UI, or network policy.
 - `lomo-native`: Sole business FFI facade and JNI boundary. Converts foreign DTOs onto `lomo-application` and owner crates; it does not own document, projection, or network policy.
 - `boltffi-facade` (package `boltffi`): Repository-owned facade over `boltffi_core` controlling macro expansion without enabling codec features.
-- `lomo-feasibility`: Corpus extraction, redaction, and offline feasibility analysis tooling. May consume platform-neutral `lomo-core` codecs and types.
-- `lomo-xtask`: Build, packaging, and quality orchestration tooling. May consume `lomo-feasibility` and platform-neutral `lomo-core` codecs and types.
+- `lomo-feasibility`: Corpus extraction, redaction, and offline feasibility analysis tooling. Uses platform-neutral `lomo-core` codecs and the local HTTP fixture for device synchronization probes.
+- `lomo-xtask`: Build, packaging, and quality orchestration tooling. Uses `lomo-feasibility`, platform-neutral `lomo-core` codecs and the host WebDriver session for UI snapshots.
+- `lomo-pty-harness` owns the headless pseudo-terminal and `vte` screen grid used by `TuiDriver`. Both `just tuitest` and `just bdd --target tui` invoke that driver.
+- `lomo-webdriver` owns the host-only W3C session, ADB port forwarding, instrumentation lifetime and XML hierarchy parser shared by Android BDD and `just uishot`. The Android SDK is a runtime prerequisite for device commands.
+- `lomo-sync-fixture` serves local WebDAV and S3 protocol fixtures for Core BDD and device performance probes. Bare Git remote preparation belongs to `lomo-feasibility`. None of these helpers participates in production workspace decisions.
+- `lomo-bdd`: Black-box behavior-driven acceptance test runner (`cucumber-rs` + pluggable `SystemDriver`) executing `specs/**/*.feature` against top-level public facades (`lomo-application`, `lomo-sync`, `lomo-lan`, `lomo-platform-fs`), real TUI binaries, and real Android APKs. Ships no product code and is forbidden from importing internal crates (`lomo-store`, `lomo-workspace`, `lomo-core`, `lomo-media`, `lomo-archive`, `lomo-git`, `lomo-native`, `lomo-tui`).
 - `lomo-architecture-tests`: Repository and cross-language architecture locks.
 
 ## Irreducible Architectural Invariants
 
 External library choices and versions are implementation facts, not immutable per-module name
-allowlists. [Dependency Selection](quality/dependencies.md#capability-boundaries-instead-of-library-allowlists)
+allowlists. [Dependency Selection](quality/dependencies.md#capability-boundaries-qualitydependency-capabilitiestoml)
 defines how the shared capability catalogue is maintained. The executable owner policies admit
 capabilities within the boundaries below and retain explicit first-party module/path edges.
 Selecting a different library does not grant it another module's business authority.
@@ -60,6 +65,9 @@ Android resolves visible attachments by path or basename. Lomo rejects ambiguous
 The Rust media owner derives display geometry and thumbnail data from the opened original.
 The local store owns the disposable `thumbs/320` and `thumbs/1024` file tiers and their
 allocation ledger. The default byte quota is 2 GiB and hosts can set `LOMO_THUMBNAIL_CACHE_BYTES`.
+Each tier fits the original aspect ratio without enlarging small images. Catalog v3 marks v2
+derivatives stale on upgrade. They stay charged against the quota until demand replaces them
+or eviction reclaims them, with stale entries evicted first.
 
 Retired workspace control records are read through the selected workspace capability during the
 one-time import, and their original files remain untouched. Device-private
@@ -81,4 +89,4 @@ directories; package declarations remain `com.lomo.*`. Test conventions belong t
 guides. The sole source-layout exception is the pair of Android baseline profile inputs:
 `apps/android/app/src/main/baselineProfiles/startup-prof.txt` and
 `apps/android/app/src/main/baselineProfiles/generated.txt`. Device collection and validation belong to
-[Android performance](quality/android-performance.md#baseline-and-startup-profiles-profile).
+[Android performance](quality/e2e-and-perf.md#baseline-and-startup-profiles).
