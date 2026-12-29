@@ -216,6 +216,16 @@ pub struct MemoQuery {
     pub sort: MemoSort,
 }
 
+impl MemoQuery {
+    /// Whether evaluating this query requires an aligned search index.
+    #[must_use]
+    pub fn has_search_text(&self) -> bool {
+        self.search_text
+            .as_deref()
+            .is_some_and(|text| !text.trim().is_empty())
+    }
+}
+
 /// Inclusive ordering bound used to freeze a candidate window.
 ///
 /// For example, a Daily Review session can retain this tuple without materializing all memo ids.
@@ -1088,6 +1098,34 @@ fn build_sql(
     let limit_idx = first_cursor_index + cursor_binding_count;
     let order_sql = order_sql(&query.sort, invert);
 
+    if query.sort.field == MemoSortField::ReviewMonth {
+        let ascending = (query.sort.direction == SortDirection::Ascending) ^ invert;
+        let (direction, aggregate, limit_op, sign, seek_op) = if ascending {
+            ("ASC", "MAX", "<=", "+", ">=")
+        } else {
+            ("DESC", "MIN", ">=", "-", "<=")
+        };
+        let seek = if let Some((cursor, _)) = cursor {
+            let time = month_seek_bound(cursor, ascending)?;
+            format!("m.created_at_ms {seek_op} {time} AND ")
+        } else {
+            String::new()
+        };
+        // Find enough eligible rows in indexed time order. An unseen row beyond the
+        // last sampled instant by more than a whole local month cannot precede any
+        // sampled row. Retain the full boundary month, including offset transitions,
+        // then apply the original month, seeded shuffle and identity order unchanged.
+        let span = 2 * review_month_radius_ms();
+        return Ok(format!(
+            "WITH sample AS (SELECT m.created_at_ms FROM memo m INDEXED BY idx_memo_created
+               WHERE {seek}{where_sql} ORDER BY m.created_at_ms {direction} LIMIT ?{limit_idx})
+             SELECT {MEMO_SUMMARY_COLUMNS} FROM memo m INDEXED BY idx_memo_created
+               WHERE {seek}m.created_at_ms {limit_op}
+                 (SELECT {aggregate}(created_at_ms) {sign} {span} FROM sample)
+               AND {where_sql} ORDER BY {order_sql} LIMIT ?{limit_idx}"
+        ));
+    }
+
     Ok(format!(
         "SELECT {MEMO_SUMMARY_COLUMNS} \
          FROM memo m \
@@ -1095,6 +1133,39 @@ fn build_sql(
          ORDER BY {order_sql} \
          LIMIT ?{limit_idx}"
     ))
+}
+
+// Midnight UTC on day 16 is within 16 days of every civil instant in the
+// month. Include the largest supported UTC offset on both sides of that point.
+fn review_month_radius_ms() -> i64 {
+    let seconds = 16 * 24 * 60 * 60;
+    (seconds + i64::from(jiff::tz::Offset::MAX.seconds())) * 1000
+}
+
+fn month_seek_bound(cursor: &PageCursor, ascending: bool) -> Result<i64, lomo_core::LomoError> {
+    fn invalid_month(reason: impl std::fmt::Display) -> lomo_core::LomoError {
+        validation(
+            "invalid_page_cursor",
+            &format!("invalid review month: {reason}"),
+        )
+    }
+    let index = cursor
+        .sort_primary_ms
+        .checked_sub(1)
+        .ok_or_else(|| invalid_month("index underflow"))?;
+    let year = i16::try_from(index.div_euclid(12)).map_err(invalid_month)?;
+    let month = i8::try_from(index.rem_euclid(12) + 1).map_err(invalid_month)?;
+    let middle = jiff::civil::Date::new(year, month, 16)
+        .and_then(|day| day.to_zoned_datetime(jiff::tz::TimeZone::UTC))
+        .map_err(invalid_month)?
+        .timestamp()
+        .as_millisecond();
+    let radius = review_month_radius_ms();
+    Ok(if ascending {
+        middle - radius
+    } else {
+        middle + radius
+    })
 }
 
 /// Shared row predicate for non-search `query_memos` and `query_count`.
@@ -1158,7 +1229,7 @@ fn filter_clauses(filters: &MemoFilters) -> Result<Vec<String>, lomo_core::LomoE
             return Err(validation("invalid_tag_filter", "tag filter is invalid"));
         }
         let predicate = if matches!(filters.tag_selection, TagSelectionMode::Subtree) {
-            "(tg.name = ?1 OR tg.name LIKE (?1 || '/%'))"
+            "(tg.name = ?1 OR (tg.name >= (?1 || '/') AND tg.name < (?1 || '0')))"
         } else {
             "tg.name = ?1"
         };
@@ -1622,7 +1693,7 @@ pub struct GalleryPage {
 
 const GALLERY_FILTER_PREDICATE: &str =
     "m.is_trashed = 0 AND m.has_attachment = 1 AND m.image_urls_json <> '[]'";
-const GALLERY_BAND_ITEMS: usize = 12;
+const GALLERY_BAND_ITEMS: usize = 8;
 
 fn gallery_cursor_for(
     row: &GalleryRow,
@@ -1754,7 +1825,7 @@ pub fn query_gallery_page_with_layout(
 ) -> Result<GalleryPage, lomo_core::LomoError> {
     let order = zone.map_or_else(
         || "gallery:v1".to_owned(),
-        |zone| format!("gallery:month-bands:v1:{zone:?}"),
+        |zone| format!("gallery:month-bands:v2:{GALLERY_BAND_ITEMS}:{zone:?}"),
     );
     let query_fingerprint = fingerprint_query(None, &order, TOKENIZER_VERSION);
     let limit_usize = usize::try_from(page_size.get()).map_err(|_overflow| {
@@ -2011,7 +2082,7 @@ fn gallery_month_bounds(
     let instant = jiff::Timestamp::from_millisecond(time).map_err(invalid_date)?;
     let local = zone.to_datetime(instant).date().first_of_month();
     let at_midnight = |date: jiff::civil::Date| {
-        date.to_zoned(zone.clone())
+        date.to_zoned_datetime(zone.clone())
             .map(|month| month.timestamp().as_millisecond())
             .map_err(invalid_date)
     };

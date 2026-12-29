@@ -791,11 +791,12 @@ pub fn memo_chronology(date_key: &str, time_token: &str, zone: &str) -> Result<i
         })?
         .at(hour_i8, minute_i8, second_i8, 0);
 
-    let zoned = jiff_dt
-        .to_zoned(tz)
-        .map_err(|err| CalendarError::DisambiguationFailed {
-            message: err.to_string(),
-        })?;
+    let zoned =
+        jiff_dt
+            .to_zoned_datetime(tz)
+            .map_err(|err| CalendarError::DisambiguationFailed {
+                message: err.to_string(),
+            })?;
 
     let epoch_ms = zoned.timestamp().as_millisecond();
     if epoch_ms <= 0 {
@@ -840,7 +841,7 @@ pub fn journal_stamp_with_formats(
         jiff::Timestamp::from_millisecond(epoch_ms).map_err(|err| CalendarError::Overflow {
             message: err.to_string(),
         })?;
-    let zoned = ts.to_zoned(tz);
+    let zoned = ts.to_zoned_datetime(tz);
 
     let date = CivilDate::from_jiff(zoned.date())?;
     let time = zoned.time();
@@ -876,7 +877,7 @@ pub fn local_date(epoch_ms: i64, zone: &str) -> Result<CivilDate, CalendarError>
         jiff::Timestamp::from_millisecond(epoch_ms).map_err(|err| CalendarError::Overflow {
             message: err.to_string(),
         })?;
-    let zoned = ts.to_zoned(tz);
+    let zoned = ts.to_zoned_datetime(tz);
     CivilDate::from_jiff(zoned.date())
 }
 

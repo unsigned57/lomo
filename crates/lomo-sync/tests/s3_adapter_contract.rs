@@ -1042,7 +1042,7 @@ mod tests {
         let civil = jiff::civil::DateTime::strptime("%Y%m%dT%H%M%SZ", amz.as_str())
             .expect("x-amz-date must parse as a UTC civil datetime");
         let sent = civil
-            .to_zoned(jiff::tz::TimeZone::UTC)
+            .to_zoned_datetime(jiff::tz::TimeZone::UTC)
             .expect("UTC is unambiguous")
             .timestamp()
             .as_second();

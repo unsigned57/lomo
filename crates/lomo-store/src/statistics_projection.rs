@@ -124,6 +124,49 @@ pub struct StatisticsBucket {
 
 const HOUR_MS: i64 = 3_600_000;
 
+fn load_exact_bounds_by_hour(
+    conn: &Connection,
+    exact_time_range: Option<(i64, i64)>,
+) -> Result<std::collections::HashMap<i64, (i64, i64)>, LomoError> {
+    let mut exact_bounds_by_hour = std::collections::HashMap::new();
+    let (sql, bound_params): (&str, Vec<i64>) = if let Some((start_ms, end_ms)) = exact_time_range {
+        (
+            "SELECT created_at_ms - ((created_at_ms % 3600000 + 3600000) % 3600000) AS hour_bucket,
+                    MIN(created_at_ms), MAX(created_at_ms)
+             FROM memo INDEXED BY idx_memo_created
+             WHERE is_trashed = 0 AND created_at_ms >= ?1 AND created_at_ms <= ?2
+             GROUP BY hour_bucket",
+            vec![
+                start_ms.saturating_sub(HOUR_MS),
+                end_ms.saturating_add(HOUR_MS),
+            ],
+        )
+    } else {
+        (
+            "SELECT created_at_ms - ((created_at_ms % 3600000 + 3600000) % 3600000) AS hour_bucket,
+                    MIN(created_at_ms), MAX(created_at_ms)
+             FROM memo INDEXED BY idx_memo_created
+             WHERE is_trashed = 0
+             GROUP BY hour_bucket",
+            Vec::new(),
+        )
+    };
+    let mut stmt = conn.prepare(sql).map_err(|error| from_sqlite(&error))?;
+    let mapped = stmt
+        .query_map(rusqlite::params_from_iter(bound_params), |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                (row.get::<_, i64>(1)?, row.get::<_, i64>(2)?),
+            ))
+        })
+        .map_err(|error| from_sqlite(&error))?;
+    for entry in mapped {
+        let (hour, minmax) = entry.map_err(|error| from_sqlite(&error))?;
+        exact_bounds_by_hour.insert(hour, minmax);
+    }
+    Ok(exact_bounds_by_hour)
+}
+
 pub fn visit_statistics_buckets(
     conn: &Connection,
     zone: &TimeZone,
@@ -136,18 +179,9 @@ pub fn visit_statistics_buckets(
              FROM daily_stats ORDER BY hour_start_ms",
         )
         .map_err(|error| from_sqlite(&error))?;
-    // The review index also covers created_at_ms but cannot seek an hour before review_hash.
-    let mut bounds = conn
-        .prepare(
-            "SELECT
-                (SELECT created_at_ms FROM memo INDEXED BY idx_memo_created
-                 WHERE is_trashed = 0 AND created_at_ms >= ?1
-                    AND created_at_ms < ?1 + 3600000 ORDER BY created_at_ms LIMIT 1),
-                (SELECT created_at_ms FROM memo INDEXED BY idx_memo_created
-                 WHERE is_trashed = 0 AND created_at_ms >= ?1
-                    AND created_at_ms < ?1 + 3600000 ORDER BY created_at_ms DESC LIMIT 1)",
-        )
-        .map_err(|error| from_sqlite(&error))?;
+    // Compute per-hour min/max bounds in one grouped pass over idx_memo_created instead of
+    // executing two correlated subqueries per hour bucket.
+    let exact_bounds_by_hour = load_exact_bounds_by_hour(conn, exact_time_range)?;
     let mut split = conn
         .prepare(
             "SELECT created_at_ms, created_at_ms, 1, word_count, char_count FROM memo INDEXED BY idx_memo_created
@@ -173,9 +207,10 @@ pub fn visit_statistics_buckets(
             })?;
             continue;
         }
-        let (first_ms, last_ms): (i64, i64) = bounds
-            .query_row(params![hour_start_ms], |r| Ok((r.get(0)?, r.get(1)?)))
-            .map_err(|error| from_sqlite(&error))?;
+        let (first_ms, last_ms) = exact_bounds_by_hour
+            .get(&hour_start_ms)
+            .copied()
+            .unwrap_or((hour_start_ms, hour_end_ms));
         let bucket = StatisticsBucket {
             first_ms,
             last_ms,

@@ -367,7 +367,7 @@ fn ambiguity_policy(zone: &TimeZone, wall: jiff::civil::DateTime) -> GapPolicy {
 /// Whether `ts` displays `wall` under the offset actually in force at `ts` — a round-trip
 /// check that filters out phantom ambiguity occurrences (see the Fold arm above).
 fn displays_wall(zone: &TimeZone, ts: jiff::Timestamp, wall: jiff::civil::DateTime) -> bool {
-    ts.to_zoned(zone.clone()).datetime() == wall
+    ts.to_zoned_datetime(zone.clone()).datetime() == wall
 }
 
 /// At most one catch-up per definition, followed by its next future occurrence.

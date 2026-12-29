@@ -589,7 +589,7 @@ pub fn calculate_statistics(
 }
 
 /// Aggregates the same statistics from a consistent store snapshot.
-pub(crate) fn calculate_projected_statistics(
+pub fn calculate_projected_statistics(
     snapshot: &StatisticsSnapshot,
     reader: &lomo_store::StoreReader,
 ) -> Result<MemoStatistics, lomo_core::LomoError> {
@@ -618,7 +618,7 @@ fn exact_year_time_range(
     const TZ_PAD_MS: i64 = 26 * 3_600_000;
     let start_ms = civil_date_to_jiff(this_year)?
         .at(0, 0, 0, 0)
-        .to_zoned(jiff::tz::TimeZone::UTC)
+        .to_zoned_datetime(jiff::tz::TimeZone::UTC)
         .map_err(|e| StatisticsError::Overflow {
             message: e.to_string(),
         })?
@@ -626,7 +626,7 @@ fn exact_year_time_range(
         .as_millisecond();
     let end_ms = civil_date_to_jiff(next_year)?
         .at(0, 0, 0, 0)
-        .to_zoned(jiff::tz::TimeZone::UTC)
+        .to_zoned_datetime(jiff::tz::TimeZone::UTC)
         .map_err(|e| StatisticsError::Overflow {
             message: e.to_string(),
         })?

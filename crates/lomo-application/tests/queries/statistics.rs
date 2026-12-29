@@ -7,11 +7,9 @@ mod tests {
     use std::collections::BTreeMap;
 
     use lomo_application::{
+        DayOfWeek, MemoTagCount, StatisticsError, StatisticsMemoFact, StatisticsSnapshot,
+        calculate_statistics,
         calendar::{CalendarError, CivilDate, CivilTime},
-        statistics::{
-            DayOfWeek, MemoTagCount, StatisticsError, StatisticsMemoFact, StatisticsSnapshot,
-            calculate_statistics,
-        },
     };
 
     fn test_ok<T, E: core::fmt::Debug>(result: Result<T, E>) -> T {

@@ -17,7 +17,7 @@ impl WorkspaceSession {
     /// # Errors
     /// Projection access, calendar, and overflow failures.
     pub fn statistics(&self, snapshot: &StatisticsSnapshot) -> Result<MemoStatistics, LomoError> {
-        let revision = self.with_store(|store| Ok(store.high_water_revision()))?;
+        let revision = self.with_reader(lomo_store::StoreReader::high_water_revision)?;
         let cached = self
             .query_projection
             .lock()
@@ -27,7 +27,7 @@ impl WorkspaceSession {
             return Ok(cached);
         }
         let stats = self.with_reader(|reader| calculate_projected_statistics(snapshot, reader))?;
-        if revision == self.with_store(|store| Ok(store.high_water_revision()))? {
+        if revision == self.with_reader(lomo_store::StoreReader::high_water_revision)? {
             self.query_projection
                 .lock()
                 .map_err(|error| storage("query_projection_poisoned", error.to_string()))?
