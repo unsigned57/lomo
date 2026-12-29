@@ -15,3 +15,14 @@ package = "boltffi_cli"
 binary = "boltffi"
 git = "https://github.com/boltffi/boltffi"
 rev = "35781dcea9d40ff2d6e3e6de92ac40dbbe5b9c10"
+
+# Upstream prebuilt Android UiAutomator2 W3C WebDriver server APKs for `just bdd --target android`.
+# Fetched and SHA-256 verified directly from the npm tarball into `$XDG_CACHE_HOME/lomo/uiautomator2/`.
+[android.uiautomator2]
+version = "11.10.0"
+tarball_url = "https://registry.npmjs.org/appium-uiautomator2-server/-/appium-uiautomator2-server-11.10.0.tgz"
+tarball_sha256 = "389c0f79e0e2bb59c8cd22e4c525ed4348d7f5979e34330eabcbb2c197eb52c9"
+server_apk = "appium-uiautomator2-server-v11.10.0.apk"
+server_apk_sha256 = "55cb144a1349a0c3af5b34a67ccfb0c002a0f8cf4bc988c86f12d4914933e305"
+test_apk = "appium-uiautomator2-server-debug-androidTest.apk"
+test_apk_sha256 = "932e39f9e956941178c2ebd69ecff93db2b1e3398d2a6c36d3182c5c26f995a5"

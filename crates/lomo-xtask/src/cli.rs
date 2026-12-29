@@ -4,13 +4,13 @@ use serde_json::{Value, json};
 
 use crate::{
     android::{self, AndroidVariant},
+    bdd::{self, BddOptions, BddTarget},
     cache, deps,
     native::{self, Abi, NativeProfile},
     perf, perf_device,
     quality::{self, CoverageMode, FormatMode},
-    tools,
+    spec_lock, tools,
     tui::{self, TuiProfile},
-    tui_uitest,
     workspace::Workspace,
 };
 
@@ -62,9 +62,15 @@ const COMMANDS: &[CommandSpec] = &[
     ),
     command(
         "dev",
-        "[--scope <owner>] [--plan] [--tests-only]",
+        "[--scope <owner>] [--plan] [--tests-only] [--allow-spec-change]",
         "Plan or execute worktree-scoped checks; iteration only",
         dev,
+    ),
+    command(
+        "bdd",
+        "[--target core|tui|android|all] [--tags <expr>] [--feature <path>] [--redroid] [--skip-build] [--no-install] [--peer <serial> --clear-data] [--allow-spec-change]",
+        "Run Spec-Lock and black-box BDD scenarios from specs/**/*.feature",
+        |w, args| bdd_command(w, args, None),
     ),
     command(
         "preflight",
@@ -122,15 +128,15 @@ const COMMANDS: &[CommandSpec] = &[
     ),
     command(
         "perf",
-        "[device [startup|cuj|engine|workspace|system|sync|profile|release|all]... [--corpus device] [--backend saf|direct] [--redroid] [--trace]]",
-        "Produce performance evidence; diagnostic, not a handoff gate. Bare `perf` runs the host diagnostics; `perf device` measures a debuggable device",
+        perf_device::ARGUMENTS,
+        "Run host diagnostics or measure device journeys. Repeat --scenario to select CUJs. Only profile publication uses --write.",
         perf_command,
     ),
     command(
         "uitest",
-        "[flow ...] [--redroid] [--skip-build] [--no-install] [--clear-data] [--peer=<serial> for lan_share]",
-        "Run committed Maestro UI flows on an attached device (or provision the redroid container via --redroid); diagnostic, not a gate",
-        uitest_command,
+        "[<feature>|--feature <path>] [--tags <expr>] [--redroid] [--skip-build] [--no-install] [--peer <serial> --clear-data]",
+        "Run @android BDD scenarios through UiAutomator2. Use a dedicated debug installation because setup clears the test package.",
+        |w, args| bdd_command(w, args, Some(BddTarget::Android)),
     ),
     command(
         "uishot",
@@ -146,9 +152,9 @@ const COMMANDS: &[CommandSpec] = &[
     ),
     command(
         "tuitest",
-        "[flow ...] [--skip-build]",
-        "Run committed PTY interaction flows against the lomo TUI binary; diagnostic, not a gate",
-        tuitest_command,
+        "[<feature>|--feature <path>] [--tags <expr>] [--skip-build]",
+        "Run @tui black-box BDD PTY scenarios against the lomo TUI binary",
+        |w, args| bdd_command(w, args, Some(BddTarget::Tui)),
     ),
     command(
         "cache",
@@ -238,13 +244,19 @@ fn catalog() -> Value {
 fn dev(workspace: &Workspace, arguments: &[String]) -> Result<Value> {
     let mut scope = None;
     let mut print_only = false;
+    let mut allow_spec_change = false;
     let mut mode = crate::verification::PlanMode::Dev;
     let mut arguments = arguments.iter();
     while let Some(argument) = arguments.next() {
         match argument.as_str() {
             "--plan" => print_only = true,
             "--tests-only" => mode = crate::verification::PlanMode::Tests,
+            "--allow-spec-change" => allow_spec_change = true,
             "--scope" => {
+                ensure!(
+                    scope.is_none(),
+                    "specify --scope once or omit it to verify all affected owners"
+                );
                 scope = Some(
                     arguments
                         .next()
@@ -252,16 +264,90 @@ fn dev(workspace: &Workspace, arguments: &[String]) -> Result<Value> {
                         .as_str(),
                 );
             }
-            _ => bail!("usage: just dev [--scope <owner>] [--plan] [--tests-only]"),
+            _ => bail!(
+                "usage: just dev [--scope <owner>] [--plan] [--tests-only] [--allow-spec-change]"
+            ),
         }
     }
-    crate::verification::run(
+    crate::verification::run_with_spec_lock(
         workspace,
         &crate::verification::ChangeSource::Worktree,
         scope,
         mode,
         print_only,
+        allow_spec_change || spec_lock::env_allows_spec_change(),
     )
+}
+
+fn bdd_command(
+    workspace: &Workspace,
+    arguments: &[String],
+    fixed_target: Option<BddTarget>,
+) -> Result<Value> {
+    let mut options = BddOptions::default();
+    let mut target = fixed_target;
+    let mut clear_pair = false;
+    let mut arguments = arguments.iter();
+    while let Some(argument) = arguments.next() {
+        let mut value = || {
+            arguments
+                .next()
+                .filter(|arg| !arg.starts_with("--") && !arg.trim().is_empty())
+                .with_context(|| format!("{argument} requires a value"))
+        };
+        match argument.as_str() {
+            "--target" if fixed_target.is_none() => {
+                ensure!(target.is_none(), "duplicate --target");
+                target = Some(BddTarget::parse(value()?)?);
+            }
+            "--tags" => {
+                ensure!(options.tags.is_none(), "duplicate --tags");
+                options.tags = Some(value()?.clone());
+            }
+            "--feature" => {
+                ensure!(options.feature.is_none(), "duplicate feature path");
+                options.feature = Some(value()?.into());
+            }
+            "--skip-build" => options.skip_build = true,
+            "--peer" => {
+                ensure!(options.peer.is_none(), "duplicate --peer");
+                options.peer = Some(value()?.clone());
+            }
+            "--clear-data" => clear_pair = true,
+            "--redroid" => options.boot = Some(android::DeviceBoot::Redroid),
+            "--no-install" => options.no_install = true,
+            "--allow-spec-change" if fixed_target.is_none() => options.allow_spec_change = true,
+            path if fixed_target.is_some() && !path.starts_with('-') && !path.trim().is_empty() => {
+                ensure!(options.feature.is_none(), "duplicate feature path");
+                options.feature = Some(path.into());
+            }
+            _ => bail!("unexpected BDD argument `{argument}`. Run `just commands` for usage"),
+        }
+    }
+    if let Some(selected) = target {
+        options.target = selected;
+    }
+    ensure!(
+        matches!(options.target, BddTarget::Android | BddTarget::All)
+            || (options.boot.is_none()
+                && !options.no_install
+                && options.peer.is_none()
+                && !clear_pair),
+        "device options require an Android target"
+    );
+    ensure!(
+        clear_pair == options.peer.is_some(),
+        "two-device tests require both --peer <serial> and --clear-data"
+    );
+    if let Some(peer) = &options.peer {
+        let primary = std::env::var("ANDROID_SERIAL")
+            .context("set ANDROID_SERIAL to the first dedicated test device")?;
+        ensure!(
+            !primary.trim().is_empty() && primary != *peer,
+            "select two distinct test devices"
+        );
+    }
+    bdd::run_bdd(workspace, &options)
 }
 
 fn rust_toolchain_bump(workspace: &Workspace, arguments: &[String]) -> Result<()> {
@@ -389,32 +475,6 @@ fn parse_variant(value: &str) -> Result<AndroidVariant> {
     }
 }
 
-fn uitest_command(workspace: &Workspace, arguments: &[String]) -> Result<Value> {
-    let mut options = android::UitestOptions::default();
-    for argument in arguments {
-        match argument.as_str() {
-            "--redroid" => options.boot = Some(android::DeviceBoot::Redroid),
-            "--skip-build" => options.skip_build = true,
-            "--no-install" => options.no_install = true,
-            "--clear-data" => options.clear_data = true,
-            _ if argument.starts_with("--peer=") => {
-                ensure!(
-                    options.peer_serial.is_none(),
-                    "--peer must be specified once"
-                );
-                let peer = argument
-                    .strip_prefix("--peer=")
-                    .context("invalid --peer flag")?;
-                ensure!(!peer.is_empty(), "--peer requires a nonempty serial");
-                options.peer_serial = Some(peer.to_owned());
-            }
-            _ if argument.starts_with("--") => bail!("unknown uitest flag: {argument}"),
-            _ => options.flows.push(argument.clone()),
-        }
-    }
-    android::uitest(workspace, &options)
-}
-
 fn uishot_command(workspace: &Workspace, arguments: &[String]) -> Result<Value> {
     let mut options = android::UishotOptions::default();
     for argument in arguments {
@@ -428,18 +488,6 @@ fn uishot_command(workspace: &Workspace, arguments: &[String]) -> Result<Value> 
     android::uishot(workspace, &options)
 }
 
-fn tuitest_command(workspace: &Workspace, arguments: &[String]) -> Result<Value> {
-    let mut options = tui_uitest::TuiUitestOptions::default();
-    for argument in arguments {
-        match argument.as_str() {
-            "--skip-build" => options.skip_build = true,
-            _ if argument.starts_with("--") => bail!("unknown tuitest flag: {argument}"),
-            _ => options.flows.push(argument.clone()),
-        }
-    }
-    tui_uitest::tui_uitest(workspace, &options)
-}
-
 /// `perf` has exactly two surfaces: bare `just perf` = host diagnostics (unchanged
 /// methodology); `just perf device ...` = the debuggable device measurement planes.
 fn perf_command(workspace: &Workspace, arguments: &[String]) -> Result<Value> {
@@ -447,7 +495,8 @@ fn perf_command(workspace: &Workspace, arguments: &[String]) -> Result<Value> {
         None => perf::run_diagnostics(workspace),
         Some((token, rest)) if token == "device" => perf_device::run_device_perf(workspace, rest),
         Some((token, _)) => bail!(
-            "unknown perf argument `{token}`; usage: just perf [device [startup|cuj|engine|workspace|system|sync|profile|release|all]... [--corpus device] [--backend saf|direct] [--redroid] [--trace] [--write]]"
+            "unknown perf argument `{token}`. Usage: just perf {}",
+            perf_device::ARGUMENTS
         ),
     }
 }

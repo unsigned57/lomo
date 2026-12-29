@@ -6,6 +6,8 @@ multiple-versions = "deny"
 # Only unavoidable upstream constraints from the resolved graph are exempted. Each
 # entry pins the older branch exactly; direct workspace dependencies use current releases.
 skip = [
+    # Ratatui still uses itertools 0.14 while the pinned Cucumber revision requires 0.15.
+    { name = "itertools", version = "=0.14.0" },
     # extsort's build-time doctest generator (skeptic) still uses pulldown-cmark 0.9.
     { name = "pulldown-cmark", version = "=0.9.6" },
     # git2 requires openssl-probe 0.1; rustls-native-certs uses 0.2.
@@ -55,11 +57,15 @@ skip = [
     { name = "hashbrown", version = "=0.16.1" },
     # tantivy-query-grammar retains nom 7.1; tree_magic_mini uses 8.0.
     { name = "nom", version = "=7.1.3" },
+    # windows-sys 0.61 retains windows-link 0.2; test-only cucumber -> console 0.16 uses 0.101.
+    { name = "windows-link", version = "=0.2.1" },
 ]
 
 [licenses]
 allow = [
     "Apache-2.0",
+    # OSI-approved permissive license on `synthez` (test-only `cucumber-codegen`).
+    "BlueOak-1.0.0",
     "BSD-2-Clause",
     "BSD-3-Clause",
     # Boost license on arboard's Windows clipboard-win graph (present in the lockfile on Linux).
@@ -82,4 +88,4 @@ unknown-git = "deny"
 unknown-registry = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 # Exact git pin for BoltFFI (formal tag tip SHA; see quality/tools.toml + workspace deps).
-allow-git = ["https://github.com/boltffi/boltffi"]
+allow-git = ["https://github.com/boltffi/boltffi", "https://github.com/cucumber-rs/cucumber"]

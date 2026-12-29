@@ -133,7 +133,7 @@ const OWNERS: &[Owner] = &[
     Owner {
         name: "lomo-feasibility",
         directory: "crates/lomo-feasibility",
-        internal_dependencies: &["lomo-core"],
+        internal_dependencies: &["lomo-core", "lomo-sync-fixture"],
         capabilities: &[
             Capability::Portable,
             Capability::Filesystem,
@@ -145,7 +145,7 @@ const OWNERS: &[Owner] = &[
     Owner {
         name: "lomo-xtask",
         directory: "crates/lomo-xtask",
-        internal_dependencies: &["lomo-core", "lomo-feasibility"],
+        internal_dependencies: &["lomo-core", "lomo-feasibility", "lomo-webdriver"],
         capabilities: &[
             Capability::Portable,
             Capability::Filesystem,
@@ -154,10 +154,47 @@ const OWNERS: &[Owner] = &[
         ],
     },
     Owner {
+        name: "lomo-sync-fixture",
+        directory: "crates/lomo-sync-fixture",
+        internal_dependencies: &[],
+        capabilities: &[Capability::Portable, Capability::Network],
+    },
+    Owner {
+        name: "lomo-webdriver",
+        directory: "crates/lomo-webdriver",
+        internal_dependencies: &[],
+        capabilities: &[Capability::Portable, Capability::Network],
+    },
+    Owner {
+        name: "lomo-pty-harness",
+        directory: "crates/lomo-pty-harness",
+        internal_dependencies: &[],
+        capabilities: &[Capability::Portable, Capability::Platform],
+    },
+    Owner {
         name: "lomo-architecture-tests",
         directory: "crates/lomo-architecture-tests",
         internal_dependencies: &[],
         capabilities: &[],
+    },
+    Owner {
+        name: "lomo-bdd",
+        directory: "crates/lomo-bdd",
+        internal_dependencies: &[
+            "lomo-application",
+            "lomo-sync",
+            "lomo-lan",
+            "lomo-platform-fs",
+            "lomo-pty-harness",
+            "lomo-sync-fixture",
+            "lomo-webdriver",
+        ],
+        capabilities: &[
+            Capability::Portable,
+            Capability::Filesystem,
+            Capability::Network,
+            Capability::Platform,
+        ],
     },
     Owner {
         name: "lomo-tui",
@@ -258,7 +295,9 @@ fn check_dependency(
         | Value::Array(_)
         | Value::Object(_) => return Err(format!("unknown dependency kind: {kind}")),
     };
-    if !is_development {
+    // `lomo-bdd` is a physically isolated black-box harness: even `[dev-dependencies]` cannot
+    // reach internal storage/workspace/core/TUI crates.
+    if !is_development || owner.name == "lomo-bdd" {
         if OWNERS.iter().any(|candidate| candidate.name == name) {
             if !owner.internal_dependencies.contains(&name) {
                 violations.push(Violation::new(

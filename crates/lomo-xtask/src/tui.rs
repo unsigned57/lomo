@@ -34,6 +34,11 @@ impl TuiProfile {
 /// Builds `lomo-tui` and publishes the binary alongside other deliverable packages.
 pub fn build(workspace: &Workspace, profile: TuiProfile) -> Result<PathBuf> {
     crate::cache::prune(workspace)?;
+    compile(workspace, profile)
+}
+
+// Verification already manages cache retention around the complete task graph.
+pub fn compile(workspace: &Workspace, profile: TuiProfile) -> Result<PathBuf> {
     let mut command = cargo(workspace);
     command.args(["build", "--locked", "--package", "lomo-tui"]);
     if profile == TuiProfile::Release {

@@ -16,6 +16,10 @@ members = [
     "crates/lomo-archive",
     "crates/lomo-platform-fs",
     "crates/lomo-xtask",
+    "crates/lomo-pty-harness",
+    "crates/lomo-webdriver",
+    "crates/lomo-sync-fixture",
+    "crates/lomo-bdd",
     "apps/tui",
 ]
 
@@ -44,7 +48,7 @@ quick-xml = { version = "=0.42.0", default-features = false }
 data-encoding = { version = "=2.11.1", default-features = false, features = ["alloc"] }
 thiserror = "=2.0.21"
 # Bundled IANA calendar / timezone primitives.
-jiff = { version = "=0.2.43", default-features = false, features = ["alloc", "std", "tzdb-bundle-always"] }
+jiff = { version = "=1.1.1", default-features = false, features = ["alloc", "std", "tzdb-bundle-always"] }
 
 # Approved non-pure-Rust exception for bundled SQLite query projection.
 rusqlite = { version = "=0.42.0", default-features = false, features = ["bundled", "backup"] }
@@ -96,6 +100,11 @@ lru = { version = "=0.19.0", default-features = false }
 # Zstd compression for bounded keyframe/line-delta memo history chains in private control.db
 # (crate already present in Cargo.lock via charabia -> include-flate-compress).
 zstd = { version = "=0.14.5", default-features = false }
+# Black-box BDD specification parser and runner (used only by lomo-xtask Spec-Lock and lomo-bdd).
+gherkin = { version = "=0.16.0", default-features = false, features = ["parser"] }
+# Upstream PR 413 replaces the retired duration parser with Jiff. Pin until the next release.
+cucumber = { git = "https://github.com/cucumber-rs/cucumber", rev = "f70b802e61c3fc4eb438f618da6fd22a0a19411e", default-features = false, features = ["macros"] }
+tokio = { version = "=1.54.1", default-features = false, features = ["macros", "rt"] }
 
 [workspace.lints.rust]
 warnings = "deny"

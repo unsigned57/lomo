@@ -6,6 +6,7 @@ mod tests {
     use lomo_xtask::{
         uishot_flatten_hierarchy, uishot_prune_snapshots, uishot_screenshot_is_png,
         uishot_screenshot_is_suspicious, uishot_slug, uishot_slug_is_timestamp,
+        uishot_xml_to_hierarchy_json,
     };
     use serde_json::json;
 
@@ -27,6 +28,8 @@ mod tests {
         }
         for name in [
             "",
+            ".",
+            "..",
             "../escape",
             "a/b",
             "a\\b",
@@ -205,6 +208,34 @@ mod tests {
         ensure!(fab["accessibility_text"] == "New memo");
         ensure!(fab["bounds"] == "[800,2200][1000,2350]");
         ensure!(fab["clickable"] == true && fab["scrollable"] == false);
+        Ok(())
+    }
+
+    #[test]
+    fn xml_hierarchy_converts_to_flattened_components() -> Result<()> {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<hierarchy rotation="0">
+  <android.widget.FrameLayout resource-id="benchmark_main_root" text="" content-desc="" bounds="[0,0][1080,2400]" clickable="false" scrollable="false" focused="false" class="android.widget.FrameLayout">
+    <android.widget.Button resource-id="benchmark_main_create_fab" text="" content-desc="New memo &amp; note" bounds="[800,2200][1000,2350]" clickable="true" scrollable="false" focused="false" class="android.widget.Button"/>
+  </android.widget.FrameLayout>
+</hierarchy>"#;
+        let tree = uishot_xml_to_hierarchy_json(xml)?;
+        let components = uishot_flatten_hierarchy(&tree);
+        let [root_node, fab] = components.as_slice() else {
+            bail!("got {components:?}");
+        };
+        ensure!(
+            root_node.get("id").and_then(serde_json::Value::as_str) == Some("benchmark_main_root")
+        );
+        ensure!(
+            fab.get("id").and_then(serde_json::Value::as_str) == Some("benchmark_main_create_fab")
+        );
+        ensure!(
+            fab.get("accessibility_text")
+                .and_then(serde_json::Value::as_str)
+                == Some("New memo & note")
+        );
+        ensure!(fab.get("clickable").and_then(serde_json::Value::as_bool) == Some(true));
         Ok(())
     }
 

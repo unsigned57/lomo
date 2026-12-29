@@ -1,9 +1,0 @@
-# Part of the opt-in two-device LAN journey; run via just uitest lan_share.
-appId: com.lomo.app
----
-- extendedWaitUntil:
-    visible:
-      text: '(?s)${LAN_PEER_NAME}(\s.*)?'
-    timeout: 30000
-# The journey checks for one peer and excludes the local name in the captured list.
-- takeScreenshot: discovered-peer

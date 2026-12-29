@@ -11,6 +11,7 @@ name = "lomo-feasibility"
 path = "src/main.rs"
 
 [dependencies]
+lomo-sync-fixture = { path = "../lomo-sync-fixture" }
 lomo-core = { path = "../lomo-core" }
 serde.workspace = true
 serde_json.workspace = true
@@ -22,6 +23,7 @@ reqwest.workspace = true
 rustls.workspace = true
 rcgen.workspace = true
 git2.workspace = true
+image.workspace = true
 # RFC 4648 codec for the smart-HTTP fixture Basic-auth gate (replaces hand-rolled decoder).
 base64 = { version = "=0.23.1", default-features = false, features = ["alloc"] }
 # SigV4 probe HMAC-SHA256 (P-48): single audited MAC implementation (aws-lc-rs already linked via rustls).
@@ -30,6 +32,7 @@ aws-lc-rs.workspace = true
 data-encoding.workspace = true
 
 [dev-dependencies]
+anyhow.workspace = true
 lomo-workspace = { path = "../lomo-workspace" }
 
 [lints]

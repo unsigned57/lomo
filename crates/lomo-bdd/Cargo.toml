@@ -1,0 +1,27 @@
+[package]
+name = "lomo-bdd"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+cucumber.workspace = true
+data-encoding.workspace = true
+lomo-application = { path = "../lomo-application" }
+lomo-lan = { path = "../lomo-lan" }
+lomo-platform-fs = { path = "../lomo-platform-fs" }
+lomo-pty-harness = { path = "../lomo-pty-harness" }
+lomo-sync = { path = "../lomo-sync" }
+lomo-sync-fixture = { path = "../lomo-sync-fixture" }
+lomo-webdriver = { path = "../lomo-webdriver" }
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+zip.workspace = true
+
+[lints]
+workspace = true

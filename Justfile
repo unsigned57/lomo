@@ -40,8 +40,14 @@ fmt mode="staged":
     {{xtask}} fmt {{mode}}
 
 # Verify the worktree diff; --plan prints the task graph, --tests-only skips static analysis.
+[positional-arguments]
 dev *args:
-    {{xtask}} dev {{args}}
+    {{xtask}} dev "$@"
+
+# Run Spec-Lock and black-box BDD scenarios from specs/**/*.feature.
+[positional-arguments]
+bdd *args:
+    {{xtask}} bdd "$@"
 
 # Hidden: push policies and formatting, without product compilation or tests.
 _preflight remote="origin":
@@ -52,8 +58,9 @@ check:
     {{xtask}} check
 
 # Generate Kotlin bindings, optionally with the JVM test engine.
+[positional-arguments]
 bindings *args:
-    {{xtask}} bindings {{args}}
+    {{xtask}} bindings "$@"
 
 # Generate release native libraries and canonical Kotlin bindings.
 native abi="arm64":
@@ -62,8 +69,9 @@ native abi="arm64":
 # Build and validate an application target: `just build android` produces the APK
 # (debug arm64 by default; `release` signs), `just build tui` produces the desktop `lomo`
 # binary (debug by default; `release` uses the shipping profile).
+[positional-arguments]
 build *args:
-    {{xtask}} build {{args}}
+    {{xtask}} build "$@"
 
 # Run the complete local/CI quality gate (coverage + fat-LTO release native).
 ci:
@@ -73,15 +81,17 @@ ci:
 deps mode="check":
     {{xtask}} deps {{mode}}
 
-# Run committed Maestro UI flows on an attached device (or --redroid provisions
-# the pinned container).
+# Run @android black-box BDD UI scenarios on an attached device via UiAutomator2
+# (or --redroid provisions the pinned container).
+[positional-arguments]
 uitest *args:
-    {{xtask}} uitest {{args}}
+    {{xtask}} uitest "$@"
 
 # Snapshot the current device screen: PNG + view hierarchy + component index
 # (name optional: `just uishot settings` or `just uishot --redroid`).
+[positional-arguments]
 uishot *args:
-    {{xtask}} uishot {{args}}
+    {{xtask}} uishot "$@"
 
 # Manage the pinned redroid container: `just redroid up|down|status`.
 # `--redroid` on uitest/uishot/benchmark/perf provisions it implicitly per run;
@@ -90,15 +100,17 @@ uishot *args:
 redroid *args:
     {{xtask}} redroid {{args}}
 
-# Run committed PTY interaction flows against the lomo TUI binary.
+# Run @tui black-box BDD PTY scenarios against the lomo TUI binary.
+[positional-arguments]
 tuitest *args:
-    {{xtask}} tuitest {{args}}
+    {{xtask}} tuitest "$@"
 
-# Run planner, binary-size, and LLVM line diagnostics. `just perf device [startup|cuj|engine|
-# system|profile|release|all]... [--corpus device] [--backend saf|direct] [--redroid] [--trace]`
-# measures an attached device (emulator+debuggable relative evidence, never release truth).
+# Run host diagnostics or device measurements. Use `just commands` for all options.
+# Repeat --scenario to select CUJs, e.g. `just perf device cuj --corpus device
+# --backend saf --scenario scrollLongPaging --scenario searchPrefixFuzzy --trace`.
+[positional-arguments]
 perf *args:
-    {{xtask}} perf {{args}}
+    {{xtask}} perf "$@"
 
 # Audit, prune stale Cargo artifacts, or clean repository-owned generated state.
 # `prune` is explicit here; application builds also apply stale-artifact retention.

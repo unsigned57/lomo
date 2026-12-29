@@ -1,6 +1,7 @@
 #![deny(unsafe_code)]
 
 mod android;
+mod bdd;
 mod cache;
 mod cli;
 mod deps;
@@ -12,10 +13,10 @@ mod profiles;
 mod protocol;
 mod quality;
 mod rust_pin;
+pub mod spec_lock;
 mod toolchain_parity;
 mod tools;
 mod tui;
-mod tui_uitest;
 mod util;
 pub mod verification;
 mod workspace;
@@ -23,14 +24,13 @@ mod workspace;
 use std::path::PathBuf;
 
 pub use android::{
-    AndroidVariant, BenchmarkScenario, DeviceBoot, MAESTRO_VERSION, ProfileArtifactStamp,
-    UishotOptions, UitestOptions, adb_install, android_apk_command, benchmark_channel,
+    AndroidArtifactStamp, AndroidVariant, BenchmarkScenario, DeviceBoot, UishotOptions,
+    adb_install, android_apk_command, benchmark_artifact_snapshot, benchmark_channel,
     benchmark_scenarios, collect_benchmark_outputs, collect_profile_outputs,
-    deduplicate_device_serials, frame_timeline_capable, lan_pairing_code, lan_validate_device_pair,
-    lan_verify_discovery, lan_verify_pairing_codes, lan_verify_workspace,
-    profile_artifact_snapshot, publish_apk, summarize_benchmark_files, uishot_flatten_hierarchy,
-    uishot_prune_snapshots, uishot_screenshot_is_png, uishot_screenshot_is_suspicious, uishot_slug,
-    uishot_slug_is_timestamp, uitest_flow_files, valid_redroid_gpu_mode,
+    deduplicate_device_serials, frame_timeline_capable, profile_artifact_snapshot, publish_apk,
+    summarize_benchmark_files, uishot_flatten_hierarchy, uishot_prune_snapshots,
+    uishot_screenshot_is_png, uishot_screenshot_is_suspicious, uishot_slug,
+    uishot_slug_is_timestamp, uishot_xml_to_hierarchy_json, valid_redroid_gpu_mode,
 };
 pub use kotlin_text::{KotlinText, kotlin_code_view};
 pub use native::{
@@ -51,7 +51,6 @@ pub use toolchain_parity::{
     kotlin_toolchain_parity_violations,
 };
 pub use tools::pinned_tool_version;
-pub use tui_uitest::{TUI_UITEST_FLOW_DIR, TuiFlow, TuiUitestOptions, tui_flows};
 pub use workspace::{ANDROID_API, NDK_VERSION, Workspace};
 
 /// Canonical repository root discovered the same way as the xtask CLI.

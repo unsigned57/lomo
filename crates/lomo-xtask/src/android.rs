@@ -1,7 +1,6 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
-    io::Write,
     path::{Path, PathBuf},
     process::Command,
     time::{Duration, Instant},
@@ -11,15 +10,10 @@ use anyhow::{Context, Result, bail, ensure};
 use serde_json::Value;
 
 use crate::{
+    bdd,
     native::{self, Abi, NativeProfile},
     util::{find_files, kotlin, output, run, text_output},
     workspace::Workspace,
-};
-
-mod lan_uitest;
-pub use lan_uitest::{
-    lan_pairing_code, lan_validate_device_pair, lan_verify_discovery, lan_verify_pairing_codes,
-    lan_verify_workspace,
 };
 
 /// Android compile API identity, including its independently versioned minor API surface.
@@ -721,6 +715,28 @@ pub enum BenchmarkScenario {
     /// measurement scenario — it emits `*-baseline-prof.txt`/`-startup-prof.txt` artifacts
     /// instead of benchmark metrics and joins no sweep; `perf device profile` invokes it.
     ProfileGen,
+    /// Long continuous fling crossing 3+ 30-item paging boundaries.
+    ScrollLongPaging,
+    /// Open a specific photo card after clearing thumbnail and process caches.
+    FeedColdScroll,
+    /// Return to that photo card after a minute away from the feed.
+    FeedRevisit,
+    /// Cold-cache gallery scroll without thumbnail warmup.
+    GalleryColdScroll,
+    /// Gallery revisit after a minute outside the measured interval.
+    GalleryRevisit,
+    /// Feed scroll concurrent with dirty-workspace reconcile work.
+    ScrollUnderBackgroundLoad,
+    /// Direct-only scroll with a fresh local S3 namespace per iteration.
+    ScrollDuringSync,
+    /// Direct-only scroll during a guarded move of a generated orphan into media trash.
+    ScrollDuringMediaSweep,
+    /// Character-by-character typing with newlines and draft autosave settle window.
+    EditorTypingAutosave,
+    /// Touch a visible AOSP `LatinIME` keyboard on the explicitly selected test device.
+    EditorImeAutosave,
+    /// Cold Tantivy search covering short prefixes, pinyin, and CJK queries.
+    SearchPrefixFuzzy,
 }
 
 impl BenchmarkScenario {
@@ -742,7 +758,7 @@ impl BenchmarkScenario {
     /// CUJ plane for `perf device`: the original zero-anchor-cost set plus the §3-C
     /// group whose anchors ship with this extension. Restricted members stay in the
     /// sweep — they measure their reachable sub-path and annotate the report.
-    pub const DEVICE_CUJ: [Self; 20] = [
+    pub const DEVICE_CUJ: [Self; 26] = [
         Self::Drawer,
         Self::FilterSort,
         Self::ScrollTop,
@@ -763,10 +779,19 @@ impl BenchmarkScenario {
         Self::ConflictDialogShow,
         Self::WidgetRefresh,
         Self::LanShareOpen,
+        Self::ScrollLongPaging,
+        Self::GalleryColdScroll,
+        Self::GalleryRevisit,
+        Self::ScrollUnderBackgroundLoad,
+        Self::EditorTypingAutosave,
+        Self::SearchPrefixFuzzy,
     ];
 
+    /// Only run these as explicitly named journeys on an isolated Direct corpus.
+    pub const DIRECT_CUJ: [Self; 2] = [Self::ScrollDuringSync, Self::ScrollDuringMediaSweep];
+
     /// Every scenario this enum can name — parse allowlist for the scenario slot.
-    pub const NAMED: [Self; 34] = [
+    pub const NAMED: [Self; 45] = [
         Self::Startup,
         Self::Frame,
         Self::Scroll,
@@ -801,6 +826,17 @@ impl BenchmarkScenario {
         Self::WidgetRefresh,
         Self::LanShareOpen,
         Self::ProfileGen,
+        Self::EditorImeAutosave,
+        Self::ScrollDuringSync,
+        Self::ScrollDuringMediaSweep,
+        Self::ScrollLongPaging,
+        Self::FeedColdScroll,
+        Self::FeedRevisit,
+        Self::GalleryColdScroll,
+        Self::GalleryRevisit,
+        Self::ScrollUnderBackgroundLoad,
+        Self::EditorTypingAutosave,
+        Self::SearchPrefixFuzzy,
     ];
 
     #[must_use]
@@ -840,6 +876,17 @@ impl BenchmarkScenario {
             Self::WorkspaceFirstIndex => "workspaceFirstIndex",
             Self::WorkspaceReopen => "workspaceReopen",
             Self::ProfileGen => "profileGen",
+            Self::ScrollLongPaging => "scrollLongPaging",
+            Self::FeedColdScroll => "feedColdScroll",
+            Self::FeedRevisit => "feedRevisit",
+            Self::GalleryColdScroll => "galleryColdScroll",
+            Self::GalleryRevisit => "galleryRevisit",
+            Self::ScrollUnderBackgroundLoad => "scrollUnderBackgroundLoad",
+            Self::ScrollDuringSync => "scrollDuringSync",
+            Self::ScrollDuringMediaSweep => "scrollDuringMediaSweep",
+            Self::EditorTypingAutosave => "editorTypingAutosave",
+            Self::EditorImeAutosave => "editorImeAutosave",
+            Self::SearchPrefixFuzzy => "searchPrefixFuzzy",
         }
     }
 
@@ -850,27 +897,64 @@ impl BenchmarkScenario {
     pub const fn limitations(self) -> &'static [&'static str] {
         match self {
             Self::LanShareOpen => &[
-                "emulator_limited: the emulator virtual NIC isolates multicast/NSD, so peer \
-                 discovery never resolves real devices; measured surface = memo-menu → \
-                 LAN-share page-open frames only",
+                "emulator_limited: single-device memo-menu to LAN-share page-open frames only. \
+                 Two-device discovery and transfer are covered separately by @lan_pair.",
             ],
             Self::WidgetRefresh => &[
-                "restricted: `cmd appwidget` is unimplemented on this emulator build, so no \
-                 host binding exists, and APPWIDGET_UPDATE is a protected broadcast only the \
-                 system may send; measured = an explicit-component broadcast into \
-                 LomoWidgetReceiver (same AMS dispatch path) + the `com.lomo.app:widget` \
-                 process spin-up — RemoteViews render/layout is not exercised",
+                "restricted: foreground frames around an explicit ping to LomoWidgetReceiver. \
+                 widgetReceiverMs measures delivery on the widget main thread, which may be \
+                 reused. No host binding, APPWIDGET_UPDATE or RemoteViews rendering.",
+            ],
+            Self::SyncCenterOpen => &[
+                "Direct workspace, from settings to a loaded overview and the empty conflicts pane.",
             ],
             Self::ConflictDialogShow => &[
-                "restricted: provider conflicts need a configured remote sync backend, which \
-                 a SAF workspace cannot synthesize deterministically; measured = Sync Center \
-                 conflicts-pane journey — benchmark_sync_conflict_root stays pinned for a \
-                 provider-backed run",
+                "Direct workspace with one open Markdown conflict from a loopback WebDAV server. \
+                 Cold launch to dialog and tap to visible diff are measured separately. \
+                 The dialog is dismissed without applying a resolution.",
             ],
             Self::ShareCardRender => &[
-                "scope: the measured surface ends at the Sharesheet handoff — render, PNG \
-                 persist and chooser dispatch run in-app, while the chooser window belongs \
-                 to com.android.intentresolver and is not attributed to the target package",
+                "scope: opens the Sharesheet and verifies a newly published PNG per attempt \
+                 outside frame measurement. Excludes resolver frames, recipient selection \
+                 and delivery. Requires a debuggable installation.",
+            ],
+            Self::ScrollUnderBackgroundLoad => &[
+                "Foreground gestures overlap local reconciliation. Remote transfers and media \
+                 deletion are outside this workload.",
+            ],
+            Self::ScrollDuringSync => &[
+                "Direct corpus, document-only S3 cycles via adb reverse. The local fixture \
+                 verifies all uploaded documents including any unmeasured warmup cycles.",
+            ],
+            Self::ScrollDuringMediaSweep => &[
+                "Yearly Direct corpus, draft guards protect all seeded images. One disposable \
+                 orphan moves to recoverable trash per sweep. No permanent deletion.",
+            ],
+            Self::EditorTypingAutosave => &[
+                "Individual Android key events exercise text editing and newline handling. \
+                 Draft visibility includes debounce and polling. IME composition is not timed.",
+            ],
+            Self::EditorImeAutosave => &[
+                "AOSP LatinIME, US English portrait layout. Dispatch is the keyboard's touch down. \
+                 Release to save includes input-method processing and app debounce. \
+                 No candidate selection or other language layouts are measured.",
+            ],
+            Self::SearchPrefixFuzzy => &[
+                "The index is cleared before launch. First-hit latency includes search debounce \
+                 and result observation. Automatic warmup may start before the first keystroke.",
+            ],
+            Self::FeedColdScroll => &[
+                "Process and derived caches are cold. feedFirstImageFirstMs spans launch through \
+                 observation of the decoded photo. feedScrollDoFrameMs covers scrolling only.",
+            ],
+            Self::FeedRevisit => &[
+                "After 61 seconds in settings, feedFirstImageFirstMs spans the return tap through \
+                 observation of the same decoded photo. Elapsed time does not imply a cache miss.",
+            ],
+            Self::GalleryColdScroll | Self::GalleryRevisit => &[
+                "Whole-journey timing includes navigation. galleryReleaseToImageMs starts at the \
+                 app's receipt of the gallery tap release and includes accessibility observation. \
+                 galleryScrollDoFrameMs covers only main-thread callbacks during scrolling.",
             ],
             // Exhaustive on purpose: a new scenario must decide its evidence caveats
             // instead of silently inheriting "none".
@@ -899,11 +983,11 @@ impl BenchmarkScenario {
             | Self::GalleryScroll
             | Self::ReelOpen
             | Self::ImageViewerOpen
-            | Self::SyncCenterOpen
             | Self::StartupOnboarding
             | Self::WorkspaceFirstIndex
             | Self::WorkspaceReopen
-            | Self::ProfileGen => &[],
+            | Self::ProfileGen
+            | Self::ScrollLongPaging => &[],
         }
     }
 
@@ -912,6 +996,30 @@ impl BenchmarkScenario {
     #[must_use]
     pub const fn emulator_limited(self) -> bool {
         matches!(self, Self::LanShareOpen)
+    }
+
+    pub(super) const fn is_main_launch(self) -> bool {
+        matches!(
+            self,
+            Self::Startup | Self::StartupWarm | Self::StartupHot | Self::StartupDirty
+        )
+    }
+
+    pub(super) fn is_device_cuj(self) -> bool {
+        Self::DEVICE_CUJ.contains(&self)
+            || Self::DIRECT_CUJ.contains(&self)
+            || self.needs_staged_input()
+    }
+
+    pub(super) const fn needs_staged_input(self) -> bool {
+        matches!(
+            self,
+            Self::EditorImeAutosave | Self::FeedColdScroll | Self::FeedRevisit
+        )
+    }
+
+    pub(super) const fn needs_sync_session(self) -> bool {
+        matches!(self, Self::SyncCenterOpen | Self::ConflictDialogShow)
     }
 
     /// Resolves a scenario name to its variant; unknown names return `None` so callers can
@@ -937,6 +1045,17 @@ pub fn benchmark_scenarios(argument: Option<&String>) -> Result<Vec<BenchmarkSce
     match argument.map(String::as_str) {
         None | Some("all") => Ok(BenchmarkScenario::ALL.to_vec()),
         Some(name) => match BenchmarkScenario::parse(name) {
+            Some(scenario) if scenario.needs_staged_input() => {
+                bail!("{name} requires just perf device cuj --corpus device --scenario {name}")
+            }
+            Some(scenario)
+                if BenchmarkScenario::DIRECT_CUJ.contains(&scenario)
+                    || scenario.needs_sync_session() =>
+            {
+                bail!(
+                    "{name} requires just perf device cuj --corpus device --backend direct --scenario {name}"
+                )
+            }
             Some(scenario) => Ok(vec![scenario]),
             None if Abi::parse_selector(name).is_ok() => Ok(BenchmarkScenario::ALL.to_vec()),
             None => bail!("unknown android benchmark scenario: {name}"),
@@ -1034,6 +1153,7 @@ pub fn benchmark(
     // Measure the artifact built from current sources: rebuild the debug APK for the
     // device's primary ABI rather than trusting a previously published universal APK.
     let apk = build(workspace, AndroidVariant::Debug, &[device.abi])?;
+    let apk_sha256 = crate::util::file_sha256(&apk)?;
     adb_install(&adb, &serial, &apk)?;
 
     let gradle = gradle_command(workspace)?;
@@ -1044,16 +1164,15 @@ pub fn benchmark(
     for scenario in scenarios {
         let mut command = Command::new(&gradle);
         command
+            .env("ANDROID_SERIAL", &serial)
             .current_dir(&module_root)
             .args(["connectedDebugAndroidTest", "--console=plain"])
             .arg(format!(
                 "-Pandroid.testInstrumentationRunnerArguments.class={BENCHMARK_CLASS}#{}",
                 scenario.name()
             ));
-        command.arg(format!(
-            "-Pandroid.testInstrumentationRunnerArguments.measurementChannel={}",
-            benchmark_channel(frame_timeline)
-        ));
+        configure_benchmark_measurement(&mut command, frame_timeline, None);
+        let before = benchmark_artifact_snapshot(&harness_build)?;
         run(&mut command).with_context(|| {
             format!(
                 "instrumented {} benchmark failed on {serial} (see {} for the Gradle log)",
@@ -1061,8 +1180,9 @@ pub fn benchmark(
                 harness_build.display()
             )
         })?;
-        let raw = collect_benchmark_outputs(&harness_build, &report_dir, scenario.name(), true)?;
-        let summary = summarize_benchmark_files(&raw, scenario.name())?;
+        let raw =
+            collect_benchmark_outputs(&harness_build, &report_dir, scenario.name(), true, &before)?;
+        let summary = measured_benchmark(&adb, &serial, &raw, *scenario, frame_timeline)?;
         scenario_results.push(summary);
     }
 
@@ -1076,17 +1196,19 @@ pub fn benchmark(
             "harness_module": BENCHMARK_MODULE,
             "harness_build_dir": harness_build,
             "channel": benchmark_channel(frame_timeline),
+            "compilation_mode": benchmark_compilation_mode(frame_timeline),
             "agp": BENCHMARK_AGP,
             "suppressed_errors": BENCHMARK_SUPPRESSED_ERRORS,
-            "accuracy_note": "Values come from an emulator plus a debuggable target; androidx.benchmark suppressedErrors are declared in every raw artifact. Emulator-grade evidence, not physical-device release truth.",
+            "accuracy_note": "Compilation mode is the AndroidX request. The device may use a different ART compiler filter. See each scenario's dexopt_after. Debug emulator traces cannot establish physical display deadlines.",
         },
         "device": {
             "serial": serial,
             "model": device.model,
-            "api_level": device.api_level.parse::<u32>().unwrap_or(0),
+            "api_level": device.api_level.parse::<u32>().context("invalid device Android API level")?,
             "abilist": device.abilist,
         },
         "apk": apk,
+        "apk_sha256": apk_sha256,
         "scenarios": scenario_results,
     });
     let report_path = report_dir.join("android-benchmark.v1.json");
@@ -1237,115 +1359,129 @@ pub fn gradle_command(workspace: &Workspace) -> Result<PathBuf> {
     }
 }
 
-/// Moves androidx `*-benchmarkData.json` artifacts for `scenario` into the report dir.
-///
-/// The destination may be a per-mode subdirectory the caller has not created yet (the
-/// release sweep archives under `release/<mode>`), so the helper owns making it
-/// exist — `fs::copy` never creates missing parents.
+/// Capture host-side evidence before starting one instrumented method. The same device
+/// and scenario can reuse a pathname across runs, including different compilation modes.
 ///
 /// # Errors
-/// Propagates directory creation/read failures, non-JSON artifact bodies and copy errors —
-/// an unreadable artifact is a broken run, not an empty collection.
+/// Propagates directory traversal, metadata and hashing failures.
+pub fn benchmark_artifact_snapshot(
+    harness_build: &Path,
+) -> Result<BTreeMap<PathBuf, AndroidArtifactStamp>> {
+    artifact_snapshot(harness_build, |path| {
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| {
+                [
+                    "-benchmarkData.json",
+                    ".perfetto-trace",
+                    "-gfxinfo.txt",
+                    "-framestats.txt",
+                    "-meminfo.txt",
+                ]
+                .iter()
+                .any(|suffix| name.ends_with(suffix))
+            })
+    })
+}
+
+/// Copy only fresh artifacts carrying this scenario and benchmark class.
+///
+/// # Errors
+/// Rejects skipped runs, stale reports, duplicate results, incomplete traces and I/O errors.
 pub fn collect_benchmark_outputs(
     harness_build: &Path,
     report_dir: &Path,
     scenario: &str,
     retain_traces: bool,
+    before: &BTreeMap<PathBuf, AndroidArtifactStamp>,
 ) -> Result<Vec<PathBuf>> {
-    fs::create_dir_all(report_dir)
-        .with_context(|| format!("failed to create {}", report_dir.display()))?;
-    let output_root = harness_build.join("outputs/connected_android_test_additional_output");
+    let mut fresh = benchmark_artifact_snapshot(harness_build)?;
+    // Touching or recopying the old result under the same name cannot establish a new run.
+    fresh.retain(|path, stamp| {
+        before
+            .get(path)
+            .is_none_or(|old| old.digest != stamp.digest)
+    });
     let mut collected = Vec::new();
-    if !output_root.is_dir() {
-        return Ok(collected);
-    }
-    let mut pending = vec![output_root];
-    while let Some(directory) = pending.pop() {
-        for entry in fs::read_dir(&directory)
-            .with_context(|| format!("failed to read {}", directory.display()))?
+    for path in fresh.keys() {
+        let Some(filename) = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .filter(|name| name.ends_with("-benchmarkData.json"))
+        else {
+            continue;
+        };
+        let document: Value = serde_json::from_slice(&fs::read(path)?)
+            .with_context(|| format!("{} is not valid benchmark JSON", path.display()))?;
+        let benchmarks = document
+            .get("benchmarks")
+            .and_then(Value::as_array)
+            .context("missing benchmarks array")?;
+        if !benchmarks
+            .iter()
+            .any(|row| matches_benchmark(row, scenario))
         {
-            let path = entry?.path();
-            if path.is_dir() {
-                pending.push(path);
-                continue;
-            }
-            let is_benchmark_artifact = path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| name.ends_with("-benchmarkData.json"));
-            if !is_benchmark_artifact {
-                continue;
-            }
-            // androidx names the artifact after the test package
-            // (`com.lomo.benchmark.test-benchmarkData.json`), never after the scenario, so
-            // attribution must come from the artifact body: each instrumented run invokes
-            // exactly one `LomoMacrobenchmark#<scenario>` method and `benchmarks[].name`
-            // records it. A stale artifact from another scenario can never be attributed here.
-            let text = fs::read_to_string(&path)
-                .with_context(|| format!("failed to read {}", path.display()))?;
-            let document: Value = serde_json::from_str(&text)
-                .with_context(|| format!("{} is not valid benchmark JSON", path.display()))?;
-            let belongs_to_scenario = document
-                .get("benchmarks")
-                .and_then(Value::as_array)
-                .is_some_and(|benchmarks| {
-                    benchmarks.iter().any(|benchmark| {
-                        benchmark.get("name").and_then(Value::as_str) == Some(scenario)
-                            && benchmark.get("className").and_then(Value::as_str)
-                                == Some(BENCHMARK_CLASS)
-                    })
-                });
-            if belongs_to_scenario {
-                let file_name = path
-                    .file_name()
-                    .with_context(|| format!("{} has no file name", path.display()))?;
-                let target = report_dir.join(format!("{scenario}-{}", file_name.to_string_lossy()));
-                fs::copy(&path, &target).with_context(|| {
-                    format!("failed to copy {} -> {}", path.display(), target.display())
-                })?;
-                if retain_traces {
-                    archive_profiler_traces(&document, &path, report_dir, scenario)?;
-                }
-                for kind in ["gfxinfo", "framestats", "meminfo"] {
-                    let snapshot_name = format!("{scenario}-{kind}.txt");
-                    let source = path
-                        .parent()
-                        .context("benchmark output has no parent")?
-                        .join(&snapshot_name);
-                    // These files exist only when the caller requested SystemSnapshotMetric.
-                    if source.try_exists()? {
-                        let directory = report_dir.join("system");
-                        fs::create_dir_all(&directory)?;
-                        fs::copy(&source, directory.join(snapshot_name))?;
-                    }
-                }
-                collected.push(target);
+            continue;
+        }
+        ensure!(
+            collected.is_empty(),
+            "ambiguous benchmark outputs for {scenario}"
+        );
+        fs::create_dir_all(report_dir)?;
+        if retain_traces {
+            archive_profiler_traces(benchmarks, path, report_dir, scenario, &fresh)?;
+        }
+        let target = report_dir.join(format!("{scenario}-{filename}"));
+        fs::copy(path, &target).with_context(|| {
+            format!("failed to copy {} -> {}", path.display(), target.display())
+        })?;
+        for kind in ["gfxinfo", "framestats", "meminfo"] {
+            let snapshot_name = format!("{scenario}-{kind}.txt");
+            let source = path
+                .parent()
+                .context("benchmark output has no parent")?
+                .join(&snapshot_name);
+            if fresh.contains_key(&source) {
+                let directory = report_dir.join("system");
+                fs::create_dir_all(&directory)?;
+                fs::copy(&source, directory.join(snapshot_name))?;
             }
         }
+        collected.push(target);
     }
-    collected.sort();
+    ensure!(
+        !collected.is_empty(),
+        "no fresh benchmark output for {scenario}"
+    );
     Ok(collected)
+}
+
+fn matches_benchmark(row: &Value, scenario: &str) -> bool {
+    row.get("name").and_then(Value::as_str) == Some(scenario)
+        && row.get("className").and_then(Value::as_str) == Some(BENCHMARK_CLASS)
 }
 
 /// `AndroidX` owns capture and lists each binary trace beside its benchmark JSON.
 fn archive_profiler_traces(
-    document: &Value,
+    benchmarks: &[Value],
     source: &Path,
     report: &Path,
     scenario: &str,
+    fresh: &BTreeMap<PathBuf, AndroidArtifactStamp>,
 ) -> Result<()> {
-    let benchmarks = document
-        .get("benchmarks")
-        .and_then(Value::as_array)
-        .context("benchmark artifact has no benchmarks array")?;
-    for benchmark in benchmarks.iter().filter(|benchmark| {
-        benchmark.get("name").and_then(Value::as_str) == Some(scenario)
-            && benchmark.get("className").and_then(Value::as_str) == Some(BENCHMARK_CLASS)
-    }) {
+    for benchmark in benchmarks
+        .iter()
+        .filter(|row| matches_benchmark(row, scenario))
+    {
+        let repeats = benchmark
+            .get("repeatIterations")
+            .and_then(Value::as_u64)
+            .filter(|&n| n > 0)
+            .context("missing trace iteration count")?;
         let outputs = benchmark
             .get("profilerOutputs")
             .context("requested traces have no profilerOutputs")?;
-        let mut trace_count = 0;
+        let mut traces = BTreeSet::new();
         for output in outputs
             .as_array()
             .context("profilerOutputs must be an array")?
@@ -1353,7 +1489,6 @@ fn archive_profiler_traces(
             if output.get("type").and_then(Value::as_str) != Some("PerfettoTrace") {
                 continue;
             }
-            trace_count += 1;
             let filename = output
                 .get("filename")
                 .and_then(Value::as_str)
@@ -1373,9 +1508,16 @@ fn archive_profiler_traces(
                 .context("benchmark artifact has no parent")?
                 .join(relative);
             ensure!(
-                fs::metadata(&origin)?.len() > 0,
-                "empty trace {}",
+                filename.ends_with(".perfetto-trace")
+                    && fresh.contains_key(&origin)
+                    && fs::metadata(&origin)?.len() > 0,
+                "missing, stale or empty trace {}",
                 origin.display()
+            );
+            let stamp = fresh.get(&origin).context("missing trace digest")?;
+            ensure!(
+                traces.insert(&stamp.digest),
+                "repeated trace for {scenario}: {filename}"
             );
             let directory = report.join("traces");
             fs::create_dir_all(&directory)?;
@@ -1383,8 +1525,9 @@ fn archive_profiler_traces(
                 .with_context(|| format!("failed to archive trace {}", origin.display()))?;
         }
         ensure!(
-            trace_count > 0,
-            "requested traces contain no Perfetto artifacts"
+            u64::try_from(traces.len())? == repeats,
+            "expected {repeats} independent traces for {scenario}, found {}",
+            traces.len()
         );
     }
     Ok(())
@@ -1408,42 +1551,57 @@ fn is_profile_artifact(path: &Path) -> bool {
             })
 }
 
-/// One observed profile artifact; a same-name rewrite is distinct from untouched history.
+/// Content and metadata from a single Android test output.
 #[derive(Debug, Eq, PartialEq)]
-pub struct ProfileArtifactStamp {
+pub struct AndroidArtifactStamp {
     modified: std::time::SystemTime,
     digest: String,
 }
 
 /// Captures content and modification evidence for profile artifacts.
 ///
-/// Unlike `*-benchmarkData.json`, `*-prof.txt` files carry no embedded scenario/class tag, so the
-/// caller snapshots this set before a collection run and hands it back to
-/// [`collect_profile_outputs`] — new or overwritten artifacts belong to that run.
+/// Profile collections can rewrite a canonical name with identical rules.
 ///
 /// # Errors
 /// Propagates directory traversal failures.
 pub fn profile_artifact_snapshot(
     harness_build: &Path,
-) -> Result<BTreeMap<PathBuf, ProfileArtifactStamp>> {
+) -> Result<BTreeMap<PathBuf, AndroidArtifactStamp>> {
+    artifact_snapshot(harness_build, is_profile_artifact)
+}
+
+fn artifact_snapshot(
+    harness_build: &Path,
+    include: impl Fn(&Path) -> bool,
+) -> Result<BTreeMap<PathBuf, AndroidArtifactStamp>> {
     let output_root = harness_build.join("outputs/connected_android_test_additional_output");
     let mut paths = BTreeMap::new();
-    if !output_root.is_dir() {
+    if !output_root.try_exists()? {
         return Ok(paths);
     }
+    ensure!(
+        fs::symlink_metadata(&output_root)?.is_dir(),
+        "invalid test output root"
+    );
     let mut pending = vec![output_root];
     while let Some(directory) = pending.pop() {
         for entry in fs::read_dir(&directory)
             .with_context(|| format!("failed to read {}", directory.display()))?
         {
-            let path = entry?.path();
-            if path.is_dir() {
+            let entry = entry?;
+            let path = entry.path();
+            let kind = entry.file_type()?;
+            ensure!(
+                !kind.is_symlink(),
+                "symlink in test output: {}",
+                path.display()
+            );
+            if kind.is_dir() {
                 pending.push(path);
-            } else if is_profile_artifact(&path) {
-                use sha2::Digest as _;
-                let stamp = ProfileArtifactStamp {
-                    modified: fs::metadata(&path)?.modified()?,
-                    digest: lomo_core::hex_encode(&sha2::Sha256::digest(fs::read(&path)?)),
+            } else if kind.is_file() && include(&path) {
+                let stamp = AndroidArtifactStamp {
+                    modified: entry.metadata()?.modified()?,
+                    digest: crate::util::file_sha256(&path)?,
                 };
                 paths.insert(path, stamp);
             }
@@ -1460,7 +1618,7 @@ pub fn profile_artifact_snapshot(
 pub fn collect_profile_outputs(
     harness_build: &Path,
     report_dir: &Path,
-    before: &BTreeMap<PathBuf, ProfileArtifactStamp>,
+    before: &BTreeMap<PathBuf, AndroidArtifactStamp>,
 ) -> Result<Vec<PathBuf>> {
     fs::create_dir_all(report_dir)
         .with_context(|| format!("failed to create {}", report_dir.display()))?;
@@ -1482,7 +1640,7 @@ pub fn collect_profile_outputs(
     Ok(collected)
 }
 
-/// Summarizes a scenario's complete single-value benchmark measurements.
+/// Summarizes scalar and sampled measurements for a single benchmark scenario.
 ///
 /// Preserves each metric's median, minimum, maximum and actual sample count.
 ///
@@ -1492,10 +1650,10 @@ pub fn collect_profile_outputs(
 /// partial samples; incomplete evidence cannot masquerade as a completed suite.
 pub fn summarize_benchmark_files(paths: &[PathBuf], scenario: &str) -> Result<Value> {
     let mut metrics = serde_json::Map::new();
+    let mut sampled_metrics = serde_json::Map::new();
     let mut files = Vec::with_capacity(paths.len());
     let mut iterations = None;
     for path in paths {
-        files.push(path.clone());
         let text = fs::read_to_string(path)
             .with_context(|| format!("failed to read {}", path.display()))?;
         let document: Value = serde_json::from_str(&text)
@@ -1505,59 +1663,691 @@ pub fn summarize_benchmark_files(paths: &[PathBuf], scenario: &str) -> Result<Va
             .and_then(Value::as_array)
             .with_context(|| format!("{} carries no benchmarks array", path.display()))?;
         for benchmark in benchmarks {
+            if benchmark.get("name").and_then(Value::as_str) != Some(scenario)
+                || benchmark
+                    .get("className")
+                    .is_some_and(|class| class.as_str() != Some(BENCHMARK_CLASS))
+            {
+                continue;
+            }
+            ensure!(
+                iterations.is_none(),
+                "duplicate measurement for scenario {scenario}"
+            );
+            files.push(path.clone());
             let expected = benchmark
                 .get("repeatIterations")
                 .and_then(Value::as_u64)
                 .filter(|count| *count > 0)
                 .context("benchmark repeatIterations must be positive")?;
-            if let Some(previous) = iterations {
-                ensure!(
-                    previous == expected,
-                    "scenario {scenario} has inconsistent iteration counts"
-                );
-            } else {
-                iterations = Some(expected);
+            iterations = Some(expected);
+            metrics = read_metrics(benchmark, scenario, expected, false)?;
+            sampled_metrics = read_metrics(benchmark, scenario, expected, true)?;
+            validate_frame_counts(&document, benchmark)?;
+            if scenario == BenchmarkScenario::ScrollLongPaging.name() {
+                validate_paging_appends(benchmark)?;
             }
-            if let Some(object) = benchmark.get("metrics").and_then(Value::as_object) {
-                for (name, metric) in object {
-                    let runs = metric
-                        .get("runs")
-                        .and_then(Value::as_array)
-                        .with_context(|| {
-                            format!("scenario {scenario} metric {name} has no samples")
-                        })?;
-                    ensure!(
-                        u64::try_from(runs.len())? == expected,
-                        "scenario {scenario} metric {name} has incomplete samples: {}/{expected}",
-                        runs.len()
-                    );
-                    metrics.insert(
-                        name.clone(),
-                        serde_json::json!({
-                            "median": metric.get("median"),
-                            "minimum": metric.get("minimum"),
-                            "maximum": metric.get("maximum"),
-                            "runs": runs.len(),
-                        }),
-                    );
-                }
+            if let Some(
+                input @ (BenchmarkScenario::SearchPrefixFuzzy
+                | BenchmarkScenario::FeedRevisit
+                | BenchmarkScenario::GalleryColdScroll
+                | BenchmarkScenario::GalleryRevisit
+                | BenchmarkScenario::EditorTypingAutosave
+                | BenchmarkScenario::EditorImeAutosave),
+            ) = BenchmarkScenario::parse(scenario)
+            {
+                validate_input_intervals(input, benchmark, expected)?;
             }
         }
     }
     ensure!(
-        !metrics.is_empty(),
+        !metrics.is_empty() || !sampled_metrics.is_empty(),
         "scenario {scenario} produced no benchmark metrics under {}",
         paths
             .first()
             .and_then(|path| path.parent())
             .map_or_else(|| "<none>".to_owned(), |dir| dir.display().to_string())
     );
-    Ok(serde_json::json!({
+    let mut summary = serde_json::json!({
         "name": scenario,
         "repeat_iterations": iterations,
         "metrics": metrics,
         "artifacts": files,
-    }))
+    });
+    if !sampled_metrics.is_empty()
+        && let Some(obj) = summary.as_object_mut()
+    {
+        obj.insert("sampled_metrics".to_owned(), Value::Object(sampled_metrics));
+    }
+    if let Some(benchmark) = BenchmarkScenario::parse(scenario) {
+        validate_journey_evidence(benchmark, &summary)?;
+    }
+    Ok(summary)
+}
+
+// AndroidX derives the count and both timings from the same frames. Pooled
+// percentiles cannot detect observations moved between measured iterations.
+fn validate_frame_counts(document: &Value, benchmark: &Value) -> Result<()> {
+    let counts = benchmark
+        .pointer("/metrics/frameCount/runs")
+        .and_then(Value::as_array);
+    let samples = |name| {
+        benchmark
+            .pointer(&format!("/sampledMetrics/{name}/runs"))
+            .and_then(Value::as_array)
+    };
+    let cpu = samples("frameDurationCpuMs");
+    let overruns = samples("frameOverrunMs");
+    if counts.is_none() && cpu.is_none() && overruns.is_none() {
+        return Ok(());
+    }
+    let sdk = document
+        .pointer("/context/build/version/sdk")
+        .and_then(Value::as_u64)
+        .filter(|level| *level > 0)
+        .context("missing device SDK for frame timings")?;
+    let counts = counts.context("missing frameCount measurements")?;
+    let cpu = cpu.context("missing frameDurationCpuMs measurements")?;
+    ensure!(
+        overruns.is_some() == (sdk >= 31),
+        "frameOverrunMs availability does not match API {sdk}"
+    );
+    for (index, count) in counts.iter().enumerate() {
+        let recorded = count.as_f64().context("invalid frameCount")?;
+        let frames = cpu
+            .get(index)
+            .and_then(Value::as_array)
+            .context("missing frame timings")?;
+        let expected = f64::from(u32::try_from(frames.len())?);
+        ensure!(
+            recorded.total_cmp(&expected).is_eq(),
+            "frameCount in iteration {index} was {recorded}, found {expected} CPU timings"
+        );
+        ensure!(
+            frames.iter().all(|ms| ms.as_f64().is_some_and(|v| v > 0.0)),
+            "nonpositive frame duration in iteration {index}"
+        );
+        if let Some(runs) = overruns {
+            ensure!(
+                runs.get(index)
+                    .and_then(Value::as_array)
+                    .is_some_and(|run| run.len() == frames.len()),
+                "frameOverrunMs count mismatch in iteration {index}"
+            );
+        }
+    }
+    Ok(())
+}
+
+fn validate_paging_appends(benchmark: &Value) -> Result<()> {
+    let runs = benchmark
+        .pointer("/sampledMetrics/pagingAppendNativeMs/runs")
+        .and_then(Value::as_array)
+        .context("missing forward append timings")?;
+    for (index, run) in runs.iter().enumerate() {
+        let times = run.as_array().context("invalid append timings")?;
+        ensure!(
+            times.len() >= 3
+                && times
+                    .iter()
+                    .all(|time| time.as_f64().is_some_and(|ms| ms > 0.0)),
+            "paging iteration {index} requires at least three timed appends"
+        );
+    }
+    Ok(())
+}
+
+// A plausible aggregate can still pair input with a different iteration's rendering or engine call.
+fn validate_input_intervals(
+    scenario: BenchmarkScenario,
+    raw: &Value,
+    repetitions: u64,
+) -> Result<()> {
+    for iteration in 0..repetitions {
+        let sample = |name: &str| {
+            raw.pointer(&format!("/metrics/{name}/runs/{iteration}"))
+                .and_then(Value::as_f64)
+                .with_context(|| {
+                    format!(
+                        "missing {name} in {} iteration {iteration}",
+                        scenario.name()
+                    )
+                })
+        };
+        let total = |name: &str, elapsed: f64| -> Result<()> {
+            let observed = sample(name)?;
+            ensure!(
+                (elapsed - observed).abs() < 1e-6,
+                "{name} iteration {iteration} intervals total {elapsed} ms, observed {observed} ms"
+            );
+            Ok(())
+        };
+        if matches!(
+            scenario,
+            BenchmarkScenario::GalleryColdScroll
+                | BenchmarkScenario::GalleryRevisit
+                | BenchmarkScenario::FeedRevisit
+        ) {
+            let prefix = if scenario == BenchmarkScenario::FeedRevisit {
+                "feed"
+            } else {
+                "gallery"
+            };
+            total(
+                &format!("{prefix}FirstImageFirstMs"),
+                sample(&format!("{prefix}TapDeliveryMs"))?
+                    + sample(&format!("{prefix}ReleaseToImageMs"))?,
+            )?;
+            continue;
+        }
+        if matches!(
+            scenario,
+            BenchmarkScenario::EditorTypingAutosave | BenchmarkScenario::EditorImeAutosave
+        ) {
+            if scenario == BenchmarkScenario::EditorImeAutosave {
+                let touch = sample("draftImeTouchDurationMs")?;
+                let release = sample("draftImeReleaseToRequestMs")?;
+                ensure!(
+                    touch > 0.0 && release > 0.0,
+                    "missing IME touch or release in iteration {iteration}"
+                );
+                total("draftDispatchToRequestMs", touch + release)?;
+            } else {
+                ensure!(
+                    raw.pointer("/metrics/draftImeTouchDurationMs").is_none()
+                        && raw.pointer("/metrics/draftImeReleaseToRequestMs").is_none(),
+                    "IME observations cannot stand in for an app key event"
+                );
+            }
+            total(
+                "draftVisibleOnDiskFirstMs",
+                sample("draftKeyDispatchMs")? + sample("draftDispatchToDiskMs")?,
+            )?;
+            total(
+                "draftDispatchToDiskMs",
+                sample("draftDispatchToRequestMs")? + sample("draftRequestToDiskMs")?,
+            )?;
+            let keys = sample("draftTypedCharacters")?;
+            ensure!(
+                keys >= 2.0
+                    && keys.fract() == 0.0
+                    && raw
+                        .pointer("/metrics/draftTypedCharacters/minimum")
+                        .and_then(Value::as_f64)
+                        == Some(keys)
+                    && sample("draftMeanKeyIntervalMs")? <= sample("draftMaxKeyIntervalMs")?,
+                "invalid typing burst for draft iteration {iteration}"
+            );
+        } else {
+            total(
+                "firstFuzzyToQueryMs",
+                sample("firstFuzzyKeyDispatchMs")? + sample("firstFuzzyDispatchToQueryMs")?,
+            )?;
+            let page = sample("firstFuzzyNativePageMs")?;
+            total(
+                "firstFuzzyHitFirstMs",
+                sample("firstFuzzyToQueryMs")?
+                    + page
+                    + sample("firstFuzzyQueryToDrawMs")?
+                    + sample("firstFuzzyDrawToObserverMs")?,
+            )?;
+            // Warmup can finish before the first key. Its overlap belongs inside the native page.
+            let overlap = sample("firstFuzzyWarmupOverlapMs")?;
+            ensure!(
+                (0.0..=page.min(sample("searchWarmupFirstMs")?)).contains(&overlap),
+                "invalid search warmup overlap in iteration {iteration}"
+            );
+        }
+    }
+    Ok(())
+}
+
+const fn journey_requirements(
+    scenario: BenchmarkScenario,
+) -> Option<(u64, &'static [&'static str])> {
+    use BenchmarkScenario as S;
+
+    Some(match scenario {
+        S::ScrollLongPaging => (5, &["pagingRowsAdvanced"]),
+        S::FeedColdScroll => (3, &["coldCacheClearFirstMs", "feedFirstImageFirstMs"]),
+        S::FeedRevisit => (
+            3,
+            &[
+                "feedFirstImageFirstMs",
+                "feedTapDeliveryMs",
+                "feedReleaseToImageMs",
+            ],
+        ),
+        S::GalleryColdScroll => (
+            3,
+            &[
+                "coldCacheClearFirstMs",
+                "galleryLaunchToFeedFirstMs",
+                "galleryFirstImageFirstMs",
+                "galleryTapDeliveryMs",
+                "galleryReleaseToImageMs",
+            ],
+        ),
+        S::GalleryRevisit => (
+            3,
+            &[
+                "galleryFirstImageFirstMs",
+                "galleryTapDeliveryMs",
+                "galleryReleaseToImageMs",
+            ],
+        ),
+        S::ScrollUnderBackgroundLoad => (3, &["reconcileOverlapMs"]),
+        S::ScrollDuringSync => (3, &["syncOverlapMs"]),
+        S::ScrollDuringMediaSweep => (3, &["mediaSweepOverlapMs"]),
+        S::EditorTypingAutosave | S::EditorImeAutosave => (
+            5,
+            &[
+                "draftVisibleOnDiskFirstMs",
+                "draftKeyDispatchMs",
+                "draftDispatchToDiskMs",
+                "draftDispatchToRequestMs",
+                "draftRequestToDiskMs",
+                "draftTypedCharacters",
+                "draftMeanKeyIntervalMs",
+                "draftMaxKeyIntervalMs",
+            ],
+        ),
+        S::SearchPrefixFuzzy => (
+            3,
+            &[
+                "coldCacheClearFirstMs",
+                "firstFuzzyHitFirstMs",
+                "firstFuzzyToQueryMs",
+                "firstFuzzyKeyDispatchMs",
+                "firstFuzzyDispatchToQueryMs",
+                "firstFuzzyNativePageMs",
+                "firstFuzzyQueryToDrawMs",
+                "firstFuzzyDrawToObserverMs",
+                "searchWarmupFirstMs",
+            ],
+        ),
+        S::Menu | S::FilterSort => (5, &["firstOpenFirstMs", "repeatOpenFirstMs"]),
+        S::WidgetRefresh => (5, &["widgetReceiverMs"]),
+        S::ShareCardRender => (5, &["shareMenuToChooserFirstMs"]),
+        S::SyncCenterOpen => (5, &["conflictsTabToPaneFirstMs"]),
+        S::ConflictDialogShow => (
+            5,
+            &[
+                "conflictLaunchToDialogFirstMs",
+                "conflictExpandToDiffFirstMs",
+            ],
+        ),
+        S::Frame
+        | S::Scroll
+        | S::Create
+        | S::Expand
+        | S::Search
+        | S::Drawer
+        | S::ScrollTop
+        | S::Tag
+        | S::Trash
+        | S::VersionHistory
+        | S::Settings
+        | S::SearchClear
+        | S::MemoActions
+        | S::EditorOpen
+        | S::ReviewOpen
+        | S::StatsOpen
+        | S::GalleryScroll
+        | S::ReelOpen
+        | S::ImageViewerOpen
+        | S::LanShareOpen => (5, &[]),
+        S::Startup
+        | S::StartupWarm
+        | S::StartupHot
+        | S::StartupDirty
+        | S::StartupOnboarding
+        | S::WorkspaceFirstIndex
+        | S::WorkspaceReopen
+        | S::ProfileGen => return None,
+    })
+}
+
+fn validate_startup_evidence(scenario: BenchmarkScenario, summary: &Value) -> Result<()> {
+    use BenchmarkScenario as S;
+
+    let name = scenario.name();
+    let count = if matches!(scenario, S::StartupDirty | S::StartupOnboarding) {
+        3
+    } else {
+        5
+    };
+    ensure!(
+        summary.get("repeat_iterations").and_then(Value::as_u64) == Some(count),
+        "{name} requires {count} measured iterations"
+    );
+    let has = |key: &str| summary.pointer(&format!("/metrics/{key}")).is_some();
+    let require = |key: &str| {
+        ensure!(
+            summary
+                .pointer(&format!("/metrics/{key}/minimum"))
+                .and_then(Value::as_f64)
+                .is_some_and(|ms| ms > 0.0),
+            "missing or nonpositive {name} measurement: {key}"
+        );
+        Ok(())
+    };
+    if scenario == S::WorkspaceFirstIndex {
+        return require("workspaceFirstIndexFirstMs");
+    }
+    if scenario == S::WorkspaceReopen {
+        return require("workspaceReopenFirstMs");
+    }
+    let card = "launchToFirstCardFirstMs";
+    if has(card) {
+        require(card)?;
+    }
+    if scenario == S::StartupOnboarding {
+        require("onboardingToMainFirstMs")?;
+    }
+    let displayed = has("timeToInitialDisplayMs");
+    ensure!(
+        displayed != has("launchToReadyFirstMs"),
+        "ambiguous {name} launch channel"
+    );
+    let cold = "coldStartToResumeMs";
+    let warm = "warmStartToResumeMs";
+    let hot = "hotStartToResumeMs";
+    let modes = [cold, warm, hot].into_iter().filter(|key| has(key)).count();
+    ensure!(
+        modes == usize::from(displayed),
+        "unexpected {name} launch modes"
+    );
+    if !displayed {
+        ensure!(
+            !has("timeToFullDisplayMs"),
+            "unexpected display metric on the {name} application trace channel"
+        );
+        require("launchToReadyFirstMs")?;
+        return Ok(());
+    }
+    require("timeToInitialDisplayMs")?;
+    if scenario == S::StartupHot {
+        ensure!(
+            !has("timeToFullDisplayMs"),
+            "hot launch recreated its activity"
+        );
+        require(hot)?;
+        return Ok(());
+    }
+    require("timeToFullDisplayMs")?;
+    if scenario == S::StartupWarm {
+        require(warm)
+    } else {
+        require(cold)?;
+        if has(card) {
+            require("initialPageToReportMs")?;
+        }
+        Ok(())
+    }
+}
+
+fn validate_journey_evidence(scenario: BenchmarkScenario, summary: &Value) -> Result<()> {
+    use BenchmarkScenario as S;
+
+    if scenario.is_main_launch()
+        || matches!(
+            scenario,
+            S::StartupOnboarding | S::WorkspaceFirstIndex | S::WorkspaceReopen
+        )
+    {
+        return validate_startup_evidence(scenario, summary);
+    }
+    let Some((repetitions, required)) = journey_requirements(scenario) else {
+        return Ok(());
+    };
+    let name = scenario.name();
+    ensure!(
+        summary.get("repeat_iterations").and_then(Value::as_u64) == Some(repetitions),
+        "{name} requires {repetitions} measured iterations"
+    );
+    let display = summary.pointer("/sampled_metrics/frameDurationCpuMs/samples");
+    let application = summary.pointer("/metrics/appDoFrameSumMs/minimum");
+    ensure!(
+        display.is_some() != application.is_some(),
+        "{name} requires frame evidence from exactly one measurement channel"
+    );
+    if let Some(minimum) = application {
+        ensure!(
+            minimum.as_f64().is_some_and(|ms| ms > 0.0),
+            "{name} did not record application frames in every iteration"
+        );
+    }
+    for metric in required {
+        let minimum = summary
+            .pointer(&format!("/metrics/{metric}/minimum"))
+            .and_then(Value::as_f64)
+            .with_context(|| format!("missing {name} evidence: {metric}"))?;
+        ensure!(
+            minimum > 0.0,
+            "{name} has a nonpositive {metric} observation"
+        );
+        if scenario == S::ScrollLongPaging {
+            ensure!(
+                minimum >= 90.0,
+                "{name} did not cross three 30-row page boundaries"
+            );
+        }
+    }
+    let frame_metric = if matches!(
+        scenario,
+        S::ScrollUnderBackgroundLoad | S::ScrollDuringSync | S::ScrollDuringMediaSweep
+    ) {
+        "underLoadDoFrameMs"
+    } else if matches!(scenario, S::GalleryColdScroll | S::GalleryRevisit) {
+        "galleryScrollDoFrameMs"
+    } else if matches!(scenario, S::FeedColdScroll | S::FeedRevisit) {
+        "feedScrollDoFrameMs"
+    } else {
+        return Ok(());
+    };
+    ensure!(
+        summary
+            .pointer(&format!("/sampled_metrics/{frame_metric}/samples"))
+            .is_some(),
+        "no {frame_metric} samples for {name}"
+    );
+    Ok(())
+}
+
+fn read_metrics(
+    benchmark: &Value,
+    scenario: &str,
+    expected: u64,
+    sampled: bool,
+) -> Result<serde_json::Map<String, Value>> {
+    let mut result = serde_json::Map::new();
+    let group = if sampled { "sampledMetrics" } else { "metrics" };
+    let Some(record) = benchmark.get(group) else {
+        return Ok(result);
+    };
+    let metrics = record
+        .as_object()
+        .with_context(|| format!("invalid {group} for {scenario}"))?;
+    for (name, metric) in metrics {
+        let runs = metric
+            .get("runs")
+            .and_then(Value::as_array)
+            .with_context(|| format!("scenario {scenario} metric {name} has no samples"))?;
+        ensure!(
+            u64::try_from(runs.len())? == expected,
+            "scenario {scenario} metric {name} has incomplete samples: {}/{expected}",
+            runs.len()
+        );
+        let mut observations = Vec::new();
+        for run in runs {
+            let values = if sampled {
+                run.as_array()
+                    .context("sampled run must be a list")?
+                    .as_slice()
+            } else {
+                std::slice::from_ref(run)
+            };
+            ensure!(
+                !values.is_empty(),
+                "scenario {scenario} metric {name} has empty samples"
+            );
+            for raw in values {
+                let sample = raw.as_f64().with_context(|| {
+                    format!("scenario {scenario} metric {name} has a non-numeric sample")
+                })?;
+                if sampled && name.ends_with("DoFrameMs") {
+                    ensure!(sample > 0.0, "invalid {name} frame duration for {scenario}");
+                }
+                observations.push(sample);
+            }
+        }
+        observations.sort_unstable_by(f64::total_cmp);
+        let fields: &[(&str, usize)] = if sampled {
+            &[("P50", 50), ("P90", 90), ("P95", 95), ("P99", 99)]
+        } else {
+            &[("minimum", 0), ("median", 50), ("maximum", 100)]
+        };
+        let mut entry = serde_json::Map::new();
+        let mut previous = f64::NEG_INFINITY;
+        for &(field, percentile) in fields {
+            let value = metric
+                .get(field)
+                .with_context(|| format!("missing {name} {field}"))?;
+            let number = value
+                .as_f64()
+                .with_context(|| format!("non-numeric {name} {field}"))?;
+            ensure!(number >= previous, "unordered {name} values at {field}");
+            let observed = interpolated_percentile(&observations, percentile)?;
+            ensure!(
+                (number - observed).abs() <= observed.abs().max(1.0) * 1e-9,
+                "{scenario} {name} {field} was {number}, raw samples give {observed}"
+            );
+            previous = number;
+            entry.insert(field.to_ascii_lowercase(), value.clone());
+        }
+        entry.insert("runs".to_owned(), Value::from(runs.len()));
+        entry.insert("samples".to_owned(), Value::from(observations.len()));
+        result.insert(name.clone(), Value::Object(entry));
+    }
+    Ok(result)
+}
+
+// AndroidX reports linear interpolation over the pooled, sorted frame observations.
+// Check the original samples, including fractional positions between adjacent frames.
+fn interpolated_percentile(sorted: &[f64], percent: usize) -> Result<f64> {
+    let scaled = sorted
+        .len()
+        .checked_sub(1)
+        .and_then(|last| last.checked_mul(percent))
+        .context("invalid benchmark sample count")?;
+    let index = scaled / 100;
+    let low = *sorted.get(index).context("percentile outside samples")?;
+    let remainder = scaled % 100;
+    if remainder == 0 {
+        return Ok(low);
+    }
+    let high = *sorted
+        .get(index + 1)
+        .context("missing upper percentile sample")?;
+    let fraction = f64::from(u8::try_from(remainder)?) / 100.0;
+    Ok((high - low).mul_add(fraction, low))
+}
+
+pub fn measured_benchmark(
+    adb: &Path,
+    serial: &str,
+    files: &[PathBuf],
+    scenario: BenchmarkScenario,
+    frame_timeline: bool,
+) -> Result<Value> {
+    let mut summary = summarize_benchmark_files(files, scenario.name())?;
+    if scenario.is_main_launch() || scenario == BenchmarkScenario::StartupOnboarding {
+        ensure!(
+            summary.pointer("/metrics/timeToInitialDisplayMs").is_some() == frame_timeline,
+            "{} launch measurements do not match the selected channel",
+            scenario.name()
+        );
+    }
+    if journey_requirements(scenario).is_some() || scenario == BenchmarkScenario::StartupOnboarding
+    {
+        ensure!(
+            summary
+                .pointer("/sampled_metrics/frameDurationCpuMs/p99")
+                .is_some()
+                == frame_timeline,
+            "{} frame measurements do not match the selected channel",
+            scenario.name()
+        );
+    }
+    // Android can downgrade speed-profile to verify for debuggable packages. Sample after
+    // each scenario, while its APK is still installed, outside every measurement interval.
+    let dump = adb_shell_text(
+        adb,
+        serial,
+        &["dumpsys", "package", BENCHMARK_TARGET_PACKAGE],
+    )?;
+    summary
+        .as_object_mut()
+        .context("invalid benchmark summary")?
+        .insert("dexopt_after".to_owned(), base_apk_dexopt(&dump));
+    Ok(summary)
+}
+
+fn base_apk_dexopt(dump: &str) -> Value {
+    let package = format!("[{BENCHMARK_TARGET_PACKAGE}]");
+    let mut lines = dump.lines().map(str::trim);
+    let mut statuses = Vec::new();
+    if lines.any(|line| line == "Dexopt state:")
+        && lines.any(|line| line == package)
+        && lines
+            .find(|line| line.starts_with("path: "))
+            .is_some_and(|path| path.ends_with("/base.apk"))
+    {
+        // Retain the ABI, filter and reason verbatim, without the installation path.
+        for line in lines.take_while(|line| !line.is_empty() && !line.starts_with("path: ")) {
+            if line.contains(": [status=") {
+                statuses.push(line);
+            }
+        }
+    }
+    if statuses.is_empty() {
+        serde_json::json!({"unavailable": "No base APK dexopt status in package dump"})
+    } else {
+        serde_json::json!({"abis": statuses})
+    }
+}
+
+#[must_use]
+pub const fn benchmark_compilation_mode(frame_timeline: bool) -> &'static str {
+    if frame_timeline {
+        "partialWarmup"
+    } else {
+        "none"
+    }
+}
+
+pub fn configure_benchmark_measurement(
+    command: &mut Command,
+    frame_timeline: bool,
+    explicit_mode: Option<&str>,
+) {
+    let mode = explicit_mode.unwrap_or_else(|| benchmark_compilation_mode(frame_timeline));
+    command
+        .arg(format!(
+            "-Pandroid.testInstrumentationRunnerArguments.measurementChannel={}",
+            benchmark_channel(frame_timeline)
+        ))
+        .arg(format!(
+            "-Pandroid.testInstrumentationRunnerArguments.compilationMode={mode}"
+        ));
+    // Reel paging uses one single-image and one two-image memo. Give both
+    // benchmark entry points the actual paths generated for the flat grant.
+    for (index, path) in lomo_feasibility::device_image_paths().take(3).enumerate() {
+        command.arg(format!(
+            "-Pandroid.testInstrumentationRunnerArguments.deviceImage{index}={path}"
+        ));
+    }
 }
 
 pub fn git_revision(workspace: &Workspace) -> Result<String> {
@@ -1581,20 +2371,8 @@ pub fn git_revision(workspace: &Workspace) -> Result<String> {
     }
 }
 
-// ---- Android UI interaction flows (Maestro) ----
+// ---- Android UI interaction flows (UiAutomator2 BDD) ----
 
-/// Target application under test; identical to the benchmark target package.
-const UITEST_PACKAGE: &str = "com.lomo.app";
-/// Committed flow directory; only top-level `*.yaml` files run, in sorted order.
-const UITEST_FLOW_DIR: &str = "apps/android/uitest/flows";
-const UITEST_REPORT_DIR: &str = "android-uitest";
-/// Pinned Maestro CLI distribution version.
-///
-/// Resolved from the GitHub `cli-<version>` release `maestro.zip` — an external driver
-/// tool like `gradle` for the benchmark harness, not a Cargo/Amper manifest dependency,
-/// so the capability catalogue stays untouched.
-pub const MAESTRO_VERSION: &str = "2.12.1";
-const MAESTRO_SHA256: &str = "54dbb0716425626604973cbb374c585ca30272375d9ce15177a1152765ddd9d7";
 const DEVICE_BOOT_TIMEOUT: Duration = Duration::from_secs(180);
 
 /// The pinned redroid image — a dated tag rather than `-latest`, so every provision
@@ -1615,18 +2393,18 @@ const REDROID_SERIAL: &str = "127.0.0.1:5555";
 const REDROID_GPU_MODE_ENV: &str = "LOMO_REDROID_GPU_MODE";
 
 /// Device identity every report records identically across the device commands.
-struct DeviceFacts {
-    model: String,
-    api_level: String,
-    abilist: String,
-    abi: Abi,
+pub struct DeviceFacts {
+    pub model: String,
+    pub api_level: String,
+    pub abilist: String,
+    pub abi: Abi,
     /// `ro.build.fingerprint` — one half of the frame-timeline capability check.
     fingerprint: String,
     /// `ro.hardware` — `redroid` marks the container image.
     hardware: String,
 }
 
-fn device_facts(adb: &Path, serial: &str) -> Result<DeviceFacts> {
+pub fn device_facts(adb: &Path, serial: &str) -> Result<DeviceFacts> {
     let model = adb_getprop(adb, serial, "ro.product.model")?;
     let api_level = adb_getprop(adb, serial, "ro.build.version.sdk")?;
     let abilist = adb_getprop(adb, serial, "ro.product.cpu.abilist")?;
@@ -1665,201 +2443,9 @@ pub const fn benchmark_channel(frame_timeline: bool) -> &'static str {
     }
 }
 
-/// Options for the Android uitest command; every flag is an explicit opt-in, never a default.
-#[derive(Clone, Debug, Default)]
-pub struct UitestOptions {
-    /// Explicit second Android instance for the opt-in `lan_share` scenario.
-    pub peer_serial: Option<String>,
-    /// Device backend to provision when `adb devices` reports nothing (`--redroid`).
-    pub boot: Option<DeviceBoot>,
-    /// Reuse the published debug APK for the device ABI instead of rebuilding.
-    pub skip_build: bool,
-    /// Skip APK install entirely (whatever is already installed runs).
-    pub no_install: bool,
-    /// `pm clear` the app before running flows — exercises the fresh-install path.
-    pub clear_data: bool,
-    /// Flow selectors: existing paths, or names resolved under `apps/android/uitest/flows`.
-    pub flows: Vec<String>,
-}
-
-/// Runs the committed Maestro UI flows against an attached device.
-///
-/// The flow is fail-closed and evidence-first: no attached device aborts before any state
-/// changes; the debug APK is rebuilt for the device's primary ABI unless `--skip-build`;
-/// every flow runs as its own `maestro test` invocation so one failing flow cannot hide the
-/// evidence of the others; screenshots, view hierarchies, per-flow logs and one
-/// `android-uitest.v1.json` summary land in `reports/android-uitest/`.
-///
-/// # Errors
-/// Missing adb/maestro, a device that never finishes booting, absent flow files,
-/// build/install failure, or any failed flow all propagate — a partially executed suite is
-/// reported in the JSON evidence but never claimed as passed.
-pub fn uitest(workspace: &Workspace, options: &UitestOptions) -> Result<Value> {
-    if options.flows.iter().any(|flow| flow == "lan_share") {
-        ensure!(
-            options.flows == ["lan_share"],
-            "lan_share must run by itself"
-        );
-        return lan_uitest::run(workspace, options);
-    }
-    ensure!(
-        options.peer_serial.is_none(),
-        "--peer is only valid with lan_share"
-    );
-    let flows = uitest_flow_files(&workspace.root, &options.flows)?;
-    let adb = adb_program(workspace)?;
-    let report_dir = workspace.reports_dir().join(UITEST_REPORT_DIR);
-    if report_dir.exists() {
-        fs::remove_dir_all(&report_dir)
-            .with_context(|| format!("failed to reset {}", report_dir.display()))?;
-    }
-    fs::create_dir_all(&report_dir)
-        .with_context(|| format!("failed to create {}", report_dir.display()))?;
-
-    let serial = resolve_serial(&adb, options.boot, "uitest")?;
-    let device = device_facts(&adb, &serial)?;
-    crate::util::emit_stderr(format_args!(
-        "xtask: android uitest on {serial} ({} api={} abi={})",
-        device.model,
-        device.api_level,
-        device.abi.android_name()
-    ));
-    prepare_device(&adb, &serial)?;
-
-    let apk = if options.no_install {
-        None
-    } else {
-        let apk = if options.skip_build {
-            published_debug_apk(workspace, device.abi)?
-        } else {
-            build(workspace, AndroidVariant::Debug, &[device.abi])?
-        };
-        adb_install(&adb, &serial, &apk)?;
-        Some(apk)
-    };
-    if options.clear_data {
-        let mut clear = Command::new(&adb);
-        clear.args(["-s", &serial, "shell", "pm", "clear", UITEST_PACKAGE]);
-        run(&mut clear).context("pm clear failed")?;
-    }
-
-    let maestro = maestro_program(workspace)?;
-    let maestro_version = maestro_version(&maestro);
-    if maestro_version != MAESTRO_VERSION {
-        crate::util::emit_stderr(format_args!(
-            "xtask: maestro {maestro_version} differs from pinned {MAESTRO_VERSION}; the report records the binary actually run"
-        ));
-    }
-    let mut results = Vec::with_capacity(flows.len());
-    let mut failed = Vec::new();
-    for flow in &flows {
-        let outcome = run_maestro_flow(&maestro, &serial, flow, &report_dir, &[])?;
-        if outcome.get("status").and_then(Value::as_str) != Some("passed")
-            && let Some(name) = outcome.get("name").and_then(Value::as_str)
-        {
-            failed.push(name.to_owned());
-        }
-        results.push(outcome);
-    }
-
-    let report = serde_json::json!({
-        "schema_version": 1,
-        "kind": "maestro_uitest",
-        "git_revision": git_revision(workspace)?,
-        "device": {
-            "serial": serial,
-            "model": device.model,
-            "api_level": device.api_level.parse::<u32>().unwrap_or(0),
-            "abilist": device.abilist,
-        },
-        "apk": apk,
-        "maestro": {
-            "version": maestro_version,
-            "pinned": MAESTRO_VERSION,
-            "program": maestro,
-        },
-        "options": {
-            "device_boot": options.boot.as_ref().map(DeviceBoot::label),
-            "skip_build": options.skip_build,
-            "no_install": options.no_install,
-            "clear_data": options.clear_data,
-        },
-        "flows": results,
-    });
-    let report_path = report_dir.join("android-uitest.v1.json");
-    let pretty = serde_json::to_string_pretty(&report)
-        .context("failed to serialize android uitest report")?;
-    fs::write(&report_path, format!("{pretty}\n"))
-        .with_context(|| format!("failed to write {}", report_path.display()))?;
-    crate::util::emit_stderr(format_args!("xtask: wrote {}", report_path.display()));
-    ensure!(
-        failed.is_empty(),
-        "android uitest failed flows: {} (see {})",
-        failed.join(", "),
-        report_dir.display()
-    );
-    Ok(report)
-}
-
-/// Resolves flow selectors to committed flow files.
-///
-/// With no selectors every top-level `*.yaml` under `apps/android/uitest/flows` runs in
-/// sorted order; a selector is tried as an existing path (absolute or repository-relative),
-/// then `flows/<name>` and `flows/<name>.yaml`. Missing directories, empty suites and
-/// unknown names fail closed.
-///
-/// # Errors
-/// Returns an error when the flow directory is absent/empty or a selector matches nothing.
-pub fn uitest_flow_files(root: &Path, selectors: &[String]) -> Result<Vec<PathBuf>> {
-    resolve_flow_files(root, UITEST_FLOW_DIR, selectors)
-}
-
-/// Shared selector resolution for committed flow suites (`apps/*/uitest/flows`):
-/// no selectors → every top-level `*.yaml` sorted; a selector tries an existing path
-/// (absolute or repository-relative), then `flows/<name>` and `flows/<name>.yaml`.
-/// Missing directories, empty suites and unknown names fail closed.
-pub fn resolve_flow_files(
-    root: &Path,
-    flow_dir_rel: &str,
-    selectors: &[String],
-) -> Result<Vec<PathBuf>> {
-    let flow_dir = root.join(flow_dir_rel);
-    if selectors.is_empty() {
-        let mut flows = find_files(&flow_dir, "yaml")?;
-        flows.retain(|path| path.parent() == Some(flow_dir.as_path()));
-        flows.sort();
-        ensure!(
-            !flows.is_empty(),
-            "no committed flows under {}; author a *.yaml scenario or pass flow paths",
-            flow_dir.display()
-        );
-        return Ok(flows);
-    }
-    let mut resolved = Vec::with_capacity(selectors.len());
-    for selector in selectors {
-        let candidate = PathBuf::from(selector);
-        let rooted = if candidate.is_absolute() {
-            candidate.clone()
-        } else {
-            root.join(&candidate)
-        };
-        let candidates = [
-            rooted.clone(),
-            rooted.with_extension("yaml"),
-            flow_dir.join(selector),
-            flow_dir.join(format!("{selector}.yaml")),
-        ];
-        match candidates.iter().find(|path| path.is_file()) {
-            Some(path) => resolved.push(path.clone()),
-            None => bail!("unknown uitest flow: {selector}"),
-        }
-    }
-    Ok(resolved)
-}
-
 /// Locates the published debug APK for `abi` under `target/lomo/artifacts/android/debug` using the
 /// canonical `<app>-<version>-<abi>` naming contract — the `--skip-build` input.
-fn published_debug_apk(workspace: &Workspace, abi: Abi) -> Result<PathBuf> {
+pub fn published_debug_apk(workspace: &Workspace, abi: Abi) -> Result<PathBuf> {
     let metadata = AppMetadata::load(workspace)?;
     let apk = workspace.apk_output_dir("debug").join(format!(
         "{}-{}-{}.apk",
@@ -2270,7 +2856,7 @@ pub fn adb_devices_matching(adb: &Path, prefix: &str) -> Result<Option<String>> 
 
 /// Deterministic input surface for scripted interaction: software keyboard stays off the
 /// stylus-handwriting onboarding and animations no longer gate tap/assert timing.
-fn prepare_device(adb: &Path, serial: &str) -> Result<()> {
+pub fn prepare_device(adb: &Path, serial: &str) -> Result<()> {
     for (namespace, key, value) in [
         ("secure", "stylus_handwriting_enabled", "0"),
         ("global", "window_animation_scale", "0"),
@@ -2285,171 +2871,6 @@ fn prepare_device(adb: &Path, serial: &str) -> Result<()> {
             .with_context(|| format!("failed to set {namespace}.{key} on {serial}"))?;
     }
     Ok(())
-}
-
-/// Resolves the Maestro CLI: `MAESTRO` env, `MAESTRO_HOME/bin/maestro`, `maestro` on PATH
-/// (a package-manager install wins over self-provisioned copies), then the XDG-cached
-/// pinned distribution. When none resolves the pinned zip is downloaded
-/// (sha256-verified) into `kotlin_cache/lomo/maestro/<version>` — outside the repository,
-/// reused across worktrees.
-fn maestro_program(workspace: &Workspace) -> Result<PathBuf> {
-    if let Some(path) = std::env::var_os("MAESTRO").map(PathBuf::from)
-        && path.is_file()
-    {
-        return Ok(path);
-    }
-    if let Some(home) = std::env::var_os("MAESTRO_HOME").map(PathBuf::from) {
-        let candidate = home.join("bin/maestro");
-        if candidate.is_file() {
-            return Ok(candidate);
-        }
-    }
-    let probe = Command::new("maestro").arg("--version").output();
-    if let Ok(output) = probe
-        && output.status.success()
-    {
-        return Ok(PathBuf::from("maestro"));
-    }
-    let cached = workspace.kotlin_cache.join(format!(
-        "lomo/maestro/{MAESTRO_VERSION}/maestro/bin/maestro"
-    ));
-    if cached.is_file() {
-        return Ok(cached);
-    }
-    provision_maestro(workspace)
-}
-
-/// Queries the resolved binary's `maestro --version`; an unqueryable binary reports
-/// `unknown` — the report records the binary actually run, not the provisioning pin.
-fn maestro_version(maestro: &Path) -> String {
-    let version = match Command::new(maestro).arg("--version").output() {
-        Ok(output) if output.status.success() => {
-            String::from_utf8_lossy(&output.stdout).trim().to_owned()
-        }
-        _ => String::new(),
-    };
-    if version.is_empty() {
-        "unknown".to_owned()
-    } else {
-        version
-    }
-}
-
-/// Downloads and verifies the pinned `maestro.zip` release into the shared XDG cache.
-/// A checksum mismatch or absent network fails before anything is executed.
-fn provision_maestro(workspace: &Workspace) -> Result<PathBuf> {
-    let root = workspace
-        .kotlin_cache
-        .join(format!("lomo/maestro/{MAESTRO_VERSION}"));
-    let program = root.join("maestro/bin/maestro");
-    if program.is_file() {
-        return Ok(program);
-    }
-    let temporary = workspace.temp_dir("maestro")?;
-    let zip = temporary.join("maestro.zip");
-    crate::util::emit_stderr(format_args!(
-        "xtask: provisioning Maestro {MAESTRO_VERSION} into {}",
-        root.display()
-    ));
-    let mut curl = Command::new("curl");
-    curl.args([
-        "-fL",
-        "--retry",
-        "2",
-        "-o",
-        zip.to_string_lossy().as_ref(),
-        &format!(
-            "https://github.com/mobile-dev-inc/maestro/releases/download/cli-{MAESTRO_VERSION}/maestro.zip"
-        ),
-    ]);
-    run(&mut curl).context("maestro.zip download failed")?;
-    let mut digest = Command::new("sha256sum");
-    digest.arg(zip.to_string_lossy().as_ref());
-    let digest = text_output(&mut digest)?;
-    let computed = digest
-        .split_whitespace()
-        .next()
-        .context("sha256sum produced no digest")?;
-    ensure!(
-        computed == MAESTRO_SHA256,
-        "maestro.zip sha256 {computed} does not match the pinned {MAESTRO_SHA256}"
-    );
-    fs::create_dir_all(&root).with_context(|| format!("failed to create {}", root.display()))?;
-    let mut unzip = Command::new("unzip");
-    unzip
-        .args(["-q", "-o", zip.to_string_lossy().as_ref(), "-d"])
-        .arg(root.to_string_lossy().as_ref());
-    run(&mut unzip).context("maestro.zip extraction failed")?;
-    ensure!(
-        program.is_file(),
-        "maestro distribution unpacked without {}",
-        program.display()
-    );
-    Ok(program)
-}
-
-/// Runs one flow file as its own `maestro test` invocation; all artifacts land under
-/// `<report_dir>/<stem>/` (screenshots, hierarchies) plus `<stem>.log` and `<stem>.junit.xml`.
-/// A nonzero exit is recorded as `failed` — the suite keeps running so the report holds
-/// evidence for every flow, not just the first failure.
-fn run_maestro_flow(
-    maestro: &Path,
-    serial: &str,
-    flow: &Path,
-    report_dir: &Path,
-    environment: &[(&str, &str)],
-) -> Result<Value> {
-    let stem = flow
-        .file_stem()
-        .and_then(|stem| stem.to_str())
-        .with_context(|| format!("{} has no usable file name", flow.display()))?;
-    let flow_dir = report_dir.join(stem);
-    let junit = report_dir.join(format!("{stem}.junit.xml"));
-    let mut command = Command::new(maestro);
-    command
-        .arg("test")
-        .args(["--test-output-dir", flow_dir.to_string_lossy().as_ref()])
-        .args([
-            "--format",
-            "junit",
-            "--output",
-            junit.to_string_lossy().as_ref(),
-        ])
-        .args(["--udid", serial])
-        .arg(flow.as_os_str())
-        .env("MAESTRO_CLI_NO_ANALYTICS", "1")
-        .env("MAESTRO_CLI_ANALYSIS_NOTIFICATION_DISABLED", "true")
-        .env_remove("CARGO");
-    for (name, value) in environment {
-        command.args(["-e", &format!("{name}={value}")]);
-    }
-    crate::util::emit_stderr(format_args!("xtask: maestro test {}", flow.display()));
-    let output = command
-        .output()
-        .with_context(|| format!("failed to start maestro at {}", maestro.display()))?;
-    let mut log = Vec::new();
-    log.extend_from_slice(&output.stdout);
-    if !output.stderr.is_empty() {
-        log.extend_from_slice(&output.stderr);
-    }
-    let log_path = report_dir.join(format!("{stem}.log"));
-    fs::File::create(&log_path)
-        .and_then(|mut file| file.write_all(&log))
-        .with_context(|| format!("failed to write {}", log_path.display()))?;
-    let status = if output.status.success() {
-        "passed"
-    } else {
-        "failed"
-    };
-    crate::util::emit_stderr(format_args!("xtask: flow {stem} -> {status}"));
-    Ok(serde_json::json!({
-        "name": stem,
-        "file": flow,
-        "status": status,
-        "artifact_dir": flow_dir,
-        "log": log_path,
-        "junit": junit,
-    }))
 }
 
 const UISHOT_REPORT_DIR: &str = "android-uisnap";
@@ -2474,15 +2895,15 @@ pub struct UishotOptions {
 
 /// Captures an atomic snapshot of whatever the attached device currently displays:
 /// one `exec-out screencap` PNG (single adb call — no /sdcard intermediate file that can
-/// go missing), the Maestro semantic hierarchy, a flattened `components.json` index, the
+/// go missing), the `UiAutomator2` semantic hierarchy, a flattened `components.json` index, the
 /// focused window, and a schema-versioned manifest. The manifest is also the command's
 /// stdout JSON payload, so callers can read artifact paths directly.
 ///
-/// Fail-closed: no adb/maestro/device, a non-PNG capture, or a non-JSON hierarchy all
+/// Fail-closed: no adb/device, a non-PNG capture, or an unreadable hierarchy all
 /// abort rather than emit partial evidence claimed as complete.
 ///
 /// # Errors
-/// Missing adb/maestro, a device that never finishes booting, an unreadable
+/// Missing adb, a device that never finishes booting, an unreadable
 /// screenshot or hierarchy, or any artifact-write failure propagates.
 pub fn uishot(workspace: &Workspace, options: &UishotOptions) -> Result<Value> {
     let slug = uishot_slug(options.name.as_deref())?;
@@ -2540,13 +2961,12 @@ pub fn uishot(workspace: &Workspace, options: &UishotOptions) -> Result<Value> {
         "device": {
             "serial": serial,
             "model": device.model,
-            "api_level": device.api_level.parse::<u32>().unwrap_or(0),
+            "api_level": device.api_level.parse::<u32>().context("invalid device Android API level")?,
             "abilist": device.abilist,
         },
-        "maestro": {
-            "version": semantic.maestro_version,
-            "pinned": MAESTRO_VERSION,
-            "program": semantic.maestro,
+        "driver": {
+            "kind": "uiautomator2",
+            "version": semantic.uiautomator2_version,
         },
         "focus": semantic.focus,
         "snapshot_dir": report_dir,
@@ -2578,8 +2998,7 @@ pub fn uishot(workspace: &Workspace, options: &UishotOptions) -> Result<Value> {
 
 /// Semantic-capture outputs of one `uishot` — every field lands in the report verbatim.
 struct UishotSemanticArtifacts {
-    maestro: PathBuf,
-    maestro_version: String,
+    uiautomator2_version: String,
     focus: String,
     hierarchy_path: PathBuf,
     components_path: PathBuf,
@@ -2587,41 +3006,21 @@ struct UishotSemanticArtifacts {
     component_count: usize,
 }
 
-/// Captures the semantic side of a snapshot: Maestro hierarchy → `hierarchy.json` →
+/// Captures the semantic side of a snapshot: `UiAutomator2` XML hierarchy → `hierarchy.json` →
 /// flattened `components.json` → focused window `window.txt`.
 ///
-/// A non-JSON hierarchy aborts the capture (the raw dump is kept for diagnosis) — partial
-/// semantic evidence is never written up as a complete snapshot.
-///
 /// # Errors
-/// Missing `maestro`, a failed `hierarchy` capture, a non-JSON/non-UTF-8 payload or any
-/// artifact-write failure propagates.
+/// A failed `UiAutomator2` capture, malformed XML payload, or any artifact-write failure
+/// propagates.
 fn uishot_semantic_artifacts(
     workspace: &Workspace,
     adb: &Path,
     serial: &str,
     report_dir: &Path,
 ) -> Result<UishotSemanticArtifacts> {
-    let maestro = maestro_program(workspace)?;
-    let maestro_version = maestro_version(&maestro);
-    if maestro_version != MAESTRO_VERSION {
-        crate::util::emit_stderr(format_args!(
-            "xtask: maestro {maestro_version} differs from pinned {MAESTRO_VERSION}; the report records the binary actually run"
-        ));
-    }
-    let hierarchy_raw = uishot_capture_hierarchy(&maestro, serial)?;
-    let hierarchy: Value = match serde_json::from_str(hierarchy_raw.trim()) {
-        Ok(value) => value,
-        Err(error) => {
-            let raw_path = report_dir.join("hierarchy.txt");
-            fs::write(&raw_path, &hierarchy_raw)
-                .with_context(|| format!("failed to write {}", raw_path.display()))?;
-            bail!(
-                "maestro hierarchy output is not JSON ({error}); raw dump kept at {}",
-                raw_path.display()
-            );
-        }
-    };
+    let (hierarchy_xml, uiautomator2_version) =
+        bdd::capture_uiautomator2_hierarchy_xml(workspace, adb, serial)?;
+    let hierarchy = uishot_xml_to_hierarchy_json(&hierarchy_xml)?;
     let hierarchy_path = report_dir.join("hierarchy.json");
     fs::write(
         &hierarchy_path,
@@ -2647,14 +3046,35 @@ fn uishot_semantic_artifacts(
         .with_context(|| format!("failed to write {}", window_path.display()))?;
 
     Ok(UishotSemanticArtifacts {
-        maestro,
-        maestro_version,
+        uiautomator2_version,
         focus,
         hierarchy_path,
         components_path,
         window_path,
         component_count: components.len(),
     })
+}
+
+/// Converts an Android `UiAutomator2` XML hierarchy dump into the `{attributes, children}` JSON
+/// schema consumed by [`uishot_flatten_hierarchy`].
+///
+/// # Errors
+/// Fails if `xml` contains no root element.
+pub fn uishot_xml_to_hierarchy_json(xml: &str) -> Result<Value> {
+    fn into_value(mut node: lomo_webdriver::Element) -> Value {
+        if let Some(description) = node.attributes.remove("content-desc") {
+            node.attributes
+                .insert("accessibilityText".to_owned(), description);
+        }
+        let children = node
+            .children
+            .into_iter()
+            .map(into_value)
+            .collect::<Vec<_>>();
+        serde_json::json!({"attributes": node.attributes, "children": children})
+    }
+    let hierarchy = lomo_webdriver::parse_hierarchy(xml)?;
+    Ok(serde_json::json!({"attributes": {}, "children": [into_value(hierarchy)]}))
 }
 
 /// Directory slug for one snapshot: an explicit `--name` (limited to path-safe
@@ -2667,7 +3087,7 @@ pub fn uishot_slug(name: Option<&str>) -> Result<String> {
     match name {
         Some(name) => {
             ensure!(
-                !name.is_empty()
+                !matches!(name, "" | "." | "..")
                     && name.len() <= 64
                     && name
                         .chars()
@@ -2797,28 +3217,7 @@ fn uishot_capture_screenshot(adb: &Path, serial: &str) -> Result<(Vec<u8>, bool)
     Ok((better, true))
 }
 
-/// `maestro hierarchy --udid <serial>` — the semantic view tree as JSON.
-fn uishot_capture_hierarchy(maestro: &Path, serial: &str) -> Result<String> {
-    let mut command = Command::new(maestro);
-    command
-        .args(["--udid", serial])
-        .arg("hierarchy")
-        .env("MAESTRO_CLI_NO_ANALYTICS", "1")
-        .env("MAESTRO_CLI_ANALYSIS_NOTIFICATION_DISABLED", "true")
-        .env_remove("CARGO");
-    let output = command
-        .output()
-        .with_context(|| format!("failed to start maestro at {}", maestro.display()))?;
-    ensure!(
-        output.status.success(),
-        "maestro hierarchy exited {}: {}",
-        output.status,
-        String::from_utf8_lossy(&output.stderr)
-    );
-    String::from_utf8(output.stdout).context("maestro hierarchy output is not UTF-8")
-}
-
-/// Flattens the Maestro `{attributes, children}` tree into a one-indexed component list.
+/// Flattens the `{attributes, children}` hierarchy tree into a one-indexed component list.
 ///
 /// Only nodes that identify themselves — an id, text, accessibility text, or an
 /// interactive flag — are kept. `resource-id` entries expose every `benchmark_*` anchor,
@@ -2832,7 +3231,7 @@ pub fn uishot_flatten_hierarchy(root: &Value) -> Vec<Value> {
 
 fn uishot_flatten_node(node: &Value, depth: usize, components: &mut Vec<Value>) {
     if let Some(attributes) = node.get("attributes") {
-        // A missing attribute is semantically the empty string — absent Maestro fields
+        // A missing attribute is semantically the empty string — absent attributes
         // mean "no id/text", never an error worth dropping the node over.
         let text_of = |key: &str| attributes.get(key).and_then(Value::as_str).unwrap_or("");
         let flag_of = |key: &str| text_of(key) == "true";
