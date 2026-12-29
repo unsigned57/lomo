@@ -13,6 +13,7 @@ import com.lomo.domain.usecase.DispatcherProvider
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.withContext
 
 class DirectorySettingsRepositoryImpl(
     private val context: Context,
@@ -26,7 +27,7 @@ class DirectorySettingsRepositoryImpl(
     override fun observeDisplayName(area: StorageArea): Flow<String?> =
         observeLocation(area).map { context.directoryDisplayName(it?.raw, dispatchers) }
 
-    override suspend fun applyLocation(update: StorageAreaUpdate) {
+    override suspend fun applyLocation(update: StorageAreaUpdate) = withContext(dispatchers.io) {
         update.location?.let { candidate ->
             context.releaseOrphanedTreePermissions(dataStore.activeDirectoryLocations() + candidate.raw)
         }

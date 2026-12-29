@@ -5,6 +5,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -31,7 +32,7 @@ import kotlinx.collections.immutable.toImmutableMap
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun SyncBackupSettingsPage(
-    uiState: SettingsScreenUiState,
+    uiState: SyncBackupPageState,
     dialogState: SettingsDialogState,
     features: SettingsFeatures,
     dialogOptions: SettingsDialogOptions,
@@ -73,7 +74,7 @@ internal fun SyncBackupSettingsPage(
 @Composable
 private fun SyncBackupSettingsBody(
     padding: PaddingValues,
-    uiState: SettingsScreenUiState,
+    uiState: SyncBackupPageState,
     dialogState: SettingsDialogState,
     features: SettingsFeatures,
     dialogOptions: SettingsDialogOptions,
@@ -96,101 +97,129 @@ private fun SyncBackupSettingsBody(
     val migrationOperationState by features.migration.operationState.collectAsStateWithLifecycle()
     val gitMediaSyncHost = rememberGitMediaSyncHost()
 
-    Column(
+    LazyColumn(
         modifier = Modifier
             .fillMaxSize()
-            .padding(padding)
-            .verticalScroll(rememberScrollState())
-            .padding(
-                start = AppSpacing.ScreenHorizontalPadding,
-                end = AppSpacing.ScreenHorizontalPadding,
-                top = AppSpacing.MediumSmall,
-                bottom = AppSpacing.ExtraLarge,
-            ),
+            .padding(padding),
+        contentPadding = PaddingValues(
+            start = AppSpacing.ScreenHorizontalPadding,
+            end = AppSpacing.ScreenHorizontalPadding,
+            top = AppSpacing.MediumSmall,
+            bottom = AppSpacing.ExtraLarge,
+        ),
         verticalArrangement = Arrangement.spacedBy(AppSpacing.Medium),
     ) {
-        // LAN Share
-        LanShareSettingsSectionContainer(
-            state = uiState.lanShare,
-            dialogState = dialogState,
-            lanShareFeature = features.lanShare,
-        )
+        item(key = "lan_share") {
+            LanShareSettingsSectionContainer(
+                state = uiState.lanShare,
+                dialogState = dialogState,
+                lanShareFeature = features.lanShare,
+            )
+        }
 
-        // Snapshots
-        SnapshotSettingsSection(
-            state = uiState.snapshot,
-            onToggleMemoSnapshots = { enabled ->
-                if (enabled) {
-                    features.snapshot.updateMemoSnapshotsEnabled(true)
-                } else {
-                    dialogState.pendingSnapshotDisableTarget = SettingsSnapshotDisableTarget.MEMO
-                }
-            },
-            onOpenMemoCountDialog = { dialogState.showMemoSnapshotCountDialog = true },
-            onOpenMemoAgeDialog = { dialogState.showMemoSnapshotAgeDialog = true },
-        )
+        item(key = "snapshots") {
+            SnapshotSettingsSection(
+                state = uiState.snapshot,
+                onToggleMemoSnapshots = { enabled ->
+                    if (enabled) {
+                        features.snapshot.updateMemoSnapshotsEnabled(true)
+                    } else {
+                        dialogState.pendingSnapshotDisableTarget = SettingsSnapshotDisableTarget.MEMO
+                    }
+                },
+                onOpenMemoCountDialog = { dialogState.showMemoSnapshotCountDialog = true },
+                onOpenMemoAgeDialog = { dialogState.showMemoSnapshotAgeDialog = true },
+            )
+        }
 
-        // Migration (Export/Import)
-        MigrationSettingsSection(
-            operationState = migrationOperationState,
-            onExportNotesArchive = migrationPickers.onExportNotesArchive,
-            onExportIncrementalArchive = migrationPickers.onExportIncrementalArchive,
-            onImportNotesArchive = migrationPickers.onImportNotesArchive,
-            onImportLegacyNotesArchive = migrationPickers.onImportLegacyNotesArchive,
-            onOpenWorkspaceMirror = onOpenWorkspaceMirror,
-            onOpenExportSettingsPasswordDialog = {
-                dialogState.migrationPasswordInput = ""
-                dialogState.showMigrationExportSettingsPasswordDialog = true
-            },
-            onOpenImportSettingsPasswordDialog = {
-                dialogState.migrationPasswordInput = ""
-                dialogState.showMigrationImportSettingsPasswordDialog = true
-            },
-        )
+        item(key = "migration") {
+            MigrationSettingsSection(
+                operationState = migrationOperationState,
+                onExportNotesArchive = migrationPickers.onExportNotesArchive,
+                onExportIncrementalArchive = migrationPickers.onExportIncrementalArchive,
+                onImportNotesArchive = migrationPickers.onImportNotesArchive,
+                onImportLegacyNotesArchive = migrationPickers.onImportLegacyNotesArchive,
+                onOpenWorkspaceMirror = onOpenWorkspaceMirror,
+                onOpenExportSettingsPasswordDialog = {
+                    dialogState.migrationPasswordInput = ""
+                    dialogState.showMigrationExportSettingsPasswordDialog = true
+                },
+                onOpenImportSettingsPasswordDialog = {
+                    dialogState.migrationPasswordInput = ""
+                    dialogState.showMigrationImportSettingsPasswordDialog = true
+                },
+            )
+        }
 
-        // Sync Settings (Inbox, Git, WebDAV, S3)
-        SyncSettingsSection(
-            storageState = uiState.storage,
-            onToggleSyncInbox = features.storage::updateSyncInboxEnabled,
-            onSelectSyncInbox = storagePickers.openSyncInbox,
-            onOpenSyncCenter = onOpenSyncCenter,
-            gitContent = {
-                gitSyncSettingsSectionContainer(
-                    state = uiState.git,
-                    gitMediaSyncState = gitMediaSyncHost.uiState,
-                    dialogState = dialogState,
-                    gitFeature = features.git,
-                    gitSyncIntervalLabels = gitSyncIntervalLabels,
-                    onOpenGitMediaSyncProviderPicker = gitMediaSyncHost.openProviderPicker,
-                    onOpenGitMediaSyncConflicts = gitMediaSyncHost.openConflicts,
-                )
-            },
-            webDavContent = {
-                webDavSyncSettingsSectionContainer(
-                    state = uiState.webDav,
-                    dialogState = dialogState,
-                    webDavFeature = features.webDav,
-                    gitSyncIntervalLabels = gitSyncIntervalLabels,
-                    webDavProviderLabels = webDavProviderLabels,
-                )
-            },
-            s3Content = {
-                s3SyncSettingsSectionContainer(
-                    state = uiState.s3,
-                    dialogState = dialogState,
-                    s3Feature = features.s3,
-                    onSelectLocalSyncDirectory = storagePickers.openS3LocalSyncDirectory,
-                    labelSources = s3SyncLabelSources,
-                )
-            },
-        )
+        item(key = "sync") {
+            SyncBackupSyncSectionItem(
+                uiState = uiState,
+                dialogState = dialogState,
+                features = features,
+                storagePickers = storagePickers,
+                gitMediaSyncHost = gitMediaSyncHost,
+                gitSyncIntervalLabels = gitSyncIntervalLabels,
+                webDavProviderLabels = webDavProviderLabels,
+                s3SyncLabelSources = s3SyncLabelSources,
+                onOpenSyncCenter = onOpenSyncCenter,
+            )
+        }
     }
+}
+
+@Composable
+private fun SyncBackupSyncSectionItem(
+    uiState: SyncBackupPageState,
+    dialogState: SettingsDialogState,
+    features: SettingsFeatures,
+    storagePickers: StoragePickerActions,
+    gitMediaSyncHost: GitMediaSyncHost,
+    gitSyncIntervalLabels: kotlinx.collections.immutable.ImmutableMap<String, String>,
+    webDavProviderLabels: kotlinx.collections.immutable.ImmutableMap<com.lomo.domain.model.WebDavProvider, String>,
+    s3SyncLabelSources: S3SyncLabelSources,
+    onOpenSyncCenter: (() -> Unit)?,
+) {
+    SyncSettingsSection(
+        storageState = uiState.storage,
+        onToggleSyncInbox = features.storage::updateSyncInboxEnabled,
+        onSelectSyncInbox = storagePickers.openSyncInbox,
+        onOpenSyncCenter = onOpenSyncCenter,
+        gitContent = {
+            gitSyncSettingsSectionContainer(
+                state = uiState.git,
+                gitMediaSyncState = gitMediaSyncHost.uiState,
+                dialogState = dialogState,
+                gitFeature = features.git,
+                gitSyncIntervalLabels = gitSyncIntervalLabels,
+                onOpenGitMediaSyncProviderPicker = gitMediaSyncHost.openProviderPicker,
+                onOpenGitMediaSyncConflicts = gitMediaSyncHost.openConflicts,
+            )
+        },
+        webDavContent = {
+            webDavSyncSettingsSectionContainer(
+                state = uiState.webDav,
+                dialogState = dialogState,
+                webDavFeature = features.webDav,
+                gitSyncIntervalLabels = gitSyncIntervalLabels,
+                webDavProviderLabels = webDavProviderLabels,
+            )
+        },
+        s3Content = {
+            s3SyncSettingsSectionContainer(
+                state = uiState.s3,
+                dialogState = dialogState,
+                s3Feature = features.s3,
+                onSelectLocalSyncDirectory = storagePickers.openS3LocalSyncDirectory,
+                labelSources = s3SyncLabelSources,
+            )
+        },
+    )
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun StorageFormatsSettingsPage(
-    uiState: SettingsScreenUiState,
+    uiState: StorageFormatsPageState,
     dialogState: SettingsDialogState,
     features: SettingsFeatures,
     onBack: () -> Unit,
@@ -221,14 +250,14 @@ internal fun StorageFormatsSettingsPage(
             verticalArrangement = Arrangement.spacedBy(AppSpacing.Medium),
         ) {
             FormatsSettingsSection(
-                filenameFormat = uiState.storage.filenameFormat,
-                timestampFormat = uiState.storage.timestampFormat,
+                filenameFormat = uiState.filenameFormat,
+                timestampFormat = uiState.timestampFormat,
                 onOpenFilenameFormatDialog = { dialogState.showFilenameDialog = true },
                 onOpenTimestampFormatDialog = { dialogState.showTimestampDialog = true },
             )
 
             HeatmapSettingsSection(
-                thresholds = uiState.display.calendarHeatmapThresholds,
+                thresholds = uiState.thresholds,
                 onOpenThresholdDialog = { dialogState.showCalendarHeatmapThresholdsDialog = true },
             )
 
@@ -248,7 +277,7 @@ internal fun StorageFormatsSettingsPage(
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun InteractionSecuritySettingsPage(
-    uiState: SettingsScreenUiState,
+    uiState: InteractionSectionState,
     features: SettingsFeatures,
     onOpenQuickBall: () -> Unit,
     onBack: () -> Unit,
@@ -290,7 +319,7 @@ internal fun InteractionSecuritySettingsPage(
                 }
             }
             InteractionSettingsSection(
-                state = uiState.interaction,
+                state = uiState,
                 onToggleInputHints = features.interaction.updateShowInputHints,
                 onToggleDoubleTapEdit = features.interaction.updateDoubleTapEditEnabled,
                 onToggleFreeTextCopy = features.interaction.updateFreeTextCopyEnabled,
@@ -325,7 +354,9 @@ private fun rememberMigrationPickersForSubPages(migrationPickers: MigrationPicke
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun AboutSettingsPage(
-    uiState: SettingsScreenUiState,
+    system: SystemSectionState,
+    filenameFormat: String,
+    timestampFormat: String,
     aboutState: AboutSectionState,
     features: SettingsFeatures,
     onOpenAvailableUpdateDialog: (AppUpdateInfo) -> Unit,
@@ -360,9 +391,9 @@ internal fun AboutSettingsPage(
         ) {
             AboutSettingsSection(
                 state = aboutState,
-                systemState = uiState.system,
-                filenameFormat = uiState.storage.filenameFormat,
-                timestampFormat = uiState.storage.timestampFormat,
+                systemState = system,
+                filenameFormat = filenameFormat,
+                timestampFormat = timestampFormat,
                 onCheckUpdates = {
                     val updateState = aboutState.manualUpdateState
                     if (updateState is SettingsManualUpdateState.UpdateAvailable) {

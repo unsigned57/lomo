@@ -1,6 +1,7 @@
 package com.lomo.app.feature.settings
 
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.State
 import com.lomo.domain.model.S3EncryptionMode
 import com.lomo.domain.model.S3PathStyle
 import com.lomo.domain.model.S3RcloneFilenameEncoding
@@ -33,36 +34,50 @@ data class SettingsDialogOptions(
 
 @Composable
 fun SettingsDialogHost(
-    uiState: SettingsScreenUiState,
+    uiState: State<SettingsScreenUiState>,
     features: SettingsFeatures,
     dialogState: SettingsDialogState,
     options: SettingsDialogOptions,
     migrationPickers: MigrationPickerActions,
     onApplyLanguageTag: (String) -> Unit,
 ) {
-    DisplayPreferenceDialogs(
-        uiState = uiState,
-        displayFeature = features.display,
-        dialogState = dialogState,
-        options = options,
-        onApplyLanguageTag = onApplyLanguageTag,
-    )
-    StoragePreferenceDialogs(
-        uiState = uiState,
-        storageFeature = features.storage,
-        dialogState = dialogState,
-        options = options,
-    )
+    if (
+        dialogState.showThemeDialog ||
+        dialogState.showLanguageDialog ||
+        dialogState.showCalendarHeatmapThresholdsDialog
+    ) {
+        DisplayPreferenceDialogs(
+            uiState = uiState.value,
+            displayFeature = features.display,
+            dialogState = dialogState,
+            options = options,
+            onApplyLanguageTag = onApplyLanguageTag,
+        )
+    }
+    if (dialogState.showFilenameDialog || dialogState.showTimestampDialog) {
+        StoragePreferenceDialogs(
+            uiState = uiState.value,
+            storageFeature = features.storage,
+            dialogState = dialogState,
+            options = options,
+        )
+    }
     ShareCardPreferenceDialogs(
         shareCardFeature = features.shareCard,
         dialogState = dialogState,
     )
-    SnapshotPreferenceDialogs(
-        uiState = uiState,
-        features = features,
-        dialogState = dialogState,
-        options = options,
-    )
+    if (
+        dialogState.showMemoSnapshotCountDialog ||
+        dialogState.showMemoSnapshotAgeDialog ||
+        dialogState.pendingSnapshotDisableTarget != null
+    ) {
+        SnapshotPreferenceDialogs(
+            uiState = uiState.value,
+            features = features,
+            dialogState = dialogState,
+            options = options,
+        )
+    }
     MigrationPreferenceDialogs(
         dialogState = dialogState,
         migrationPickers = migrationPickers,
@@ -71,10 +86,12 @@ fun SettingsDialogHost(
         features = features,
         dialogState = dialogState,
     )
-    ProviderSettingsDialogs(
-        uiState = uiState,
-        features = features,
-        dialogState = dialogState,
-        options = options,
-    )
+    if (dialogState.activeProviderDialogRoute != null) {
+        ProviderSettingsDialogs(
+            uiState = uiState.value,
+            features = features,
+            dialogState = dialogState,
+            options = options,
+        )
+    }
 }

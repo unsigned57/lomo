@@ -656,11 +656,15 @@ internal fun Preferences.readSetting(descriptor: SettingDescriptor): SettingValu
 }
 
 internal fun DataStore<Preferences>.backendEnabledFlow(type: SyncBackendType): Flow<Boolean> =
-    StoredSettings.syncBackendType.observe(this).map { SyncBackendType.fromStorageValue(it) == type }
+    StoredSettings.syncBackendType
+        .observe(this)
+        .map { SyncBackendType.fromStorageValue(it) == type }
+        .distinctUntilChanged()
 
 internal fun DataStore<Preferences>.nullableStringFlow(key: Preferences.Key<String>, flowName: String): Flow<String?> =
     data
         .map { prefs -> prefs[key] }
+        .distinctUntilChanged()
         .catchOnlyIOException(flowName, null)
 
 internal fun DataStore<Preferences>.stringFlow(
@@ -672,12 +676,14 @@ internal fun DataStore<Preferences>.stringFlow(
     val fallback = normalize(default)
     return data
         .map { prefs -> normalize(prefs[key] ?: default) }
+        .distinctUntilChanged()
         .catchOnlyIOException(flowName, fallback)
 }
 
 internal fun DataStore<Preferences>.longFlow(key: Preferences.Key<Long>, flowName: String, default: Long): Flow<Long> =
     data
         .map { prefs -> prefs[key] ?: default }
+        .distinctUntilChanged()
         .catchOnlyIOException(flowName, default)
 
 internal suspend fun <T> DataStore<Preferences>.firstValue(

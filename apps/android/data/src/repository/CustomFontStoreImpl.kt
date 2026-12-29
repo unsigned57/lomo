@@ -11,12 +11,15 @@ import com.lomo.domain.repository.CustomFontStore
 import com.lomo.domain.usecase.DispatcherProvider
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
 
 private const val CUSTOM_FONT_DIR_NAME = "custom_fonts"
 internal const val MAX_FONT_FILE_BYTES = 200L * 1024L * 1024L // 200 MiB import budget
@@ -67,7 +70,8 @@ internal constructor(
         dispatcherProvider = dispatcherProvider,
     )
 
-    private val state: MutableStateFlow<List<CustomFontInfo>> = MutableStateFlow(scanFonts())
+    private val state: MutableStateFlow<List<CustomFontInfo>> = MutableStateFlow(emptyList())
+    private val initialized = AtomicBoolean(false)
 
     /**
      * Serializes the publish phase of [importFont]. Staging and validation run concurrently,
@@ -77,7 +81,19 @@ internal constructor(
      */
     private val publishMutex = Mutex()
 
-    override fun observeFonts(): Flow<List<CustomFontInfo>> = state.asStateFlow()
+    override fun observeFonts(): Flow<List<CustomFontInfo>> = flow {
+        ensureInitialized()
+        emitAll(state)
+    }.flowOn(dispatcherProvider.io)
+
+    private suspend fun ensureInitialized() {
+        if (initialized.get()) return
+        publishMutex.withLock {
+            if (!initialized.get()) {
+                refreshState()
+            }
+        }
+    }
 
     override suspend fun importFont(source: CustomFontSource, originalFileName: String): CustomFontImportResult =
         withContext(dispatcherProvider.io) {
@@ -211,8 +227,10 @@ internal constructor(
 
     override suspend fun deleteFont(id: String) {
         withContext(dispatcherProvider.io) {
-            resolveSafeFontFile(id)?.takeIf(File::exists)?.delete()
-            refreshState()
+            publishMutex.withLock {
+                resolveSafeFontFile(id)?.takeIf(File::exists)?.delete()
+                refreshState()
+            }
         }
     }
 
@@ -256,6 +274,7 @@ internal constructor(
 
     private fun refreshState() {
         state.value = scanFonts()
+        initialized.set(true)
     }
 
     private companion object {

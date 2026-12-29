@@ -20,9 +20,9 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -34,6 +34,7 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.produceState
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -53,12 +54,17 @@ import com.lomo.domain.model.CustomFontNameState
 import com.lomo.domain.model.CustomFontRejection
 import com.lomo.domain.model.CustomFontSource
 import com.lomo.domain.model.FontPreference
+import com.lomo.domain.usecase.DispatcherProvider
 import com.lomo.ui.component.common.LomoFilledTonalButton
 import com.lomo.ui.component.common.LomoIconButton
 import com.lomo.ui.icon.LomoIcon
 import com.lomo.ui.icon.LomoIcons
 import com.lomo.ui.theme.AppSpacing
 import com.lomo.ui.util.LocalAppHapticFeedback
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.koin.compose.koinInject
 import java.util.Locale
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -71,7 +77,6 @@ internal fun FontSettingsPage(
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
     val haptic = LocalAppHapticFeedback.current
     val context = LocalContext.current
-    val selectedDeletedMessage = stringResource(R.string.settings_font_selected_deleted)
     val customFontStatus by displayFeature.customFontStatus
         .collectAsStateWithLifecycle()
     val selectedPreference = uiState.fontPreference as? FontPreference.UserImported
@@ -83,10 +88,12 @@ internal fun FontSettingsPage(
         onPreviewVariableFontFamily = displayFeature.previewVariableFontFamily,
     )
 
+    val scope = rememberCoroutineScope()
+    val io = koinInject<DispatcherProvider>().io
     val pickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument(),
     ) { uri ->
-        if (uri != null) handleFontImport(context, uri, displayFeature)
+        if (uri != null) scope.launch { handleFontImport(context, uri, displayFeature, io) }
     }
 
     Scaffold(
@@ -99,71 +106,89 @@ internal fun FontSettingsPage(
             )
         },
     ) { padding ->
-        Column(
+        LazyColumn(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding)
-                .verticalScroll(rememberScrollState())
                 .padding(
                     horizontal = AppSpacing.ScreenHorizontalPadding,
                     vertical = AppSpacing.MediumSmall,
                 ),
             verticalArrangement = Arrangement.spacedBy(AppSpacing.Medium),
         ) {
-            FontPreviewCard(previewFontFamily = axesEditor.livePreviewFontFamily)
-            VariableFontAxesSection(editor = axesEditor)
+            item(key = "preview") { FontPreviewCard(previewFontFamily = axesEditor.livePreviewFontFamily) }
+            if (axesEditor.showControls) {
+                item(key = "axes") { VariableFontAxesSection(editor = axesEditor) }
+            }
             // A selected font whose file went missing or no longer parses is an explicit
             // problem state — surface it, never silently pretend the selection still works.
             if (customFontStatus == CustomFontStatus.MISSING) {
-                CustomFontMissingBanner()
+                item(key = "missing") { CustomFontMissingBanner() }
             }
-            SystemFontCard(
-                selected = uiState.fontPreference is FontPreference.SystemDefault,
-                onSelect = {
-                    haptic.medium()
-                    displayFeature.updateFontPreference(FontPreference.SystemDefault)
-                },
-            )
-            ImportFontButton(onClick = {
-                haptic.medium()
-                pickerLauncher.launch(arrayOf("*/*"))
-            })
-            if (uiState.availableCustomFonts.isEmpty()) {
-                CustomFontEmptyState()
-            } else {
-                Text(
-                    text = stringResource(R.string.settings_font_imported_section),
-                    style = MaterialTheme.typography.titleSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+            item(key = "system") {
+                SystemFontCard(
+                    selected = uiState.fontPreference is FontPreference.SystemDefault,
+                    onSelect = {
+                        haptic.medium()
+                        displayFeature.updateFontPreference(FontPreference.SystemDefault)
+                    },
                 )
-                uiState.availableCustomFonts.forEach { info ->
-                    val selected = selectedPreference?.id == info.id
-                    CustomFontRow(
-                        info = info,
-                        selected = selected,
-                        previewFontFamily = displayFeature.previewFontFamily,
-                        onSelect = {
-                            if (!selected) {
-                                haptic.medium()
-                                displayFeature.updateFontPreference(FontPreference.UserImported(info.id))
-                            }
-                        },
-                        onDelete = {
-                            displayFeature.deleteCustomFont(info.id) { deletion ->
-                                if (deletion == CustomFontDeletion.SELECTION_RESET) {
-                                    Toast.makeText(
-                                        context,
-                                        selectedDeletedMessage,
-                                        Toast.LENGTH_SHORT,
-                                    ).show()
-                                }
-                            }
-                        },
+            }
+            item(key = "import") {
+                ImportFontButton(onClick = {
+                    haptic.medium()
+                    pickerLauncher.launch(arrayOf("*/*"))
+                })
+            }
+            if (uiState.availableCustomFonts.isEmpty()) {
+                item(key = "empty") { CustomFontEmptyState() }
+            } else {
+                item(key = "heading") {
+                    Text(
+                        text = stringResource(R.string.settings_font_imported_section),
+                        style = MaterialTheme.typography.titleSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
+                }
+                items(
+                    items = uiState.availableCustomFonts,
+                    key = { "font:${it.id}" },
+                    contentType = { "font" },
+                ) { info ->
+                    ImportedFontItem(info, selectedPreference?.id == info.id, displayFeature)
                 }
             }
         }
     }
+}
+
+@Composable
+private fun ImportedFontItem(info: CustomFontInfo, selected: Boolean, displayFeature: SettingsDisplayActions) {
+    val context = LocalContext.current
+    val haptic = LocalAppHapticFeedback.current
+    val selectedDeletedMessage = stringResource(R.string.settings_font_selected_deleted)
+    CustomFontRow(
+        info = info,
+        selected = selected,
+        previewFontFamily = displayFeature.previewFontFamily,
+        onSelect = {
+            if (!selected) {
+                haptic.medium()
+                displayFeature.updateFontPreference(FontPreference.UserImported(info.id))
+            }
+        },
+        onDelete = {
+            displayFeature.deleteCustomFont(info.id) { deletion ->
+                if (deletion == CustomFontDeletion.SELECTION_RESET) {
+                    Toast.makeText(
+                        context,
+                        selectedDeletedMessage,
+                        Toast.LENGTH_SHORT,
+                    ).show()
+                }
+            }
+        },
+    )
 }
 
 @Composable
@@ -464,17 +489,18 @@ private fun formatBytes(bytes: Long): String = when {
     else -> "$bytes B"
 }
 
-private fun handleFontImport(context: Context, uri: Uri, displayFeature: SettingsDisplayActions) {
+private suspend fun handleFontImport(
+    context: Context,
+    uri: Uri,
+    displayFeature: SettingsDisplayActions,
+    io: CoroutineDispatcher,
+) {
     val resolver = context.contentResolver
-    val originalName = resolveDisplayName(resolver, uri) ?: "imported.ttf"
-
-    val extension = originalName.substringAfterLast('.', "").lowercase(Locale.ROOT)
-    if (extension != "ttf" && extension != "otf") {
-        Toast.makeText(
-            context,
-            context.getString(R.string.settings_font_import_invalid_type),
-            Toast.LENGTH_SHORT,
-        ).show()
+    val originalName = try {
+        // Providers may omit DISPLAY_NAME. Keep the existing unnamed-stream import convention.
+        withContext(io) { resolveDisplayName(resolver, uri) ?: "imported.ttf" }
+    } catch (_: SecurityException) {
+        Toast.makeText(context, R.string.settings_font_import_failed, Toast.LENGTH_SHORT).show()
         return
     }
 

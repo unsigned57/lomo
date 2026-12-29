@@ -15,6 +15,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -51,6 +52,7 @@ import kotlin.math.abs
 private const val WHEEL_VISIBLE_ITEMS_DEFAULT = 5
 private val WHEEL_ITEM_HEIGHT_DEFAULT = 40.dp
 private const val WHEEL_FADE_MIN_ALPHA = 0.25f
+private const val WHEEL_FADE_STEP_ALPHA = 0.35f
 
 /**
  * Snap-flinging vertical wheel that selects a value in [SecondsWheelMath.MIN]..[SecondsWheelMath.MAX].
@@ -92,7 +94,7 @@ fun SecondsWheelPicker(
     var previousCenteredSecond by remember { mutableIntStateOf(clampedInitial) }
     var externalSyncTarget by remember { mutableStateOf<Int?>(null) }
 
-    val centeredSecondState = remember(itemHeightPx) {
+    val centeredSecondState = remember(listState, itemHeightPx) {
         derivedStateOf {
             SecondsWheelMath.centeredSecond(
                 firstVisibleIndex = listState.firstVisibleItemIndex,
@@ -101,7 +103,6 @@ fun SecondsWheelPicker(
             )
         }
     }
-    val centeredSecond by centeredSecondState
     val formattedCurrentSecond =
         SecondsPickerPresentationPolicy.displayText(second = currentValue, locale = locale)
     val resolvedSelectedStateDescription =
@@ -149,7 +150,7 @@ fun SecondsWheelPicker(
             padding = padding,
         ),
         listState = listState,
-        centeredSecond = centeredSecond,
+        centeredSecondState = centeredSecondState,
         locale = locale,
         wheelContentDescription = resolvedWheelContentDescription,
         selectedStateDescription = resolvedSelectedStateDescription,
@@ -173,7 +174,7 @@ fun SecondsWheelPicker(
 private fun SecondsWheelPickerContent(
     viewport: SecondsWheelViewport,
     listState: LazyListState,
-    centeredSecond: Int,
+    centeredSecondState: State<Int>,
     locale: Locale,
     wheelContentDescription: String,
     selectedStateDescription: String,
@@ -219,7 +220,7 @@ private fun SecondsWheelPickerContent(
             items(SecondsWheelMath.ITEM_COUNT, key = { it }) { index ->
                 SecondsWheelRow(
                     second = index,
-                    centeredSecond = centeredSecond,
+                    centeredSecondState = centeredSecondState,
                     itemHeight = viewport.itemHeight,
                     locale = locale,
                 )
@@ -302,15 +303,18 @@ private suspend fun syncSecondsWheelExternalValue(
 }
 
 @Composable
-private fun SecondsWheelRow(second: Int, centeredSecond: Int, itemHeight: Dp, locale: Locale) {
-    val distance = abs(second - centeredSecond)
-    val alpha = (1f - distance * 0.35f).coerceAtLeast(WHEEL_FADE_MIN_ALPHA)
-    val isCentered = distance == 0
+private fun SecondsWheelRow(second: Int, centeredSecondState: State<Int>, itemHeight: Dp, locale: Locale) {
+    val isCentered by remember(second, centeredSecondState) {
+        derivedStateOf { centeredSecondState.value == second }
+    }
     Box(
         modifier = Modifier
             .fillMaxWidth()
             .height(itemHeight)
-            .graphicsLayer { this.alpha = alpha }
+            .graphicsLayer {
+                val distance = abs(second - centeredSecondState.value)
+                this.alpha = (1f - distance * WHEEL_FADE_STEP_ALPHA).coerceAtLeast(WHEEL_FADE_MIN_ALPHA)
+            }
             .size(width = 0.dp, height = itemHeight),
         contentAlignment = Alignment.Center,
     ) {

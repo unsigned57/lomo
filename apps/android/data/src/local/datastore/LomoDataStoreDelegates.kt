@@ -9,6 +9,7 @@ import com.lomo.domain.model.StorageTimestampFormats
 import com.lomo.domain.model.SyncBackendType
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import java.io.IOException
@@ -49,7 +50,9 @@ internal class AppSecurityStoreImpl(private val dataStore: DataStore<Preferences
     override fun observeAppLockPreference(): Flow<AppLockPreference> = dataStore.data
         .map { prefs ->
             prefs.appLockPreference()
-        }.catch { throwable ->
+        }
+        .distinctUntilChanged()
+        .catch { throwable ->
             if (throwable is IOException) {
                 emit(AppLockPreference.Unreadable)
             } else {
@@ -121,11 +124,13 @@ internal class DailyReviewSessionStoreImpl(private val dataStore: DataStore<Pref
     override val dailyReviewSessionSeed: Flow<Long?> =
         dataStore.data
             .map { prefs -> prefs[LomoDataStoreKeys.DAILY_REVIEW_SESSION_SEED] }
+            .distinctUntilChanged()
             .catchOnlyIOException("dailyReviewSessionSeed", null)
 
     override val dailyReviewSessionPageIndex: Flow<Int?> =
         dataStore.data
             .map { prefs -> prefs[LomoDataStoreKeys.DAILY_REVIEW_SESSION_PAGE_INDEX] }
+            .distinctUntilChanged()
             .catchOnlyIOException("dailyReviewSessionPageIndex", null)
 
     override val dailyReviewSessionOptions: Flow<String?> =
@@ -192,6 +197,7 @@ internal class ReminderPreferencesStoreImpl(private val dataStore: DataStore<Pre
                 flowName = "reminderInterval",
                 default = PreferenceDefaults.REMINDER_INTERVAL_MILLIS,
             ).map(com.lomo.domain.model.ReminderInterval::fromMillis)
+            .distinctUntilChanged()
 
     override suspend fun updateReminderInterval(interval: com.lomo.domain.model.ReminderInterval) {
         dataStore.editPreferences { this[LomoDataStoreKeys.REMINDER_INTERVAL_MILLIS] = interval.millis }
@@ -213,9 +219,9 @@ internal class GitSyncBehaviorStoreImpl(private val dataStore: DataStore<Prefere
     override val syncBackendType = StoredSettings.syncBackendType.observe(dataStore)
 
     override val gitSyncEnabled: Flow<Boolean> =
-        syncBackendType.map {
-            SyncBackendType.fromStorageValue(it) == SyncBackendType.GIT
-        }
+        syncBackendType
+            .map { SyncBackendType.fromStorageValue(it) == SyncBackendType.GIT }
+            .distinctUntilChanged()
 
     override val gitAutoSyncEnabled = StoredSettings.gitAutoSyncEnabled.observe(dataStore)
 

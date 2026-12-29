@@ -7,6 +7,7 @@ import com.lomo.domain.model.PreferenceDefaults
 import com.lomo.domain.model.StorageTimestampFormats
 import com.lomo.domain.model.SyncBackendType
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 
 /** Backups and live readers use the same defaults and normalization. Only live reads can recover from I/O errors. */
@@ -17,6 +18,7 @@ internal class StoredSetting<T : Any>(
 ) {
     fun observe(store: DataStore<Preferences>): Flow<T> = store.data
         .map { read(it) }
+        .distinctUntilChanged()
         .catchOnlyIOException(key.name, unavailable)
 }
 

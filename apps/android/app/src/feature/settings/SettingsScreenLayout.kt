@@ -61,7 +61,7 @@ import com.lomo.ui.util.LocalAppHapticFeedback
 internal fun SettingsScreenScaffold(
     onBackClick: () -> Unit,
     snackbarHostState: SnackbarHostState,
-    uiState: SettingsScreenUiState,
+    uiState: SettingsHomeState,
     dialogState: SettingsDialogState,
     features: SettingsFeatures,
     resources: SettingsResources,
@@ -160,7 +160,7 @@ private fun SettingsTopBar(onBackClick: () -> Unit, scrollBehavior: TopAppBarScr
 @Composable
 private fun SettingsBody(
     padding: PaddingValues,
-    uiState: SettingsScreenUiState,
+    uiState: SettingsHomeState,
     dialogState: SettingsDialogState,
     features: SettingsFeatures,
     resources: SettingsResources,
@@ -171,26 +171,7 @@ private fun SettingsBody(
 ) {
     val heroState =
         remember(uiState.git, uiState.webDav, uiState.s3) {
-            computeSettingsHomeHeroState(
-                git =
-                HomeHeroProviderFacts(
-                    enabled = uiState.git.providerSettings.enabled,
-                    lastSync = uiState.git.providerSettings.lastSyncTime,
-                    syncState = uiState.git.providerSettings.syncState,
-                ),
-                webDav =
-                HomeHeroProviderFacts(
-                    enabled = uiState.webDav.providerSettings.enabled,
-                    lastSync = uiState.webDav.providerSettings.lastSyncTime,
-                    syncState = uiState.webDav.providerSettings.syncState,
-                ),
-                s3 =
-                HomeHeroProviderFacts(
-                    enabled = uiState.s3.providerSettings.enabled,
-                    lastSync = uiState.s3.providerSettings.lastSyncTime,
-                    syncState = uiState.s3.providerSettings.syncState,
-                ),
-            )
+            computeSettingsHomeHeroState(uiState.git, uiState.webDav, uiState.s3)
         }
     val notSetLabel = stringResource(R.string.settings_not_set)
     val languageLabel =
@@ -363,10 +344,10 @@ private fun SettingsHomeFooter(
 
 private val SETTINGS_FOOTER_BUTTON_VISUAL_HEIGHT = 32.dp
 
-private fun triggerEnabledProviderSyncs(features: SettingsFeatures, uiState: SettingsScreenUiState) {
-    if (uiState.git.providerSettings.enabled) features.git.provider.triggerSyncNow()
-    if (uiState.webDav.providerSettings.enabled) features.webDav.provider.triggerSyncNow()
-    if (uiState.s3.providerSettings.enabled) features.s3.provider.triggerSyncNow()
+private fun triggerEnabledProviderSyncs(features: SettingsFeatures, uiState: SettingsHomeState) {
+    if (uiState.git.enabled) features.git.provider.triggerSyncNow()
+    if (uiState.webDav.enabled) features.webDav.provider.triggerSyncNow()
+    if (uiState.s3.enabled) features.s3.provider.triggerSyncNow()
 }
 
 @Composable

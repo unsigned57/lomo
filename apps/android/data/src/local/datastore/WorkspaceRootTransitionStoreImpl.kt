@@ -10,14 +10,17 @@ import com.lomo.domain.model.StorageLocation
 import com.lomo.domain.model.WorkspaceRootTransition
 import com.lomo.domain.model.WorkspaceRootTransitionPhase
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import java.util.UUID
 
 internal class WorkspaceRootTransitionStoreImpl(private val dataStore: DataStore<Preferences>) :
     LomoWorkspaceRootTransitionStore {
-    override fun observeLocation(area: StorageArea): Flow<StorageLocation?> =
-        dataStore.nullableStringFlow(area.locationKey(), area.name).map { it?.let(::StorageLocation) }
+    override fun observeLocation(area: StorageArea): Flow<StorageLocation?> = dataStore
+        .nullableStringFlow(area.locationKey(), area.name)
+        .map { it?.let(::StorageLocation) }
+        .distinctUntilChanged()
 
     override suspend fun updateLocation(update: StorageAreaUpdate) {
         dataStore.setOrRemove(update.area.locationKey(), update.location?.raw)

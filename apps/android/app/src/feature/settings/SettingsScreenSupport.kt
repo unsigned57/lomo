@@ -64,13 +64,20 @@ internal fun rememberStoragePickerActions(
         onUriSelected = { storageFeature.updateDirectory(StorageAreaUpdate(area, StorageLocation(it))) },
         snackbarHostState = snackbarHostState,
     )
-    return StoragePickerActions(
-        openRoot = picker(StorageArea.ROOT),
-        openImage = picker(StorageArea.IMAGE),
-        openVoice = picker(StorageArea.VOICE),
-        openSyncInbox = picker(StorageArea.SYNC_INBOX),
-        openS3LocalSyncDirectory = rememberTreePickerAction(s3Feature.updateLocalSyncDirectory, snackbarHostState),
-    )
+    val openRoot = picker(StorageArea.ROOT)
+    val openImage = picker(StorageArea.IMAGE)
+    val openVoice = picker(StorageArea.VOICE)
+    val openSyncInbox = picker(StorageArea.SYNC_INBOX)
+    val openS3LocalSyncDirectory = rememberTreePickerAction(s3Feature.updateLocalSyncDirectory, snackbarHostState)
+    return remember(openRoot, openImage, openVoice, openSyncInbox, openS3LocalSyncDirectory) {
+        StoragePickerActions(
+            openRoot = openRoot,
+            openImage = openImage,
+            openVoice = openVoice,
+            openSyncInbox = openSyncInbox,
+            openS3LocalSyncDirectory = openS3LocalSyncDirectory,
+        )
+    }
 }
 
 @Composable
@@ -97,7 +104,7 @@ private fun rememberTreePickerAction(
                 }
             }
         }
-    return { launcher.launch(null) }
+    return remember(launcher) { { launcher.launch(null) } }
 }
 
 @Composable
@@ -156,46 +163,43 @@ internal fun rememberMigrationPickerActions(
                 openInput = { context.contentResolver.openInputStream(uri) },
             )
         }
-    return MigrationPickerActions(
-        exportNotesArchive = rememberFullArchivePicker(migrationFeature),
-        exportIncrementalArchive = rememberIncrementalArchivePicker(migrationFeature),
-        importNotesArchive = { restoreFolderLauncher.launch(null) },
-        importLegacyNotesArchive = {
-            runCatching {
-                openNotesArchiveLauncher.launch(arrayOf("application/zip", "application/octet-stream", "*/*"))
-            }.onFailure { throwable ->
-                scope.launch {
-                    snackbarHostState.showSnackbar(
-                        throwable.toUserMessage(unknownErrorMessage),
-                    )
-                }
-            }
-        },
-        exportEncryptedSettings = { password ->
-            exportSettingsPassword.value = password
-            runCatching {
-                createSettingsLauncher.launch("lomo-settings.json")
-            }.onFailure { throwable ->
-                scope.launch {
-                    snackbarHostState.showSnackbar(
-                        throwable.toUserMessage(unknownErrorMessage),
-                    )
-                }
-            }
-        },
-        importEncryptedSettings = { password ->
-            importSettingsPassword.value = password
-            runCatching {
-                openSettingsLauncher.launch(arrayOf("application/json", "application/octet-stream", "*/*"))
-            }.onFailure { throwable ->
-                scope.launch {
-                    snackbarHostState.showSnackbar(
-                        throwable.toUserMessage(unknownErrorMessage),
-                    )
-                }
-            }
-        },
-    )
+    val exportNotesArchive = rememberFullArchivePicker(migrationFeature)
+    val exportIncrementalArchive = rememberIncrementalArchivePicker(migrationFeature)
+    return remember(
+        exportNotesArchive,
+        exportIncrementalArchive,
+        restoreFolderLauncher,
+        openNotesArchiveLauncher,
+        createSettingsLauncher,
+        openSettingsLauncher,
+        scope,
+        snackbarHostState,
+        unknownErrorMessage,
+    ) {
+        val showError: (Throwable) -> Unit = { throwable ->
+            scope.launch { snackbarHostState.showSnackbar(throwable.toUserMessage(unknownErrorMessage)) }
+        }
+        MigrationPickerActions(
+            exportNotesArchive = exportNotesArchive,
+            exportIncrementalArchive = exportIncrementalArchive,
+            importNotesArchive = { restoreFolderLauncher.launch(null) },
+            importLegacyNotesArchive = {
+                runCatching {
+                    openNotesArchiveLauncher.launch(arrayOf("application/zip", "application/octet-stream", "*/*"))
+                }.onFailure(showError)
+            },
+            exportEncryptedSettings = { password ->
+                exportSettingsPassword.value = password
+                runCatching { createSettingsLauncher.launch("lomo-settings.json") }.onFailure(showError)
+            },
+            importEncryptedSettings = { password ->
+                importSettingsPassword.value = password
+                runCatching {
+                    openSettingsLauncher.launch(arrayOf("application/json", "application/octet-stream", "*/*"))
+                }.onFailure(showError)
+            },
+        )
+    }
 }
 
 @Composable
@@ -234,7 +238,7 @@ private fun rememberFullArchivePicker(migration: SettingsMigrationActions): () -
             },
         )
     }
-    return { choosingOptions.value = true }
+    return remember(choosingOptions) { { choosingOptions.value = true } }
 }
 
 @Composable
@@ -301,7 +305,7 @@ private fun rememberIncrementalArchivePicker(migration: SettingsMigrationActions
             },
         )
     }
-    return { prior.launch(null) }
+    return remember(prior) { { prior.launch(null) } }
 }
 
 @Composable

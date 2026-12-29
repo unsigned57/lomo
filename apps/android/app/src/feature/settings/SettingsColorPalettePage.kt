@@ -43,8 +43,10 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -58,7 +60,9 @@ import androidx.compose.ui.unit.dp
 import androidx.core.graphics.ColorUtils
 import com.lomo.app.R
 import com.lomo.domain.model.ColorSource
+import com.lomo.domain.model.ContrastLevel
 import com.lomo.domain.model.ThemeMode
+import com.lomo.domain.usecase.DispatcherProvider
 import com.lomo.ui.component.common.LomoButton
 import com.lomo.ui.component.common.LomoIconButton
 import com.lomo.ui.icon.LomoIcon
@@ -70,7 +74,10 @@ import com.lomo.ui.theme.resolveLomoColorScheme
 import com.lomo.ui.theme.withPureBlackSurfaces
 import com.lomo.ui.util.LocalAppHapticFeedback
 import kotlinx.collections.immutable.ImmutableList
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.koin.compose.koinInject
 
 private const val HUE_MAX = 360f
 private const val SATURATION_MAX = 1f
@@ -174,11 +181,12 @@ private fun rememberColorPaletteEditor(
     var showCustomPreview by rememberSaveable(uiState.colorSource) {
         mutableStateOf(uiState.colorSource is ColorSource.CustomSeed)
     }
-    val customPreviewScheme =
-        remember(currentCustomSeedArgb, previewIsDark, uiState.contrastLevel, uiState.pureBlackDark) {
-            colorSchemeFromSeed(currentCustomSeedArgb, previewIsDark, uiState.contrastLevel)
-                .withPureBlackSurfaces(isDark = previewIsDark, enabled = uiState.pureBlackDark)
-        }
+    val customPreviewScheme = rememberCustomPreview(
+        currentCustomSeedArgb,
+        previewIsDark,
+        uiState.contrastLevel,
+        uiState.pureBlackDark,
+    )
     val activePreviewScheme = remember(
         context,
         uiState.colorSource,
@@ -214,6 +222,25 @@ private fun rememberColorPaletteEditor(
 }
 
 @Composable
+private fun rememberCustomPreview(seed: Int, dark: Boolean, contrast: ContrastLevel, pureBlack: Boolean): ColorScheme {
+    fun palette(argb: Int) =
+        colorSchemeFromSeed(argb, dark, contrast).withPureBlackSurfaces(isDark = dark, enabled = pureBlack)
+
+    val dispatcher = koinInject<DispatcherProvider>().default
+    val currentSeed by rememberUpdatedState(seed)
+    var preview by remember(dark, contrast, pureBlack) { mutableStateOf(seed to palette(seed)) }
+    LaunchedEffect(dispatcher, dark, contrast, pureBlack) {
+        // Publish only the latest completed palette. HSL controls and Apply use the seed directly.
+        snapshotFlow { currentSeed }.collectLatest { argb ->
+            if (argb != preview.first) {
+                preview = argb to withContext(dispatcher) { palette(argb) }
+            }
+        }
+    }
+    return preview.second
+}
+
+@Composable
 private fun rememberColorPaletteActions(
     onUpdateColorSource: (ColorSource) -> Unit,
     previewIsDark: Boolean,
@@ -223,49 +250,60 @@ private fun rememberColorPaletteActions(
     onHue: (Float) -> Unit,
     onSaturation: (Float) -> Unit,
     onLightness: (Float) -> Unit,
-): ColorPaletteActions = ColorPaletteActions(
-    onTogglePreviewDark = { onPreviewDarkOverride(!previewIsDark) },
-    onSelectDynamic = {
-        onShowCustomPreview(false)
-        onUpdateColorSource(ColorSource.DynamicWallpaper)
-    },
-    onHueChange = {
-        onHexSyncedSeed(null)
-        onHue(it)
-        onShowCustomPreview(true)
-    },
-    onSaturationChange = {
-        onHexSyncedSeed(null)
-        onSaturation(it)
-        onShowCustomPreview(true)
-    },
-    onLightnessChange = {
-        onHexSyncedSeed(null)
-        onLightness(it)
-        onShowCustomPreview(true)
-    },
-    onRandomize = {
-        val randomHsl = generateRandomSeedHsl()
-        onHexSyncedSeed(null)
-        onHue(randomHsl[0])
-        onSaturation(randomHsl[1])
-        onLightness(randomHsl[2])
-        onShowCustomPreview(true)
-    },
-    onSelectCustomSeed = { argb ->
-        val hsl = FloatArray(HSL_COMPONENT_COUNT)
-        ColorUtils.colorToHSL(argb, hsl)
-        onHexSyncedSeed(argb)
-        onHue(hsl[0])
-        onSaturation(hsl[1])
-        onLightness(hsl[2])
-        onShowCustomPreview(true)
-    },
-    onApplyCustomSeed = { argb ->
-        onShowCustomPreview(false)
-        onUpdateColorSource(ColorSource.CustomSeed(argb))
-    },
-)
+): ColorPaletteActions = remember(
+    onUpdateColorSource,
+    previewIsDark,
+    onPreviewDarkOverride,
+    onShowCustomPreview,
+    onHexSyncedSeed,
+    onHue,
+    onSaturation,
+    onLightness,
+) {
+    ColorPaletteActions(
+        onTogglePreviewDark = { onPreviewDarkOverride(!previewIsDark) },
+        onSelectDynamic = {
+            onShowCustomPreview(false)
+            onUpdateColorSource(ColorSource.DynamicWallpaper)
+        },
+        onHueChange = {
+            onHexSyncedSeed(null)
+            onHue(it)
+            onShowCustomPreview(true)
+        },
+        onSaturationChange = {
+            onHexSyncedSeed(null)
+            onSaturation(it)
+            onShowCustomPreview(true)
+        },
+        onLightnessChange = {
+            onHexSyncedSeed(null)
+            onLightness(it)
+            onShowCustomPreview(true)
+        },
+        onRandomize = {
+            val randomHsl = generateRandomSeedHsl()
+            onHexSyncedSeed(null)
+            onHue(randomHsl[0])
+            onSaturation(randomHsl[1])
+            onLightness(randomHsl[2])
+            onShowCustomPreview(true)
+        },
+        onSelectCustomSeed = { argb ->
+            val hsl = FloatArray(HSL_COMPONENT_COUNT)
+            ColorUtils.colorToHSL(argb, hsl)
+            onHexSyncedSeed(argb)
+            onHue(hsl[0])
+            onSaturation(hsl[1])
+            onLightness(hsl[2])
+            onShowCustomPreview(true)
+        },
+        onApplyCustomSeed = { argb ->
+            onShowCustomPreview(false)
+            onUpdateColorSource(ColorSource.CustomSeed(argb))
+        },
+    )
+}
 
 @Composable
 private fun ColorPaletteSettingsBody(

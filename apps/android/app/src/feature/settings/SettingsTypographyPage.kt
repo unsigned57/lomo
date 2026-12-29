@@ -24,6 +24,10 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.rememberSliderState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.nestedscroll.nestedScroll
@@ -61,11 +65,23 @@ internal fun TypographySettingsPage(
 ) {
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
 
+    var fontSizeDraft by remember(uiState.typographyFontSizeScale) {
+        mutableFloatStateOf(uiState.typographyFontSizeScale)
+    }
+    var lineHeightDraft by remember(uiState.typographyLineHeightScale) {
+        mutableFloatStateOf(uiState.typographyLineHeightScale)
+    }
+    var letterSpacingDraft by remember(uiState.typographyLetterSpacingScale) {
+        mutableFloatStateOf(uiState.typographyLetterSpacingScale)
+    }
+    var paragraphSpacingDraft by remember(uiState.typographyParagraphSpacingScale) {
+        mutableFloatStateOf(uiState.typographyParagraphSpacingScale)
+    }
     val scales = TypographyScales(
-        fontSizeScale = uiState.typographyFontSizeScale,
-        lineHeightScale = uiState.typographyLineHeightScale,
-        letterSpacingScale = uiState.typographyLetterSpacingScale,
-        paragraphSpacingScale = uiState.typographyParagraphSpacingScale,
+        fontSizeScale = fontSizeDraft,
+        lineHeightScale = lineHeightDraft,
+        letterSpacingScale = letterSpacingDraft,
+        paragraphSpacingScale = paragraphSpacingDraft,
     )
     val textStyle = MaterialTheme.typography.memoBodyTextStyle(scales)
     val paragraphSpacing = memoParagraphBlockSpacing(scales)
@@ -100,23 +116,27 @@ internal fun TypographySettingsPage(
             )
             TypographySliderItem(
                 label = stringResource(R.string.settings_typography_font_size),
-                value = uiState.typographyFontSizeScale,
-                onValueChange = displayFeature.updateTypographyFontSizeScale,
+                value = fontSizeDraft,
+                onValueChange = { fontSizeDraft = it },
+                onValueChangeFinished = displayFeature.updateTypographyFontSizeScale,
             )
             TypographySliderItem(
                 label = stringResource(R.string.settings_typography_line_height),
-                value = uiState.typographyLineHeightScale,
-                onValueChange = displayFeature.updateTypographyLineHeightScale,
+                value = lineHeightDraft,
+                onValueChange = { lineHeightDraft = it },
+                onValueChangeFinished = displayFeature.updateTypographyLineHeightScale,
             )
             TypographySliderItem(
                 label = stringResource(R.string.settings_typography_letter_spacing),
-                value = uiState.typographyLetterSpacingScale,
-                onValueChange = displayFeature.updateTypographyLetterSpacingScale,
+                value = letterSpacingDraft,
+                onValueChange = { letterSpacingDraft = it },
+                onValueChangeFinished = displayFeature.updateTypographyLetterSpacingScale,
             )
             TypographySliderItem(
                 label = stringResource(R.string.settings_typography_paragraph_spacing),
-                value = uiState.typographyParagraphSpacingScale,
-                onValueChange = displayFeature.updateTypographyParagraphSpacingScale,
+                value = paragraphSpacingDraft,
+                onValueChange = { paragraphSpacingDraft = it },
+                onValueChangeFinished = displayFeature.updateTypographyParagraphSpacingScale,
             )
         }
     }
@@ -170,7 +190,12 @@ private fun TypographyPreviewCard(
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun TypographySliderItem(label: String, value: Float, onValueChange: (Float) -> Unit) {
+private fun TypographySliderItem(
+    label: String,
+    value: Float,
+    onValueChange: (Float) -> Unit,
+    onValueChangeFinished: (Float) -> Unit,
+) {
     Card(
         shape = AppShapes.LargeIncreased,
         colors =
@@ -206,6 +231,7 @@ private fun TypographySliderItem(label: String, value: Float, onValueChange: (Fl
             TypographyScaleAdjustmentRow(
                 value = value,
                 onValueChange = onValueChange,
+                onValueChangeFinished = onValueChangeFinished,
                 decrementContentDescription = stringResource(R.string.cd_typography_step_decrement),
                 incrementContentDescription = stringResource(R.string.cd_typography_step_increment),
             )
@@ -218,6 +244,7 @@ private fun TypographySliderItem(label: String, value: Float, onValueChange: (Fl
 private fun TypographyScaleAdjustmentRow(
     value: Float,
     onValueChange: (Float) -> Unit,
+    onValueChangeFinished: (Float) -> Unit,
     decrementContentDescription: String,
     incrementContentDescription: String,
 ) {
@@ -232,7 +259,11 @@ private fun TypographyScaleAdjustmentRow(
 
     Row(verticalAlignment = Alignment.CenterVertically) {
         LomoFilledTonalIconButton(
-            onClick = { onValueChange(clampTypographyScale(value - STEP_INCREMENT)) },
+            onClick = {
+                val next = clampTypographyScale(value - STEP_INCREMENT)
+                onValueChange(next)
+                onValueChangeFinished(next)
+            },
             enabled = value > SLIDER_RANGE_MIN,
             modifier =
             Modifier
@@ -248,6 +279,7 @@ private fun TypographyScaleAdjustmentRow(
         Slider(
             state = sliderState,
             onValueChange = onValueChange,
+            onValueChangeFinished = { onValueChangeFinished(sliderState.value) },
             modifier =
             Modifier
                 .weight(1f)
@@ -260,7 +292,11 @@ private fun TypographyScaleAdjustmentRow(
             },
         )
         LomoFilledTonalIconButton(
-            onClick = { onValueChange(clampTypographyScale(value + STEP_INCREMENT)) },
+            onClick = {
+                val next = clampTypographyScale(value + STEP_INCREMENT)
+                onValueChange(next)
+                onValueChangeFinished(next)
+            },
             enabled = value < SLIDER_RANGE_MAX,
             modifier =
             Modifier

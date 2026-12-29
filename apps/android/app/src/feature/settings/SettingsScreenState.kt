@@ -132,3 +132,38 @@ data class SettingsScreenUiState(
     val system: SystemSectionState,
     val operationError: SettingsOperationError?,
 )
+
+// Each page reads only the fields it renders. SettingsScreenUiState stays the sole source of truth.
+internal data class SettingsHomeState(
+    val storage: StorageSectionState,
+    val display: DisplaySectionState,
+    val git: HomeHeroProviderFacts,
+    val webDav: HomeHeroProviderFacts,
+    val s3: HomeHeroProviderFacts,
+)
+
+private fun RemoteProviderSettingsModel.homeFacts() = HomeHeroProviderFacts(enabled, lastSyncTime, syncState)
+
+internal fun SettingsScreenUiState.home() = SettingsHomeState(
+    storage,
+    display,
+    git.providerSettings.homeFacts(),
+    webDav.providerSettings.homeFacts(),
+    s3.providerSettings.homeFacts(),
+)
+
+internal data class SyncBackupPageState(
+    val storage: StorageSectionState,
+    val lanShare: LanShareSectionState,
+    val snapshot: SnapshotSectionState,
+    val git: GitSectionState,
+    val webDav: WebDavSectionState,
+    val s3: S3SectionState,
+)
+
+internal data class StorageFormatsPageState(
+    val filenameFormat: String,
+    val timestampFormat: String,
+    val thresholds: CalendarHeatmapThresholds,
+    val shareCard: ShareCardSectionState,
+)

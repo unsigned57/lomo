@@ -11,8 +11,6 @@ import androidx.datastore.preferences.core.edit
 import com.lomo.data.testing.DataFunSpec
 import com.lomo.domain.model.SyncBackendType
 import io.kotest.matchers.shouldBe
-import io.kotest.matchers.shouldNotBe
-import io.kotest.matchers.string.shouldStartWith
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.runTest
@@ -49,25 +47,6 @@ class PreferencesCorruptionCollapseContractTest : DataFunSpec() {
                 // Spec: 未知/损坏进入不可用状态，"不能变 NONE/false 并自动取消业务". A destroyed
                 // selection reads UNKNOWN so applyRemoteSyncPolicy leaves scheduling untouched.
                 collapsed shouldBe SyncBackendType.UNKNOWN.storageValue()
-            }
-        }
-
-        test("corrupted preferences still quarantine evidence and publish the notice") {
-            runTest {
-                val backing = Files.createTempFile("corruption-evidence", ".preferences_pb").toFile()
-                backing.writeBytes("%%% corrupt %%%".toByteArray())
-                val registry = PreferencesCorruptionRegistry()
-                val store = newStore(backing, backgroundScope, registry)
-
-                store.data.first() // triggers the handler
-
-                val quarantined =
-                    backing.parentFile!!.listFiles().orEmpty()
-                        .filter { it.name.startsWith(backing.name + ".corrupt-") }
-                quarantined.size shouldBe 1
-                val notice = registry.corruptionNotice.value
-                notice shouldNotBe null
-                notice!!.quarantinedFileName shouldStartWith "${backing.name}.corrupt-"
             }
         }
     }

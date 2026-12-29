@@ -146,12 +146,14 @@ private fun settingsHomeHeroTitleText(state: SettingsHomeHeroState.Active): Stri
 
     else -> {
         val relative =
-            DateUtils
-                .getRelativeTimeSpanString(
-                    state.lastSuccessfulSyncMillis,
-                    System.currentTimeMillis(),
-                    DateUtils.MINUTE_IN_MILLIS,
-                ).toString()
+            androidx.compose.runtime.remember(state.lastSuccessfulSyncMillis) {
+                DateUtils
+                    .getRelativeTimeSpanString(
+                        state.lastSuccessfulSyncMillis,
+                        System.currentTimeMillis(),
+                        DateUtils.MINUTE_IN_MILLIS,
+                    ).toString()
+            }
         stringResource(R.string.settings_home_hero_synced, relative)
     }
 }

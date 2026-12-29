@@ -11,10 +11,13 @@ import androidx.compose.animation.togetherWith
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.structuralEqualityPolicy
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.res.stringResource
@@ -97,7 +100,7 @@ fun SettingsScreen(
     viewModel: SettingsViewModel = injectedKoinViewModel(),
 ) {
     val appContext = LocalContext.current.applicationContext
-    val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+    val uiState = viewModel.uiState.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
     val dialogState = rememberSettingsDialogState()
     var activeUpdateDialogState by remember { mutableStateOf<AppUpdateInfo?>(null) }
@@ -137,7 +140,7 @@ fun SettingsScreen(
         onClearOperationState = features.migration::clearOperationState,
     )
     HandleSettingsOperationError(
-        operationError = uiState.operationError,
+        operationError = uiState.section { it.operationError },
         snackbarHostState = snackbarHostState,
         messages = resources.messages,
         onClearOperationError = viewModel::clearOperationError,
@@ -212,8 +215,12 @@ private fun rememberSettingsPageTransition(
 }
 
 @Composable
+private fun <T> State<SettingsScreenUiState>.section(select: (SettingsScreenUiState) -> T): T =
+    remember(this, select) { derivedStateOf(structuralEqualityPolicy()) { select(value) } }.value
+
+@Composable
 private fun SettingsSubPagesAnimatedContent(
-    uiState: SettingsScreenUiState,
+    uiState: State<SettingsScreenUiState>,
     dialogState: SettingsDialogState,
     features: SettingsFeatures,
     resources: SettingsResources,
@@ -235,101 +242,94 @@ private fun SettingsSubPagesAnimatedContent(
     ) { activePage ->
         pageStates.SaveableStateProvider(activePage.name) {
             when (activePage) {
-                SettingsSubPage.NONE -> {
-                    SettingsScreenScaffold(
-                        onBackClick = onBackClick,
-                        snackbarHostState = snackbarHostState,
-                        uiState = uiState,
-                        dialogState = dialogState,
-                        features = features,
-                        resources = resources,
-                        storagePickers = storagePickers,
+                SettingsSubPage.NONE -> SettingsScreenScaffold(
+                    onBackClick = onBackClick,
+                    snackbarHostState = snackbarHostState,
+                    uiState = uiState.section { it.home() },
+                    dialogState = dialogState,
+                    features = features,
+                    resources = resources,
+                    storagePickers = storagePickers,
+                    currentVersion = currentVersion,
+                    manualUpdateState = manualUpdateState,
+                    onOpenAvailableUpdateDialog = onOpenAvailableUpdateDialog,
+                )
+
+                SettingsSubPage.SYNC_BACKUP -> SyncBackupSettingsPage(
+                    uiState = uiState.section {
+                        SyncBackupPageState(it.storage, it.lanShare, it.snapshot, it.git, it.webDav, it.s3)
+                    },
+                    dialogState = dialogState,
+                    features = features,
+                    dialogOptions = resources.dialogOptions,
+                    storagePickers = storagePickers,
+                    migrationPickers = migrationPickers,
+                    snackbarHostState = snackbarHostState,
+                    onBack = { dialogState.activeSubPage = SettingsSubPage.NONE },
+                    onOpenSyncCenter = onOpenSyncCenter,
+                    onOpenWorkspaceMirror = onOpenWorkspaceMirror,
+                )
+
+                SettingsSubPage.STORAGE_FORMATS -> StorageFormatsSettingsPage(
+                    uiState = uiState.section {
+                        StorageFormatsPageState(
+                            it.storage.filenameFormat,
+                            it.storage.timestampFormat,
+                            it.display.calendarHeatmapThresholds,
+                            it.shareCard,
+                        )
+                    },
+                    dialogState = dialogState,
+                    features = features,
+                    onBack = { dialogState.activeSubPage = SettingsSubPage.NONE },
+                )
+
+                SettingsSubPage.INTERACTION_SECURITY -> InteractionSecuritySettingsPage(
+                    uiState = uiState.section { it.interaction },
+                    features = features,
+                    onOpenQuickBall = { dialogState.activeSubPage = SettingsSubPage.QUICK_BALL },
+                    onBack = { dialogState.activeSubPage = SettingsSubPage.NONE },
+                )
+
+                SettingsSubPage.QUICK_BALL -> QuickBallSettingsPage(
+                    config = uiState.section { it.interaction.quickBallConfig },
+                    feature = features.interaction,
+                    onBack = { dialogState.activeSubPage = SettingsSubPage.INTERACTION_SECURITY },
+                )
+
+                SettingsSubPage.TYPOGRAPHY -> TypographySettingsPage(
+                    uiState = uiState.section { it.display },
+                    displayFeature = features.display,
+                    onBack = { dialogState.activeSubPage = SettingsSubPage.NONE },
+                )
+
+                SettingsSubPage.COLOR_PALETTE -> ColorPaletteSettingsPage(
+                    uiState = uiState.section { it.display },
+                    displayFeature = features.display,
+                    onBack = { dialogState.activeSubPage = SettingsSubPage.NONE },
+                )
+
+                SettingsSubPage.FONT -> FontSettingsPage(
+                    uiState = uiState.section { it.display },
+                    displayFeature = features.display,
+                    onBack = { dialogState.activeSubPage = SettingsSubPage.NONE },
+                )
+
+                SettingsSubPage.ABOUT -> AboutSettingsPage(
+                    system = uiState.section { it.system },
+                    filenameFormat = uiState.section { it.storage.filenameFormat },
+                    timestampFormat = uiState.section { it.storage.timestampFormat },
+                    aboutState =
+                    AboutSectionState(
                         currentVersion = currentVersion,
                         manualUpdateState = manualUpdateState,
-                        onOpenAvailableUpdateDialog = onOpenAvailableUpdateDialog,
-                    )
-                }
-
-                SettingsSubPage.SYNC_BACKUP -> {
-                    SyncBackupSettingsPage(
-                        uiState = uiState,
-                        dialogState = dialogState,
-                        features = features,
-                        dialogOptions = resources.dialogOptions,
-                        storagePickers = storagePickers,
-                        migrationPickers = migrationPickers,
-                        snackbarHostState = snackbarHostState,
-                        onBack = { dialogState.activeSubPage = SettingsSubPage.NONE },
-                        onOpenSyncCenter = onOpenSyncCenter,
-                        onOpenWorkspaceMirror = onOpenWorkspaceMirror,
-                    )
-                }
-
-                SettingsSubPage.STORAGE_FORMATS -> {
-                    StorageFormatsSettingsPage(
-                        uiState = uiState,
-                        dialogState = dialogState,
-                        features = features,
-                        onBack = { dialogState.activeSubPage = SettingsSubPage.NONE },
-                    )
-                }
-
-                SettingsSubPage.INTERACTION_SECURITY -> {
-                    InteractionSecuritySettingsPage(
-                        uiState = uiState,
-                        features = features,
-                        onOpenQuickBall = { dialogState.activeSubPage = SettingsSubPage.QUICK_BALL },
-                        onBack = { dialogState.activeSubPage = SettingsSubPage.NONE },
-                    )
-                }
-
-                SettingsSubPage.QUICK_BALL -> {
-                    QuickBallSettingsPage(
-                        config = uiState.interaction.quickBallConfig,
-                        feature = features.interaction,
-                        onBack = { dialogState.activeSubPage = SettingsSubPage.INTERACTION_SECURITY },
-                    )
-                }
-
-                SettingsSubPage.TYPOGRAPHY -> {
-                    TypographySettingsPage(
-                        uiState = uiState.display,
-                        displayFeature = features.display,
-                        onBack = { dialogState.activeSubPage = SettingsSubPage.NONE },
-                    )
-                }
-
-                SettingsSubPage.COLOR_PALETTE -> {
-                    ColorPaletteSettingsPage(
-                        uiState = uiState.display,
-                        displayFeature = features.display,
-                        onBack = { dialogState.activeSubPage = SettingsSubPage.NONE },
-                    )
-                }
-
-                SettingsSubPage.FONT -> {
-                    FontSettingsPage(
-                        uiState = uiState.display,
-                        displayFeature = features.display,
-                        onBack = { dialogState.activeSubPage = SettingsSubPage.NONE },
-                    )
-                }
-
-                SettingsSubPage.ABOUT -> {
-                    AboutSettingsPage(
-                        uiState = uiState,
-                        aboutState =
-                        AboutSectionState(
-                            currentVersion = currentVersion,
-                            manualUpdateState = manualUpdateState,
-                            showDebugUpdateTools = isDebuggable,
-                        ),
-                        features = features,
-                        onOpenAvailableUpdateDialog = onOpenAvailableUpdateDialog,
-                        onPreviewDebugUpdate = features.system::openDebugLatestReleasePreview,
-                        onBack = { dialogState.activeSubPage = SettingsSubPage.NONE },
-                    )
-                }
+                        showDebugUpdateTools = isDebuggable,
+                    ),
+                    features = features,
+                    onOpenAvailableUpdateDialog = onOpenAvailableUpdateDialog,
+                    onPreviewDebugUpdate = features.system::openDebugLatestReleasePreview,
+                    onBack = { dialogState.activeSubPage = SettingsSubPage.NONE },
+                )
             }
         }
     }
@@ -381,15 +381,21 @@ private fun settingsResources(): SettingsResources {
     } else {
         SYSTEM_LANGUAGE_TAG
     }
-    return SettingsResources(
-        currentLanguageTag = currentLanguageTag,
-        dialogOptions = settingsDialogOptions(currentLanguageTag),
-        messages = SettingsMessages(
-            unknownErrorMessage = stringResource(R.string.error_unknown),
-            gitConflictSummary = stringResource(R.string.settings_git_sync_conflict_summary),
-            gitDirectPathRequired = stringResource(R.string.settings_git_sync_direct_path_required),
-        ),
-    )
+    val dialogOptions = settingsDialogOptions(currentLanguageTag)
+    val unknownErrorMessage = stringResource(R.string.error_unknown)
+    val gitConflictSummary = stringResource(R.string.settings_git_sync_conflict_summary)
+    val gitDirectPathRequired = stringResource(R.string.settings_git_sync_direct_path_required)
+    return remember(currentLanguageTag, dialogOptions, unknownErrorMessage, gitConflictSummary, gitDirectPathRequired) {
+        SettingsResources(
+            currentLanguageTag = currentLanguageTag,
+            dialogOptions = dialogOptions,
+            messages = SettingsMessages(
+                unknownErrorMessage = unknownErrorMessage,
+                gitConflictSummary = gitConflictSummary,
+                gitDirectPathRequired = gitDirectPathRequired,
+            ),
+        )
+    }
 }
 
 @Composable
@@ -448,28 +454,40 @@ private fun settingsDialogOptions(currentLanguageTag: String): SettingsDialogOpt
             S3RcloneFilenameEncoding.BASE32768 to
                 stringResource(R.string.settings_s3_rclone_filename_encoding_base32768),
         )
-    return SettingsDialogOptions(
-        themeModes = ThemeMode.entries,
-        filenameFormats = StorageFilenameFormats.supportedPatterns,
-        timestampFormats = StorageTimestampFormats.supportedPatterns,
-        gitSyncIntervals = GitSyncIntervalOptions,
-        snapshotRetentionCounts = SnapshotPreferenceOptions.RETENTION_COUNT_OPTIONS,
-        snapshotRetentionDays = SnapshotPreferenceOptions.RETENTION_DAY_OPTIONS,
-        webDavProviders = WebDavProvider.entries,
-        s3PathStyles = S3PathStyle.entries,
-        s3EncryptionModes = S3EncryptionMode.entries,
-        s3RcloneFilenameEncryptions = S3RcloneFilenameEncryption.entries,
-        s3RcloneFilenameEncodings = S3RcloneFilenameEncoding.entries,
-        languageTag = currentLanguageTag,
-        languageLabels = languageLabels,
-        themeModeLabels = themeModeLabels,
-        gitSyncIntervalLabels = gitSyncIntervalLabels,
-        webDavProviderLabels = webDavProviderLabels,
-        s3PathStyleLabels = s3PathStyleLabels,
-        s3EncryptionModeLabels = s3EncryptionModeLabels,
-        s3RcloneFilenameEncryptionLabels = s3RcloneFilenameEncryptionLabels,
-        s3RcloneFilenameEncodingLabels = s3RcloneFilenameEncodingLabels,
-    )
+    return remember(
+        currentLanguageTag,
+        languageLabels,
+        themeModeLabels,
+        gitSyncIntervalLabels,
+        webDavProviderLabels,
+        s3PathStyleLabels,
+        s3EncryptionModeLabels,
+        s3RcloneFilenameEncryptionLabels,
+        s3RcloneFilenameEncodingLabels,
+    ) {
+        SettingsDialogOptions(
+            themeModes = ThemeMode.entries,
+            filenameFormats = StorageFilenameFormats.supportedPatterns,
+            timestampFormats = StorageTimestampFormats.supportedPatterns,
+            gitSyncIntervals = GitSyncIntervalOptions,
+            snapshotRetentionCounts = SnapshotPreferenceOptions.RETENTION_COUNT_OPTIONS,
+            snapshotRetentionDays = SnapshotPreferenceOptions.RETENTION_DAY_OPTIONS,
+            webDavProviders = WebDavProvider.entries,
+            s3PathStyles = S3PathStyle.entries,
+            s3EncryptionModes = S3EncryptionMode.entries,
+            s3RcloneFilenameEncryptions = S3RcloneFilenameEncryption.entries,
+            s3RcloneFilenameEncodings = S3RcloneFilenameEncoding.entries,
+            languageTag = currentLanguageTag,
+            languageLabels = languageLabels,
+            themeModeLabels = themeModeLabels,
+            gitSyncIntervalLabels = gitSyncIntervalLabels,
+            webDavProviderLabels = webDavProviderLabels,
+            s3PathStyleLabels = s3PathStyleLabels,
+            s3EncryptionModeLabels = s3EncryptionModeLabels,
+            s3RcloneFilenameEncryptionLabels = s3RcloneFilenameEncryptionLabels,
+            s3RcloneFilenameEncodingLabels = s3RcloneFilenameEncodingLabels,
+        )
+    }
 }
 
 private fun applyLanguageTag(tag: String) {

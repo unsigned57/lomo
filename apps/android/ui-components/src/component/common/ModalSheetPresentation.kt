@@ -23,12 +23,12 @@ class ModalSheetPresentation internal constructor(val sheetState: SheetState, pr
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun rememberModalSheetPresentation(): ModalSheetPresentation {
+fun rememberModalSheetPresentation(confirmValueChange: (SheetValue) -> Boolean = { true }): ModalSheetPresentation {
     val entry = remember { ModalSheetEntry() }
     val sheetState = rememberBottomSheetState(
         initialValue = SheetValue.Hidden,
         enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded),
-        confirmValueChange = { value -> value == SheetValue.Hidden || entry.canExpand },
+        confirmValueChange = { value -> (value == SheetValue.Hidden || entry.canExpand) && confirmValueChange(value) },
     )
     LaunchedEffect(sheetState, entry) {
         entry.awaitContentFrame()
