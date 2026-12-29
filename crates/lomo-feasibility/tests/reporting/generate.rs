@@ -10,8 +10,8 @@ mod tests {
 
     use lomo_feasibility::{
         CAPACITY_ATTACHMENT_LOGICAL_BYTES, CAPACITY_MEMO_COUNT, CAPACITY_REMOTE_CHANGES,
-        CorpusMode, DEVICE_BULK_COUNT, DEVICE_BULK_DIR, DEVICE_DOC_COUNT, DEVICE_MEDIA_COUNT,
-        DEVICE_MEDIA_JPEG_PREFIX, DEVICE_MEMO_COUNT, DEVICE_MEMOS_PER_DOC, GenerateError,
+        CorpusMode, DEVICE_BULK_COUNT, DEVICE_BULK_DIR, DEVICE_DOC_COUNT, DEVICE_MEDIA_BYTES,
+        DEVICE_MEDIA_COUNT, DEVICE_MEMO_COUNT, DEVICE_MEMOS_PER_DOC, GenerateError,
         GenerateRequest, QUICK_MEMO_COUNT, QUICK_REMOTE_CHANGES, SCALE_MEMO_COUNT,
         SCALE_REMOTE_CHANGES, generate_corpus, stream_digest, validate_relative_path,
     };
@@ -196,7 +196,7 @@ mod tests {
             manifest
                 .files
                 .iter()
-                .filter(|entry| entry.relative_path.starts_with("media/img/"))
+                .filter(|entry| entry.relative_path.starts_with("images/img/"))
                 .count() as u64,
             DEVICE_MEDIA_COUNT
         );
@@ -232,7 +232,7 @@ mod tests {
                 .len(),
             "bulk entries must be uniquely named"
         );
-        for banned_prefix in ["fixtures/", "memo/", "remote/", "git/"] {
+        for banned_prefix in ["fixtures/", "memo/", "remote/", "git/", "media/"] {
             assert!(
                 manifest
                     .files
@@ -241,27 +241,27 @@ mod tests {
                 "device corpus must not contain host-tier bucket {banned_prefix}"
             );
         }
-        // Media payloads must be decodable images, not noise with marker bookends: the
-        // on-device gallery/reel/image-viewer surfaces only exercise the real pipeline
-        // when the platform decoder accepts the bytes (they render an error tile
-        // otherwise). The generator embeds a complete baseline JPEG prefix and pads the
-        // tail deterministically, so the file starts with SOI+JFIF and ends inside the
-        // padding — the EOI lives mid-file and decoders ignore trailing bytes.
-        let first_media = manifest
+        let media = manifest
             .files
             .iter()
-            .find(|entry| entry.relative_path == "media/img/att-0000.jpg")
-            .expect("media file media/img/att-0000.jpg must exist");
-        let media_bytes = fs::read(dir.join(&first_media.relative_path)).expect("media bytes");
-        assert_eq!(
-            media_bytes.len() as u64,
-            first_media.byte_length,
-            "media entry length must equal the manifest byte_length"
-        );
-        assert!(
-            media_bytes.starts_with(DEVICE_MEDIA_JPEG_PREFIX),
-            "media payload must begin with the embedded decodable JPEG stream"
-        );
+            .filter(|entry| entry.relative_path.starts_with("images/img/"));
+        let mut dimensions = std::collections::BTreeSet::new();
+        let mut digests = std::collections::BTreeSet::new();
+        for entry in media {
+            let path = dir.join(&entry.relative_path);
+            assert_eq!(entry.byte_length, DEVICE_MEDIA_BYTES);
+            assert_eq!(
+                fs::metadata(&path).expect("metadata").len(),
+                entry.byte_length
+            );
+            assert!(digests.insert(&entry.sha256), "repeated source digest");
+            let shape = image::image_dimensions(&path).expect("valid JPEG header");
+            if dimensions.insert(shape) {
+                let image = image::open(path).expect("fully decodable JPEG");
+                assert_eq!((image.width(), image.height()), shape);
+            }
+        }
+        assert_eq!(dimensions, [(1280, 800), (800, 1280), (1088, 1088)].into());
         cleanup(dir);
     }
 
@@ -270,6 +270,7 @@ mod tests {
         let dir = temp_dir("device-tasks");
         let manifest =
             generate_corpus(&request(CorpusMode::Device, 13, dir.clone())).expect("device corpus");
+        let mut images = std::collections::BTreeSet::new();
         let mut task_memos = 0;
         let mut task_facts = 0;
         let mut pending_tasks = 0;
@@ -289,6 +290,16 @@ mod tests {
             let document = parse_workspace_document(&source, stem).expect("production parse");
             assert_eq!(document.memos().len() as u64, DEVICE_MEMOS_PER_DOC);
             memo_count += document.memos().len();
+            for image in document
+                .render_document()
+                .semantic_facts()
+                .iter()
+                .filter(|fact| fact.kind() == SemanticFactKind::Attachment)
+            {
+                assert!(image.value().starts_with("images/img/"));
+                assert!(dir.join(image.value()).is_file());
+                assert!(images.insert(image.value().to_owned()), "repeated image");
+            }
             task_memos += document
                 .memos()
                 .iter()
@@ -313,6 +324,8 @@ mod tests {
                 }
             }
         }
+        assert_eq!(images.len() as u64, DEVICE_MEDIA_COUNT);
+        assert_eq!(images, lomo_feasibility::device_image_paths().collect());
         assert_eq!(memo_count as u64, DEVICE_MEMO_COUNT);
         assert_eq!(
             task_memos, 40,
@@ -343,6 +356,32 @@ mod tests {
             first.canonical_digest().expect("digest"),
             second.canonical_digest().expect("digest")
         );
+        let yearly_dir = temp_dir("device-yearly");
+        let yearly = lomo_feasibility::generate_yearly_device_corpus(&request(
+            CorpusMode::Device,
+            29,
+            yearly_dir.clone(),
+        ))
+        .expect("yearly device corpus");
+        assert_eq!(yearly.files.len(), first.files.len());
+        let mut media = 0;
+        let mut notes = 0;
+        for entry in &yearly.files {
+            let path = &entry.relative_path;
+            if path.starts_with("2020/media/") {
+                media += 1;
+            } else if path.starts_with("2020/note/") {
+                let body = fs::read_to_string(yearly_dir.join(path)).expect("yearly note");
+                assert!(body.contains("![shot](2020/media/att-"));
+                assert!(!body.contains("images/"));
+                notes += 1;
+            } else {
+                assert!(path.starts_with("bulk/"));
+            }
+        }
+        assert_eq!(media, DEVICE_MEDIA_COUNT);
+        assert_eq!(notes, DEVICE_DOC_COUNT);
+        cleanup(yearly_dir);
         cleanup(first_dir);
         cleanup(second_dir);
     }

@@ -1,96 +1,4 @@
-//! Behavior Contract
-//!
-//! Capability: `just perf device [startup|cuj|engine|workspace|system|sync|profile|release|all]... [--corpus device]
-//! [--backend saf|direct] [--redroid] [--trace]` produces emulator+debuggable device
-//! performance evidence: startup variants including dirty-workspace cold start, the
-//! zero-anchor-cost CUJ set, per-scenario system metrics (gfxinfo/meminfo), and in-process
-//! engine probes over the real `ManagedEngineSession` — with deterministic corpus injection
-//! and animation-scale normalization recorded in one report.
-//! Owning layer: lomo-xtask perf command surface; priority: P0 (device measurement facility).
-//!
-//! Scenarios:
-//! - Given no attached device and no `--redroid`, when dispatched, then the command fails before
-//!   any device state change — never inventing a run.
-//! - Given a device, when any plane runs, then `window`/`transition`/`animator` scales are
-//!   normalized to 1.0 first and the read-back values land in `measurement.animation_scales`
-//!   (`uitest` leaves them at 0 persistently — fact 5 of the device-measurement plan).
-//! - Given `--corpus`, when injection runs, then the deterministic workspace-shaped `device`
-//!   corpus is pushed to `/sdcard/Documents/<ws>` for `saf` (granted through the production
-//!   `DocumentsUI` flow in `LomoMacrobenchmark#prepareWorkspace`) or to `/data/local/tmp` +
-//!   `run-as` copy into `files/` for `direct` (debuggable-only), and its manifest digest is
-//!   recorded. Host-tier modes (`quick`/`scale`/`capacity`) are rejected at parse: their
-//!   bucket layout (`fixtures/…`, flat `memo/` names) can never reconcile under a real
-//!   workspace root — every `.md` in the tree must carry a valid date key.
-//! - Given a plane list, when scenarios run, then each executed scenario gets its own
-//!   `connectedDebugAndroidTest` invocation and `*-benchmarkData.json` summary; failures are
-//!   recorded per-scenario in `planes.*.failures` and the command exits non-zero after the
-//!   report is written — a partial suite is evidence, never a silent pass.
-//! - Given the §3-C CUJ set, when a scenario with declared restrictions runs, then its
-//!   result block carries `limitations` (and `emulator_limited` for `lanShareOpen`) on
-//!   success and failure alike — restricted surfaces keep their caveat attached to the
-//!   measured numbers instead of reading as full-fidelity evidence.
-//! - Given `--corpus device --backend saf`, when the startup plane runs, then
-//!   `startupDirty` and `startupOnboarding` (A5: pm clear → `DocumentsUI` grant → first
-//!   reconcile → first screen) are appended to the sweep; without a SAF corpus both are
-//!   skipped with a note, never fabricated.
-//! - Given corpus grant/configuration failure, when preparation runs, then it fails before
-//!   measuring any plane or updating a backend baseline. An existing other-root workspace
-//!   never supplies samples under the requested corpus/backend label.
-//! - Given `system`, when a CUJ scenario runs, then `dumpsys gfxinfo reset` precedes it and
-//!   gfxinfo+meminfo dumps follow it, archived under the report directory.
-//! - Given `engine`, when probes run, then an `am broadcast` sent under `run-as` (same-uid,
-//!   so non-exported registration stays enforced) reaches the debug-gated `PerfProbeReceiver`,
-//!   and results are pulled with `run-as` and merged. The probe set covers paging, search,
-//!   ffi, an N-parameterized `.rec` history traversal (the probe first materializes N
-//!   real revisions through the production `sessionUpdateMemo` CAS chain), and the ≥500-file
-//!   `listchildren` enumeration driven through the production `PlatformAction.ListChildren`
-//!   lane. Every metric lands in the P6 noise gate: p50/p95/sample-count vs the persisted
-//!   backend-specific engine baseline (schema v2) — relative deltas beyond 15% (or fewer than `MIN_NOISE_SAMPLES`
-//!   samples) report `inconclusive`, never a definitive regression/improvement.
-//! - Given `sync --corpus device --backend direct`, when the sync plane runs, then a
-//!   plain-HTTP WebDAV+S3 fixture binds localhost, `adb reverse tcp:P tcp:P` exposes it to
-//!   the device, a seeded `file://` bare Git remote lands in app-private files, and the
-//!   `sync_cycle` probe drives the production `RemoteSyncRepository` (`probeBackend` →
-//!   `runCycle` `applyRemote=true` → `cycleStatus`) per backend. Fixture per-route request
-//!   counters and the durable cycle status land in `planes.sync`; `run-as`
-//!   reverse teardown always runs. `.lomo/sync` is fenced to one remote identity triple, so
-//!   the app probe resets private state per backend (declared `syncStateReset` — the device-side
-//!   disconnect) before measuring first takeover and a follow-up cycle.
-//!   LAN stays `emulator_limited` (multicast is isolated
-//!   on the emulator); TLS stays a declared restriction (non-Play image + CA injection
-//!   required — the HTTP tier is honest, not simulated).
-//! - Given `profile`, when dispatched, then the `profileGen` harness journey collects the
-//!   device-measured ART profile (`*-baseline-prof.txt`/`-startup-prof.txt`/
-//!   `-primary.prof.txt`) into the report directory, and `planes.profile` reports entry
-//!   counts, distinct classes and the class-set diff against the committed
-//!   `baselineProfiles/generated.txt`. The workspace is guaranteed ready — without
-//!   `--corpus` the workspace-shaped `device` corpus is injected and granted through the
-//!   production picker first. `--write` additionally replaces the packaging inputs (`generated.txt`,
-//!   `startup-prof.txt`) with a hash-bound collection receipt. The separate `release` plane
-//!   compares startup and scroll under none|partialRequire|full on the same SAF corpus,
-//!   then restores the debug install and regrants its workspace. Both planes are explicit.
-//! - Given a device without display-frame completion callbacks, when UI planes run, then
-//!   `application_trace` measures application slices, memory and semantic launch readiness.
-//!   Display deadline/TTID/TTFD metrics stay explicitly unavailable; journeys still execute.
-//! - Given the E6 probes, when engine runs, then views measure tasks/statistics/review/trash
-//!   summaries, trash cycles delete only freshly created identities, and a corpus media
-//!   fixture is staged through the production registry with its owned leases released.
-//! - Given the production-shaped probes, when engine runs, then the main feed's first and
-//!   continuation page, the search first page, the per-row preview render fan-out, the gallery
-//!   query and the storage media classification are timed at production sizes; each carries its
-//!   returned row counts, call counts and a cross-sample output check next to the samples.
-//!
-//! Observable outcomes: `reports/android-device-perf/device-perf.v1.json` carrying
-//! device fingerprint, git revision, corpus digest, animation scales, compilation mode and
-//! `suppressed_errors=EMULATOR,DEBUGGABLE`, plus per-plane result blocks and archived raw
-//! artifacts (benchmarkData/gfxinfo/meminfo/probe JSON/*-prof.txt).
-//!
-//! TDD proof: `cargo test -p lomo-xtask --test device_perf_contract --locked`.
-//! RED: before this module `perf` rejected every argument and neither device corpus injection
-//! nor a probe channel existed; argument parsing and the report/schema pins fail first.
-//! Excludes: physical-device evidence and LAN discovery (emulator multicast is isolated).
-//! The release sweep on an emulator is emulator-grade evidence — B2/B3 adjudication also wants a
-//! physical-device confirmation.
+//! On-device Android performance sweeps, sync probes, and baseline profile orchestration.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -101,6 +9,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod corpus;
+mod sync;
 mod workspace;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -122,6 +32,7 @@ use crate::{
     workspace::Workspace,
 };
 
+pub const ARGUMENTS: &str = "[device [startup|cuj|engine|workspace|system|sync|profile|release|all]... [--corpus device] [--backend saf|direct] [--scenario <cuj>]... [--redroid] [--trace] [--write]]";
 const DEVICE_PERF_REPORT_DIR: &str = "android-device-perf";
 const DEVICE_PERF_REPORT: &str = "device-perf.v1.json";
 const DEFAULT_WORKSPACE_NAME: &str = "lomo-perf-device";
@@ -162,11 +73,9 @@ const NOISE_THRESHOLD: f64 = 0.15;
 /// Persisted p50 baseline snapshot (P6 "optional baseline" — diagnostic, not a CI gate).
 /// Lives beside the report dir so `reset_dir` never erases cross-run history.
 const ENGINE_BASELINE_FILE: &str = "device-perf-engine-baseline.v2.json";
-/// Sync leg seed file pushed into the bare git remote — a real remote-owned document the
-/// first cycle's pull leg materializes into the workspace (outside corpus and dirty ranges).
+/// Remote-only content must survive the upload even when its pull is pending.
 const GIT_SEED_DOC: &str = "9000_01_01.md";
-/// App-private bare remote path pushed via `run-as` (lomo-git `file://` endpoint).
-const GIT_REMOTE_DIR: &str = "lomo-perf-git.git";
+const GIT_SEED_BODY: &str = "- 12:00:00\nseeded remote document for the device sync pull leg\n";
 
 /// Measurement planes for `perf device`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -234,6 +143,8 @@ impl DeviceBackend {
 #[derive(Clone, Debug)]
 pub struct DevicePerfOptions {
     pub planes: Vec<DevicePerfPlane>,
+    /// An empty selection runs the standard journeys supported by this backend.
+    pub scenarios: Vec<BenchmarkScenario>,
     pub corpus: Option<CorpusMode>,
     pub backend: DeviceBackend,
     /// Device backend to provision when `adb devices` reports nothing (`--redroid`).
@@ -268,8 +179,9 @@ impl DevicePerfOptions {
 /// an error before any device state changes.
 pub fn parse_device_perf_args(arguments: &[String]) -> Result<DevicePerfOptions> {
     let mut planes = Vec::new();
+    let mut scenarios = Vec::new();
     let mut corpus = None;
-    let mut backend = DeviceBackend::Saf;
+    let mut backend = None;
     let mut boot = None;
     let mut trace = false;
     let mut write = false;
@@ -292,7 +204,16 @@ pub fn parse_device_perf_args(arguments: &[String]) -> Result<DevicePerfOptions>
                 DevicePerfPlane::Engine,
                 DevicePerfPlane::System,
             ]),
+            "--scenario" => {
+                let name = arguments.next().context("--scenario requires a CUJ name")?;
+                let scenario = BenchmarkScenario::parse(name)
+                    .filter(|scenario| scenario.is_device_cuj())
+                    .with_context(|| format!("unknown device CUJ: {name}"))?;
+                ensure!(!scenarios.contains(&scenario), "duplicate CUJ: {name}");
+                scenarios.push(scenario);
+            }
             "--corpus" => {
+                ensure!(corpus.is_none(), "duplicate --corpus");
                 let value = arguments
                     .next()
                     .ok_or_else(|| anyhow::anyhow!("--corpus requires a mode"))?;
@@ -311,24 +232,29 @@ pub fn parse_device_perf_args(arguments: &[String]) -> Result<DevicePerfOptions>
                 });
             }
             "--backend" => {
-                backend = match arguments
-                    .next()
-                    .ok_or_else(|| anyhow::anyhow!("--backend requires saf|direct"))?
-                    .as_str()
-                {
-                    "saf" => DeviceBackend::Saf,
-                    "direct" => DeviceBackend::Direct,
-                    other => bail!("unknown perf device backend: {other} (expected saf|direct)"),
-                };
+                ensure!(backend.is_none(), "duplicate --backend");
+                backend = Some(
+                    match arguments
+                        .next()
+                        .ok_or_else(|| anyhow::anyhow!("--backend requires saf|direct"))?
+                        .as_str()
+                    {
+                        "saf" => DeviceBackend::Saf,
+                        "direct" => DeviceBackend::Direct,
+                        other => {
+                            bail!("unknown perf device backend: {other} (expected saf|direct)")
+                        }
+                    },
+                );
             }
             "--redroid" => boot = Some(android::DeviceBoot::Redroid),
             "--trace" => trace = true,
             "--write" => write = true,
-            _ => bail!(
-                "unknown perf device argument: {argument}; usage: just perf device [startup|cuj|engine|workspace|system|sync|profile|release|all]... [--corpus device] [--backend saf|direct] [--redroid] [--trace] [--write]"
-            ),
+            _ => bail!("unknown perf device argument `{argument}`. Usage: just perf {ARGUMENTS}"),
         }
     }
+    let backend = backend.unwrap_or(DeviceBackend::Saf);
+    validate_cuj_selection(&scenarios, &planes, corpus.as_ref(), backend)?;
     if planes.is_empty() {
         planes.extend([
             DevicePerfPlane::Startup,
@@ -338,14 +264,66 @@ pub fn parse_device_perf_args(arguments: &[String]) -> Result<DevicePerfOptions>
         ]);
     }
     validate_device_perf_args(&planes, corpus.as_ref(), backend, write)?;
+    // Profile collection always provisions a device fixture. Declare that
+    // workload up front when there are no other planes using the existing root.
+    if planes == [DevicePerfPlane::Profile] && corpus.is_none() {
+        corpus = Some(CorpusMode::Device);
+    }
     Ok(DevicePerfOptions {
         planes,
+        scenarios,
         corpus,
         backend,
         boot,
         trace,
         write,
     })
+}
+
+fn validate_cuj_selection(
+    scenarios: &[BenchmarkScenario],
+    planes: &[DevicePerfPlane],
+    corpus: Option<&CorpusMode>,
+    backend: DeviceBackend,
+) -> Result<()> {
+    if !scenarios.is_empty() {
+        ensure!(
+            planes.contains(&DevicePerfPlane::Cuj) || planes.contains(&DevicePerfPlane::System),
+            "--scenario requires the cuj or system plane"
+        );
+    }
+    if let Some(scenario) = scenarios.iter().find(|s| s.needs_staged_input()) {
+        ensure!(
+            corpus.is_some(),
+            "{} requires --corpus device",
+            scenario.name()
+        );
+    }
+    if scenarios.iter().any(|s| s.needs_sync_session()) {
+        ensure!(
+            backend == DeviceBackend::Direct && corpus.is_some(),
+            "Sync Center and the conflict dialog require --corpus device --backend direct"
+        );
+    }
+    if scenarios
+        .iter()
+        .any(|s| BenchmarkScenario::DIRECT_CUJ.contains(s))
+    {
+        ensure!(
+            backend == DeviceBackend::Direct && corpus.is_some(),
+            "background sync and media sweep require --corpus device --backend direct"
+        );
+        ensure!(
+            scenarios
+                .iter()
+                .all(|s| BenchmarkScenario::DIRECT_CUJ.contains(s))
+                && planes
+                    .iter()
+                    .all(|p| matches!(p, DevicePerfPlane::Cuj | DevicePerfPlane::System)),
+            "run the Direct background journeys separately to preserve the injected inventory"
+        );
+    }
+    Ok(())
 }
 
 /// Cross-flag invariants after parsing: Direct needs a corpus to activate, `sync` pins the
@@ -423,6 +401,7 @@ pub fn run_device_perf(workspace: &Workspace, arguments: &[String]) -> Result<Va
 
     // Measure the artifact built from current sources — same convention as `benchmark()`.
     let apk = android::build(workspace, AndroidVariant::Debug, &[abi])?;
+    let apk_sha256 = crate::util::file_sha256(&apk)?;
     android::adb_install(&adb, &serial, &apk)?;
     let mut launch = Command::new(&adb);
     launch.args([
@@ -459,7 +438,7 @@ pub fn run_device_perf(workspace: &Workspace, arguments: &[String]) -> Result<Va
         Some(run.inject_corpus(mode)?)
     } else {
         run.notes.push(
-            "no --corpus: scenarios run against whatever workspace state the device already has"
+            "no --corpus: measurements use the existing workspace. Any subsequent profile collection seeds its own corpus."
                 .to_owned(),
         );
         None
@@ -480,20 +459,22 @@ pub fn run_device_perf(workspace: &Workspace, arguments: &[String]) -> Result<Va
             "harness_module": BENCHMARK_MODULE,
             "harness_class": BENCHMARK_CLASS,
             "suppressed_errors": BENCHMARK_SUPPRESSED_ERRORS,
-            "compilation_mode": if options.planes.contains(&DevicePerfPlane::Release) { "per-plane" } else { "none" },
+            "compilation_mode": if options.planes.contains(&DevicePerfPlane::Release) { "per-plane" } else { android::benchmark_compilation_mode(frame_timeline) },
             "channel": android::benchmark_channel(frame_timeline),
             "unavailable_metrics": if frame_timeline { json!([]) } else {
                 json!(["frameDurationCpuMs", "frameOverrunMs", "timeToInitialDisplayMs", "timeToFullDisplayMs"])
             },
-            "accuracy_note": "Debug planes declare EMULATOR,DEBUGGABLE; the release plane declares its own APK, compilation modes and suppressions. Emulator results remain emulator-grade evidence, not physical-device truth.",
+            "accuracy_note": "Compilation mode is the AndroidX request for macrobenchmarks. Check dexopt_after per scenario for observed ART state. Engine and sync probes do not request compilation. Release reports its own APK, modes and suppressions. Emulator results cannot establish physical display deadlines.",
             "animation_scales": animation_scales,
             "trace": options.trace,
         },
         "device": device_block,
         "apk": apk,
+        "apk_sha256": apk_sha256,
         "corpus": corpus_block,
         "options": {
             "planes": options.planes.iter().map(|plane| plane.name()).collect::<Vec<_>>(),
+            "selected_cujs": options.scenarios.iter().map(|scenario| scenario.name()).collect::<Vec<_>>(),
             "backend": options.backend.name(),
             "device_boot": options.boot.as_ref().map(android::DeviceBoot::label),
             "write": options.write,
@@ -603,25 +584,36 @@ impl DeviceRun<'_> {
         if self.options.planes.contains(&DevicePerfPlane::Workspace) {
             planes.insert("workspace".to_owned(), self.workspace_plane());
         }
+        // Verify seeded document bytes before any UI or engine journey mutates the corpus.
+        if self.options.planes.contains(&DevicePerfPlane::Sync) {
+            planes.insert("sync".to_owned(), self.sync_plane());
+        }
         if self.options.planes.contains(&DevicePerfPlane::Startup) {
             planes.insert("startup".to_owned(), self.startup_plane());
         }
         let want_cuj = self.options.planes.contains(&DevicePerfPlane::Cuj);
         let want_system = self.options.planes.contains(&DevicePerfPlane::System);
-        if want_cuj || want_system {
-            let (cuj, system) = self.cuj_planes(want_cuj, want_system);
-            if let Some(value) = cuj {
-                planes.insert("cuj".to_owned(), value);
+        let want_engine = self.options.planes.contains(&DevicePerfPlane::Engine);
+        // First-install samples and document-only sync can clear the image binding.
+        // A single selector must see the same corpus as it would in a complete sweep.
+        if (want_cuj || want_system || want_engine)
+            && let Err(error) = self.prepare_corpus_images()
+        {
+            self.failures
+                .push(format!("corpus image directory: {error:#}"));
+        } else {
+            if want_cuj || want_system {
+                let (cuj, system) = self.cuj_planes(want_cuj, want_system);
+                if let Some(value) = cuj {
+                    planes.insert("cuj".to_owned(), value);
+                }
+                if let Some(value) = system {
+                    planes.insert("system".to_owned(), value);
+                }
             }
-            if let Some(value) = system {
-                planes.insert("system".to_owned(), value);
+            if want_engine {
+                planes.insert("engine".to_owned(), self.engine_plane());
             }
-        }
-        if self.options.planes.contains(&DevicePerfPlane::Engine) {
-            planes.insert("engine".to_owned(), self.engine_plane());
-        }
-        if self.options.planes.contains(&DevicePerfPlane::Sync) {
-            planes.insert("sync".to_owned(), self.sync_plane());
         }
         if self.options.planes.contains(&DevicePerfPlane::Profile) {
             planes.insert("profile".to_owned(), self.profile_plane());
@@ -630,6 +622,39 @@ impl DeviceRun<'_> {
             planes.insert("release".to_owned(), self.release_plane());
         }
         planes
+    }
+
+    fn prepare_corpus_images(&self) -> Result<()> {
+        // The isolated Direct workloads own their grants (no media for sync, yearly for sweep).
+        if self.corpus.is_none()
+            || self
+                .options
+                .scenarios
+                .iter()
+                .any(|scenario| BenchmarkScenario::DIRECT_CUJ.contains(scenario))
+        {
+            return Ok(());
+        }
+        self.bind_corpus_images("corpus-images")?;
+        Ok(())
+    }
+
+    fn bind_corpus_images(&self, receipt: &str) -> Result<Value> {
+        let workspace = match self.options.backend {
+            DeviceBackend::Saf => format!(
+                "content://com.android.externalstorage.documents/tree/primary%3ADocuments%2F{DEFAULT_WORKSPACE_NAME}"
+            ),
+            DeviceBackend::Direct => direct_workspace_root(),
+        };
+        let binding = self.run_probe("configure_images", &[("location", &workspace)], receipt)?;
+        ensure!(
+            binding
+                .pointer("/result/facts/images")
+                .and_then(Value::as_str)
+                == Some(workspace.as_str()),
+            "benchmark image directory does not match the active corpus"
+        );
+        Ok(binding)
     }
 
     fn startup_plane(&mut self) -> Value {
@@ -666,14 +691,34 @@ impl DeviceRun<'_> {
     fn cuj_planes(&mut self, want_cuj: bool, want_system: bool) -> (Option<Value>, Option<Value>) {
         let mut cuj_results = Vec::new();
         let mut system_results = Vec::new();
-        for scenario in BenchmarkScenario::DEVICE_CUJ {
+        let selected = if self.options.scenarios.is_empty() {
+            BenchmarkScenario::DEVICE_CUJ.as_slice()
+        } else {
+            &self.options.scenarios
+        };
+        for &scenario in selected {
+            if scenario.needs_sync_session() && self.options.backend != DeviceBackend::Direct {
+                self.notes.push(format!(
+                    "{} skipped: SAF has no writable Direct sync session. Use --corpus device --backend direct.",
+                    scenario.name()
+                ));
+                continue;
+            }
             if want_system && let Err(error) = self.reset_gfxinfo() {
                 self.failures.push(format!(
                     "system/{}: gfxinfo reset: {error:#}",
                     scenario.name()
                 ));
             }
-            let outcome = self.run_scenario(scenario);
+            let outcome = if scenario == BenchmarkScenario::ScrollDuringSync {
+                self.with_sync_fixture(Self::measure_sync_scroll)
+            } else if scenario == BenchmarkScenario::ConflictDialogShow {
+                self.with_sync_fixture(Self::measure_conflict_dialog)
+            } else if scenario == BenchmarkScenario::ScrollDuringMediaSweep {
+                self.measure_sweep_scroll()
+            } else {
+                self.run_scenario(scenario)
+            };
             let scenario_succeeded = outcome.is_ok();
             let summary = self.record("cuj", scenario, outcome);
             if want_cuj {
@@ -742,11 +787,8 @@ impl DeviceRun<'_> {
             json!(BENCHMARK_SUPPRESSED_ERRORS),
         );
 
-        // The journey exercises workspace code paths only once a SAF tree is granted; a
-        // bare `perf device profile` still gets a deterministic workspace — the
-        // workspace-shaped `device` corpus, the only tier whose dated day documents +
-        // media/ layout the engine's date-key validation accepts — rather than silently
-        // profiling the onboarding flow.
+        // An unseeded multi-plane run keeps the user's existing measurement
+        // workspace until the profile plane starts. Collection needs its own grant.
         if self.corpus.is_none() {
             let injected = self
                 .inject_corpus(CorpusMode::Device)
@@ -763,6 +805,13 @@ impl DeviceRun<'_> {
                 .as_ref()
                 .context("profile corpus missing")?
                 .clone(),
+        );
+
+        // A profile-only invocation can seed the corpus above without running the
+        // CUJ or engine plane. Verify the actual media grant immediately before capture.
+        block.insert(
+            "image_binding".to_owned(),
+            self.bind_corpus_images("profile-images")?,
         );
 
         // Only artifacts this run produced may be attributed to it — the additional-output
@@ -1005,23 +1054,14 @@ impl DeviceRun<'_> {
         for mode in AB_COMPILATION_MODES {
             let mode_dir = self.report_dir.join("release").join(mode);
             for scenario in RELEASE_AB_SCENARIOS {
-                let outcome = self
-                    .run_harness_method(
-                        scenario.name(),
-                        &[
-                            ("compilationMode", mode),
-                            ("androidx.benchmark.suppressErrors", "EMULATOR"),
-                        ],
-                    )
-                    .and_then(|()| {
-                        let raw = android::collect_benchmark_outputs(
-                            self.harness_build,
-                            &mode_dir,
-                            scenario.name(),
-                            self.options.trace,
-                        )?;
-                        android::summarize_benchmark_files(&raw, scenario.name())
-                    });
+                let outcome = self.measure_method(
+                    scenario,
+                    &[
+                        ("compilationMode", mode),
+                        ("androidx.benchmark.suppressErrors", "EMULATOR"),
+                    ],
+                    &mode_dir,
+                );
                 runs.push(match outcome {
                     Ok(summary) => json!({
                         "compilation_mode": mode,
@@ -1116,19 +1156,7 @@ impl DeviceRun<'_> {
         // Replacing files under an already-open Ready session cannot be followed by a
         // same-root configure no-op. Reopen the process against the staged corpus.
         self.shell(&["am", "force-stop", BENCHMARK_TARGET_PACKAGE])?;
-        if (self.options.planes.contains(&DevicePerfPlane::Workspace)
-            || self.options.planes.contains(&DevicePerfPlane::Profile)
-            || self.options.planes.contains(&DevicePerfPlane::Release))
-            && self.options.backend == DeviceBackend::Saf
-        {
-            // Workspace indexing tests require exactly the generated corpus, including
-            // no CUJ-created documents left in this fixed test-owned directory.
-            self.shell(&[
-                "rm",
-                "-rf",
-                &format!("/sdcard/Documents/{DEFAULT_WORKSPACE_NAME}"),
-            ])?;
-        }
+        self.push_corpus(&corpus_dir, &corpus::CorpusRoot::Primary)?;
         match self.options.backend {
             DeviceBackend::Saf => self.inject_saf(mode, &corpus_dir, &manifest, &digest),
             DeviceBackend::Direct => self.inject_direct(mode, &corpus_dir, &manifest, &digest),
@@ -1143,7 +1171,6 @@ impl DeviceRun<'_> {
         digest: &str,
     ) -> Result<Value> {
         let device_root = format!("/sdcard/Documents/{DEFAULT_WORKSPACE_NAME}");
-        self.push_to_saf_documents(corpus_dir, &device_root)?;
         self.grant_benchmark_workspace()
             .context("corpus/saf-grant: workspace activation failed; no measurements permitted")?;
         Ok(json!({
@@ -1165,7 +1192,6 @@ impl DeviceRun<'_> {
         digest: &str,
     ) -> Result<Value> {
         let app_root = direct_workspace_root();
-        self.push_to_direct_root(corpus_dir, &app_root)?;
         // `configure` persists the direct location on the production preferences path and
         // reconciles once, so later probes measure the same active workspace the UI uses.
         self.run_probe(
@@ -1187,98 +1213,6 @@ impl DeviceRun<'_> {
         }))
     }
 
-    /// `adb push` the corpus contents into `/sdcard/Documents/<ws>` — the `ExternalStorage`
-    /// provider sees the files immediately, no media scan needed.
-    fn push_to_saf_documents(&self, corpus_dir: &Path, device_root: &str) -> Result<()> {
-        // The device root is a lomo-perf-namespaced directory; a stale tree would mix corpus
-        // generations, so it is reset before pushing — but the reset must keep every document
-        // the app created itself. `.lomo` is the engine's durable record store: it survives
-        // `pm uninstall` and `adb install -r`, its records are keyed by a stable logical root
-        // id plus document path, and a byte-identical deterministic corpus reuses them as-is
-        // (keeping them turns a re-push's reconcile read-bound instead of rewriting every
-        // record — ~3 s/memo of SAF write amplification observed on emulator-5554). Records
-        // must never outlive their document, though: an identity record whose `.md` was
-        // deleted by the reset rejects every later write to that path with
-        // `stale_identity_map`, and nothing prunes it because reconcile only scans documents
-        // that exist. Stashing the whole root and re-importing only the paths the corpus did
-        // not ship keeps document↔record pairs consistent; where a name collides the pushed
-        // corpus wins and the stale copy stays out.
-        let stash = "/sdcard/Documents/.lomo-perf-stash";
-        self.shell_script(&format!(
-            "rm -rf '{stash}' && if [ -d '{device_root}' ]; then mv '{device_root}' '{stash}'; fi"
-        ))?;
-        let mut push = Command::new(self.adb);
-        push.arg("-s")
-            .arg(self.serial)
-            .arg("push")
-            .arg(corpus_dir.as_os_str())
-            .arg(device_root);
-        run(&mut push).with_context(|| {
-            format!("adb push {} -> {device_root} failed", corpus_dir.display())
-        })?;
-        // The manifest is a host-side evidence file, not workspace content.
-        self.shell(&[
-            "rm",
-            "-f",
-            &format!("{device_root}/corpus-manifest.v1.json"),
-        ])?;
-        // Re-import every stashed path the push did not land — `.lomo` plus any document the
-        // app itself wrote between runs. `find`+`mv` per path keeps corpus bytes canonical on
-        // collisions instead of `cp -rn`'s unpredictable directory merge.
-        // `shell_script` rejects double quotes, and every staged path (`lomo-perf-device`,
-        // dated `.md`, `.lomo` records, `media/img/att-*.jpg`) is space-free by
-        // construction — the corpus generator and the app both write identifier-safe
-        // names — so the bare expansions here stay word-safe.
-        self.shell_script(&format!(
-            "if [ -d '{stash}' ]; then cd '{stash}' && find . -mindepth 1 \\( -type f -o -type l \\) | while read -r f; do dest={device_root}/${{f#./}}; if [ ! -e $dest ]; then mkdir -p $(dirname $dest) && mv $f $dest; fi; done && cd / && rm -rf '{stash}'; fi"
-        ))?;
-        let entries = self.shell_count(&format!("ls '{device_root}' | wc -l"))?;
-        ensure!(
-            entries > 0,
-            "adb push landed no files under {device_root} on {}",
-            self.serial
-        );
-        crate::util::emit_stderr(format_args!(
-            "xtask: pushed corpus to {device_root} ({entries} top-level entries)"
-        ));
-        Ok(())
-    }
-
-    /// Direct-backend staging: `adb push` to the shell-writable `/data/local/tmp`, relax read
-    /// bits, then `run-as` copy into the app-private `files/` root (debuggable builds only).
-    fn push_to_direct_root(&self, corpus_dir: &Path, app_root: &str) -> Result<()> {
-        let staging = "/data/local/tmp/lomo-perf-corpus";
-        self.shell(&["rm", "-rf", staging])?;
-        let mut push = Command::new(self.adb);
-        push.arg("-s")
-            .arg(self.serial)
-            .arg("push")
-            .arg(corpus_dir.as_os_str())
-            .arg(staging);
-        run(&mut push)
-            .with_context(|| format!("adb push {} -> {staging} failed", corpus_dir.display()))?;
-        self.shell(&["chmod", "-R", "a+rX", staging])?;
-        // `run-as` resolves the app-private files dir; the compound copy is one quoted
-        // `sh -c` statement (see `script_arg` — adb does not preserve `-c` boundaries).
-        self.run_as_script(&format!(
-            "rm -rf '{app_root}' && mkdir -p '{app_root}' && cp -R '{staging}/.' '{app_root}/' && rm -f '{app_root}/corpus-manifest.v1.json'"
-        ))
-        .with_context(|| {
-            format!("run-as copy into {app_root} failed — direct injection needs a debuggable build")
-        })?;
-        let entries = self.run_as_count(&format!("ls '{app_root}' | wc -l"))?;
-        ensure!(
-            entries > 0,
-            "run-as copy landed no files under {app_root} on {}",
-            self.serial
-        );
-        self.shell(&["rm", "-rf", staging])?;
-        crate::util::emit_stderr(format_args!(
-            "xtask: staged corpus into {app_root} ({entries} top-level entries)"
-        ));
-        Ok(())
-    }
-
     /// One instrumented `LomoMacrobenchmark#<method>` invocation — used for scenario methods
     /// (which emit `*-benchmarkData.json`) and for `prepareWorkspace` (a pure `UIAutomator`
     /// driver that emits none). Instrumentation args map to
@@ -1293,25 +1227,27 @@ impl DeviceRun<'_> {
     fn run_harness_method(&self, method: &str, args: &[(&str, &str)]) -> Result<()> {
         let mut command = Command::new(self.gradle);
         command
+            .env("ANDROID_SERIAL", self.serial)
             .current_dir(self.workspace.root.join(BENCHMARK_MODULE))
             .args(["connectedDebugAndroidTest", "--console=plain"])
             .arg(format!(
                 "-Pandroid.testInstrumentationRunnerArguments.class={BENCHMARK_CLASS}#{method}"
             ));
-        command.arg(format!(
-            "-Pandroid.testInstrumentationRunnerArguments.measurementChannel={}",
-            android::benchmark_channel(self.frame_timeline)
-        ));
+        let mode = args
+            .iter()
+            .find_map(|(key, value)| (*key == "compilationMode").then_some(*value));
+        android::configure_benchmark_measurement(&mut command, self.frame_timeline, mode);
         if self.options.planes.contains(&DevicePerfPlane::System)
-            && BenchmarkScenario::DEVICE_CUJ
-                .iter()
-                .any(|scenario| scenario.name() == method)
+            && BenchmarkScenario::parse(method).is_some_and(BenchmarkScenario::is_device_cuj)
         {
             command.arg(format!(
                 "-Pandroid.testInstrumentationRunnerArguments.systemScenario={method}"
             ));
         }
         for (key, value) in args {
+            if *key == "compilationMode" {
+                continue;
+            }
             command.arg(format!(
                 "-Pandroid.testInstrumentationRunnerArguments.{key}={value}"
             ));
@@ -1350,16 +1286,35 @@ impl DeviceRun<'_> {
                 runner_args.push(("workspaceName", DEFAULT_WORKSPACE_NAME));
             }
         }
-        self.run_harness_method(scenario.name(), &runner_args)
-            .and_then(|()| {
-                let raw = android::collect_benchmark_outputs(
-                    self.harness_build,
-                    self.report_dir,
-                    scenario.name(),
-                    self.options.trace,
-                )?;
-                android::summarize_benchmark_files(&raw, scenario.name())
-            })
+        let summary = self.measure_method(scenario, &runner_args, self.report_dir)?;
+        if scenario.is_main_launch() && !workspace_root.is_empty() {
+            ensure!(
+                summary
+                    .pointer("/metrics/launchToFirstCardFirstMs")
+                    .is_some(),
+                "{} did not present an indexed memo from the staged workspace",
+                scenario.name()
+            );
+        }
+        Ok(summary)
+    }
+
+    fn measure_method(
+        &self,
+        scenario: BenchmarkScenario,
+        arguments: &[(&str, &str)],
+        output: &Path,
+    ) -> Result<Value> {
+        let before = android::benchmark_artifact_snapshot(self.harness_build)?;
+        self.run_harness_method(scenario.name(), arguments)?;
+        let raw = android::collect_benchmark_outputs(
+            self.harness_build,
+            output,
+            scenario.name(),
+            self.options.trace,
+            &before,
+        )?;
+        android::measured_benchmark(self.adb, self.serial, &raw, scenario, self.frame_timeline)
     }
 
     /// `dumpsys gfxinfo <pkg> reset` before a scenario so the next dump only covers its frames.
@@ -1473,7 +1428,13 @@ impl DeviceRun<'_> {
         broadcast.push_str(" --es op ");
         broadcast.push_str(op);
         broadcast.push_str(" --es run ");
-        broadcast.push_str(run_name);
+        // Keep a stable label in the host report, but give the device an invocation-specific
+        // receipt. A delayed response from an earlier run cannot satisfy this request.
+        let started = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos();
+        let request = format!("probe-{}-{started}", std::process::id());
+        broadcast.push_str(&request);
         for (key, value) in extras {
             ensure!(
                 !value.contains('\''),
@@ -1483,31 +1444,22 @@ impl DeviceRun<'_> {
                 .write_fmt(format_args!(" --es {key} '{value}'"))
                 .map_err(|error| anyhow::anyhow!("probe broadcast assembly failed: {error}"))?;
         }
-        let remote = format!("files/perf-probe/{run_name}.json");
-        // A result file from an earlier invocation must never satisfy this probe's poll; a
-        // `run-as` failure here also means the result could never be pulled, so fail fast.
-        self.run_as_script(&format!("rm -f '{remote}'"))
-            .context("failed to clear stale perf probe result")?;
+        let remote = format!("files/perf-probe/{request}.json");
         self.run_as_script(&broadcast)
             .with_context(|| format!("perf probe broadcast {op} failed"))?;
         let deadline = Instant::now() + PROBE_TIMEOUT;
-        let mut found = false;
-        while Instant::now() < deadline {
-            let probe = self.run_as_script(&format!("test -f '{remote}' && echo ok"));
-            match probe {
-                Ok(out) if out.trim() == "ok" => {
-                    found = true;
-                    break;
-                }
-                Ok(_) | Err(_) => std::thread::sleep(PROBE_POLL),
+        let body = loop {
+            let result =
+                self.run_as_script(&format!("if [ -f '{remote}' ]; then cat '{remote}'; fi"))?;
+            if !result.is_empty() {
+                break result;
             }
-        }
-        ensure!(
-            found,
-            "perf probe {op} ({run_name}) produced no result file within {PROBE_TIMEOUT:?}"
-        );
-        let quoted = format!("'{remote}'");
-        let body = self.shell(&["run-as", BENCHMARK_TARGET_PACKAGE, "cat", &quoted])?;
+            ensure!(
+                Instant::now() < deadline,
+                "perf probe {op} ({run_name}) produced no result file within {PROBE_TIMEOUT:?}"
+            );
+            std::thread::sleep(PROBE_POLL);
+        };
         let document: Value = serde_json::from_str(&body)
             .with_context(|| format!("perf probe {run_name} returned invalid JSON: {body:?}"))?;
         let out_dir = self.report_dir.join("engine");
@@ -1515,16 +1467,82 @@ impl DeviceRun<'_> {
         let target = out_dir.join(format!("{run_name}.json"));
         fs::write(&target, &body)
             .with_context(|| format!("failed to archive {}", target.display()))?;
+        self.run_as_script(&format!("rm '{remote}'"))
+            .context("clean up archived perf receipt")?;
         ensure!(
-            document.get("status").and_then(Value::as_str) == Some("ok"),
-            "perf probe {run_name} reported failure: {body}"
+            document.get("schema").and_then(Value::as_str) == Some("lomo.perf-probe.v1")
+                && document.get("run").and_then(Value::as_str) == Some(&request)
+                && document.get("status").and_then(Value::as_str) == Some("ok")
+                && document.get("op").and_then(Value::as_str) == Some(op),
+            "perf probe {run_name} ({request}) did not produce a matching success receipt: {body}"
         );
         Ok(json!({
             "op": op,
             "run": run_name,
+            "request_id": request,
             "artifact": target,
             "result": document,
         }))
+    }
+
+    /// Walk successive cursors at the app's actual feed page size. The fixed 100-row walk
+    /// exhausted the 240-memo fixture in three samples, below the noise gate minimum.
+    fn measure_cursor_pages(&self, feed: &Value) -> Result<Value> {
+        let page_size = feed
+            .pointer("/result/facts/pageSize")
+            .and_then(Value::as_u64)
+            .filter(|size| *size > 0)
+            .context("feed probe did not report a positive page size")?;
+        let minimum = u64::try_from(MIN_NOISE_SAMPLES)?;
+        let seeded = self
+            .corpus
+            .as_ref()
+            .map(|_| {
+                self.verified_manifest()
+                    .map(|(manifest, _)| manifest.workload.memo_count)
+            })
+            .transpose()?;
+        let limit = seeded.map_or(minimum, |rows| rows.div_ceil(page_size));
+        ensure!(
+            limit >= minimum,
+            "corpus too small for {minimum} feed pages"
+        );
+        let probe = self.run_probe(
+            "paging",
+            &[
+                ("pages", &limit.to_string()),
+                ("pageSize", &page_size.to_string()),
+            ],
+            &format!("engine-cursor-{page_size}"),
+        )?;
+        let count = |field: &str| {
+            probe
+                .pointer(&format!("/result/facts/{field}"))
+                .and_then(Value::as_u64)
+                .with_context(|| format!("cursor probe missing {field}"))
+        };
+        let pages = count("pages")?;
+        let rows = count("itemsFetched")?;
+        let exhausted = probe
+            .pointer("/result/facts/exhausted")
+            .and_then(Value::as_bool)
+            .context("cursor probe missing exhaustion state")?;
+        let timings = probe
+            .pointer("/result/metrics/page_ms")
+            .and_then(Value::as_array)
+            .context("cursor probe missing page timings")?;
+        ensure!(
+            (1..=limit).contains(&pages) && u64::try_from(timings.len())? == pages,
+            "cursor probe reported {pages} pages for {} timings, expected at most {limit}",
+            timings.len()
+        );
+        ensure!(
+            rows.div_ceil(page_size) == pages
+                && (exhausted || (pages == limit && rows.is_multiple_of(page_size)))
+                && seeded.is_none_or(|expected| rows >= expected),
+            "incomplete cursor walk: {pages} pages of {page_size}, {rows} rows, exhausted={exhausted}"
+        );
+        Ok(probe)
     }
 
     /// Engine plane probes over the active workspace session: idle rebuilds, a dirty rebuild
@@ -1546,19 +1564,13 @@ impl DeviceRun<'_> {
             .context("system clock before unix epoch")?
             .as_millis()
             .to_string();
+        let feed = self.run_probe("paging_prod", &[("samples", "30")], "engine-paging-prod")?;
+        let cursors = self.measure_cursor_pages(&feed)?;
         let mut probes = vec![
-            self.run_probe(
-                "paging",
-                &[("pages", "5"), ("pageSize", "100")],
-                "engine-paging",
-            )?,
-            self.run_probe("paging_prod", &[("samples", "30")], "engine-paging-prod")?,
+            feed,
+            cursors,
             self.run_probe("search", &[("samples", "9")], "engine-search")?,
-            self.run_probe(
-                "search_prod",
-                &[("samples", "30"), ("pageSize", "20")],
-                "engine-search-prod",
-            )?,
+            self.run_probe("search_prod", &[("samples", "30")], "engine-search-prod")?,
             self.run_probe("ffi", &[("samples", "15")], "engine-ffi")?,
             self.run_probe(
                 "preview_render",
@@ -1613,33 +1625,25 @@ impl DeviceRun<'_> {
 
     /// Supplies one bounded corpus fixture; the app owns per-sample temp copies and leases.
     fn run_media_stage_probe(&self) -> Result<Value> {
+        let image = lomo_feasibility::device_image_paths()
+            .next()
+            .context("device corpus has no image to stage")?;
         let source = self
             .workspace
             .corpora_dir()
-            .join("device-perf-device/media/img/att-0000.jpg");
-        let staging = "/data/local/tmp/lomo-perf-media-source.jpg";
-        let mut push = Command::new(self.adb);
-        push.arg("-s")
-            .arg(self.serial)
-            .arg("push")
-            .arg(&source)
-            .arg(staging);
-        run(&mut push).context("push corpus media probe source")?;
-        let outcome = self.run_probe(
-            "media_stage",
-            &[("samples", "5"), ("sourcePath", staging)],
-            "engine-media-stage",
-        );
-        let cleanup = self
-            .shell(&["rm", "-f", staging])
-            .context("remove media probe source");
-        match (outcome, cleanup) {
-            (Ok(probe), Ok(_)) => Ok(probe),
-            (Err(error), Ok(_)) | (Ok(_), Err(error)) => Err(error),
-            (Err(error), Err(cleanup)) => {
-                Err(error.context(format!("source cleanup also failed: {cleanup:#}")))
-            }
-        }
+            .join("device-perf-device")
+            .join(image);
+        self.with_uploaded_fixture(&source, "media.jpg", |stage| {
+            self.shell(&["chmod", "-R", "a+rX", stage])?;
+            self.run_probe(
+                "media_stage",
+                &[
+                    ("samples", "5"),
+                    ("sourcePath", &format!("{stage}/media.jpg")),
+                ],
+                "engine-media-stage",
+            )
+        })
     }
 
     /// P5 sync plane: fixture bind → `adb reverse` → per-backend `sync_cycle` probes →
@@ -1647,7 +1651,7 @@ impl DeviceRun<'_> {
     /// git uses a seeded `file://` bare remote inside app-private files. LAN is a declared
     /// restriction — never probed, never omitted.
     fn sync_plane(&mut self) -> Value {
-        match self.sync_plane_inner() {
+        match self.with_sync_fixture(|device, fixture| Ok(device.sync_measure(fixture))) {
             Ok(block) => block,
             Err(error) => {
                 self.failures.push(format!("sync: {error:#}"));
@@ -1656,7 +1660,10 @@ impl DeviceRun<'_> {
         }
     }
 
-    fn sync_plane_inner(&mut self) -> Result<Value> {
+    fn with_sync_fixture(
+        &mut self,
+        measure: impl FnOnce(&mut Self, &HttpSyncFixture) -> Result<Value>,
+    ) -> Result<Value> {
         let fixture = HttpSyncFixture::start().context("sync fixture failed to start")?;
         let port = fixture.port();
         let mut reverse = Command::new(self.adb);
@@ -1664,6 +1671,7 @@ impl DeviceRun<'_> {
             .arg("-s")
             .arg(self.serial)
             .arg("reverse")
+            .arg("--no-rebind")
             .arg(format!("tcp:{port}"))
             .arg(format!("tcp:{port}"));
         run(&mut reverse)
@@ -1673,7 +1681,7 @@ impl DeviceRun<'_> {
         ));
         // Teardown must run however the measurement went — a leftover reverse mapping would
         // poison the next run's port choice.
-        let block = self.sync_measure(&fixture, port);
+        let block = measure(self, &fixture);
         let mut teardown = Command::new(self.adb);
         teardown
             .arg("-s")
@@ -1686,7 +1694,7 @@ impl DeviceRun<'_> {
                 "sync/teardown: adb reverse --remove tcp:{port}: {error:#}"
             ));
         }
-        Ok(block)
+        block
     }
 
     /// Executes the per-backend probe matrix against the live fixture + git remote.
@@ -1699,7 +1707,8 @@ impl DeviceRun<'_> {
     /// equivalent of the app's disconnect — so every backend measures a real first cycle
     /// instead of re-reporting the durable fence. The reset is declared per leg as
     /// `syncStateReset` and never touches user documents.
-    fn sync_measure(&mut self, fixture: &HttpSyncFixture, port: u16) -> Value {
+    fn sync_measure(&mut self, fixture: &HttpSyncFixture) -> Value {
+        let port = fixture.port();
         let workspace = direct_workspace_root();
         let mut backends = serde_json::Map::new();
 
@@ -1724,6 +1733,7 @@ impl DeviceRun<'_> {
                 ("identity", DAV_USERNAME.to_owned()),
                 ("secret", DAV_PASSWORD.to_owned()),
             ]),
+            |device| device.verify_documents(&fixture.webdav_files(), ""),
         );
         backends.insert("webdav".to_owned(), webdav);
 
@@ -1739,27 +1749,30 @@ impl DeviceRun<'_> {
                 ("prefix", "ws/".to_owned()),
                 ("region", S3_REGION.to_owned()),
             ]),
+            |device| device.verify_documents(&fixture.s3_files(), "ws/"),
         );
         backends.insert("s3".to_owned(), s3);
 
-        let git = match self.stage_git_remote() {
-            Ok((endpoint, head)) => {
-                let mut block = self.sync_backend(
-                    fixture,
-                    "git",
-                    &extras(&[
-                        ("backend", "git".to_owned()),
-                        ("endpoint", endpoint),
-                        ("branch", GIT_BRANCH.to_owned()),
-                        ("authorName", "lomo-perf".to_owned()),
-                        ("authorEmail", "perf@lomo.device".to_owned()),
-                    ]),
-                );
-                set_json_field(&mut block, "seeded_head", json!(head));
-                block
-            }
+        let git = match self.with_git_remote(|device, path, head| {
+            let endpoint = format!("file:///data/user/0/{BENCHMARK_TARGET_PACKAGE}/{path}");
+            let mut block = device.sync_backend(
+                fixture,
+                "git",
+                &extras(&[
+                    ("backend", "git".to_owned()),
+                    ("endpoint", endpoint),
+                    ("branch", GIT_BRANCH.to_owned()),
+                    ("authorName", "lomo-perf".to_owned()),
+                    ("authorEmail", "perf@lomo.device".to_owned()),
+                ]),
+                |device| device.verify_git_publication(path, head),
+            );
+            set_json_field(&mut block, "seeded_head", json!(head));
+            block
+        }) {
+            Ok(block) => block,
             Err(error) => {
-                self.failures.push(format!("sync/git-seed: {error:#}"));
+                self.failures.push(format!("sync/git-remote: {error:#}"));
                 json!({"backend": "git", "status": "failed", "error": format!("{error:#}")})
             }
         };
@@ -1770,7 +1783,7 @@ impl DeviceRun<'_> {
             json!({
                 "status": "restricted",
                 "emulator_limited": true,
-                "note": "NSD/multicast is isolated by the emulator virtual router — pairing/discovery lifecycle is exercised host-side; real LAN discovery needs two physical devices and is declared emulator_limited, never synthesized",
+                "note": "This probe has no peer. Run the Android @lan_pair scenario with two devices on a shared network to verify discovery, pairing and transfer.",
             }),
         );
 
@@ -1803,6 +1816,7 @@ impl DeviceRun<'_> {
         fixture: &HttpSyncFixture,
         backend: &str,
         extras: &[(String, String)],
+        verify: impl FnOnce(&Self) -> Result<Value>,
     ) -> Value {
         let before = fixture.stats();
         let refs: Vec<(&str, &str)> = extras
@@ -1810,7 +1824,25 @@ impl DeviceRun<'_> {
             .map(|(key, value)| (key.as_str(), value.as_str()))
             .collect();
         let run_name = format!("sync-{backend}");
-        let outcome = self.run_probe("sync_cycle", &refs, &run_name);
+        let outcome = self
+            .run_probe("sync_cycle", &refs, &run_name)
+            .and_then(|mut probe| {
+                fixture.check_health()?;
+                let verified = verify(self)?;
+                let count = verified
+                    .get("verified_documents")
+                    .and_then(Value::as_u64)
+                    .context("missing remote document count")?;
+                ensure!(
+                    probe
+                        .pointer("/result/facts/cycleStatus/localEntryCount")
+                        .and_then(Value::as_u64)
+                        == Some(count),
+                    "{backend} sync inventory differs from the {count} staged Markdown documents"
+                );
+                set_json_field(&mut probe, "remote_verification", verified);
+                Ok(probe)
+            });
         let delta = stats_delta(&before, &fixture.stats());
         let mut block = match outcome {
             Ok(probe) => {
@@ -1835,44 +1867,39 @@ impl DeviceRun<'_> {
         block
     }
 
-    /// Host-seeds a bare git remote with real commits, then lands it in app-private files
-    /// (`/data/user/0/<pkg>/files/{GIT_REMOTE_DIR}`) for the `file://` endpoint leg.
-    fn stage_git_remote(&self) -> Result<(String, String)> {
-        let host_root = self.report_dir.join("sync").join("git");
-        if host_root.exists() {
-            fs::remove_dir_all(&host_root)
-                .with_context(|| format!("failed to reset {}", host_root.display()))?;
-        }
+    /// Scope the bare Git remote to a freshly allocated app-private directory.
+    fn with_git_remote(
+        &mut self,
+        measure: impl FnOnce(&mut Self, &str, &str) -> Value,
+    ) -> Result<Value> {
+        const PREFIX: &str = "files/lomo-perf-git.";
+        let host_root = self.report_dir.join("sync/git");
         let bare = host_root.join("remote.git");
         let seed = host_root.join("seed");
-        fs::create_dir_all(&host_root)
-            .with_context(|| format!("failed to create {}", host_root.display()))?;
-        let body = "- 12:00:00\nseeded remote document for the device sync pull leg\n";
-        let head = seed_device_git_remote(&bare, &seed, &[(GIT_SEED_DOC, body.as_bytes())])
-            .context("git remote seeding failed")?;
-        let staging = "/data/local/tmp/lomo-perf-git.git";
-        self.shell(&["rm", "-rf", staging])?;
-        let mut push = Command::new(self.adb);
-        push.arg("-s")
-            .arg(self.serial)
-            .arg("push")
-            .arg(&bare)
-            .arg(staging);
-        run(&mut push)
-            .with_context(|| format!("adb push {} -> {staging} failed", bare.display()))?;
-        self.shell(&["chmod", "-R", "a+rX", staging])?;
-        let app_remote = format!("files/{GIT_REMOTE_DIR}");
-        self.run_as_script(&format!(
-            "rm -rf '{app_remote}' && cp -R '{staging}' '{app_remote}'"
-        ))
-        .with_context(|| format!("run-as copy into {app_remote} failed"))?;
-        self.shell(&["rm", "-rf", staging])?;
-        let endpoint =
-            format!("file:///data/user/0/{BENCHMARK_TARGET_PACKAGE}/files/{GIT_REMOTE_DIR}");
-        crate::util::emit_stderr(format_args!(
-            "xtask: staged git remote ({GIT_SEED_DOC}, head={head}) at {endpoint}"
-        ));
-        Ok((endpoint, head))
+        let head =
+            seed_device_git_remote(&bare, &seed, &[(GIT_SEED_DOC, GIT_SEED_BODY.as_bytes())])
+                .context("git remote seeding failed")?;
+        let temp = self.run_as_script(&format!("mktemp -d {PREFIX}XXXXXX"))?;
+        let root = temp.trim();
+        ensure!(
+            root.strip_prefix(PREFIX).is_some_and(
+                |suffix| suffix.len() == 6 && suffix.bytes().all(|c| c.is_ascii_alphanumeric())
+            ),
+            "invalid app-private Git fixture path"
+        );
+        let remote = format!("{root}/remote.git");
+        let staged = self.with_uploaded_fixture(&bare, "payload", |stage| {
+            self.shell(&["chmod", "-R", "a+rX", stage])?;
+            self.run_as_script(&format!("cp -R '{stage}/payload' '{remote}'"))
+                .context("run-as copy into bare Git fixture")
+        });
+        let result = staged.map(|_| measure(self, &remote, &head));
+        let cleanup = self.run_as_script(&format!("rm -rf '{root}'"));
+        match (result, cleanup) {
+            (Err(error), Err(cleanup)) => Err(error.context(format!("Git cleanup: {cleanup:#}"))),
+            (outcome, Ok(_)) => outcome,
+            (Ok(_), Err(error)) => Err(error.context("remove Git fixture")),
+        }
     }
 
     fn shell(&self, args: &[&str]) -> Result<String> {
@@ -1884,7 +1911,7 @@ impl DeviceRun<'_> {
     /// `["sh", "-c", stmt]` would let the remote `sh -c` capture only the first word and
     /// leak `|`/`&&` to the outer shell (running `ls` on `/`, counting the wrong dir).
     fn shell_script(&self, statement: &str) -> Result<String> {
-        self.shell(&["sh", "-c", &script_arg(statement)?])
+        self.shell(&["sh", "-c", &script_arg(statement)])
     }
 
     /// `run-as <pkg> sh -c <statement>` — the statement needs the same remote-token
@@ -1895,33 +1922,15 @@ impl DeviceRun<'_> {
             BENCHMARK_TARGET_PACKAGE,
             "sh",
             "-c",
-            &script_arg(statement)?,
+            &script_arg(statement),
         ])
-    }
-
-    fn shell_count(&self, statement: &str) -> Result<u64> {
-        let out = self.shell_script(statement)?;
-        out.trim()
-            .parse()
-            .with_context(|| format!("shell count unparsable: {out:?}"))
-    }
-
-    fn run_as_count(&self, statement: &str) -> Result<u64> {
-        let out = self.run_as_script(statement)?;
-        out.trim()
-            .parse()
-            .with_context(|| format!("run-as count unparsable: {out:?}"))
     }
 }
 
-/// Wraps a device `sh -c` statement in a double-quoted token so it survives `adb shell`'s
-/// argv join as one remote word. Statements may embed single quotes but never `"`.
-fn script_arg(statement: &str) -> Result<String> {
-    ensure!(
-        !statement.contains('"'),
-        "device shell statement must not contain a double quote: {statement:?}"
-    );
-    Ok(format!("\"{statement}\""))
+/// Quote the entire inner script as one word. The outer adb shell must not expand
+/// variables, globs or command substitutions before `run-as` establishes the app UID.
+fn script_arg(statement: &str) -> String {
+    format!("'{}'", statement.replace('\'', "'\\''"))
 }
 
 /// Finds the `*{kind}.txt` artifact inside this run's collected profile outputs.
@@ -2003,15 +2012,19 @@ fn harness_failure_excerpt(harness_build: &Path, method: &str) -> Option<String>
         // that single line carries the assertion (e.g. `java.lang.NullPointerException:
         // tasks list never materialized …`). Cap the excerpt so the report stays a one-
         // line summary — the full stack remains in the logcat artifact on disk.
-        let marker = "----- begin exception -----";
-        let start = text.find(marker)? + marker.len();
-        let tail: String = text.chars().skip(start).collect();
-        let excerpt = tail
-            .lines()
-            .map(str::trim)
-            .find(|line| !line.is_empty())
-            .map(|line| line.chars().take(240).collect::<String>())?;
-        return Some(excerpt);
+        if let Some((_, tail)) = text.split_once("----- begin exception -----")
+            && let Some(error) = tail
+                .lines()
+                .find_map(|line| line.split_once("TestRunner: "))
+        {
+            return Some(error.1.trim().chars().take(240).collect());
+        }
+        if let Some(reason) = text.lines().rev().find(|line| {
+            line.contains("lowmemorykiller: Kill 'com.lomo.")
+                || line.contains("INSTRUMENTATION_FAILED")
+        }) {
+            return Some(reason.chars().take(240).collect());
+        }
     }
     None
 }
@@ -2169,6 +2182,10 @@ fn engine_probe_metrics(probes: &[Value]) -> Result<BTreeMap<String, Vec<f64>>> 
             .and_then(Value::as_str)
             .filter(|name| !name.is_empty())
             .context("engine probe missing run name")?;
+        ensure!(
+            probe.pointer("/result/status").and_then(Value::as_str) == Some("ok"),
+            "engine probe {run} did not complete successfully"
+        );
         let values = probe
             .get("result")
             .and_then(|result| result.get("metrics"))
@@ -2199,7 +2216,8 @@ fn engine_probe_metrics(probes: &[Value]) -> Result<BTreeMap<String, Vec<f64>>> 
 ///
 /// Missing history is a first run; malformed history and samples are errors. Untouched
 /// backend/metric entries survive updates. Deltas beyond 15% or fewer than five samples
-/// remain diagnostic `inconclusive` verdicts, never product regression claims.
+/// remain diagnostic `inconclusive` verdicts. Only sufficiently sampled metrics can
+/// establish or replace a comparison baseline.
 ///
 /// # Errors
 /// Returns invalid input and baseline read/write errors without replacing prior history.
@@ -2214,6 +2232,7 @@ pub fn engine_noise_gate(
     let history = baseline.backends.entry(backend).or_default();
     let mut metrics = serde_json::Map::new();
     let mut inconclusive = Vec::new();
+    let mut updated = false;
     for (key, values) in samples {
         let p50 = percentile(&values, 50);
         let p95 = percentile(&values, 95);
@@ -2240,13 +2259,18 @@ pub fn engine_noise_gate(
                 "baseline_p50": baseline_p50, "rel_delta": rel_delta, "verdict": verdict,
             }),
         );
-        history.insert(key, EngineMetricBaseline { p50, p95 });
+        if values.len() >= MIN_NOISE_SAMPLES {
+            history.insert(key, EngineMetricBaseline { p50, p95 });
+            updated = true;
+        }
     }
-    let temporary = baseline_path.with_extension("partial");
-    fs::write(&temporary, serde_json::to_vec_pretty(&baseline)?)
-        .with_context(|| format!("write engine baseline {}", temporary.display()))?;
-    fs::rename(&temporary, baseline_path)
-        .with_context(|| format!("publish engine baseline {}", baseline_path.display()))?;
+    if updated {
+        let temporary = baseline_path.with_extension("partial");
+        fs::write(&temporary, serde_json::to_vec_pretty(&baseline)?)
+            .with_context(|| format!("write engine baseline {}", temporary.display()))?;
+        fs::rename(&temporary, baseline_path)
+            .with_context(|| format!("publish engine baseline {}", baseline_path.display()))?;
+    }
     Ok(json!({
         "threshold": NOISE_THRESHOLD, "min_samples": MIN_NOISE_SAMPLES,
         "baseline": baseline_path, "backend": backend.name(), "schema_version": 2,

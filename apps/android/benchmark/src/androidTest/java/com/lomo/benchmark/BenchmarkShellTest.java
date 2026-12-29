@@ -8,10 +8,9 @@ import java.io.IOException;
 import org.junit.Test;
 
 /**
- * Behavior Contract: benchmark setup interprets shell syntax and rejects command failure.
+ * benchmark setup interprets shell syntax and rejects command failure.
  * Given a quoted filename and redirection, writing then reading preserves exact bytes.
  * Given nonzero exit, the boundary throws before any performance sample is admitted.
- * RED/GREEN: benchmark-shell-red.log / benchmark-shell-green.log on API 35 redroid.
  * Excludes: product file access and benchmark timing assertions.
  */
 public class BenchmarkShellTest {
@@ -31,5 +30,12 @@ public class BenchmarkShellTest {
         IOException failure = assertThrows(IOException.class,
                 () -> LomoMacrobenchmark.shellText("exit 7"));
         assertTrue(failure.getMessage().contains("7"));
+    }
+
+    @Test
+    public void debugAppCommandsReturnEvidenceAndPropagateFailures() {
+        assertEquals("observed", LomoMacrobenchmark.runAsTarget("test -d files; echo observed"));
+        assertThrows(IllegalStateException.class,
+                () -> LomoMacrobenchmark.runAsTarget("false; echo unexpected"));
     }
 }

@@ -9,7 +9,7 @@ import java.io.File
 import java.nio.file.Files
 
 /*
- * Behavior Contract: measure real staged-temp adoption and stage-lease lifecycle.
+ * Measure real staged-temp adoption and stage-lease lifecycle.
  * Given an existing bounded media fixture, when a sample runs, then a fresh app-cache copy is
  * consumed by the production media stage registry and its uniquely owned incoming lease is
  * released. The registry owns the stage root; no scratch ledger or fabricated media identity.

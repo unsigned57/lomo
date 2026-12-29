@@ -8,7 +8,7 @@ mod tests {
 
     fn probes(samples: &Value) -> Vec<Value> {
         vec![json!({"run": "engine-rebuild-idle", "result": {
-            "metrics": {"reconcile_ms": samples}
+            "status": "ok", "metrics": {"reconcile_ms": samples}
         }})]
     }
 
@@ -75,7 +75,7 @@ mod tests {
             &probes(&json!([200, 200, 200, 200, 200])),
         )?;
         let other = vec![json!({"run": "engine-search", "result": {
-            "metrics": {"search_ms": [1, 1, 1, 1, 1]}
+            "status": "ok", "metrics": {"search_ms": [1, 1, 1, 1, 1]}
         }})];
         engine_noise_gate(&path, DeviceBackend::Saf, &other)?;
         let next = engine_noise_gate(
@@ -104,6 +104,26 @@ mod tests {
             &probes(&json!([30, 30, 30, 30, 30])),
         )?;
         ensure!(metric(&changed, "verdict")? == "inconclusive");
+        Ok(())
+    }
+
+    #[test]
+    fn short_traversals_cannot_supply_or_replace_a_comparison_baseline() -> Result<()> {
+        let temporary = tempfile::tempdir()?;
+        let path = temporary.path().join("baseline.json");
+        let measure =
+            |timings: Value| engine_noise_gate(&path, DeviceBackend::Direct, &probes(&timings));
+        ensure!(metric(&measure(json!([90, 90, 90]))?, "verdict")? == "inconclusive");
+        let full = measure(json!([10, 10, 10, 10, 10]))?;
+        ensure!(metric(&full, "verdict")? == "no_baseline");
+        let before = fs::read(&path)?;
+        let partial = measure(json!([40, 50, 60]))?;
+        ensure!(metric(&partial, "p50")? == 50.0);
+        ensure!(metric(&partial, "verdict")? == "inconclusive");
+        ensure!(fs::read(&path)? == before);
+        let next = measure(json!([10, 10, 10, 10, 10]))?;
+        ensure!(metric(&next, "baseline_p50")? == 10.0);
+        ensure!(metric(&next, "verdict")? == "within_threshold");
         Ok(())
     }
 
@@ -147,7 +167,10 @@ mod tests {
             probes(&json!([])),
             probes(&json!([1, "invalid", 3])),
             probes(&json!([-1, 2, 3])),
-            vec![json!({"run": "broken", "result": {}})],
+            vec![json!({"run": "broken", "result": {"status": "ok"}})],
+            vec![json!({"run": "aborted", "result": {
+                "status": "error", "metrics": {"ms": [1, 2, 3]}
+            }})],
             vec![json!({"result": {"metrics": {"ms": [1, 2, 3]}}})],
             [
                 probes(&json!([1, 1, 1, 1, 1])),

@@ -11,7 +11,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 /*
- * Behavior Contract: measure real workspace activation/reconcile, then validate its projection.
+ * Measure real workspace activation/reconcile, then validate its projection.
  * Given two distinct corpus roots, activation uses the production journaled switch and rejects
  * an already-active root. Reconcile requires the named active root. Both require Ready, exact
  * memo/task cardinality, and the expected corpus marker in a hydrated memo before publishing.

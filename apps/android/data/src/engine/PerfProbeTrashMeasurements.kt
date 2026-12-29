@@ -13,7 +13,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 /*
- * Behavior Contract: time trash/restore/empty-trash through the production session.
+ * Time trash/restore/empty-trash through the production session.
  * Given a ready corpus, when a sample runs, then two newly created probe identities alone are
  * trashed and cleared via session_empty_trash, and one is restored/retrashed first. Existing trash
  * is never present when empty_trash runs; any unexpected resident fails closed before deleting.

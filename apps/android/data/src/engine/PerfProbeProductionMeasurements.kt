@@ -2,10 +2,11 @@ package com.lomo.data.engine
 
 import android.content.Intent
 import android.os.Debug
-import com.lomo.data.engine.store.DEFAULT_STORE_PAGING_SIZE
 import com.lomo.data.engine.store.toDomainMemo
 import com.lomo.data.engine.store.toStoreSummary
 import com.lomo.domain.model.MemoContentKind
+import com.lomo.domain.model.markdown.MarkdownRenderDocument
+import com.lomo.domain.repository.DEFAULT_MEMO_PAGE_SIZE
 import com.lomo.nativebridge.SessionSearchMode
 import com.lomo.nativebridge.SessionSearchOutcome
 import com.lomo.nativebridge.SessionSearchRequest
@@ -28,7 +29,7 @@ import org.json.JSONObject
 internal suspend fun EnginePerfProbe.pagingProduction(intent: Intent, run: String): JSONObject {
     requireReadySession()
     val samples = intent.probeCount("samples", DEFAULT_PROD_SAMPLES)
-    val pageSize = intent.probeCount("pageSize", DEFAULT_STORE_PAGING_SIZE, LIST_PAGE_SIZE)
+    val pageSize = intent.probeCount("pageSize", DEFAULT_MEMO_PAGE_SIZE, LIST_PAGE_SIZE)
     val query = defaultFeedQuery()
     val firstTimes = JSONArray()
     val nextTimes = JSONArray()
@@ -109,7 +110,7 @@ private data class ProductionPageFacts(
 internal suspend fun EnginePerfProbe.searchProduction(intent: Intent, run: String): JSONObject {
     requireReadySession()
     val samples = intent.probeCount("samples", DEFAULT_PROD_SAMPLES)
-    val pageSize = intent.probeCount("pageSize", PRODUCTION_PAGE_SIZE, LIST_PAGE_SIZE)
+    val pageSize = intent.probeCount("pageSize", DEFAULT_MEMO_PAGE_SIZE, LIST_PAGE_SIZE)
     val text = intent.getStringExtra("text") ?: SEARCH_TEXT
     val startEpoch = resolveNextSearchEpoch(text, pageSize)
     val times = JSONArray()
@@ -161,13 +162,12 @@ internal suspend fun EnginePerfProbe.searchProduction(intent: Intent, run: Strin
 /**
  * Every card preview of one production page rendered through batched `sessionRenderMemoPreviews`.
  *
- * Also measures smaller batch sizes (2 and 4) for diagnostic comparison in `facts` while keeping
- * `preview_render_20_ms` tied to the configured production batch size (8).
+ * Compare two smaller batches in `facts`. The primary measurement uses the cache's batch limit.
  */
 internal suspend fun EnginePerfProbe.previewRender(intent: Intent, run: String): JSONObject {
     requireReadySession()
     val samples = intent.probeCount("samples", DEFAULT_PROD_SAMPLES)
-    val count = intent.probeCount("count", DEFAULT_LEADING_PREVIEW_WINDOW, LIST_PAGE_SIZE)
+    val count = intent.probeCount("count", DEFAULT_MEMO_PAGE_SIZE, LIST_PAGE_SIZE)
     val page = session.queryMemos(defaultFeedQuery(), null, count.toUInt(), null, false)
     check(page.items.isNotEmpty()) { "preview_render requires populated memos" }
     val requests =
@@ -183,14 +183,14 @@ internal suspend fun EnginePerfProbe.previewRender(intent: Intent, run: String):
     val allocatedBefore = allocatedBytes()
     repeat(samples) {
         val t0 = System.nanoTime()
-        val facts = runPreviewRenderBatch(requests, expectedLengths, PREVIEW_RENDER_FFI_BATCH_SIZE)
+        val facts = runPreviewRenderBatch(requests, expectedLengths, PREVIEW_BATCH_LIMIT)
         times.put(elapsedMs(t0))
         check(expected == null || expected == facts) { "preview_render output drifted across samples" }
         expected = facts
     }
     val allocated = allocatedBytes() - allocatedBefore
     val facts = checkNotNull(expected) { "preview_render produced no samples" }
-    val batch8Calls = requests.chunked(PREVIEW_RENDER_FFI_BATCH_SIZE).size
+    val productionCalls = requests.chunked(PREVIEW_BATCH_LIMIT).size
     val batch2P50Ms =
         measureBatchP50(requests, expectedLengths, batchSize = SMALL_PREVIEW_RENDER_BATCH, samples = samples)
     val batch4P50Ms =
@@ -198,7 +198,7 @@ internal suspend fun EnginePerfProbe.previewRender(intent: Intent, run: String):
     val floorTimes = JSONArray()
     repeat(samples) {
         val t0 = System.nanoTime()
-        repeat(batch8Calls) { session.renderMarkdown(RENDER_FLOOR_BODY) }
+        repeat(productionCalls) { session.renderMarkdown(RENDER_FLOOR_BODY) }
         floorTimes.put(elapsedMs(t0))
     }
     return okPayload(run, "preview_render").apply {
@@ -213,8 +213,8 @@ internal suspend fun EnginePerfProbe.previewRender(intent: Intent, run: String):
             JSONObject()
                 .put("samples", samples)
                 .put("memoCount", requests.size)
-                .put("ffiCallsPerSample", batch8Calls)
-                .put("ffiBatchSize", PREVIEW_RENDER_FFI_BATCH_SIZE)
+                .put("ffiCallsPerSample", productionCalls)
+                .put("ffiBatchSize", PREVIEW_BATCH_LIMIT)
                 .put("sourceBytesSent", 0L)
                 .put("batch2Calls", requests.chunked(SMALL_PREVIEW_RENDER_BATCH).size)
                 .put("batch4Calls", requests.chunked(MEDIUM_PREVIEW_RENDER_BATCH).size)
@@ -238,7 +238,7 @@ private fun EnginePerfProbe.runPreviewRenderBatch(
     var plainTextLength = 0L
     var offset = 0
     for (chunk in requests.chunked(chunkSize)) {
-        val outcomes = session.sessionRenderMemoPreviews(chunk, PREVIEW_RENDER_SCHEMA_V1)
+        val outcomes = session.sessionRenderMemoPreviews(chunk, MarkdownRenderDocument.SCHEMA_VERSION)
         check(outcomes.size == chunk.size) { "preview_render batch size mismatch" }
         outcomes.forEach { outcome ->
             val rendered = outcome as? com.lomo.nativebridge.SessionMemoPreviewOutcome.Rendered
@@ -274,8 +274,6 @@ private fun EnginePerfProbe.measureBatchP50(
 private const val RENDER_FLOOR_BODY = "x"
 private const val SMALL_PREVIEW_RENDER_BATCH = 2
 private const val MEDIUM_PREVIEW_RENDER_BATCH = 4
-private const val PREVIEW_RENDER_FFI_BATCH_SIZE = 8
-private const val PREVIEW_RENDER_SCHEMA_V1 = 1u
 
 private data class PreviewRenderFacts(val nodes: Int, val attachments: Int, val plainTextLength: Long)
 
@@ -283,7 +281,7 @@ private data class PreviewRenderFacts(val nodes: Int, val attachments: Int, val 
 internal suspend fun EnginePerfProbe.galleryPaging(intent: Intent, run: String): JSONObject {
     requireReadySession()
     val samples = intent.probeCount("samples", DEFAULT_PROD_SAMPLES)
-    val pageSize = intent.probeCount("pageSize", DEFAULT_STORE_PAGING_SIZE, LIST_PAGE_SIZE)
+    val pageSize = intent.probeCount("pageSize", DEFAULT_MEMO_PAGE_SIZE, LIST_PAGE_SIZE)
     val times = JSONArray()
     var expectedIds: List<String>? = null
     var imageTargets = 0

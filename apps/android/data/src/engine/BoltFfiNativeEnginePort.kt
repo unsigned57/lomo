@@ -199,7 +199,14 @@ internal class BoltFfiNativeEnginePort(engine: LomoEngine, private val onClose: 
         startMemoId: String?,
         backward: Boolean,
     ): com.lomo.nativebridge.StoreMemoPage = withReadLease { engine ->
-        engine.queryMemos(query, cursor, pageSize, startMemoId, backward)
+        val section = when {
+            cursor == null -> "lomoMemoPageInitial"
+            backward -> "lomoMemoPagePrepend"
+            else -> "lomoMemoPageAppend"
+        }
+        traceEngineWork(section) {
+            engine.queryMemos(query, cursor, pageSize, startMemoId, backward)
+        }
     }
 
     override fun queryGalleryPage(
@@ -247,10 +254,14 @@ internal class BoltFfiNativeEnginePort(engine: LomoEngine, private val onClose: 
 
     override fun sessionSearch(
         request: com.lomo.nativebridge.SessionSearchRequest,
-    ): com.lomo.nativebridge.SessionSearchOutcome = withReadLease { engine -> engine.sessionSearch(request) }
+    ): com.lomo.nativebridge.SessionSearchOutcome = withReadLease { engine ->
+        traceEngineWork("lomoSearchPage") { engine.sessionSearch(request) }
+    }
 
     override fun sessionWarmupSearchIndex() {
-        withReadLease { engine -> engine.sessionWarmupSearchIndex() }
+        withReadLease { engine ->
+            traceEngineWork("lomoSearchWarmup") { engine.sessionWarmupSearchIndex() }
+        }
     }
 
     override fun sessionCheckProjectionIntegrityIfDue(): Boolean =

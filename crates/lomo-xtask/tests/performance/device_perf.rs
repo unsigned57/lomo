@@ -4,12 +4,129 @@ mod tests {
 
     use anyhow::{Context, Result, bail, ensure};
     use lomo_xtask::{
-        BenchmarkScenario, DeviceBackend, DeviceBoot, DevicePerfPlane, benchmark_channel,
-        collect_benchmark_outputs, frame_timeline_capable, parse_device_perf_args, repository_root,
+        BenchmarkScenario, DeviceBackend, DeviceBoot, DevicePerfPlane, benchmark_artifact_snapshot,
+        benchmark_channel, collect_benchmark_outputs, frame_timeline_capable,
+        parse_device_perf_args, repository_root,
     };
 
     fn args(tokens: &[&str]) -> Vec<String> {
         tokens.iter().map(|token| (*token).to_owned()).collect()
+    }
+
+    #[test]
+    fn targeted_cujs_preserve_selection_and_reject_empty_or_unrelated_runs() -> Result<()> {
+        let parsed = parse_device_perf_args(&args(&[
+            "cuj",
+            "--scenario",
+            "editorTypingAutosave",
+            "--scenario",
+            "galleryRevisit",
+        ]))?;
+        ensure!(
+            parsed.scenarios
+                == [
+                    BenchmarkScenario::EditorTypingAutosave,
+                    BenchmarkScenario::GalleryRevisit
+                ]
+        );
+        for invalid in [
+            &["cuj", "--scenario"][..],
+            &["cuj", "--scenario", "startup"][..],
+            &["engine", "--scenario", "drawer"][..],
+            &["cuj", "--scenario", "drawer", "--scenario", "drawer"][..],
+            &["cuj", "--backend", "direct", "--backend", "saf"][..],
+            &["cuj", "--corpus", "device", "--corpus", "device"][..],
+        ] {
+            ensure!(
+                parse_device_perf_args(&args(invalid)).is_err(),
+                "accepted {invalid:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn keyboard_and_photo_feed_require_explicit_benchmark_data() -> Result<()> {
+        for name in ["editorImeAutosave", "feedColdScroll", "feedRevisit"] {
+            ensure!(parse_device_perf_args(&args(&["cuj", "--scenario", name])).is_err());
+            ensure!(lomo_xtask::benchmark_scenarios(Some(&name.to_owned())).is_err());
+            let expected = BenchmarkScenario::parse(name).context("missing device journey")?;
+            ensure!(!BenchmarkScenario::ALL.contains(&expected));
+            ensure!(!BenchmarkScenario::DEVICE_CUJ.contains(&expected));
+            for backend in ["saf", "direct"] {
+                let options = parse_device_perf_args(&args(&[
+                    "cuj",
+                    "--corpus",
+                    "device",
+                    "--backend",
+                    backend,
+                    "--scenario",
+                    name,
+                ]))?;
+                ensure!(options.scenarios == [expected]);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn sync_ui_requires_a_writable_direct_workspace() -> Result<()> {
+        let mut selected = args(&["cuj", "--corpus", "device", "--backend", "direct"]);
+        for name in ["syncCenterOpen", "conflictDialogShow"] {
+            selected.extend(args(&["--scenario", name]));
+            for invalid in [
+                &["cuj", "--scenario", name][..],
+                &[
+                    "system",
+                    "--corpus",
+                    "device",
+                    "--backend",
+                    "saf",
+                    "--scenario",
+                    name,
+                ],
+                &["cuj", "--backend", "direct", "--scenario", name],
+            ] {
+                ensure!(
+                    parse_device_perf_args(&args(invalid)).is_err(),
+                    "accepted an idle sync screen for {invalid:?}"
+                );
+            }
+            ensure!(lomo_xtask::benchmark_scenarios(Some(&name.to_owned())).is_err());
+        }
+        let options = parse_device_perf_args(&selected)?;
+        ensure!(
+            options.scenarios
+                == [
+                    BenchmarkScenario::SyncCenterOpen,
+                    BenchmarkScenario::ConflictDialogShow
+                ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn background_publication_and_sweep_require_isolated_direct_corpus() -> Result<()> {
+        let direct = ["cuj", "--backend", "direct", "--corpus", "device"];
+        let mut selected = args(&direct);
+        for name in ["scrollDuringSync", "scrollDuringMediaSweep"] {
+            selected.extend(args(&["--scenario", name]));
+            for invalid in [
+                &["cuj", "--scenario", name][..],
+                &["system", "--corpus", "device", "--scenario", name],
+                &["cuj", "--backend", "direct", "--scenario", name],
+            ] {
+                ensure!(
+                    parse_device_perf_args(&args(invalid)).is_err(),
+                    "accepted {invalid:?}"
+                );
+            }
+        }
+        let options = parse_device_perf_args(&selected)?;
+        ensure!(options.scenarios == BenchmarkScenario::DIRECT_CUJ);
+        selected.extend(args(&["--scenario", "editorTypingAutosave"]));
+        ensure!(parse_device_perf_args(&selected).is_err());
+        Ok(())
     }
 
     // Given a deterministic corpus, workspace measurements are explicit and supported
@@ -139,6 +256,7 @@ mod tests {
                 .map_or(0, |span| span.as_nanos())
         ));
         let harness = root.join("harness");
+        let before = benchmark_artifact_snapshot(&harness)?;
         let output_dir = harness.join("outputs/connected_android_test_additional_output/device");
         fs::create_dir_all(&output_dir)
             .with_context(|| format!("create {}", output_dir.display()))?;
@@ -148,9 +266,14 @@ mod tests {
         )?;
 
         let mode_dir = root.join("report").join("profile").join("ab").join("none");
-        let collected = collect_benchmark_outputs(&harness, &mode_dir, "startup", false)?;
+        let collected = collect_benchmark_outputs(&harness, &mode_dir, "startup", false, &before)?;
+        let unchanged = benchmark_artifact_snapshot(&harness)?;
+        ensure!(
+            collect_benchmark_outputs(&harness, &mode_dir, "startup", false, &unchanged).is_err(),
+            "a skipped run must not claim the previous run of the same scenario"
+        );
         let landed = collected.len() == 1 && collected.iter().all(|path| path.is_file());
-        let _clean: std::io::Result<()> = fs::remove_dir_all(&root);
+        fs::remove_dir_all(&root)?;
         ensure!(
             landed,
             "the matching artifact must land under the created mode dir"
@@ -160,8 +283,11 @@ mod tests {
 
     #[test]
     fn trace_archival_preserves_binary_bytes_and_rejects_escape() -> Result<()> {
-        let root = std::env::temp_dir().join(format!("lomo-trace-contract-{}", std::process::id()));
-        let output = root.join("harness/outputs/connected_android_test_additional_output/device");
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let harness = root.join("harness");
+        let before = benchmark_artifact_snapshot(&harness)?;
+        let output = harness.join("outputs/connected_android_test_additional_output/device");
         fs::create_dir_all(&output)?;
         let trace = [0, 255, 128, 10, 0, 254];
         fs::write(output.join("iteration.perfetto-trace"), trace)?;
@@ -169,13 +295,13 @@ mod tests {
         let artifact = output.join("run-benchmarkData.json");
         let document = |filename: &str| {
             serde_json::json!({"benchmarks":[{
-                "name":"drawer", "className":"com.lomo.benchmark.LomoMacrobenchmark",
+                "name":"drawer", "className":"com.lomo.benchmark.LomoMacrobenchmark", "repeatIterations":1,
                 "profilerOutputs":[{"type":"PerfettoTrace","filename":filename}]
             }]})
             .to_string()
         };
         fs::write(&artifact, document("iteration.perfetto-trace"))?;
-        collect_benchmark_outputs(&root.join("harness"), &root.join("report"), "drawer", true)?;
+        collect_benchmark_outputs(&harness, &root.join("report"), "drawer", true, &before)?;
         ensure!(
             fs::read(root.join("report/traces/iteration.perfetto-trace"))? == trace,
             "binary trace must survive archival byte for byte"
@@ -185,13 +311,44 @@ mod tests {
                 == "live renderer snapshot",
             "system artifacts must survive test-package teardown"
         );
+        let current = benchmark_artifact_snapshot(&harness)?;
+        let mut changed: serde_json::Value =
+            serde_json::from_str(&document("iteration.perfetto-trace"))?;
+        *changed
+            .pointer_mut("/benchmarks/0/repeatIterations")
+            .context("repeats")? = 2.into();
+        fs::write(&artifact, serde_json::to_vec(&changed)?)?;
+        ensure!(
+            collect_benchmark_outputs(&harness, &root.join("report"), "drawer", true, &before)
+                .is_err(),
+            "two iterations cannot share one trace"
+        );
+        let traces = changed
+            .pointer_mut("/benchmarks/0/profilerOutputs")
+            .and_then(serde_json::Value::as_array_mut)
+            .context("missing trace list")?;
+        traces.push(traces.first().context("first trace")?.clone());
+        fs::write(&artifact, serde_json::to_vec(&changed)?)?;
+        ensure!(
+            collect_benchmark_outputs(&harness, &root.join("report"), "drawer", true, &before)
+                .is_err(),
+            "repeating the same trace twice is not independent evidence"
+        );
+        fs::write(
+            &artifact,
+            format!("{}\n", document("iteration.perfetto-trace")),
+        )?;
+        ensure!(
+            collect_benchmark_outputs(&harness, &root.join("report"), "drawer", true, &current)
+                .is_err(),
+            "a fresh report cannot reuse an old trace"
+        );
         fs::write(&artifact, document("../escape.perfetto-trace"))?;
         ensure!(
-            collect_benchmark_outputs(&root.join("harness"), &root.join("report"), "drawer", true)
+            collect_benchmark_outputs(&harness, &root.join("report"), "drawer", true, &before)
                 .is_err(),
             "profiler artifact paths cannot escape the source directory"
         );
-        fs::remove_dir_all(root)?;
         Ok(())
     }
 
@@ -236,6 +393,14 @@ mod tests {
             !parsed.write,
             "bare `profile` collects without writing packaging inputs or the release A/B"
         );
+
+        ensure!(parsed.corpus == Some(lomo_feasibility::CorpusMode::Device));
+        let combined = parse_device_perf_args(&args(&["startup", "profile"]))?;
+        ensure!(
+            combined.corpus.is_none(),
+            "a later collection must not change the startup workload"
+        );
+        ensure!(parse_device_perf_args(&args(&["profile", "--backend", "direct"])).is_err());
 
         let parsed = parse_device_perf_args(&args(&[
             "profile", "release", "--write", "--corpus", "device",
@@ -415,7 +580,7 @@ mod tests {
         "/sdcard/Documents/",
         "prepareWorkspace",
         // Direct injection: shell staging + run-as copy into files/.
-        "/data/local/tmp/lomo-perf-corpus",
+        "/data/local/tmp/lomo-benchmark.",
         "run-as",
         // System metrics + engine probes.
         "dumpsys",
@@ -431,7 +596,6 @@ mod tests {
         "profileGen",
         "-baseline-prof.txt",
         "-startup-prof.txt",
-        "-primary.prof",
         // Both aggregated artifacts are contractual outputs of `profileGen`'s two
         // collects — a missing one fails closed instead of half-reporting a plane.
         "profileGen produced no *-baseline-prof.txt",
@@ -531,7 +695,11 @@ mod tests {
     #[test]
     fn source_pins_report_schema_injection_and_probes() -> Result<()> {
         let root = repository_root()?;
-        let source = read(&root.join("crates/lomo-xtask/src/perf_device.rs"))?;
+        let source = [
+            read(&root.join("crates/lomo-xtask/src/perf_device.rs"))?,
+            read(&root.join("crates/lomo-xtask/src/perf_device/corpus.rs"))?,
+        ]
+        .join("\n");
         for pin in PERF_DEVICE_PINS {
             ensure!(source.contains(pin), "perf_device.rs missing pin: {pin}");
         }
@@ -551,7 +719,11 @@ mod tests {
                 "PerfProbeReceiver.kt missing pin: {pin}"
             );
         }
-        let fixture = read(&root.join("crates/lomo-feasibility/src/device_fixture.rs"))?;
+        let fixture = [
+            read(&root.join("crates/lomo-feasibility/src/device_fixture.rs"))?,
+            read(&root.join("crates/lomo-sync-fixture/src/lib.rs"))?,
+        ]
+        .join("\n");
         for pin in FIXTURE_PINS {
             ensure!(
                 fixture.contains(pin),
@@ -675,8 +847,8 @@ mod tests {
             "benchmark_memo_action_lan_share",
             "benchmark_gallery_cell_",
             "benchmark_gallery_reel_root",
-            "benchmark_lan_share_root",
             "benchmark_sync_conflict_root",
+            "benchmark_lan_share_root",
             "sync_center_root",
             "sync_center_tab_conflicts",
         ] {

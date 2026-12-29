@@ -12,6 +12,8 @@ import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import timber.log.Timber
 import java.io.File
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption.ATOMIC_MOVE
 
 /** Same-UID, debug-only probe delivery; data owns both the registration and execution. */
 internal class PerfProbeReceiver(
@@ -53,7 +55,14 @@ internal class PerfProbeReceiver(
     private suspend fun writeResult(context: Context, run: String, payload: JSONObject) = withContext(ioDispatcher) {
         val directory = File(context.filesDir, "perf-probe")
         check(directory.isDirectory || directory.mkdirs()) { "Cannot create perf probe directory" }
-        File(directory, "$run.json").writeText(payload.toString(2))
+        // The existence of the final name signals a complete result to the device runner.
+        val pending = Files.createTempFile(directory.toPath(), "$run-", ".pending")
+        try {
+            Files.write(pending, payload.toString(2).toByteArray())
+            Files.move(pending, File(directory, "$run.json").toPath(), ATOMIC_MOVE)
+        } finally {
+            Files.deleteIfExists(pending)
+        }
     }
 
     companion object {

@@ -6,12 +6,9 @@ import com.lomo.data.engine.sync.RemoteSyncBoundaryFailure
 import com.lomo.data.engine.sync.RemoteSyncCyclePlanSummary
 import com.lomo.data.engine.sync.RemoteSyncCycleRequest
 import com.lomo.data.engine.sync.RemoteSyncCycleStatus
-import com.lomo.domain.model.StorageLocation
+import kotlinx.coroutines.CoroutineDispatcher
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.File
-import java.nio.file.Files
-import java.nio.file.LinkOption
 
 /** Optional provider fields are absent extras for backends that do not use them. */
 private fun Intent.syncCycleRequest(
@@ -35,23 +32,11 @@ private fun Intent.syncCycleRequest(
     applyRemote = true,
 )
 
-private fun EnginePerfProbe.requireSyncFixture(workspace: String) {
-    check(session.mount.value.location == StorageLocation(workspace)) {
-        "Sync probe requires the currently mounted workspace"
-    }
-    val fixture = context.filesDir.toPath().resolve("lomo-perf-direct")
-    val requested = File(workspace).toPath()
-    check(
-        requested.fileName == fixture.fileName &&
-            Files.isDirectory(fixture, LinkOption.NOFOLLOW_LINKS) &&
-            Files.isSameFile(requested, fixture),
-    ) {
-        "Sync probe requires the private Direct benchmark directory"
-    }
-}
-
-internal suspend fun EnginePerfProbe.syncCycle(intent: Intent, run: String): JSONObject {
-    requireReadySession()
+internal suspend fun EnginePerfProbe.syncCycle(
+    intent: Intent,
+    run: String,
+    ioDispatcher: CoroutineDispatcher,
+): JSONObject {
     val workspace =
         intent.getStringExtra("workspace")
             ?: return errorPayload(run, "sync_cycle requires --es workspace")
@@ -62,9 +47,9 @@ internal suspend fun EnginePerfProbe.syncCycle(intent: Intent, run: String): JSO
         intent.getStringExtra("endpoint")
             ?: return errorPayload(run, "sync_cycle requires --es endpoint")
     val samples = intent.probeCount("samples", 1)
-    requireSyncFixture(workspace)
+    val fixture = prepareDirectFixture(workspace, DirectProbeCorpus.Documents, ioDispatcher)
     // Each backend starts with its own first takeover. The second cycle reuses its baseline.
-    remoteSync.resetControlTree(workspace)
+    session.withMountedWorkspace(fixture) { remoteSync.resetControlTree(workspace) }
     val secret = intent.getStringExtra("secret")
     val lease =
         secret?.let {
@@ -89,7 +74,9 @@ internal suspend fun EnginePerfProbe.syncCycle(intent: Intent, run: String): JSO
         repeat(samples) {
             val t0 = System.nanoTime()
             try {
-                val summary = remoteSync.runCycle(request)
+                val summary = session.withMountedWorkspace(fixture) {
+                    traceEngineWork("lomoProbeSync") { remoteSync.runCycle(request) }
+                }
                 observedCycles += summary
                 times.put(elapsedMs(t0))
                 summaries.put(
@@ -212,18 +199,21 @@ private fun RemoteSyncCycleStatus.toProbePayload(): JSONObject = JSONObject()
     .put("lastSuccessfulAtMs", lastSuccessfulAtMs)
     .put("stateStamp", stateStamp)
 
-/** A populated corpus must cause real uploads; successful empty cycles are not transfer evidence. */
-internal fun requireSyncTransferEvidence(
+/** A fresh remote receives the corpus once. The host independently reads the resulting bytes. */
+private fun requireSyncTransferEvidence(
     localEntries: Int,
     expectedSamples: Int,
     cycles: List<RemoteSyncCyclePlanSummary>,
-): Long {
+) {
     check(localEntries > 0) { "Sync probe saw no local documents in the configured corpus" }
     check(cycles.size == expectedSamples) { "Sync probe did not complete every requested cycle" }
     check(cycles.all { it.holdCount == 0 && it.openConflictCount == 0 && it.retryDisposition != "transient" }) {
         "Sync probe contains held, conflicted or unverified transfers"
     }
-    val uploads = cycles.sumOf { it.ensurePresentCount.toLong() }
-    check(uploads > 0) { "Sync probe completed without uploading any corpus document" }
-    return uploads
+    check(cycles.all { it.baselineEstablished && it.ensureAbsentCount == 0 }) {
+        "Sync probe lost its baseline or planned an unexpected deletion"
+    }
+    check(cycles.first().ensurePresentCount == localEntries && cycles.drop(1).all { it.ensurePresentCount == 0 }) {
+        "Expected one upload per document and a clean repeat cycle"
+    }
 }

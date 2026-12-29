@@ -159,6 +159,52 @@ pub struct GenerateRequest {
 ///
 /// Returns [`GenerateError`] on path/identity violations or I/O failures.
 pub fn generate_corpus(request: &GenerateRequest) -> Result<CorpusManifestV1, GenerateError> {
+    generate_with_layout(request, DeviceLayout::Flat)
+}
+
+/// Generate the same bounded device workload using Android's year-partitioned media layout.
+/// Unselected legacy attachment directories must stay inaccessible to the native sweep.
+///
+/// # Errors
+/// Rejects host-tier requests and propagates ordinary corpus generation failures.
+pub fn generate_yearly_device_corpus(
+    request: &GenerateRequest,
+) -> Result<CorpusManifestV1, GenerateError> {
+    if request.mode != CorpusMode::Device {
+        return Err(GenerateError::UnknownMode {
+            mode: format!("yearly-{}", request.mode.as_str()),
+        });
+    }
+    generate_with_layout(request, DeviceLayout::Yearly)
+}
+
+#[derive(Clone, Copy)]
+enum DeviceLayout {
+    Flat,
+    Yearly,
+}
+
+impl DeviceLayout {
+    fn image(self, index: u64) -> String {
+        let directory = match self {
+            // The shared images grant permits new references under images/. An
+            // imported media/ reference can render but cannot be newly published.
+            Self::Flat => "images/img",
+            Self::Yearly => "2020/media",
+        };
+        format!("{directory}/att-{index:04}.jpg")
+    }
+}
+
+/// Relative paths of the real photos staged for a flat device workspace, in seed order.
+pub fn device_image_paths() -> impl Iterator<Item = String> {
+    (0..DEVICE_MEDIA_COUNT).map(|index| DeviceLayout::Flat.image(index))
+}
+
+fn generate_with_layout(
+    request: &GenerateRequest,
+    layout: DeviceLayout,
+) -> Result<CorpusManifestV1, GenerateError> {
     prepare_output_dirs(request)?;
     let workload = request.mode.workload();
     let mut identities = BTreeSet::new();
@@ -166,12 +212,10 @@ pub fn generate_corpus(request: &GenerateRequest) -> Result<CorpusManifestV1, Ge
     let mut logical_attachments = Vec::new();
 
     if request.mode == CorpusMode::Device {
-        // The device tier is injected into a real workspace, so it must be a user-shaped
-        // vault — dated `yyyy_MM_dd` documents at the root plus `media/` payloads — not the
-        // host-tier fixture/memo/remote/git buckets.
-        append_device_documents(request, &mut files, &mut identities)?;
-        append_device_media(request, &mut files, &mut identities)?;
-        append_device_bulk(request, &mut files, &mut identities)?;
+        // Device tiers expose dated journals in one physical layout per workspace.
+        append_device_documents(request, layout, &mut files, &mut identities)?;
+        append_device_media(request, layout, &mut files, &mut identities)?;
+        append_device_bulk(request, layout, &mut files, &mut identities)?;
     } else {
         append_golden_fixtures(
             &request.fixture_root,
@@ -257,20 +301,24 @@ const fn material_remote_count(mode: CorpusMode) -> u64 {
     }
 }
 
-/// Dated `yyyy_MM_dd.md` documents at the workspace root — the production file shape the
-/// storage-filename default (`StorageFilenameFormats.DEFAULT_PATTERN`) indexes.
+/// Dated journals at the root or in the year-specific notes directory.
 fn append_device_documents(
     request: &GenerateRequest,
+    layout: DeviceLayout,
     files: &mut Vec<CorpusFileEntryV1>,
     identities: &mut BTreeSet<String>,
 ) -> Result<(), GenerateError> {
     let mut date = (2020_u32, 1_u32, 1_u32);
     for doc_index in 0..DEVICE_DOC_COUNT {
         let (year, month, day) = date;
-        let relative = format!("{year:04}_{month:02}_{day:02}.md");
+        let filename = format!("{year:04}_{month:02}_{day:02}.md");
+        let relative = match layout {
+            DeviceLayout::Flat => filename,
+            DeviceLayout::Yearly => format!("{year:04}/note/{filename}"),
+        };
         let identity = format!("device:doc:{doc_index:04}");
         claim_identity(identities, &identity)?;
-        let bytes = device_document_body(request.seed, doc_index)?.into_bytes();
+        let bytes = device_document_body(request.seed, doc_index, layout)?.into_bytes();
         write_relative(&request.output_dir, &relative, &bytes)?;
         files.push(CorpusFileEntryV1 {
             relative_path: relative,
@@ -282,65 +330,48 @@ fn append_device_documents(
     Ok(())
 }
 
-/// A complete, decodable baseline JPEG (96x64, ~440 B).
-///
-/// The corpus media must open in a real image pipeline: memo cards, gallery cells and the
-/// reel only surface an image when the platform decoder accepts the bytes, so SOI/EOI
-/// bookends around noise never exercise the production image path. Deterministic byte
-/// literal; the deterministic tail pads each file to [`DEVICE_MEDIA_BYTES`] so the
-/// attachment weight stays material. libjpeg-class decoders (Skia/BitmapFactory/Coil
-/// on-device) stop at EOI and ignore trailing bytes.
-pub const DEVICE_MEDIA_JPEG_PREFIX: &[u8] = &[
-    0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0x01, 0x00, 0x00, 0x01,
-    0x00, 0x01, 0x00, 0x00, 0xff, 0xdb, 0x00, 0x43, 0x00, 0x06, 0x04, 0x04, 0x05, 0x04, 0x04, 0x06,
-    0x05, 0x05, 0x05, 0x06, 0x06, 0x06, 0x07, 0x09, 0x0e, 0x09, 0x09, 0x08, 0x08, 0x09, 0x12, 0x0d,
-    0x0d, 0x0a, 0x0e, 0x15, 0x12, 0x16, 0x16, 0x15, 0x12, 0x14, 0x14, 0x17, 0x1a, 0x21, 0x1c, 0x17,
-    0x18, 0x1f, 0x19, 0x14, 0x14, 0x1d, 0x27, 0x1d, 0x1f, 0x22, 0x23, 0x25, 0x25, 0x25, 0x16, 0x1c,
-    0x29, 0x2c, 0x28, 0x24, 0x2b, 0x21, 0x24, 0x25, 0x24, 0xff, 0xdb, 0x00, 0x43, 0x01, 0x06, 0x06,
-    0x06, 0x09, 0x08, 0x09, 0x11, 0x09, 0x09, 0x11, 0x24, 0x18, 0x14, 0x18, 0x24, 0x24, 0x24, 0x24,
-    0x24, 0x24, 0x24, 0x24, 0x24, 0x24, 0x24, 0x24, 0x24, 0x24, 0x24, 0x24, 0x24, 0x24, 0x24, 0x24,
-    0x24, 0x24, 0x24, 0x24, 0x24, 0x24, 0x24, 0x24, 0x24, 0x24, 0x24, 0x24, 0x24, 0x24, 0x24, 0x24,
-    0x24, 0x24, 0x24, 0x24, 0x24, 0x24, 0x24, 0x24, 0x24, 0x24, 0x24, 0x24, 0x24, 0x24, 0xff, 0xc0,
-    0x00, 0x11, 0x08, 0x00, 0x40, 0x00, 0x60, 0x03, 0x01, 0x22, 0x00, 0x02, 0x11, 0x01, 0x03, 0x11,
-    0x01, 0xff, 0xc4, 0x00, 0x16, 0x00, 0x01, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x06, 0xff, 0xc4, 0x00, 0x15, 0x10, 0x01, 0x01,
-    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x12,
-    0xff, 0xc4, 0x00, 0x17, 0x01, 0x01, 0x01, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x06, 0x05, 0x07, 0xff, 0xc4, 0x00, 0x15, 0x11, 0x01, 0x01,
-    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x14,
-    0xff, 0xda, 0x00, 0x0c, 0x03, 0x01, 0x00, 0x02, 0x11, 0x03, 0x11, 0x00, 0x3f, 0x00, 0xcf, 0x59,
-    0x68, 0xd9, 0x6c, 0x49, 0x5d, 0x4a, 0xa5, 0xac, 0xb4, 0x6c, 0xb2, 0x52, 0xa5, 0xac, 0xb4, 0x6c,
-    0xb2, 0x52, 0xa5, 0xac, 0xb4, 0x6c, 0xb2, 0x52, 0xa5, 0xac, 0xb4, 0x6c, 0xb2, 0x52, 0xa5, 0xac,
-    0xb4, 0x6c, 0xb2, 0x52, 0xa4, 0x6c, 0xb4, 0x2c, 0xb5, 0x1c, 0xa9, 0xda, 0x97, 0xb2, 0xd0, 0xb2,
-    0xc9, 0x4a, 0x97, 0xb2, 0xd0, 0xb2, 0xc9, 0x4a, 0x97, 0xb2, 0xd0, 0xb2, 0xc9, 0x4a, 0x97, 0xb2,
-    0xd0, 0xb2, 0xc9, 0x4a, 0x97, 0xb2, 0xd0, 0xb2, 0xc9, 0x4a, 0x91, 0xb2, 0xd1, 0xb2, 0xd4, 0x52,
-    0xa7, 0x6a, 0x5a, 0xcb, 0x46, 0xcb, 0x25, 0x2a, 0x5a, 0xcb, 0x46, 0xcb, 0x25, 0x2a, 0x5a, 0xcb,
-    0x46, 0xcb, 0x25, 0x2a, 0x5a, 0xcb, 0x46, 0xcb, 0x25, 0x2a, 0x5a, 0xcb, 0x46, 0xcb, 0x25, 0x2a,
-    0x46, 0xcb, 0x46, 0xcb, 0x51, 0xca, 0x9e, 0xa9, 0x6b, 0x2d, 0x1b, 0x2c, 0x94, 0xa9, 0x6b, 0x2d,
-    0x1b, 0x2c, 0x94, 0xa9, 0x6b, 0x2d, 0x1b, 0x2c, 0x94, 0xa9, 0x6b, 0x2d, 0x1b, 0x2c, 0x94, 0xa9,
-    0x6b, 0x2d, 0x1b, 0x2c, 0x94, 0xa9, 0xff, 0xd9,
-];
+/// Exercise downsampling in both preview tiers on landscape, portrait and square inputs.
+/// The bounded JPEGs are encoded once per shape. The deterministic suffix keeps each
+/// source identity distinct without increasing the device corpus transfer budget.
+fn device_photo(width: u32, height: u32) -> Result<Vec<u8>, GenerateError> {
+    let mut pixels = image::RgbImage::new(width, height);
+    for (x, y, pixel) in pixels.enumerate_pixels_mut() {
+        let horizontal = u8::try_from(x * 255 / width).map_err(io_error)?;
+        let vertical = u8::try_from(y * 255 / height).map_err(io_error)?;
+        *pixel = image::Rgb([horizontal, horizontal.abs_diff(vertical), vertical]);
+    }
+    let mut jpeg = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 82)
+        .encode_image(&pixels)
+        .map_err(io_error)?;
+    Ok(jpeg)
+}
 
-/// Material media payloads under `media/img/` — real decodable images at the SAF/Direct
-/// attachment weight the device tier is sized around (SAF `adb push` stays feasible at
-/// ~9 MiB). Each file is [`DEVICE_MEDIA_JPEG_PREFIX`] followed by deterministic padding so
-/// on-device surfaces measure the true decode path instead of an error placeholder.
 fn append_device_media(
     request: &GenerateRequest,
+    layout: DeviceLayout,
     files: &mut Vec<CorpusFileEntryV1>,
     identities: &mut BTreeSet<String>,
 ) -> Result<(), GenerateError> {
-    for index in 0..DEVICE_MEDIA_COUNT {
-        let relative = format!("media/img/att-{index:04}.jpg");
+    let shapes = [
+        device_photo(1280, 800)?,
+        device_photo(800, 1280)?,
+        device_photo(1088, 1088)?,
+    ];
+    let length = usize::try_from(DEVICE_MEDIA_BYTES).map_err(io_error)?;
+    for (index, jpeg) in (0..DEVICE_MEDIA_COUNT).zip(shapes.iter().cycle()) {
+        let relative = layout.image(index);
         let identity = format!("device:media:{index:04}");
         claim_identity(identities, &identity)?;
-        let length = usize::try_from(DEVICE_MEDIA_BYTES).map_err(|error| GenerateError::Io {
-            detail: format!("device media length {DEVICE_MEDIA_BYTES} overflows usize: {error}"),
-        })?;
-        let mut bytes = deterministic_bytes(request.seed ^ 0x4A50_4547 ^ index, length);
-        for (slot, prefix_byte) in bytes.iter_mut().zip(DEVICE_MEDIA_JPEG_PREFIX.iter()) {
-            *slot = *prefix_byte;
-        }
+        let padding = length
+            .checked_sub(jpeg.len())
+            .ok_or_else(|| io_error("generated JPEG exceeds the device media budget"))?;
+        let mut bytes = Vec::with_capacity(length);
+        bytes.extend_from_slice(jpeg);
+        bytes.extend(deterministic_bytes(
+            request.seed ^ 0x4A50_4547 ^ index,
+            padding,
+        ));
         write_relative(&request.output_dir, &relative, &bytes)?;
         files.push(CorpusFileEntryV1 {
             relative_path: relative,
@@ -356,17 +387,24 @@ fn append_device_media(
 /// classifier sees every media class; none is Markdown, which keeps them out of document walks.
 fn append_device_bulk(
     request: &GenerateRequest,
+    layout: DeviceLayout,
     files: &mut Vec<CorpusFileEntryV1>,
     identities: &mut BTreeSet<String>,
 ) -> Result<(), GenerateError> {
+    // Non-journal enumeration fixtures cannot sit under a legacy attachment namespace
+    // in a yearly workspace: that would create a mixed layout.
+    let directory = match layout {
+        DeviceLayout::Flat => DEVICE_BULK_DIR,
+        DeviceLayout::Yearly => "bulk",
+    };
     for index in 0..DEVICE_BULK_COUNT {
         let relative = match index % 6 {
-            0 => format!("{DEVICE_BULK_DIR}/img-{index:04}.jpg"),
-            1 => format!("{DEVICE_BULK_DIR}/pic-{index:04}.png"),
-            2 => format!("{DEVICE_BULK_DIR}/媒体-{index:04}.webp"),
-            3 => format!("{DEVICE_BULK_DIR}/voice-{index:04}.m4a"),
-            4 => format!("{DEVICE_BULK_DIR}/clip-{index:04}.mp4"),
-            _ => format!("{DEVICE_BULK_DIR}/blob-{index:04}.bin"),
+            0 => format!("{directory}/img-{index:04}.jpg"),
+            1 => format!("{directory}/pic-{index:04}.png"),
+            2 => format!("{directory}/媒体-{index:04}.webp"),
+            3 => format!("{directory}/voice-{index:04}.m4a"),
+            4 => format!("{directory}/clip-{index:04}.mp4"),
+            _ => format!("{directory}/blob-{index:04}.bin"),
         };
         let identity = format!("device:bulk:{index:04}");
         claim_identity(identities, &identity)?;
@@ -384,7 +422,11 @@ fn append_device_bulk(
     Ok(())
 }
 
-fn device_document_body(seed: u64, doc_index: u64) -> Result<String, GenerateError> {
+fn device_document_body(
+    seed: u64,
+    doc_index: u64,
+    layout: DeviceLayout,
+) -> Result<String, GenerateError> {
     use std::fmt::Write as _;
 
     let mut rng = SeedRng::new(seed ^ 0xD00C ^ doc_index);
@@ -397,15 +439,17 @@ fn device_document_body(seed: u64, doc_index: u64) -> Result<String, GenerateErr
             2 => "#生活/记录",
             _ => "#notes",
         };
-        let attachment = if memo_ordinal.is_multiple_of(17) {
-            format!(
-                "\n![shot](media/img/att-{:04}.jpg)",
-                memo_ordinal % DEVICE_MEDIA_COUNT
-            )
-        } else if memo_ordinal % 13 == 3 {
-            format!("\n![ext](https://example.com/assets/photo-{memo_ordinal}.png)")
-        } else {
-            String::new()
+        // Two local images in every five cards cover all 96 sources exactly once.
+        // Keep web links clickable without depending on a remote image server for scrolls.
+        let attachment = match memo_ordinal % 5 {
+            position @ (0 | 4) => {
+                let image = memo_ordinal / 5 * 2 + u64::from(position == 4);
+                format!("\n![shot]({})", layout.image(image))
+            }
+            _ if memo_ordinal % 13 == 3 => {
+                format!("\n[link](https://example.com/notes/{memo_ordinal})")
+            }
+            _ => String::new(),
         };
         let cjk = if memo_ordinal % 5 == 1 {
             " 中文记录测试：多字节字符与预览截断边界。"
@@ -442,9 +486,7 @@ fn device_document_body(seed: u64, doc_index: u64) -> Result<String, GenerateErr
     Ok(body)
 }
 
-/// Calendar stepper for the dated document sequence — six hundred consecutive days starting
-/// 2020-01-01 cover roughly twenty months of vault history. Pure `u32` arithmetic keeps the
-/// corpus deterministic without civil-date casts.
+/// Calendar stepper for the deterministic sequence of dated documents beginning 2020-01-01.
 const fn next_day(date: (u32, u32, u32)) -> (u32, u32, u32) {
     let (year, month, day) = date;
     if day < days_in_month(year, month) {

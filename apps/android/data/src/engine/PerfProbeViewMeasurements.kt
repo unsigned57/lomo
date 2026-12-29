@@ -13,7 +13,7 @@ import java.time.Instant
 import java.time.ZoneOffset
 
 /*
- * Behavior Contract: measure production tasks/statistics and bounded review/trash summary reads.
+ * Measure production tasks/statistics and bounded review/trash summary reads.
  * Given an admitted corpus and an explicit UTC as-of instant, when samples run, then every
  * metric comes from that session and reports actual row counts. The task workload must contain
  * rows; an empty task collection is rejected rather than reported as task performance.

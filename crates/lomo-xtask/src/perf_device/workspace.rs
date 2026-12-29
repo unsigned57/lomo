@@ -6,15 +6,12 @@ use super::{
     percentile,
 };
 use anyhow::Context;
-use std::{
-    process::Command,
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 const SAMPLES: usize = 5;
 const MEMOS: usize = 240;
 const TASKS: usize = 80;
-const ALTERNATE_NAME: &str = "lomo-perf-workspace-alternate";
+pub(super) const ALTERNATE_NAME: &str = "lomo-perf-workspace-alternate";
 
 impl DeviceRun<'_> {
     pub(super) fn dirty_rebuild_probe(&self) -> Result<Value> {
@@ -148,7 +145,7 @@ impl DeviceRun<'_> {
                         clear.trim() == "Success",
                         "workspace first-index app reset failed: {clear}"
                     );
-                    self.push_to_direct_root(&corpus_dir, &direct_workspace_root())?;
+                    self.push_corpus(&corpus_dir, &super::corpus::CorpusRoot::Primary)?;
                     runs.push(self.workspace_probe(
                         "workspace_activate",
                         primary,
@@ -243,10 +240,10 @@ impl DeviceRun<'_> {
     }
 
     fn prepare_workspace_alternate(&self, corpus: &Path) -> Result<()> {
+        self.push_corpus(corpus, &super::corpus::CorpusRoot::Alternate)?;
         match self.options.backend {
             DeviceBackend::Direct => {
                 let root = workspace_location(DeviceBackend::Direct, true);
-                self.push_to_direct_root(corpus, &root)?;
                 self.workspace_probe(
                     "workspace_activate",
                     &root,
@@ -256,16 +253,6 @@ impl DeviceRun<'_> {
                 )?;
             }
             DeviceBackend::Saf => {
-                // Reset ONLY the fixed, owned alternate fixture; never remove an active
-                // or caller-supplied workspace or preserve a previous fixture's records.
-                let root = format!("/sdcard/Documents/{ALTERNATE_NAME}");
-                self.shell(&["rm", "-rf", &root])?;
-                let mut push = Command::new(self.adb);
-                push.args(["-s", self.serial, "push"])
-                    .arg(corpus)
-                    .arg(&root);
-                super::run(&mut push).context("push alternate workspace corpus")?;
-                self.shell(&["rm", "-f", &format!("{root}/corpus-manifest.v1.json")])?;
                 self.run_harness_method("prepareWorkspace", &[("workspaceName", ALTERNATE_NAME)])?;
             }
         }

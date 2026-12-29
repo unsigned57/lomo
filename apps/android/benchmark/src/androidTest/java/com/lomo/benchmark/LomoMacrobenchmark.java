@@ -1,117 +1,18 @@
-// Performance mechanism contract:
-// Seeded writes acknowledge a unique committed card; a pending card or transient snackbar
-// cannot trigger success or a duplicate submit. RED: collection-retry-failed device evidence.
-// Profileable release and debug share semantic journey anchors. Scroll must have an indexed
-// card and actually move it out of view. Compilation modes apply equally to startup and scroll.
-// RED: the prior release A/B measured onboarding and scrolling accepted an empty main root.
-// GREEN: device_release_perf_contract plus actual profile/release device reports.
-// Behavior Contract
-//
-// Capability: AndroidX Macrobenchmark suite for the installed Lomo Debug/profileable Release —
-// cold startup timing, navigation frame timing, memo-list scroll frame timing, the create /
-// expand / memo-menu interaction CUJs, and search typing — driven through the production
-// benchmark anchors that Compose exposes as resource ids
-// (testTagsAsResourceId, see ui-components/benchmark/BenchmarkAnchorConfig.kt).
-//
-// Test Change Justification:
-// Reason category: User-requested quick-ball interaction replaces the separate scroll-top button.
-// Old behavior/assertion being replaced: click the scroll-top anchor and wait for its disappearance.
-// Why old assertion is no longer correct: the independent button is removed.
-// Coverage preserved by: require the first card to disappear on scroll and reappear after an upward ball swipe.
-// Why this is not fitting the test to the implementation: the outcome remains returning to the top;
-// a no-op swipe or short list cannot satisfy the witness assertions.
-//
-// Scenarios:
-// - Given workspaceFirstIndex and a pushed SAF corpus, every one of five iterations resets
-//   app control and corpus records; grant confirmation through indexed first content has its
-//   own mandatory trace metric, excluding picker navigation. The workspace plane validates
-//   the final projection's memo/task counts and corpus marker.
-// - Given concurrent first-index I/O, when capturing its semantic interval, then a bounded
-//   trace of app markers and Binder events retains all five start/end pairs. RED: the
-//   default broad capture lost packets and yielded 1/5 samples; GREEN evidence lives in
-//   target/lomo/reports/path-optimization-round2/workspace-after.json.
-// - Given DocumentsUI restores a nested folder, when granting the pushed workspace, then
-//   parent navigation reaches Documents before selecting the corpus; unavailable navigation
-//   fails before measurements. RED/GREEN: workspace-saf-picker-red and workspace-saf-final.
-// - Given the target package is installed, when `startup` runs, then cold launches through
-//   the launcher intent report StartupTimingMetric samples (timeToInitialDisplay etc.).
-// - Given an injected workspace corpus, when `startup` runs, then launchToFirstCard measures
-//   launch through the first indexed card independently of launchToReady (the root/skeleton).
-//   RED: startup-endpoint-red.log finds only launchToReadyFirstMs in the old corpus report;
-//   GREEN: same-artifact A/B reports in target/lomo/reports/manual/memo-startup.
-// - Given the main screen, when `frame` runs, then opening the search surface and returning
-//   reports FrameTimingMetric samples for a navigation interaction that is not a scroll.
-// - Given the memo list is populated, when `scroll` runs, then flinging the scrollable under
-//   benchmark_main_root reports FrameTimingMetric samples including frameOverrunMs.
-// - Given the main screen, when `create` runs, then FAB → input sheet → text entry → submit
-//   reports FrameTimingMetric samples for the full memo-create CUJ.
-// - Given the main screen, when `expand` runs, then the setup block seeds a memo long enough
-//   to carry the expand affordance and the measure block toggles the affordance chip of the
-//   first visible expandable card — expand → collapse — reporting FrameTimingMetric samples
-//   for the card expand/collapse CUJ.
-// - Given the memo list is populated, when `menu` runs in a cold process, first and repeat
-//   opens are measured separately after unmeasured startup, and a card's memo-menu button opens
-//   the memo menu and dismissing it reports FrameTimingMetric samples for the menu CUJ.
-// - Given the main screen, when `search` runs, then search surface → per-keycode query entry
-//   reports FrameTimingMetric samples for continuous search typing. The M3E expanded search
-//   bar renders the input field and the results surface as sibling subtrees, so
-//   benchmark_search_input is located on the device — never as a descendant of
-//   benchmark_search_root.
-// - Given a missing anchor (renamed tag, regression surface), when a scenario runs, then the
-//   test fails closed via requireNonNull/wait-timeout instead of measuring an empty screen.
-// - Given the §3-C device CUJ set (editorOpen, reviewOpen, statsOpen,
-//   galleryScroll, reelOpen, imageViewerOpen, syncCenterOpen, shareCardRender,
-//   conflictDialogShow, widgetRefresh, lanShareOpen), when each runs, then it drives the
-//   production surface through benchmark anchors and reports FrameTimingMetric samples;
-//   media surfaces fail closed without an indexed corpus, and the restricted members
-//   (conflictDialogShow — provider conflicts unsynthesizable on a SAF workspace,
-//   widgetRefresh — `cmd appwidget` host binding unimplemented on the emulator build,
-//   lanShareOpen — emulator NSD isolation) measure only their reachable sub-path and are
-//   annotated as limitations in the device-perf report.
-// - Given a pushed SAF corpus and `startupOnboarding`, when each iteration runs, then the
-//   setup block `pm clear`s the package and removes the corpus `.lomo` store, and the
-//   measured block cold-launches into the onboarding CTA, drives the production
-//   DocumentsUI grant, and ends on the first reconciled memo card — the A5 first-install
-//   measurement.
-//
-// - Given a granted workspace, when `profileGen` runs, then `BaselineProfileRule.collect`
-//   runs twice: a launch-only journey pinned `includeInStartupProfile=true` emits the
-//   startup-path rules as `*-startup-prof.txt` (the AGP dex-layout input), and the
-//   cold-launch → scroll → drawer → filter → search → create-memo journey pinned `false`
-//   emits the full rules as `*-baseline-prof.txt` (the P7a collection entry point — a
-//   collection, not a metric scenario).
-// - Given instrumentation arg `compilationMode` = none|partialRequire|full, when a
-//   startup variant runs, then the matching `CompilationMode` applies — `partialRequire`
-//   fails closed inside androidx when no baseline profile registered (P7c release A/B);
-//   profileable release targets expose the same anchors as debug, and each A/B install
-//   must activate the same SAF corpus before startup and scroll measurements run.
-//
-// Observable outcomes: androidx `*-benchmarkData.json` per run carrying startupMs /
-// frameDurationCpuMs / frameOverrunMs percentiles; `*-baseline-prof.txt` /
-// `*-startup-prof.txt` for `profileGen`.
-// Excludes: release-signing work and Kotlin-side UI assertions.
+// AndroidX Macrobenchmark suite for installed Lomo debug/profileable release APKs.
 
 package com.lomo.benchmark;
 
-// Test Change Justification:
-// Reason category: user-requested FAB placement changes the overlay's hit region.
-// Old behavior/assertion being replaced: a centered list swipe started underneath the raised FAB.
-// Why old assertion is no longer correct: the scroll assertion remains correct; its input hit
-// the gesture button instead of the list, dispatching Back to top rather than scrolling.
-// Coverage preserved by: the unchanged first-card-offscreen witness and reverse scroll.
-// Why this is not fitting the test to the implementation: the measured action must target the
-// list; the new origin stays within its bounds and outside the centered floating control.
-// TDD proof: RED target/lomo/reports/manual/ui-restoration-162/profile-scroll-red.stderr.log
-// reports that the first memo did not move offscreen.
-// GREEN: just build android benchmark scroll passed all five iterations with the same witness.
-
+import android.app.UiAutomation;
 import android.content.Intent;
 import android.graphics.Rect;
 import android.os.Bundle;
 import android.os.Build;
 import android.os.Trace;
 import android.os.SystemClock;
+import android.view.InputDevice;
+import android.view.KeyCharacterMap;
 import android.view.KeyEvent;
+import android.view.accessibility.AccessibilityNodeInfo;
 import androidx.benchmark.ExperimentalConfig;
 import androidx.benchmark.macro.BaselineProfileMode;
 import androidx.benchmark.macro.CompilationMode;
@@ -142,7 +43,10 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 import java.util.UUID;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
+import java.util.function.Predicate;
 import java.util.regex.Pattern;
 import kotlin.Unit;
 import org.junit.Rule;
@@ -153,7 +57,8 @@ import org.junit.runner.RunWith;
 public class LomoMacrobenchmark {
 
     // Package under measurement: the installed Amper-built Debug or profileable Release APK.
-    private static final String TARGET_PACKAGE = "com.lomo.app";
+    static final String TARGET_PACKAGE = "com.lomo.app";
+    static final String DOCUMENTS_UI = "com.android.documentsui";
 
     // Production anchors (apps/android/app/src/benchmark/BenchmarkAnchorContract.kt).
     private static final String MAIN_ROOT = "benchmark_main_root";
@@ -164,6 +69,7 @@ public class LomoMacrobenchmark {
     private static final String SEARCH_ROOT = "benchmark_search_root";
     private static final String SEARCH_INPUT = "benchmark_search_input";
     private static final String SEARCH_CLEAR = "benchmark_search_clear";
+    private static final String SEARCH_MODE_TOGGLE = "benchmark_search_mode_toggle";
     private static final String INPUT_SHEET_ROOT = "benchmark_input_sheet_root";
     private static final String INPUT_EDITOR = "benchmark_input_editor";
     private static final String INPUT_SUBMIT = "benchmark_input_submit";
@@ -195,48 +101,40 @@ public class LomoMacrobenchmark {
     // §3-C device CUJ anchors (BenchmarkAnchorContract.kt — same literals on both sides).
     private static final String DAILY_REVIEW_ROOT = "benchmark_daily_review_root";
     private static final String GALLERY_ROOT = "benchmark_gallery_root";
+    private static final Pattern GALLERY_IMAGE_READY = Pattern.compile("benchmark_gallery_image_ready");
+    private static final String MEMO_POSITION_PREFIX = "benchmark_memo_position_";
+    private static final Pattern MEMO_POSITION_ID = Pattern.compile("^" + MEMO_POSITION_PREFIX + "[0-9]+$");
     private static final String STATISTICS_ROOT = "benchmark_statistics_root";
     private static final String DRAWER_DAILY_REVIEW = "benchmark_drawer_daily_review";
     private static final String DRAWER_GALLERY = "benchmark_drawer_gallery";
     private static final String DRAWER_STATISTICS = "benchmark_drawer_statistics";
     private static final String SETTINGS_SYNC_BACKUP = "benchmark_settings_sync_backup";
     private static final String SETTINGS_SYNC_CENTER = "benchmark_settings_sync_center";
-    // The Sync Center ids predate the benchmark_anchor_* convention — committed uitest
-    // flows pin them verbatim (apps/android/uitest/flows/screens_tour.yaml).
+    // Sync Center uses the same accessibility IDs as the navigation behavior scenarios.
     private static final String SYNC_CENTER_ROOT = "sync_center_root";
-    private static final String SYNC_CENTER_TAB_CONFLICTS = "sync_center_tab_conflicts";
     private static final String SYNC_CONFLICT_ROOT = "benchmark_sync_conflict_root";
+    private static final String SYNC_CENTER_TAB_CONFLICTS = "sync_center_tab_conflicts";
     private static final String GALLERY_REEL_ROOT = "benchmark_gallery_reel_root";
     private static final String LAN_SHARE_ROOT = "benchmark_lan_share_root";
     private static final String INPUT_EDITOR_EXPAND = "benchmark_input_editor_expand";
 
-    private static final Pattern GALLERY_CELL_ID =
-            Pattern.compile("^benchmark_gallery_cell_.+$");
+    private static final String GALLERY_CELL_PREFIX = "benchmark_gallery_cell_";
+    private static final Pattern GALLERY_CELL_ID = Pattern.compile("^" + GALLERY_CELL_PREFIX + ".+$");
+    private static final String FULLSCREEN_IMAGE = "Fullscreen image";
 
-    // Sharesheet owner on API 31+ — the chooser window belongs to the resolver package,
-    // so `shareCardRender` proves the in-app render→persist→dispatch path ended at the
-    // system handoff instead of counting foreign-package frames.
     private static final String INTENT_RESOLVER_PACKAGE = "com.android.intentresolver";
-    // widgetRefresh delivers an explicit-component broadcast to the manifest-declared
-    // receiver. The production update action (APPWIDGET_UPDATE) is a protected broadcast —
-    // shell and instrumentation both hit SecurityException — and `cmd appwidget` is
-    // unimplemented on this emulator build, so no host binding can be created. An explicit
-    // component bypasses intent-filter matching and still drives the real dispatch path:
-    // AMS broadcast → LomoWidgetReceiver.onReceive → `:widget` process spin-up.
-    private static final String WIDGET_PING_ACTION = "com.lomo.app.action.BENCH_WIDGET_PING";
+    // APPWIDGET_UPDATE is protected. A component ping exercises receiver dispatch only.
+    static final String WIDGET_PING_ACTION = "com.lomo.app.action.BENCH_WIDGET_PING";
     private static final String WIDGET_RECEIVER = "com.lomo.app/.widget.LomoWidgetReceiver";
-    private static final String WIDGET_PROCESS = "com.lomo.app:widget";
-    // en-US values on the benchmark emulator image (strings.xml memo_auto_saved).
-    private static final String MEMO_SAVED_TEXT = "Saved as memo";
-
-    // Per-memo anchors carry a sanitized memo id, so the harness matches the prefix and picks
-    // the first card in traversal (visual list) order. The card menu-button selector must
-    // exclude `benchmark_memo_menu_root` — the open action sheet itself — or a tap "on a card
-    // menu button" can land on the sheet and invoke an arbitrary action row.
-    private static final Pattern MEMO_CARD_ID = Pattern.compile("^benchmark_memo_card_.+$");
+    private static final String MEMO_PINNED_BADGE = "benchmark_memo_pinned_badge";
+    private static final String MEMO_MENU_PREFIX = "benchmark_memo_menu_";
+    private static final String MEMO_CARD_PREFIX = "benchmark_memo_card_";
+    private static final Pattern MEMO_CARD_ID = Pattern.compile("^" + MEMO_CARD_PREFIX + ".+$");
+    private static final Pattern MAIN_CONTENT_ID =
+            Pattern.compile("^(?:benchmark_main_empty|" + MEMO_CARD_PREFIX + ".+)$");
     private static final Pattern MEMO_MENU_BUTTON_ID =
-            Pattern.compile("^benchmark_memo_menu_(?!root$).+$");
-    private static final Pattern DRAWER_TAG_ID = Pattern.compile("^benchmark_drawer_tag_.+$");
+            Pattern.compile("^" + MEMO_MENU_PREFIX + "(?!root$).+$");
+    private static final String DRAWER_BENCH_TAG = "benchmark_drawer_tag_benchtag";
     private static final Pattern VERSION_HISTORY_CARD_ID =
             Pattern.compile("^benchmark_version_history_card_.+$");
     private static final Pattern VERSION_HISTORY_RESTORE_ID =
@@ -244,8 +142,6 @@ public class LomoMacrobenchmark {
 
     private static final int STARTUP_ITERATIONS = 5;
     private static final long WAIT_MS = TimeUnit.SECONDS.toMillis(15);
-    // Short menu acknowledgement and the complete seeded-write publication window.
-    private static final long MENU_DISMISS_WAIT_MS = TimeUnit.SECONDS.toMillis(5);
     private static final long SEED_DEADLINE_MS = TimeUnit.SECONDS.toMillis(60);
     /**
      * First-touch media hydration on a SAF workspace: the gallery query needs the seeded
@@ -274,22 +170,12 @@ public class LomoMacrobenchmark {
     // Two accessibility snapshots this far apart that report identical bounds for the same
     // node prove the row is settled — enter/exit/placement animations move bounds every frame.
     private static final long SETTLE_POLL_MS = 250;
-    // One menu-open attempt gives the sheet this long to appear before the button is
-    // re-resolved — a missed tap must never burn the whole scenario timeout waiting on a
-    // sheet that cannot open.
-    private static final long MENU_OPEN_VERIFY_MS = 1_500;
-    // Per-attempt bound for an action row to appear settled after its sheet root resolved —
-    // staggered rows land in well under a second, so a longer wait only stalls the retry
-    // cycle when the sheet dismissed itself instead of hosting the row.
-    private static final long ACTION_TAP_BOUND_MS = 4_000;
     // A pushed→popped navigation transition keeps the destination's anchors out of the tree
     // for this long — below it a "not on main yet" probe cannot distinguish in-flight pop
     // from a stuck back stack.
     private static final long NAV_SETTLE_MS = 4_000;
 
-    // Localized affordance label (ui-components cd_expand); the benchmark runs on the en-US
-    // emulator image where it renders as "Expand".
-    private static final String EXPAND_AFFORDANCE_TEXT = "Expand";
+    private static final Pattern EXPAND_AFFORDANCE_TEXT = Pattern.compile("^(Expand|展开)$");
 
     private static final String EXPAND_MEMO_MARKER = "benchmark-expand-probe";
     // Long enough that `shouldShowMemoCardExpand` (600-char threshold) exposes the expand
@@ -326,6 +212,7 @@ public class LomoMacrobenchmark {
 
     private static List<Metric> journeyMetrics() {
         List<Metric> metrics = new ArrayList<>();
+        metrics.add(new TraceIntegrityMetric());
         if (applicationTraceChannel()) {
             metrics.add(new TraceSectionMetric("Choreographer#doFrame%", TraceSectionMetric.Mode.Sum.INSTANCE, "appDoFrame", true));
             metrics.add(new TraceSectionMetric("Choreographer#doFrame%", TraceSectionMetric.Mode.Max.INSTANCE, "appDoFrame", true));
@@ -339,47 +226,54 @@ public class LomoMacrobenchmark {
         return metrics;
     }
 
-    private enum LaunchSurface { MAIN, ONBOARDING }
+    private enum LaunchSurface { MAIN, STARTUP_MAIN, ONBOARDING, CONFLICT }
 
-    private static List<Metric> startupMetrics() {
-        if (!applicationTraceChannel()) return List.of(new StartupTimingMetric());
+    private static List<Metric> startupMetrics(StartupStateMetric.Content content) {
+        if (!applicationTraceChannel()) {
+            return List.of(new TraceIntegrityMetric(), new StartupTimingMetric(), new StartupStateMetric(content));
+        }
         // Cold processes can start and finish before Perfetto's process-stats poll.
         // Optional memory/draw metrics would make AndroidX discard that whole iteration.
         // Startup requires the harness-owned semantic interval; CUJs own memory/draw costs.
-        return List.of(new TraceSectionMetric("lomoLaunchToReady", TraceSectionMetric.Mode.First.INSTANCE,
-                "launchToReady", false));
+        return List.of(new TraceIntegrityMetric(), new TraceSectionMetric(
+                "lomoLaunchToReady", TraceSectionMetric.Mode.First.INSTANCE, "launchToReady", false));
     }
 
     private static List<Metric> onboardingMetrics() {
-        if (!applicationTraceChannel()) return List.of(new StartupTimingMetric(), new FrameTimingMetric());
-        List<Metric> metrics = new ArrayList<>(startupMetrics());
+        List<Metric> metrics = new ArrayList<>(startupMetrics(StartupStateMetric.Content.ONBOARDING));
+        if (!applicationTraceChannel()) metrics.add(new FrameTimingMetric());
         metrics.add(new TraceSectionMetric("lomoOnboarding", TraceSectionMetric.Mode.First.INSTANCE,
                 "onboardingToMain", false));
         return metrics;
     }
 
     private static void launchTarget(MacrobenchmarkScope scope, StartupMode mode, LaunchSurface surface) {
-        if (!applicationTraceChannel()) {
-            scope.startActivityAndWait(launchIntent());
+        Intent intent = launchIntent();
+        if (mode != StartupMode.HOT) intent.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TASK);
+        // AndroidX 1.5 sleeps two seconds on "current task has been brought to
+        // the front". For HOT, wait for the platform command and active content
+        // instead. StartupTimingMetric still reads the system's display timeline.
+        if (!applicationTraceChannel() && mode != StartupMode.HOT) {
+            scope.startActivityAndWait(intent);
             return;
         }
         Trace.beginSection("lomoLaunchToReady");
         try {
-            Intent intent = launchIntent().addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-            intent.removeFlags(Intent.FLAG_ACTIVITY_CLEAR_TASK);
-            if (mode != StartupMode.HOT) intent.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TASK);
             String output = shellText("am start -W -n "
                     + Objects.requireNonNull(intent.getComponent()).flattenToString()
                     + " -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -f "
                     + intent.getFlags());
             if (output.contains("Error:")) throw new IllegalStateException(output);
+            // Unmeasured setup for WARM/HOT may need to create the task first.
+            if (surface != LaunchSurface.MAIN && scope.getIteration() != null
+                    && !Pattern.compile("(?m)^LaunchState: " + mode.name() + "$").matcher(output).find()) {
+                throw new IllegalStateException("Expected " + mode + " launch: " + output);
+            }
             if (surface == LaunchSurface.ONBOARDING) {
                 Objects.requireNonNull(scope.getDevice().wait(
                         Until.findObject(By.text("Go to Settings")), WAIT_MS), "onboarding not ready");
-            } else {
-                Objects.requireNonNull(scope.getDevice().wait(
-                        Until.findObject(By.res(MAIN_ROOT)), INDEX_WAIT_MS),
-                        "launched activity never reached the main root");
+            } else if (surface != LaunchSurface.CONFLICT) {
+                awaitLaunchSurface(false);
             }
         } catch (IOException error) {
             throw new IllegalStateException("launch command failed", error);
@@ -390,10 +284,14 @@ public class LomoMacrobenchmark {
 
     @Test
     public void startup() {
-        // A root can expose a skeleton before paging presents any memo. With an injected
-        // corpus, keep a separate end-to-end interval so initialization cannot be hidden by it.
+        measureMainStartup(StartupMode.COLD, false);
+    }
+
+    private void measureMainStartup(StartupMode mode, boolean dirty) {
+        // A root can expose a skeleton before paging presents any memo.
         boolean requiresCard = arg("workspaceRoot", null) != null;
-        List<Metric> metrics = new ArrayList<>(startupMetrics());
+        List<Metric> metrics = new ArrayList<>(startupMetrics(
+                requiresCard ? StartupStateMetric.Content.INDEXED : StartupStateMetric.Content.MAIN));
         if (requiresCard) {
             metrics.add(new TraceSectionMetric("lomoLaunchToFirstCard", TraceSectionMetric.Mode.First.INSTANCE,
                     "launchToFirstCard", false));
@@ -402,18 +300,20 @@ public class LomoMacrobenchmark {
                 TARGET_PACKAGE,
                 metrics,
                 compilationMode(),
-                StartupMode.COLD,
-                STARTUP_ITERATIONS,
+                mode,
+                dirty ? 3 : STARTUP_ITERATIONS,
                 scope -> {
-                    Trace.beginSection("lomoLaunchToFirstCard");
+                    if (mode != StartupMode.COLD) return returnToLauncher(scope);
+                    prepareColdProcess(scope);
+                    if (dirty) makeWorkspaceDirty();
+                    return Unit.INSTANCE;
+                },
+                scope -> {
+                    if (mode == StartupMode.COLD) finishColdTraceSetup(scope);
+                    Trace.beginSection(requiresCard ? "lomoLaunchToFirstCard" : "lomoLaunchToMainContent");
                     try {
-                        launchTarget(scope, StartupMode.COLD, LaunchSurface.MAIN);
-                        waitMain(scope.getDevice());
-                        if (requiresCard) {
-                            Objects.requireNonNull(scope.getDevice().wait(
-                                    Until.findObject(By.res(MEMO_CARD_ID)), INDEX_WAIT_MS),
-                                    "cold launch never presented its first indexed memo");
-                        }
+                        launchTarget(scope, mode, LaunchSurface.STARTUP_MAIN);
+                        awaitLaunchSurface(requiresCard);
                     } finally {
                         Trace.endSection();
                     }
@@ -426,7 +326,7 @@ public class LomoMacrobenchmark {
         benchmarkRule.measureRepeated(
                 TARGET_PACKAGE,
                 journeyMetrics(),
-                new CompilationMode.None(),
+                compilationMode(),
                 StartupMode.WARM,
                 5,
                 scope -> {
@@ -463,7 +363,7 @@ public class LomoMacrobenchmark {
         benchmarkRule.measureRepeated(
                 TARGET_PACKAGE,
                 journeyMetrics(),
-                new CompilationMode.None(),
+                compilationMode(),
                 StartupMode.WARM,
                 5,
                 scope -> {
@@ -475,42 +375,40 @@ public class LomoMacrobenchmark {
 
     @Test
     public void expand() {
+        String[] target = new String[1];
         benchmarkRule.measureRepeated(
-                TARGET_PACKAGE,
-                journeyMetrics(),
-                new CompilationMode.None(),
-                StartupMode.WARM,
-                5,
+                TARGET_PACKAGE, journeyMetrics(), compilationMode(), StartupMode.WARM, 5,
                 scope -> {
-                    // Setup (unmeasured): guarantee at least one expandable memo exists.
-                    // List order is memo-timestamp based, so the probe may land off-screen;
-                    // the measure block therefore selects whatever visible card exposes the
-                    // Expand affordance rather than locating the probe by content.
                     launchTarget(scope, StartupMode.WARM, LaunchSurface.MAIN);
-                    createMemo(scope.getDevice(), EXPAND_MEMO_BODY);
+                    UiDevice device = scope.getDevice();
+                    String marker = createMemo(device, EXPAND_MEMO_BODY);
+                    target[0] = requireCard(device, marker).getResourceName();
                     return Unit.INSTANCE;
                 },
                 scope -> {
-                    UiObject2 card = scope.getDevice().wait(
-                            Until.findObject(
-                                    By.res(MEMO_CARD_ID)
-                                            .hasDescendant(By.text(EXPAND_AFFORDANCE_TEXT))),
-                            WAIT_MS);
-                    Objects.requireNonNull(card, "no visible memo card with Expand affordance");
-                    // Toggling opens through the affordance chip — the clickable parent of
-                    // its label — because a card-center click could land on a link or todo
-                    // checkbox. Once expanded the card's footer (and its Collapse chip)
-                    // moves below the fold, so collapse uses the representative user gesture
-                    // instead: tapping the expanded card body, which toggles via
-                    // expandOnClick. The card is re-resolved by its concrete anchor id.
-                    String cardAnchor = card.getResourceName();
-                    clickAffordance(card, EXPAND_AFFORDANCE_TEXT);
-                    SystemClock.sleep(INTERACTION_SETTLE_MS);
-                    UiObject2 expanded = scope.getDevice().wait(
-                            Until.findObject(By.res(cardAnchor)), WAIT_MS);
-                    Objects.requireNonNull(expanded, "expanded memo card lost its anchor");
-                    expanded.click();
-                    SystemClock.sleep(INTERACTION_SETTLE_MS);
+                    UiDevice device = scope.getDevice();
+                    String id = target[0];
+                    BySelector collapsed = By.res(id).hasDescendant(By.text(EXPAND_AFFORDANCE_TEXT));
+                    UiObject2 card = Objects.requireNonNull(device.wait(Until.findObject(collapsed), WAIT_MS),
+                            "seeded long memo has no expand action");
+                    int height = card.getVisibleBounds().height();
+                    clickableAncestor(Objects.requireNonNull(card.findObject(By.text(EXPAND_AFFORDANCE_TEXT)),
+                            "expand action disappeared")).click();
+                    // The collapse chip moves below the viewport. This memo contains only plain text,
+                    // so tapping its body can close it without activating a link or an attachment.
+                    Pattern sameCard = Pattern.compile(Pattern.quote(id));
+                    AnchorMatch expanded = device.wait(ignored -> {
+                        AnchorMatch current = snapshotSettled(device, sameCard);
+                        return current != null && current.bounds.height() > height && !device.hasObject(collapsed)
+                                ? current : null;
+                    }, WAIT_MS);
+                    Objects.requireNonNull(expanded, "seeded memo did not expand");
+                    BenchmarkWaits.requireSatisfied(device.click(expanded.bounds.centerX(), expanded.bounds.centerY()),
+                            "collapse gesture failed");
+                    BenchmarkWaits.requireSatisfied(device.wait(ignored -> {
+                        AnchorMatch current = snapshotSettled(device, sameCard);
+                        return current != null && current.bounds.height() == height && device.hasObject(collapsed);
+                    }, WAIT_MS), "seeded memo did not return to its collapsed size");
                     return Unit.INSTANCE;
                 });
     }
@@ -521,7 +419,7 @@ public class LomoMacrobenchmark {
         benchmarkRule.measureRepeated(
                 TARGET_PACKAGE,
                 sheetJourneyMetrics("lomoMenu"),
-                new CompilationMode.None(),
+                compilationMode(),
                 null,
                 5,
                 scope -> {
@@ -574,88 +472,69 @@ public class LomoMacrobenchmark {
 
     @Test
     public void search() {
+        String[] query = new String[1];
+        String[] marker = new String[1];
         benchmarkRule.measureRepeated(
-                TARGET_PACKAGE,
-                journeyMetrics(),
-                new CompilationMode.None(),
-                StartupMode.WARM,
-                5,
+                TARGET_PACKAGE, journeyMetrics(), compilationMode(), StartupMode.WARM, 5,
                 scope -> {
                     launchTarget(scope, StartupMode.WARM, LaunchSurface.MAIN);
-                    UiObject2 searchButton = scope.getDevice().wait(
-                            Until.findObject(By.res(MAIN_SEARCH_BUTTON)), WAIT_MS);
-                    Objects.requireNonNull(searchButton, "main search anchor missing");
-                    searchButton.click();
-                    UiObject2 searchRoot = scope.getDevice().wait(
-                            Until.findObject(By.res(SEARCH_ROOT)), WAIT_MS);
-                    Objects.requireNonNull(searchRoot, "search root anchor missing");
-                    // Sibling of SEARCH_ROOT under ExpandedFullScreenSearchBar — resolve on the
-                    // device, not through the results surface (see class contract).
-                    UiObject2 input = scope.getDevice().wait(
-                            Until.findObject(By.res(SEARCH_INPUT)), WAIT_MS);
-                    Objects.requireNonNull(input, "search input anchor missing");
-                    input.click();
-                    typeText(scope.getDevice(), "benchmark cuj probe");
-                    scope.getDevice().pressBack();
+                    query[0] = alphabeticMarker();
+                    marker[0] = createMemo(scope.getDevice(), query[0]);
+                    return Unit.INSTANCE;
+                },
+                scope -> {
+                    UiDevice device = scope.getDevice();
+                    enterSearchQuery(scope, query[0]);
+                    BenchmarkWaits.requireSatisfied(device.wait(Until.hasObject(
+                            By.res(SEARCH_ROOT).hasDescendant(committedCard(marker[0]))), WAIT_MS),
+                            "no search result for the seeded query");
+                    backToMain(device);
+                    waitMain(device);
                     return Unit.INSTANCE;
                 });
+    }
+
+    private static void enterSearchQuery(MacrobenchmarkScope scope, String text) {
+        launchTarget(scope, StartupMode.WARM, LaunchSurface.MAIN);
+        UiDevice device = scope.getDevice();
+        clickWhenVisible(device, By.res(MAIN_SEARCH_BUTTON), "main search");
+        BenchmarkWaits.requireSatisfied(device.wait(Until.hasObject(By.res(SEARCH_ROOT)), WAIT_MS),
+                "search results surface missing");
+        // The field is a sibling of the results surface in the expanded search bar.
+        clickWhenVisible(device, By.res(SEARCH_INPUT), "search field");
+        typeIntoEditor(device, text);
+        BenchmarkWaits.requireSatisfied(device.wait(Until.hasObject(By.res(SEARCH_INPUT)
+                .hasDescendant(By.clazz("android.widget.EditText").text(text))), WAIT_MS),
+                "search field did not receive the complete query");
     }
 
     // ---- Device-perf plane scenarios (driven by `just perf device`; also runnable via
     // `just build android benchmark <name>` since every scenario is a real JUnit method). ----
 
+    private static Unit returnToLauncher(MacrobenchmarkScope scope) {
+        UiDevice device = scope.getDevice();
+        String launcher = Objects.requireNonNull(device.getLauncherPackageName(), "No launcher");
+        if (!device.pressHome() || !device.wait(Until.hasObject(By.pkg(launcher).depth(0)), WAIT_MS)) {
+            throw new IllegalStateException("Home screen not visible before relaunch");
+        }
+        device.waitForIdle(WAIT_MS);
+        return Unit.INSTANCE;
+    }
+
     @Test
     public void startupWarm() {
-        benchmarkRule.measureRepeated(
-                TARGET_PACKAGE,
-                startupMetrics(),
-                compilationMode(),
-                StartupMode.WARM,
-                STARTUP_ITERATIONS,
-                scope -> {
-                    launchTarget(scope, StartupMode.WARM, LaunchSurface.MAIN);
-                    waitMain(scope.getDevice());
-                    return Unit.INSTANCE;
-                });
+        measureMainStartup(StartupMode.WARM, false);
     }
 
     @Test
     public void startupHot() {
-        benchmarkRule.measureRepeated(
-                TARGET_PACKAGE,
-                startupMetrics(),
-                compilationMode(),
-                StartupMode.HOT,
-                STARTUP_ITERATIONS,
-                scope -> {
-                    launchTarget(scope, StartupMode.HOT, LaunchSurface.MAIN);
-                    waitMain(scope.getDevice());
-                    return Unit.INSTANCE;
-                });
+        measureMainStartup(StartupMode.HOT, false);
     }
 
-    /**
-     * Dirty-workspace cold start (audit item B1): every unmeasured setup block mutates the
-     * injected workspace from the shell — one fresh unindexed document plus an append to the
-     * first dated corpus doc — so each cold launch must reconcile a real unindexed change.
-     */
+    /** Mutate the indexed workspace before each cold start, outside the launch interval. */
     @Test
     public void startupDirty() {
-        benchmarkRule.measureRepeated(
-                TARGET_PACKAGE,
-                startupMetrics(),
-                new CompilationMode.None(),
-                StartupMode.COLD,
-                3,
-                scope -> {
-                    makeWorkspaceDirty();
-                    return Unit.INSTANCE;
-                },
-                scope -> {
-                    launchTarget(scope, StartupMode.COLD, LaunchSurface.MAIN);
-                    waitMain(scope.getDevice());
-                    return Unit.INSTANCE;
-                });
+        measureMainStartup(StartupMode.COLD, true);
     }
 
     /**
@@ -708,26 +587,25 @@ public class LomoMacrobenchmark {
     /** Every iteration has a fresh app control store and a fresh corpus record store. */
     @Test
     public void workspaceFirstIndex() {
-        measureFirstInstall(STARTUP_ITERATIONS, List.of(new TraceSectionMetric(
-                "lomoWorkspaceActivation", TraceSectionMetric.Mode.First.INSTANCE,
-                "workspaceFirstIndex", false)), WORKSPACE_TRACE_CONFIG);
+        measureFirstInstall(STARTUP_ITERATIONS, List.of(new TraceIntegrityMetric(),
+                new TraceSectionMetric("lomoWorkspaceActivation", TraceSectionMetric.Mode.First.INSTANCE,
+                        "workspaceFirstIndex", false)), WORKSPACE_TRACE_CONFIG);
     }
 
     @Test
     public void workspaceReopen() {
         benchmarkRule.measureRepeated(
                 TARGET_PACKAGE,
-                List.of(new TraceSectionMetric("lomoWorkspaceReopen",
+                List.of(new TraceIntegrityMetric(), new TraceSectionMetric("lomoWorkspaceReopen",
                         TraceSectionMetric.Mode.First.INSTANCE, "workspaceReopen", false)),
-                new CompilationMode.None(), StartupMode.COLD, STARTUP_ITERATIONS,
+                compilationMode(), StartupMode.COLD, STARTUP_ITERATIONS,
+                LomoMacrobenchmark::prepareColdProcess,
                 scope -> {
+                    finishColdTraceSetup(scope);
                     Trace.beginSection("lomoWorkspaceReopen");
                     try {
                         launchTarget(scope, StartupMode.COLD, LaunchSurface.MAIN);
-                        waitMain(scope.getDevice());
-                        Objects.requireNonNull(scope.getDevice().wait(
-                                Until.findObject(By.res(MEMO_CARD_ID)), INDEX_WAIT_MS),
-                                "workspace reopen never populated its first memo card");
+                        awaitLaunchSurface(true);
                     } finally {
                         Trace.endSection();
                     }
@@ -744,13 +622,15 @@ public class LomoMacrobenchmark {
                 metrics,
                 iterations,
                 traceConfig,
-                new CompilationMode.None(),
+                compilationMode(),
                 StartupMode.COLD,
+                LomoMacrobenchmark::prepareColdProcess,
                 scope -> {
+                    finishColdTraceSetup(scope);
+                    // Do this after AndroidX's shader/profile broadcasts. Starting a
+                    // receiver on cleared data can schedule work before the COLD check
+                    // and repopulate the app-private stores before the first launch.
                     resetToFirstInstall();
-                    return Unit.INSTANCE;
-                },
-                scope -> {
                     launchTarget(scope, StartupMode.COLD, LaunchSurface.ONBOARDING);
                     UiDevice device = scope.getDevice();
                     Trace.beginSection("lomoOnboarding");
@@ -771,7 +651,7 @@ public class LomoMacrobenchmark {
         benchmarkRule.measureRepeated(
                 TARGET_PACKAGE,
                 journeyMetrics(),
-                new CompilationMode.None(),
+                compilationMode(),
                 StartupMode.WARM,
                 5,
                 scope -> {
@@ -794,7 +674,7 @@ public class LomoMacrobenchmark {
         benchmarkRule.measureRepeated(
                 TARGET_PACKAGE,
                 sheetJourneyMetrics("lomoFilter"),
-                new CompilationMode.None(),
+                compilationMode(),
                 null,
                 5,
                 scope -> {
@@ -842,33 +722,25 @@ public class LomoMacrobenchmark {
         benchmarkRule.measureRepeated(
                 TARGET_PACKAGE,
                 journeyMetrics(),
-                new CompilationMode.None(),
+                compilationMode(),
                 StartupMode.WARM,
                 5,
                 scope -> {
                     launchTarget(scope, StartupMode.WARM, LaunchSurface.MAIN);
                     UiDevice device = scope.getDevice();
-                    UiObject2 mainRoot = waitMain(device);
+                    returnToListStart(device);
                     UiObject2 firstCard = Objects.requireNonNull(
                             device.wait(Until.findObject(By.res(MEMO_CARD_ID)), WAIT_MS),
                             "scroll-top needs a populated workspace");
                     String firstCardId = firstCard.getResourceName();
-                    UiObject2 scrollable = mainRoot.findObject(By.scrollable(true));
-                    if (scrollable == null) {
-                        scrollable = mainRoot;
-                    }
-                    scrollable.setGestureMarginPercentage(0.1f);
+                    UiObject2 scrollable = feedList(device);
+                    setFeedGestureMargins(device, scrollable);
                     scrollable.fling(Direction.DOWN);
                     scrollable.fling(Direction.DOWN);
                     BenchmarkWaits.requireSatisfied(
                             device.wait(Until.gone(By.res(firstCardId)), WAIT_MS),
                             "the memo list did not scroll far enough to hide the first card");
-                    UiObject2 ball = Objects.requireNonNull(
-                            device.wait(Until.findObject(By.res(MAIN_CREATE_FAB)), WAIT_MS),
-                            "quick ball is missing after scrolling");
-                    android.graphics.Rect bounds = ball.getVisibleBounds();
-                    device.swipe(bounds.centerX(), bounds.centerY(),
-                            bounds.centerX(), bounds.centerY() - bounds.height() * 2, 12);
+                    returnToListStart(device);
                     Objects.requireNonNull(
                             device.wait(Until.findObject(By.res(firstCardId)), WAIT_MS),
                             "upward quick-ball gesture did not return to the first card");
@@ -878,151 +750,94 @@ public class LomoMacrobenchmark {
 
     @Test
     public void tag() {
+        String[] marker = new String[1];
         benchmarkRule.measureRepeated(
-                TARGET_PACKAGE,
-                journeyMetrics(),
-                new CompilationMode.None(),
-                StartupMode.WARM,
-                5,
+                TARGET_PACKAGE, journeyMetrics(), compilationMode(), StartupMode.WARM, 5,
                 scope -> {
-                    // Setup (unmeasured): guarantee the drawer exposes at least one tag row.
                     launchTarget(scope, StartupMode.WARM, LaunchSurface.MAIN);
-                    createMemo(
-                            scope.getDevice(),
-                            "benchmark tag probe " + SystemClock.uptimeMillis() + " #benchtag");
+                    marker[0] = createMemo(scope.getDevice(), "benchmark tag probe #benchtag");
                     return Unit.INSTANCE;
                 },
                 scope -> {
                     launchTarget(scope, StartupMode.WARM, LaunchSurface.MAIN);
                     UiDevice device = scope.getDevice();
-                    UiObject2 drawerButton = device.wait(
-                            Until.findObject(By.res(MAIN_DRAWER_BUTTON)), WAIT_MS);
-                    Objects.requireNonNull(drawerButton, "drawer button anchor missing");
-                    drawerButton.click();
-                    UiObject2 tagRow = device.wait(
-                            Until.findObject(By.res(DRAWER_TAG_ID)), WAIT_MS);
-                    Objects.requireNonNull(tagRow, "drawer exposes no benchmark_drawer_tag_* row");
-                    // Same slide-in race as openDrawerTo — settle before tapping the row.
-                    SystemClock.sleep(INTERACTION_SETTLE_MS);
-                    tagRow.click();
-                    UiObject2 tagRoot = device.wait(
-                            Until.findObject(By.res(TAG_ROOT)), WAIT_MS);
-                    Objects.requireNonNull(tagRoot, "tag filter screen anchor missing");
+                    openDrawerTo(device, DRAWER_BENCH_TAG);
+                    BenchmarkWaits.requireSatisfied(device.wait(Until.hasObject(
+                            By.res(TAG_ROOT).hasDescendant(committedCard(marker[0]))), WAIT_MS),
+                            "the seeded memo was missing from its tag page");
                     device.pressBack();
+                    waitMain(device);
                     return Unit.INSTANCE;
                 });
     }
 
-    /**
-     * Trash enter + one restore + one permanent delete. The setup block stages two fresh trash
-     * items per iteration so the measure block never depends on corpus contents.
-     */
+    /** Restore one seeded memo and remove the other, even if unrelated trash is present. */
     @Test
     public void trash() {
+        String[] markers = new String[2];
         benchmarkRule.measureRepeated(
                 TARGET_PACKAGE,
                 journeyMetrics(),
-                new CompilationMode.None(),
+                compilationMode(),
                 StartupMode.WARM,
                 5,
                 scope -> {
                     launchTarget(scope, StartupMode.WARM, LaunchSurface.MAIN);
                     UiDevice device = scope.getDevice();
-                    String stamp = Long.toString(SystemClock.uptimeMillis());
-                    createMemo(device, "benchmark trash probe a " + stamp);
-                    deleteTopMemo(device);
-                    createMemo(device, "benchmark trash probe b " + stamp);
-                    deleteTopMemo(device);
+                    markers[0] = createMemo(device, "trash removal");
+                    removeCard(device, markers[0], MEMO_ACTION_DELETE);
+                    markers[1] = createMemo(device, "trash restore");
+                    removeCard(device, markers[1], MEMO_ACTION_DELETE);
                     return Unit.INSTANCE;
                 },
                 scope -> {
                     launchTarget(scope, StartupMode.WARM, LaunchSurface.MAIN);
                     UiDevice device = scope.getDevice();
                     openDrawerTo(device, DRAWER_TRASH);
-                    UiObject2 trashRoot = device.wait(
-                            Until.findObject(By.res(TRASH_ROOT)), WAIT_MS);
-                    Objects.requireNonNull(trashRoot, "trash screen anchor missing");
-                    clickTrashCardAction(device, TRASH_ACTION_RESTORE);
-                    clickTrashCardAction(device, TRASH_ACTION_DELETE_PERMANENTLY);
+                    awaitVisibleSurface(TRASH_ROOT, MEMO_CARD_ID, WAIT_MS);
+                    removeCard(device, markers[1], TRASH_ACTION_RESTORE);
+                    removeCard(device, markers[0], TRASH_ACTION_DELETE_PERMANENTLY);
                     device.pressBack();
+                    waitMain(device);
+                    requireCard(device, markers[1]);
                     return Unit.INSTANCE;
                 });
     }
 
-    /**
-     * Version-history sheet open + one revision restore. Setup seeds a memo and edits it once
-     * through the production editor sheet so the restore interaction card is guaranteed.
-     */
+    private static void removeCard(UiDevice device, String marker, String action) {
+        memoAction(device, marker, action);
+        BenchmarkWaits.requireSatisfied(device.wait(Until.gone(committedCard(marker)), WAIT_MS),
+                "memo stayed visible after " + action);
+    }
+
+    /** Restore an earlier body on the same memo and observe its committed revision. */
     @Test
     public void versionHistory() {
+        String[] marker = new String[1];
         benchmarkRule.measureRepeated(
                 TARGET_PACKAGE,
                 journeyMetrics(),
-                new CompilationMode.None(),
+                compilationMode(),
                 StartupMode.WARM,
                 5,
                 scope -> {
                     launchTarget(scope, StartupMode.WARM, LaunchSurface.MAIN);
                     UiDevice device = scope.getDevice();
-                    String stamp = Long.toString(SystemClock.uptimeMillis());
-                    createMemo(device, "benchmark vh probe " + stamp);
-                    menuActionExpecting(
-                            device,
-                            MEMO_ACTION_EDIT,
-                            By.res(INPUT_SHEET_ROOT),
-                            "editor sheet after edit action");
-                    UiObject2 editor =
-                            device.wait(Until.findObject(By.res(INPUT_EDITOR)), WAIT_MS);
-                    Objects.requireNonNull(editor, "editor field anchor missing");
-                    editor.setText("benchmark vh probe " + stamp + " edited");
-                    UiObject2 submit =
-                            device.wait(Until.findObject(By.res(INPUT_SUBMIT)), WAIT_MS);
-                    Objects.requireNonNull(submit, "editor submit anchor missing");
-                    submit.click();
-                    // Same settle contract as createMemo — the measure block drives the memo
-                    // list and a still-dismissing sheet window masks its anchors. The
-                    // durable-commit snackbar is the edit's proof: a rejected write leaves
-                    // no revision behind and the history row would never appear.
-                    BenchmarkWaits.requireSatisfied(
-                            device.wait(Until.gone(By.res(INPUT_SHEET_ROOT)), WAIT_MS),
-                            "editor sheet stayed open after submit");
-                    Objects.requireNonNull(
-                            device.wait(
-                                    Until.findObject(By.text(MEMO_SAVED_TEXT)), WAIT_MS),
-                            "autosave commit snackbar never appeared — the seeded edit "
-                                    + "was not durably committed");
-                    SystemClock.sleep(INTERACTION_SETTLE_MS);
+                    marker[0] = createMemo(device, "original revision");
+                    editMemo(device, marker[0], "original revision", "edited revision", false);
                     return Unit.INSTANCE;
                 },
                 scope -> {
                     launchTarget(scope, StartupMode.WARM, LaunchSurface.MAIN);
                     UiDevice device = scope.getDevice();
-                    menuActionExpecting(
-                            device,
-                            MEMO_ACTION_HISTORY,
-                            By.res(VERSION_HISTORY_ROOT),
-                            "version history sheet");
-                    UiObject2 historyCard = device.wait(
-                            Until.findObject(By.res(VERSION_HISTORY_CARD_ID)), WAIT_MS);
-                    Objects.requireNonNull(
-                            historyCard, "version history lists no revision cards");
-                    UiObject2 restore = device.wait(
-                            Until.findObject(By.res(VERSION_HISTORY_RESTORE_ID)), WAIT_MS);
-                    Objects.requireNonNull(
-                            restore,
-                            "no restorable revision card — the seeded memo must carry a "
-                                    + "previous revision after the setup edit");
-                    restore.click();
-                    // The sheet dismisses itself once the restore commits. Wait for that
-                    // observable boundary instead of a fixed sleep — the app-scoped
-                    // coordinator keeps Loaded(isRestoring=true) while the op is in flight,
-                    // so a blind back-press races the dialog and leaks the sheet into the
-                    // next iteration's relaunched activity.
+                    requireRevision(device, marker[0], "edited revision");
+                    memoAction(device, marker[0], MEMO_ACTION_HISTORY);
+                    awaitVisibleSurface(VERSION_HISTORY_ROOT, VERSION_HISTORY_CARD_ID, WAIT_MS);
+                    tapFresh(device, VERSION_HISTORY_RESTORE_ID, "restore the previous revision");
                     BenchmarkWaits.requireSatisfied(
-                            device.wait(
-                                    Until.gone(By.res(VERSION_HISTORY_ROOT)), WAIT_MS),
+                            device.wait(Until.gone(By.res(VERSION_HISTORY_ROOT)), WAIT_MS),
                             "version history sheet stayed open after restore");
-                    device.pressBack();
+                    requireRevision(device, marker[0], "original revision");
                     return Unit.INSTANCE;
                 });
     }
@@ -1032,7 +847,7 @@ public class LomoMacrobenchmark {
         benchmarkRule.measureRepeated(
                 TARGET_PACKAGE,
                 journeyMetrics(),
-                new CompilationMode.None(),
+                compilationMode(),
                 StartupMode.WARM,
                 5,
                 scope -> {
@@ -1054,150 +869,170 @@ public class LomoMacrobenchmark {
     @Test
     public void searchClear() {
         benchmarkRule.measureRepeated(
-                TARGET_PACKAGE,
-                journeyMetrics(),
-                new CompilationMode.None(),
-                StartupMode.WARM,
-                5,
+                TARGET_PACKAGE, journeyMetrics(), compilationMode(), StartupMode.WARM, 5,
                 scope -> {
-                    launchTarget(scope, StartupMode.WARM, LaunchSurface.MAIN);
                     UiDevice device = scope.getDevice();
-                    UiObject2 searchButton = device.wait(
-                            Until.findObject(By.res(MAIN_SEARCH_BUTTON)), WAIT_MS);
-                    Objects.requireNonNull(searchButton, "main search anchor missing");
-                    searchButton.click();
-                    UiObject2 searchRoot = device.wait(
-                            Until.findObject(By.res(SEARCH_ROOT)), WAIT_MS);
-                    Objects.requireNonNull(searchRoot, "search root anchor missing");
-                    UiObject2 input = device.wait(
-                            Until.findObject(By.res(SEARCH_INPUT)), WAIT_MS);
-                    Objects.requireNonNull(input, "search input anchor missing");
-                    input.click();
-                    typeText(device, "clear probe");
-                    UiObject2 clear = device.wait(
-                            Until.findObject(By.res(SEARCH_CLEAR)), WAIT_MS);
-                    Objects.requireNonNull(clear, "search clear anchor missing with text entered");
-                    clear.click();
-                    BenchmarkWaits.requireSatisfied(
-                            device.wait(Until.gone(By.res(SEARCH_CLEAR)), WAIT_MS),
-                            "search clear anchor stayed visible after clearing");
-                    device.pressBack();
+                    enterSearchQuery(scope, "clear probe");
+                    clickWhenVisible(device, By.res(SEARCH_CLEAR), "clear search");
+                    BenchmarkWaits.requireSatisfied(device.wait(Until.gone(By.res(SEARCH_CLEAR)), WAIT_MS),
+                            "search clear action stayed visible");
+                    UiObject2 editor = Objects.requireNonNull(device.findObject(
+                            By.clazz("android.widget.EditText").hasAncestor(By.res(SEARCH_INPUT))),
+                            "search field disappeared after clear");
+                    if (!android.text.TextUtils.isEmpty(editor.getText())) {
+                        throw new IllegalStateException("search field was not cleared");
+                    }
+                    backToMain(device);
+                    waitMain(device);
                     return Unit.INSTANCE;
                 });
     }
 
-    /**
-     * The reliably-drivable memo-menu subset: copy text and pin toggle (share leaves the app
-     * into a system chooser and history/edit/delete own their own CUJs or setup paths).
-     */
+    /** Check the new card's pin badge in both states. Copy only measures menu dispatch. */
     @Test
     public void memoActions() {
+        String[] marker = new String[1];
         benchmarkRule.measureRepeated(
                 TARGET_PACKAGE,
                 journeyMetrics(),
-                new CompilationMode.None(),
+                compilationMode(),
                 StartupMode.WARM,
                 5,
                 scope -> {
                     launchTarget(scope, StartupMode.WARM, LaunchSurface.MAIN);
-                    UiDevice device = scope.getDevice();
-                    menuActionClosing(device, MEMO_ACTION_COPY, "copy action");
-                    menuActionClosing(device, MEMO_ACTION_PIN, "pin action");
-                    return Unit.INSTANCE;
-                });
-    }
-
-    // ---- §3-C CUJ scenarios (device-measurement-plan): screens and interactions whose
-    // anchors needed production changes. Media-driven surfaces (gallery/reel/image viewer)
-    // fail closed on a workspace without indexed images — pass --corpus device. ----
-
-    /**
-     * Full-editor open + autosave CUJ: memo menu → Edit opens the input sheet in compact
-     * mode; the expand toggle grows it to the full editor (the toggle leaves composition —
-     * its `gone` is the expanded proof); a setText edit feeds the 500 ms draft-autosave
-     * debounce (MemoEditorDraftAutosaveEffect); submit dismisses the sheet and the durable
-     * commit surfaces the `memo_auto_saved` snackbar — the measured window's end boundary.
-     */
-    @Test
-    public void editorOpen() {
-        benchmarkRule.measureRepeated(
-                TARGET_PACKAGE,
-                journeyMetrics(),
-                new CompilationMode.None(),
-                StartupMode.WARM,
-                5,
-                scope -> {
-                    launchTarget(scope, StartupMode.WARM, LaunchSurface.MAIN);
-                    createMemo(scope.getDevice(), "benchmark editor-open probe");
+                    marker[0] = createMemo(scope.getDevice(), "menu actions");
                     return Unit.INSTANCE;
                 },
                 scope -> {
                     launchTarget(scope, StartupMode.WARM, LaunchSurface.MAIN);
                     UiDevice device = scope.getDevice();
-                    openTopMemoMenu(device);
-                    clickMenuAction(device, MEMO_ACTION_EDIT);
-                    Objects.requireNonNull(
-                            device.wait(Until.findObject(By.res(INPUT_SHEET_ROOT)), WAIT_MS),
-                            "editor sheet anchor missing after edit action");
-                    UiObject2 expand = device.wait(
-                            Until.findObject(By.res(INPUT_EDITOR_EXPAND)), WAIT_MS);
-                    Objects.requireNonNull(expand, "editor expand toggle anchor missing");
-                    expand.click();
-                    BenchmarkWaits.requireSatisfied(
-                            device.wait(Until.gone(By.res(INPUT_EDITOR_EXPAND)), WAIT_MS),
-                            "editor expand toggle stayed visible — sheet never expanded");
-                    UiObject2 editor = device.wait(
-                            Until.findObject(By.res(INPUT_EDITOR)), WAIT_MS);
-                    Objects.requireNonNull(editor, "expanded editor field anchor missing");
-                    editor.setText(editor.getText() + "\nbenchmark autosave probe");
-                    // The draft autosave debounce is 500 ms — the settle sleep keeps that
-                    // write inside the measured window before the commit tap.
-                    SystemClock.sleep(INTERACTION_SETTLE_MS);
-                    UiObject2 submit = device.wait(
-                            Until.findObject(By.res(INPUT_SUBMIT)), WAIT_MS);
-                    Objects.requireNonNull(submit, "editor submit anchor missing");
-                    submit.click();
-                    BenchmarkWaits.requireSatisfied(
-                            device.wait(Until.gone(By.res(INPUT_SHEET_ROOT)), WAIT_MS),
-                            "editor sheet stayed open after submit");
-                    Objects.requireNonNull(
-                            device.wait(
-                                    Until.findObject(By.text(MEMO_SAVED_TEXT)), WAIT_MS),
-                            "autosave commit snackbar never appeared — the durable write "
-                                    + "was not observed");
+                    BySelector pinned = committedCard(marker[0]).hasDescendant(By.res(MEMO_PINNED_BADGE));
+                    memoAction(device, marker[0], MEMO_ACTION_PIN);
+                    returnToListStart(device);
+                    BenchmarkWaits.requireSatisfied(device.wait(Until.hasObject(pinned), WAIT_MS),
+                            "target memo was not pinned");
+                    memoAction(device, marker[0], MEMO_ACTION_PIN);
+                    returnToListStart(device);
+                    BySelector header = committedCard(marker[0]).hasDescendant(By.res(MEMO_MENU_BUTTON_ID));
+                    BenchmarkWaits.requireSatisfied(device.wait(ignored ->
+                            device.hasObject(header) && !device.hasObject(pinned), WAIT_MS),
+                            "expected a visible unpinned memo header");
+                    // The system clipboard overlay can cover a following menu.
+                    memoAction(device, marker[0], MEMO_ACTION_COPY);
                     return Unit.INSTANCE;
                 });
     }
 
-    /** Daily Review: drawer entry → pager-root wait → horizontal paging + in-page scroll. */
+    /** Full editor: verify the edited draft on disk before submitting the change. */
+    @Test
+    public void editorOpen() {
+        String[] marker = new String[1];
+        benchmarkRule.measureRepeated(
+                TARGET_PACKAGE,
+                journeyMetrics(),
+                compilationMode(),
+                StartupMode.WARM,
+                5,
+                scope -> {
+                    launchTarget(scope, StartupMode.WARM, LaunchSurface.MAIN);
+                    marker[0] = createMemo(scope.getDevice(), "editor before");
+                    return Unit.INSTANCE;
+                },
+                scope -> {
+                    launchTarget(scope, StartupMode.WARM, LaunchSurface.MAIN);
+                    editMemo(scope.getDevice(), marker[0], "editor before", "editor after", true);
+                    return Unit.INSTANCE;
+                });
+    }
+
+    private static void editMemo(
+            UiDevice device, String marker, String before, String after, boolean expand) {
+        String draftSlot = runAsTarget("p=files/datastore/lomo_prefs.preferences_pb; test -f $p; "
+                + "if grep -aFq memo_edit_draft $p; then echo occupied; else test $? -eq 1; echo empty; fi");
+        if (!draftSlot.trim().equals("empty")) {
+            throw new IllegalStateException("Refusing to overwrite an existing edit draft");
+        }
+        memoAction(device, marker, MEMO_ACTION_EDIT);
+        Objects.requireNonNull(device.wait(Until.findObject(By.res(INPUT_SHEET_ROOT)), WAIT_MS),
+                "edit sheet did not open");
+        if (expand) {
+            // Both forms keep this toggle. Its accessible action changes with the form.
+            BySelector compact = By.res(INPUT_EDITOR_EXPAND)
+                    .hasDescendant(By.desc(Pattern.compile("Expand|展开")));
+            BySelector expanded = By.res(INPUT_EDITOR_EXPAND)
+                    .hasDescendant(By.desc(Pattern.compile("Collapse|折叠")));
+            clickWhenVisible(device, compact, "expand editor");
+            BenchmarkWaits.requireSatisfied(device.wait(Until.hasObject(expanded), WAIT_MS),
+                    "editor did not expose the collapse action");
+        }
+        UiObject2 editor = Objects.requireNonNull(
+                device.wait(Until.findObject(By.res(INPUT_EDITOR)), WAIT_MS), "edit field missing");
+        if (!(marker + "\n" + before).equals(editor.getText())) {
+            throw new IllegalStateException("the selected memo does not match the seeded text");
+        }
+        String changed = marker + "\n" + after;
+        editor.setText(changed);
+        awaitDraft(changed);
+        tapFresh(device, Pattern.compile(INPUT_SUBMIT), "submit edited memo");
+        BenchmarkWaits.requireSatisfied(device.wait(Until.gone(By.res(INPUT_SHEET_ROOT)), WAIT_MS),
+                "edit sheet stayed open after submit");
+        requireRevision(device, marker, after);
+    }
+
+    private static void requireRevision(UiDevice device, String marker, String body) {
+        BySelector revision = committedCard(marker).hasDescendant(By.textContains(body));
+        BenchmarkWaits.requireSatisfied(device.wait(Until.hasObject(revision), SEED_DEADLINE_MS),
+                "missing confirmed revision on " + marker);
+    }
+
+    /** Check the centered card because both neighbors can be partly on screen. */
     @Test
     public void reviewOpen() {
         benchmarkRule.measureRepeated(
                 TARGET_PACKAGE,
                 journeyMetrics(),
-                new CompilationMode.None(),
+                compilationMode(),
                 StartupMode.WARM,
                 5,
                 scope -> {
                     launchTarget(scope, StartupMode.WARM, LaunchSurface.MAIN);
                     UiDevice device = scope.getDevice();
                     openDrawerTo(device, DRAWER_DAILY_REVIEW);
-                    UiObject2 reviewRoot = device.wait(
-                            Until.findObject(By.res(DAILY_REVIEW_ROOT)), WAIT_MS);
-                    Objects.requireNonNull(reviewRoot, "daily review root anchor missing");
-                    // The review surface is a HorizontalPager of per-memo pages; each page
-                    // scrolls vertically inside.
-                    swipeHorizontal(reviewRoot, /*forward=*/ true);
-                    swipeHorizontal(reviewRoot, /*forward=*/ false);
-                    UiObject2 pageBody = reviewRoot.findObject(By.scrollable(true));
-                    if (pageBody != null) {
-                        pageBody.setGestureMarginPercentage(0.1f);
-                        pageBody.scroll(Direction.DOWN, 0.5f);
-                    }
+                    AnchorMatch first = reviewCard(device, id -> true);
+                    swipeReviewCard(device, first.bounds, true);
+                    AnchorMatch next = reviewCard(device, id -> !first.id.equals(id));
+                    swipeReviewCard(device, next.bounds, false);
+                    reviewCard(device, first.id::equals);
                     device.pressBack();
                     waitMain(device);
                     return Unit.INSTANCE;
                 });
+    }
+
+    private static AnchorMatch reviewCard(UiDevice device, Predicate<String> expected) {
+        BySelector cards = By.res(MEMO_CARD_ID).hasAncestor(By.res(DAILY_REVIEW_ROOT));
+        return Objects.requireNonNull(device.wait(ignored -> {
+            int width = device.getDisplayWidth();
+            try {
+                for (UiObject2 card : device.findObjects(cards)) {
+                    Rect bounds = card.getVisibleBounds();
+                    if (!bounds.isEmpty() && Math.abs(bounds.centerX() - width / 2) < width / 16
+                            && expected.test(card.getResourceName())) {
+                        return new AnchorMatch(card.getResourceName(), bounds);
+                    }
+                }
+            } catch (StaleObjectException changed) {
+                // A page transition can replace a card while its bounds are being read.
+                return null;
+            }
+            return null;
+        }, WAIT_MS), "the expected daily review card did not reach the center");
+    }
+
+    private static void swipeReviewCard(UiDevice device, Rect card, boolean forward) {
+        // The middle of a photo group belongs to its own horizontal pager.
+        int header = card.top + Math.min(device.getDisplayWidth() / 12, card.height() / 5);
+        swipeHorizontal(card, header, forward);
     }
 
     /** Statistics page: drawer entry → root wait → vertical scroll pass. */
@@ -1206,26 +1041,28 @@ public class LomoMacrobenchmark {
         benchmarkRule.measureRepeated(
                 TARGET_PACKAGE,
                 journeyMetrics(),
-                new CompilationMode.None(),
+                compilationMode(),
                 StartupMode.WARM,
                 5,
                 scope -> {
                     launchTarget(scope, StartupMode.WARM, LaunchSurface.MAIN);
                     UiDevice device = scope.getDevice();
                     openDrawerTo(device, DRAWER_STATISTICS);
-                    UiObject2 statsRoot = device.wait(
-                            Until.findObject(By.res(STATISTICS_ROOT)), WAIT_MS);
-                    Objects.requireNonNull(statsRoot, "statistics root anchor missing");
-                    UiObject2 scroller = device.wait(
-                            Until.findObject(
-                                    By.scrollable(true)
-                                            .hasAncestor(By.res(STATISTICS_ROOT))),
-                            WAIT_MS);
-                    Objects.requireNonNull(
-                            scroller, "statistics page exposes no scrollable surface");
+                    BySelector overview = By.text("Overview").hasAncestor(By.res(STATISTICS_ROOT));
+                    // The heat map is independently scrollable. Only the page contains Overview.
+                    UiObject2 root = Objects.requireNonNull(device.wait(Until.findObject(
+                            By.res(STATISTICS_ROOT).hasDescendant(By.text("Overview"))), WAIT_MS),
+                            "statistics content missing");
+                    UiObject2 scroller = Objects.requireNonNull(
+                            root.findObject(By.scrollable(true).hasDescendant(By.text("Overview"))),
+                            "statistics page is not scrollable");
                     scroller.setGestureMarginPercentage(0.1f);
                     scroller.scroll(Direction.DOWN, 0.6f);
+                    BenchmarkWaits.requireSatisfied(device.wait(Until.gone(overview), WAIT_MS),
+                            "statistics did not move beyond the overview");
                     scroller.scroll(Direction.UP, 0.6f);
+                    BenchmarkWaits.requireSatisfied(device.wait(Until.hasObject(overview), WAIT_MS),
+                            "statistics did not return to the overview");
                     device.pressBack();
                     waitMain(device);
                     return Unit.INSTANCE;
@@ -1242,21 +1079,13 @@ public class LomoMacrobenchmark {
         benchmarkRule.measureRepeated(
                 TARGET_PACKAGE,
                 journeyMetrics(),
-                new CompilationMode.None(),
+                compilationMode(),
                 StartupMode.WARM,
                 5,
                 scope -> {
                     launchTarget(scope, StartupMode.WARM, LaunchSurface.MAIN);
                     UiDevice device = scope.getDevice();
-                    // Same first-touch SAF media hydrate as reelOpen — warm it outside the
-                    // measured window so the block starts from a populated grid.
-                    openDrawerTo(device, DRAWER_GALLERY);
-                    Objects.requireNonNull(
-                            device.wait(
-                                    Until.findObject(By.res(GALLERY_CELL_ID)),
-                                    MEDIA_HYDRATE_WAIT_MS),
-                            "gallery grid lists no media cells — media-bearing corpus "
-                                    + "required (--corpus device)");
+                    openGalleryWithImages(device);
                     device.pressBack();
                     waitMain(device);
                     return Unit.INSTANCE;
@@ -1264,59 +1093,48 @@ public class LomoMacrobenchmark {
                 scope -> {
                     launchTarget(scope, StartupMode.WARM, LaunchSurface.MAIN);
                     UiDevice device = scope.getDevice();
-                    openDrawerTo(device, DRAWER_GALLERY);
-                    UiObject2 galleryRoot = device.wait(
-                            Until.findObject(By.res(GALLERY_ROOT)), WAIT_MS);
-                    Objects.requireNonNull(galleryRoot, "gallery root anchor missing");
-                    Objects.requireNonNull(
-                            device.wait(
-                                    Until.findObject(By.res(GALLERY_CELL_ID)), WAIT_MS),
-                            "gallery grid lists no media cells — media-bearing corpus "
-                                    + "required (--corpus device)");
-                    UiObject2 grid = galleryRoot.findObject(By.scrollable(true));
-                    if (grid == null) {
-                        grid = galleryRoot;
-                    }
-                    grid.setGestureMarginPercentage(0.1f);
-                    grid.scroll(Direction.DOWN, 0.7f);
-                    grid.scroll(Direction.UP, 0.7f);
+                    openGalleryWithImages(device);
+                    scrollGallery(device, Direction.DOWN, 0.7f);
+                    scrollGallery(device, Direction.UP, 0.7f);
                     device.pressBack();
                     waitMain(device);
                     return Unit.INSTANCE;
                 });
     }
 
-    /**
-     * Gallery reel open + paging: tap a settled media cell (the cell carries the anchor so
-     * the tap cannot land on a loading placeholder), wait for the reel surface, then page
-     * vertically (next memo) and horizontally (next image of the memo). The setup block
-     * seeds a memo that references the corpus media path so the grid is non-empty by
-     * construction on the media-bearing device corpus; on a media-less workspace the
-     * measure block still fails closed on the missing cell anchor.
-     */
+    private static String photo(int index) {
+        String path = Objects.requireNonNull(arg("deviceImage" + index, null),
+                "use a device corpus with the generated image paths");
+        return "![shot " + index + "](" + path + ")";
+    }
+
+    private static String twoPhotos() {
+        return photo(0) + "\n" + photo(1);
+    }
+
+    private static BySelector reelEntry(String marker) {
+        return By.res(GALLERY_REEL_ROOT)
+                .hasDescendant(By.textContains(marker))
+                .hasDescendant(By.desc(FULLSCREEN_IMAGE));
+    }
+
+    /** From the selected cell move to the next memo, then to its second image. */
     @Test
     public void reelOpen() {
+        String[] markers = new String[2];
         benchmarkRule.measureRepeated(
                 TARGET_PACKAGE,
                 journeyMetrics(),
-                new CompilationMode.None(),
+                compilationMode(),
                 StartupMode.WARM,
                 5,
                 scope -> {
                     launchTarget(scope, StartupMode.WARM, LaunchSurface.MAIN);
                     UiDevice device = scope.getDevice();
-                    createMemo(
-                            device,
-                            "benchmark reel probe\n![shot](media/img/att-0000.jpg)");
-                    // First SAF media hydrate is seconds-scale (resolveMemoImages probes the
-                    // pushed media dir through the provider); warm it here so the measured
-                    // block starts from a populated grid instead of racing the projection.
-                    openDrawerTo(device, DRAWER_GALLERY);
-                    Objects.requireNonNull(
-                            device.wait(
-                                    Until.findObject(By.res(GALLERY_CELL_ID)),
-                                    MEDIA_HYDRATE_WAIT_MS),
-                            "gallery grid never materialized a media cell after seeding");
+                    // Newest first. The layout can place the first memo below another tile.
+                    markers[1] = createMemo(device, twoPhotos());
+                    markers[0] = createMemo(device, photo(2));
+                    openGalleryWithImages(device);
                     device.pressBack();
                     waitMain(device);
                     return Unit.INSTANCE;
@@ -1324,284 +1142,879 @@ public class LomoMacrobenchmark {
                 scope -> {
                     launchTarget(scope, StartupMode.WARM, LaunchSurface.MAIN);
                     UiDevice device = scope.getDevice();
+                    String cell = GALLERY_CELL_PREFIX + cardToken(device, markers[0]);
                     openDrawerTo(device, DRAWER_GALLERY);
-                    UiObject2 galleryRoot = device.wait(
-                            Until.findObject(By.res(GALLERY_ROOT)), WAIT_MS);
-                    Objects.requireNonNull(galleryRoot, "gallery root anchor missing");
-                    tapFresh(device, GALLERY_CELL_ID, "gallery media cell");
-                    UiObject2 reelRoot = device.wait(
-                            Until.findObject(By.res(GALLERY_REEL_ROOT)), WAIT_MS);
-                    Objects.requireNonNull(reelRoot, "gallery reel root anchor missing");
-                    swipeVertical(reelRoot, /*forward=*/ true);
-                    swipeHorizontal(reelRoot, /*forward=*/ true);
+                    awaitVisibleSurface(cell, GALLERY_IMAGE_READY, MEDIA_HYDRATE_WAIT_MS);
+                    tapFresh(device, Pattern.compile(Pattern.quote(cell)), "reel launch image");
+                    UiObject2 reel = Objects.requireNonNull(
+                            device.wait(Until.findObject(reelEntry(markers[0])), WAIT_MS),
+                            "the selected memo did not open");
+                    swipeVertical(reel, true);
+                    UiObject2 next = Objects.requireNonNull(device.wait(Until.findObject(
+                            reelEntry(markers[1]).hasDescendant(By.text("1 / 2"))), WAIT_MS),
+                            "the vertical swipe did not reveal the next memo");
+                    Rect viewer = next.getVisibleBounds();
+                    swipeHorizontal(viewer, viewer.centerY(), true);
+                    BenchmarkWaits.requireSatisfied(device.wait(Until.hasObject(
+                            reelEntry(markers[1]).hasDescendant(By.text("2 / 2"))), WAIT_MS),
+                            "the horizontal swipe did not reveal the second image");
                     device.pressBack();
+                    awaitVisibleSurface(GALLERY_ROOT, GALLERY_IMAGE_READY, WAIT_MS);
                     return Unit.INSTANCE;
                 });
     }
 
-    /**
-     * Image viewer open + zoom — the single-memo reel mode of the same surface. Setup seeds
-     * a memo that references the corpus media path so the card renders a real image block;
-     * the measure block opens it through the production `onImageClick` path and pinch-zooms
-     * the reel root.
-     */
+    /** The single-memo viewer locks its horizontal pager while the photo is zoomed. */
     @Test
     public void imageViewerOpen() {
+        String[] marker = new String[1];
         benchmarkRule.measureRepeated(
                 TARGET_PACKAGE,
                 journeyMetrics(),
-                new CompilationMode.None(),
+                compilationMode(),
                 StartupMode.WARM,
                 5,
                 scope -> {
                     launchTarget(scope, StartupMode.WARM, LaunchSurface.MAIN);
                     UiDevice device = scope.getDevice();
-                    createMemo(
-                            device,
-                            "benchmark image viewer probe\n"
-                                    + "![shot](media/img/att-0000.jpg)");
-                    // The image's contentDescription only exists once the memo card has
-                    // projected into the list AND the picture decoded — the first resolve
-                    // probes media through the SAF provider, so this wait belongs outside
-                    // the measured window.
-                    Objects.requireNonNull(
-                            device.wait(
-                                    Until.findObject(By.desc("shot")),
-                                    MEDIA_HYDRATE_WAIT_MS),
-                            "seeded image never decoded into the memo card — "
-                                    + "media-bearing corpus required (--corpus device)");
+                    marker[0] = createMemo(device, twoPhotos());
+                    firstPhotoOnCard(device, marker[0], MEDIA_HYDRATE_WAIT_MS);
                     return Unit.INSTANCE;
                 },
                 scope -> {
                     launchTarget(scope, StartupMode.WARM, LaunchSurface.MAIN);
                     UiDevice device = scope.getDevice();
-                    // The markdown image's contentDescription is its alt text; the clickable
-                    // parent carries the onImageClick navigation.
-                    UiObject2 image = device.wait(
-                            Until.findObject(By.desc("shot")), WAIT_MS);
-                    Objects.requireNonNull(
-                            image,
-                            "no rendered image block — media-bearing corpus required "
-                                    + "(--corpus device)");
-                    clickableAncestor(image).click();
-                    UiObject2 reelRoot = device.wait(
-                            Until.findObject(By.res(GALLERY_REEL_ROOT)), WAIT_MS);
-                    Objects.requireNonNull(
-                            reelRoot, "image viewer (single-memo reel) root missing");
-                    reelRoot.pinchOpen(0.5f);
-                    reelRoot.pinchClose(0.5f);
+                    firstPhotoOnCard(device, marker[0], WAIT_MS).click();
+                    UiObject2 image = viewerPhoto(device, marker[0], true);
+                    image.pinchOpen(0.30f);
+                    viewerPhoto(device, marker[0], false).pinchClose(0.90f);
+                    viewerPhoto(device, marker[0], true);
                     device.pressBack();
+                    awaitLaunchSurface(true);
                     return Unit.INSTANCE;
                 });
     }
 
-    /**
-     * Sync Center open: drawer → settings → "Sync & Backup" sub-page → Sync Center row →
-     * `sync_center_root`. The settings rows sit at the bottom of scrollable pages, so each
-     * hop scrolls its surface until the anchor resolves (same journey as the committed
-     * `screens_tour` uitest flow).
-     */
+    private static UiObject2 firstPhotoOnCard(UiDevice device, String marker, long timeout) {
+        UiObject2 card = Objects.requireNonNull(device.wait(Until.findObject(
+                committedCard(marker).hasDescendant(By.desc("shot 0"))), timeout), "seeded image never decoded");
+        return Objects.requireNonNull(card.findObject(By.desc("shot 0")), "first photo missing");
+    }
+
+    private static UiObject2 viewerPhoto(UiDevice device, String marker, boolean pagingEnabled) {
+        BySelector first = reelEntry(marker).hasDescendant(By.text("1 / 2"));
+        BySelector pager = By.scrollable(true).hasDescendant(By.desc(FULLSCREEN_IMAGE));
+        BenchmarkWaits.requireSatisfied(device.wait(ignored ->
+                        device.hasObject(first) && device.hasObject(pager) == pagingEnabled, WAIT_MS),
+                "expected the first image with paging enabled=" + pagingEnabled);
+        UiObject2 photo = Objects.requireNonNull(device.findObject(By.desc(FULLSCREEN_IMAGE)),
+                "fullscreen image lost");
+        photo.setGestureMarginPercentage(0.2f);
+        return photo;
+    }
+
+    private static void openSyncCenter(UiDevice device) {
+        openDrawerTo(device, DRAWER_SETTINGS);
+        Objects.requireNonNull(device.wait(Until.findObject(By.res(SETTINGS_ROOT)), WAIT_MS),
+                "settings root anchor missing");
+        scrollUntilAnchorVisible(device, SETTINGS_SYNC_BACKUP);
+        clickWhenVisible(device, By.res(SETTINGS_SYNC_BACKUP), "settings sync-backup row");
+        scrollUntilAnchorVisible(device, SETTINGS_SYNC_CENTER);
+        clickWhenVisible(device, By.res(SETTINGS_SYNC_CENTER), "settings sync-center row");
+        BenchmarkWaits.requireSatisfied(device.wait(Until.hasObject(
+                By.res(SYNC_CENTER_ROOT).hasDescendant(By.res("sync_center_overview"))), WAIT_MS),
+                "Sync Center overview did not load");
+    }
+
+    /** An unconfigured workspace exercises the conflicts pane with no active session. */
     @Test
     public void syncCenterOpen() {
+        List<Metric> metrics = journeyMetrics();
+        metrics.add(new TraceSectionMetric("lomoConflictsTabToPane",
+                TraceSectionMetric.Mode.First.INSTANCE, "conflictsTabToPane", false));
         benchmarkRule.measureRepeated(
-                TARGET_PACKAGE,
-                journeyMetrics(),
-                new CompilationMode.None(),
-                StartupMode.WARM,
-                5,
+                TARGET_PACKAGE, metrics, compilationMode(), StartupMode.WARM, 5,
                 scope -> {
                     launchTarget(scope, StartupMode.WARM, LaunchSurface.MAIN);
                     UiDevice device = scope.getDevice();
-                    openDrawerTo(device, DRAWER_SETTINGS);
-                    UiObject2 settingsRoot = device.wait(
-                            Until.findObject(By.res(SETTINGS_ROOT)), WAIT_MS);
-                    Objects.requireNonNull(settingsRoot, "settings root anchor missing");
-                    scrollUntilAnchorVisible(device, SETTINGS_SYNC_BACKUP);
-                    clickWhenVisible(
-                            device,
-                            By.res(SETTINGS_SYNC_BACKUP),
-                            "settings sync-backup row");
-                    scrollUntilAnchorVisible(device, SETTINGS_SYNC_CENTER);
-                    clickWhenVisible(
-                            device,
-                            By.res(SETTINGS_SYNC_CENTER),
-                            "settings sync-center row");
-                    Objects.requireNonNull(
-                            device.wait(
-                                    Until.findObject(By.res(SYNC_CENTER_ROOT)), WAIT_MS),
-                            "sync center root anchor missing");
-                    // Sync Center sits two pushed nav levels under Settings — a fixed
-                    // pressBack pair undershoots into the sync-backup page, which then
-                    // starves waitMain's long index bound.
+                    openSyncCenter(device);
+                    Trace.beginSection("lomoConflictsTabToPane");
+                    try {
+                        clickWhenVisible(device, By.res(SYNC_CENTER_TAB_CONFLICTS), "conflicts tab");
+                        BenchmarkWaits.requireSatisfied(device.wait(Until.hasObject(
+                                By.res("sync_center_conflict_list").hasDescendant(
+                                        By.res("sync_center_conflict_session_absent"))), WAIT_MS),
+                                "the conflict-free workspace did not show the empty conflicts pane");
+                    } finally {
+                        Trace.endSection();
+                    }
                     backToMain(device);
                     waitMain(device);
                     return Unit.INSTANCE;
                 });
     }
 
-    /**
-     * Share-card render CUJ: memo menu → Share as image. The measured surface ends at the
-     * Sharesheet handoff — rendering + PNG persist + chooser dispatch execute in-app; the
-     * chooser window belongs to `com.android.intentresolver` and is never attributed to the
-     * target package. The wait for the resolver window proves the dispatch happened; a
-     * render failure falls back to a text chooser inside the same surface, so the report
-     * reads this as dispatch-path evidence only.
-     */
+    /** The system chooser opens on text fallback too. Check each published image outside timing. */
     @Test
     public void shareCardRender() {
+        String[] marker = new String[1];
+        ShareCardEvidence images = new ShareCardEvidence();
+        List<Metric> metrics = journeyMetrics();
+        metrics.add(new TraceSectionMetric("lomoShareMenuToChooser",
+                TraceSectionMetric.Mode.First.INSTANCE, "shareMenuToChooser", false));
         benchmarkRule.measureRepeated(
-                TARGET_PACKAGE,
-                journeyMetrics(),
-                new CompilationMode.None(),
-                StartupMode.WARM,
-                5,
+                TARGET_PACKAGE, metrics, compilationMode(), StartupMode.WARM, 5,
+                scope -> {
+                    images.verifyPreviousShare();
+                    launchTarget(scope, StartupMode.WARM, LaunchSurface.MAIN);
+                    marker[0] = createMemo(scope.getDevice(), "share menu sample");
+                    return Unit.INSTANCE;
+                },
                 scope -> {
                     launchTarget(scope, StartupMode.WARM, LaunchSurface.MAIN);
                     UiDevice device = scope.getDevice();
-                    menuSubActionExpecting(
-                            device,
-                            MEMO_ACTION_SHARE_MENU,
-                            MEMO_ACTION_SHARE,
-                            By.pkg(INTENT_RESOLVER_PACKAGE),
-                            "system Sharesheet — share dispatch");
+                    Trace.beginSection("lomoShareMenuToChooser");
+                    try {
+                        memoAction(device, marker[0], MEMO_ACTION_SHARE_MENU, MEMO_ACTION_SHARE);
+                        BenchmarkWaits.requireSatisfied(
+                                device.wait(Until.hasObject(By.pkg(INTENT_RESOLVER_PACKAGE)), WAIT_MS),
+                                "the system Sharesheet did not open");
+                    } finally {
+                        Trace.endSection();
+                    }
+                    images.chooserOpened();
                     device.pressBack();
                     waitMain(device);
                     return Unit.INSTANCE;
                 });
+        images.verifyPreviousShare();
     }
 
-    /**
-     * Conflict dialog display — RESTRICTED on the SAF workspace: provider-backed conflicts
-     * need a configured remote sync backend, which the corpus workspace cannot synthesize
-     * deterministically. The measurable subset is the production conflict surface journey:
-     * Sync Center → conflicts pane (empty-state included — it is the real production pane
-     * for a conflict-free workspace). The dialog anchor (`benchmark_sync_conflict_root`)
-     * stays pinned in SyncConflictDialogHost so a provider-backed run resolves it.
-     */
+    /** Cold launch with a persistent unresolved Markdown conflict, then expand the real diff. */
     @Test
     public void conflictDialogShow() {
+        String file = Objects.requireNonNull(arg("conflictFile", null), "missing fixture path");
+        String local = Objects.requireNonNull(arg("localWitness", null), "missing original line");
+        String remote = Objects.requireNonNull(arg("remoteWitness", null), "missing remote line");
+        BySelector filename = By.text(file).hasAncestor(By.res(SYNC_CONFLICT_ROOT));
+        BySelector diff = By.res(SYNC_CONFLICT_ROOT)
+                .hasDescendant(By.text(Pattern.compile("^- .*" + Pattern.quote(local) + ".*")))
+                .hasDescendant(By.text("+ " + remote));
+        List<Metric> metrics = journeyMetrics();
+        metrics.add(new TraceSectionMetric("lomoConflictLaunchToDialog",
+                TraceSectionMetric.Mode.First.INSTANCE, "conflictLaunchToDialog", false));
+        metrics.add(new TraceSectionMetric("lomoConflictExpandToDiff",
+                TraceSectionMetric.Mode.First.INSTANCE, "conflictExpandToDiff", false));
         benchmarkRule.measureRepeated(
-                TARGET_PACKAGE,
-                journeyMetrics(),
-                new CompilationMode.None(),
-                StartupMode.WARM,
-                5,
+                TARGET_PACKAGE, metrics, compilationMode(), StartupMode.COLD, 5,
+                LomoMacrobenchmark::prepareColdProcess,
                 scope -> {
-                    launchTarget(scope, StartupMode.WARM, LaunchSurface.MAIN);
+                    finishColdTraceSetup(scope);
                     UiDevice device = scope.getDevice();
-                    openDrawerTo(device, DRAWER_SETTINGS);
-                    Objects.requireNonNull(
-                            device.wait(Until.findObject(By.res(SETTINGS_ROOT)), WAIT_MS),
-                            "settings root anchor missing");
-                    scrollUntilAnchorVisible(device, SETTINGS_SYNC_BACKUP);
-                    clickWhenVisible(
-                            device,
-                            By.res(SETTINGS_SYNC_BACKUP),
-                            "settings sync-backup row");
-                    scrollUntilAnchorVisible(device, SETTINGS_SYNC_CENTER);
-                    clickWhenVisible(
-                            device,
-                            By.res(SETTINGS_SYNC_CENTER),
-                            "settings sync-center row");
-                    Objects.requireNonNull(
-                            device.wait(
-                                    Until.findObject(By.res(SYNC_CENTER_ROOT)), WAIT_MS),
-                            "sync center root anchor missing");
-                    clickWhenVisible(
-                            device,
-                            By.res(SYNC_CENTER_TAB_CONFLICTS),
-                            "sync center conflicts tab");
-                    // The conflicts pane is selected — the empty-state content is the real
-                    // surface for a conflict-free workspace. `benchmark_sync_conflict_root`
-                    // cannot be waited on: it only exists while a provider conflict is
-                    // showing, which this workspace cannot produce.
-                    SystemClock.sleep(INTERACTION_SETTLE_MS);
+                    Trace.beginSection("lomoConflictLaunchToDialog");
+                    try {
+                        launchTarget(scope, StartupMode.COLD, LaunchSurface.CONFLICT);
+                        BenchmarkWaits.requireSatisfied(device.wait(Until.hasObject(filename), WAIT_MS),
+                                "the unresolved file was missing from the conflict dialog");
+                    } finally {
+                        Trace.endSection();
+                    }
+                    if (device.hasObject(diff)) throw new IllegalStateException("diff was already expanded");
+                    Trace.beginSection("lomoConflictExpandToDiff");
+                    try {
+                        clickWhenVisible(device, filename, "conflicting document");
+                        BenchmarkWaits.requireSatisfied(device.wait(Until.hasObject(diff), WAIT_MS),
+                                "the conflict diff did not show both the local and remote lines");
+                    } finally {
+                        Trace.endSection();
+                    }
                     device.pressBack();
-                    device.pressBack();
+                    BenchmarkWaits.requireSatisfied(device.wait(Until.gone(By.res(SYNC_CONFLICT_ROOT)), WAIT_MS),
+                            "conflict dialog did not close");
                     waitMain(device);
                     return Unit.INSTANCE;
                 });
     }
 
-    /**
-     * Widget refresh dispatch — RESTRICTED: `cmd appwidget` is unimplemented on this
-     * emulator build, so no host binding can be created and no RemoteViews render is
-     * exercised; the production APPWIDGET_UPDATE action is a protected broadcast only the
-     * system may send (shell gets SecurityException). Measured instead: an
-     * explicit-component broadcast to the manifest-declared receiver — the same AMS →
-     * LomoWidgetReceiver.onReceive dispatch the update broadcast takes — plus the
-     * `com.lomo.app:widget` process spin-up, proven by `ps` — a process that never starts
-     * fails the scenario closed. Frame timing covers the foreground window around the
-     * broadcast.
-     */
+    /** Foreground frames around a component ping. No widget host or RemoteViews update. */
     @Test
     public void widgetRefresh() {
+        List<Metric> metrics = journeyMetrics();
+        metrics.add(new WidgetDispatchMetric());
         benchmarkRule.measureRepeated(
-                TARGET_PACKAGE,
-                journeyMetrics(),
-                new CompilationMode.None(),
-                StartupMode.WARM,
-                5,
+                TARGET_PACKAGE, metrics, compilationMode(), StartupMode.WARM, 5,
                 scope -> {
                     launchTarget(scope, StartupMode.WARM, LaunchSurface.MAIN);
-                    UiDevice device = scope.getDevice();
-                    waitMain(device);
+                    waitMain(scope.getDevice());
+                    Trace.beginSection(WidgetDispatchMetric.SECTION);
                     try {
-                        shellText(
-                                "am broadcast -a " + WIDGET_PING_ACTION
-                                        + " -n " + WIDGET_RECEIVER);
+                        String output = shellText("am broadcast -a " + WIDGET_PING_ACTION
+                                + " -n " + WIDGET_RECEIVER);
+                        if (!output.contains("Broadcast completed:")) {
+                            throw new IllegalStateException("Missing widget broadcast completion");
+                        }
                     } catch (IOException error) {
-                        throw new IllegalStateException("widget update broadcast failed", error);
-                    }
-                    long deadline = SystemClock.uptimeMillis() + WAIT_MS;
-                    while (true) {
-                        String processes;
-                        try {
-                            processes = shellText("ps -A -o NAME");
-                        } catch (IOException error) {
-                            throw new IllegalStateException("process listing failed", error);
-                        }
-                        if (processes.contains(WIDGET_PROCESS)) {
-                            break;
-                        }
-                        if (SystemClock.uptimeMillis() >= deadline) {
-                            throw new IllegalStateException(
-                                    WIDGET_PROCESS
-                                            + " never started after the update broadcast — "
-                                            + "the receiver dispatch was not observed");
-                        }
-                        SystemClock.sleep(SETTLE_POLL_MS);
+                        throw new IllegalStateException("widget ping failed", error);
+                    } finally {
+                        Trace.endSection();
                     }
                     return Unit.INSTANCE;
                 });
     }
 
-    /**
-     * LAN share page open — always `emulator_limited` in the report: the emulator's virtual
-     * NIC isolates multicast/NSD so peer discovery never resolves real devices; the measured
-     * surface is the memo-menu → Share page-open frames only.
-     */
+    /** Single-device page-open frames only. Two-device discovery and transfer run under @lan_pair. */
     @Test
     public void lanShareOpen() {
+        String[] marker = new String[1];
         benchmarkRule.measureRepeated(
                 TARGET_PACKAGE,
                 journeyMetrics(),
-                new CompilationMode.None(),
+                compilationMode(),
                 StartupMode.WARM,
                 5,
                 scope -> {
                     launchTarget(scope, StartupMode.WARM, LaunchSurface.MAIN);
+                    marker[0] = createMemo(scope.getDevice(), "share menu sample");
+                    return Unit.INSTANCE;
+                },
+                scope -> {
+                    launchTarget(scope, StartupMode.WARM, LaunchSurface.MAIN);
                     UiDevice device = scope.getDevice();
-                    menuSubActionExpecting(
-                            device,
-                            MEMO_ACTION_SHARE_MENU,
-                            MEMO_ACTION_LAN_SHARE,
-                            By.res(LAN_SHARE_ROOT),
-                            "LAN share page root");
+                    memoAction(device, marker[0], MEMO_ACTION_SHARE_MENU, MEMO_ACTION_LAN_SHARE);
+                    BenchmarkWaits.requireSatisfied(device.wait(Until.hasObject(By.res(LAN_SHARE_ROOT)), WAIT_MS),
+                            "the LAN share page did not open");
                     backToMain(device);
                     waitMain(device);
                     return Unit.INSTANCE;
                 });
+    }
+
+    /** A new setup restores absolute rank zero before each measured 90+ row round trip. */
+    @Test
+    public void scrollLongPaging() {
+        List<Metric> metrics = journeyMetrics();
+        metrics.add(new PagingDistanceMetric());
+        benchmarkRule.measureRepeated(
+                TARGET_PACKAGE, metrics, compilationMode(), StartupMode.WARM, 5,
+                scope -> {
+                    launchTarget(scope, StartupMode.WARM, LaunchSurface.MAIN);
+                    returnToListStart(scope.getDevice());
+                    return Unit.INSTANCE;
+                },
+                scope -> {
+                    UiDevice device = scope.getDevice();
+                    int first = visibleMemoRank(device);
+                    if (first != 0) {
+                        throw new IllegalStateException("Paging did not start at rank zero: " + first);
+                    }
+                    Rect bounds = feedSwipeLane(device);
+                    int current = first;
+                    for (int burst = 0; burst < PagingDistanceMetric.MAX_BURSTS
+                            && current - first < PagingDistanceMetric.MIN_ROWS; burst++) {
+                        flingFeedBurst(device, bounds, Direction.DOWN);
+                        current = visibleMemoRank(device);
+                    }
+                    if (current - first < PagingDistanceMetric.MIN_ROWS) {
+                        throw new IllegalStateException("Paging reached only " + first + ".." + current);
+                    }
+                    Trace.beginSection(PagingDistanceMetric.RETURN_PREFIX + (current - first));
+                    try {
+                        flingFeedBurst(device, bounds, Direction.UP);
+                        if (visibleMemoRank(device) >= current) {
+                            throw new IllegalStateException("Paging did not move back towards the start");
+                        }
+                    } finally {
+                        Trace.endSection();
+                    }
+                    return Unit.INSTANCE;
+                });
+    }
+
+    private static AnchorMatch visibleMemoRow(UiDevice device) {
+        AnchorMatch row = device.wait(ignored -> snapshotMatch(device, MEMO_POSITION_ID), WAIT_MS);
+        if (row == null) {
+            throw new IllegalStateException("no materialized list position. "
+                    + describeMatches(device, Pattern.compile("^benchmark_.*_root$")));
+        }
+        return row;
+    }
+
+    private static int visibleMemoRank(UiDevice device) {
+        return Integer.parseInt(visibleMemoRow(device).id.substring(MEMO_POSITION_PREFIX.length()));
+    }
+
+    private static void returnToListStart(UiDevice device) {
+        waitMain(device);
+        // Reordering can leave only the bottom edge of row zero on screen.
+        BySelector header = By.res(MEMO_POSITION_PREFIX + "0").hasDescendant(By.res(MEMO_MENU_BUTTON_ID));
+        if (device.hasObject(header)) return;
+        UiObject2 ball = Objects.requireNonNull(device.wait(
+                Until.findObject(By.res(MAIN_CREATE_FAB)), WAIT_MS), "missing top gesture");
+        Rect bounds = ball.getVisibleBounds();
+        if (!device.swipe(bounds.centerX(), bounds.centerY(),
+                bounds.centerX(), bounds.centerY() - bounds.height() * 2, 12)) {
+            throw new IllegalStateException("failed to inject the return-to-top gesture");
+        }
+        BenchmarkWaits.requireSatisfied(device.wait(Until.hasObject(header), WAIT_MS),
+                "list failed to return to the first card's header");
+    }
+
+    private static UiObject2 feedList(UiDevice device) {
+        return Objects.requireNonNull(device.wait(Until.findObject(
+                By.scrollable(true).hasDescendant(By.res(MEMO_POSITION_ID))), WAIT_MS),
+                "no scrollable feed containing materialized rows");
+    }
+
+    private static Rect feedSwipeLane(UiDevice device) {
+        // A frame stall between DOWN and the first MOVE can convert a card swipe to a
+        // long press. Use the list's actual content inset, outside card and attachment actions.
+        return feedInset(feedList(device).getVisibleBounds(), visibleMemoRow(device).bounds);
+    }
+
+    private static Rect setFeedGestureMargins(UiDevice device, UiObject2 list) {
+        Rect viewport = list.getVisibleBounds();
+        Rect lane = feedInset(viewport, visibleMemoRow(device).bounds);
+        int margin = viewport.height() / 5;
+        list.setGestureMargins(0, margin, viewport.right - lane.right, margin);
+        return viewport;
+    }
+
+    private static Rect feedInset(Rect viewport, Rect row) {
+        if (!Rect.intersects(viewport, row) || row.left <= viewport.left + 1) {
+            throw new IllegalStateException("no feed inset between " + viewport + " and " + row);
+        }
+        return new Rect(viewport.left, viewport.top, row.left, viewport.bottom);
+    }
+
+    private static void flingFeedBurst(UiDevice device, Rect bounds, Direction direction) {
+        // Repeated UiObject2 flings wait for accessibility idle between every two gestures.
+        // Inject quick releases in the same viewport, then sample the new materialized rows.
+        int x = bounds.centerX();
+        int top = bounds.top + bounds.height() / 6;
+        int bottom = bounds.bottom - bounds.height() / 6;
+        boolean forward = direction == Direction.DOWN;
+        for (int i = 0; i < PagingDistanceMetric.SWIPES_PER_BURST; i++) {
+            Trace.beginSection(forward ? PagingDistanceMetric.FORWARD : PagingDistanceMetric.BACK);
+            try {
+                if (!device.swipe(x, forward ? bottom : top, x, forward ? top : bottom, 18)) {
+                    throw new IllegalStateException("Failed to inject feed fling " + i);
+                }
+            } finally {
+                Trace.endSection();
+            }
+            SystemClock.sleep(120);
+        }
+    }
+
+    @Test
+    public void feedColdScroll() {
+        String workspaceId = benchmarkWorkspaceId();
+        String marker = seedPhotoCard();
+        List<Metric> metrics = feedImageMetrics(ImageScrollMetric.Entry.FEED_LAUNCH);
+        metrics.add(coldCacheClearMetric("thumbs"));
+        benchmarkRule.measureRepeated(
+                TARGET_PACKAGE, metrics, compilationMode(), StartupMode.COLD, 3,
+                LomoMacrobenchmark::prepareColdProcess,
+                scope -> {
+                    clearDerivedCache(scope, workspaceId, "thumbs");
+                    exercisePhotoFeed(scope.getDevice(), marker,
+                            () -> launchTarget(scope, StartupMode.COLD, LaunchSurface.MAIN));
+                    return Unit.INSTANCE;
+                });
+    }
+
+    @Test
+    public void feedRevisit() {
+        benchmarkWorkspaceId();
+        String marker = seedPhotoCard();
+        benchmarkRule.measureRepeated(
+                TARGET_PACKAGE, feedImageMetrics(ImageScrollMetric.Entry.FEED_RETURN), compilationMode(),
+                StartupMode.WARM, 3,
+                scope -> {
+                    launchTarget(scope, StartupMode.WARM, LaunchSurface.MAIN);
+                    UiDevice device = scope.getDevice();
+                    returnToListStart(device);
+                    firstPhotoOnCard(device, marker, MEDIA_HYDRATE_WAIT_MS);
+                    openDrawerTo(device, DRAWER_SETTINGS);
+                    BenchmarkWaits.requireSatisfied(device.wait(Until.hasObject(By.res(SETTINGS_ROOT)), WAIT_MS),
+                            "settings did not open before feed revisit");
+                    BenchmarkWaits.requireSatisfied(device.wait(Until.gone(committedCard(marker)), WAIT_MS),
+                            "photo card remained visible during navigation");
+                    SystemClock.sleep(TimeUnit.SECONDS.toMillis(61));
+                    return Unit.INSTANCE;
+                },
+                scope -> {
+                    UiDevice device = scope.getDevice();
+                    UiObject2 back = Objects.requireNonNull(device.findObject(By.res(SETTINGS_BACK_BUTTON)),
+                            "settings no longer active before feed revisit");
+                    exercisePhotoFeed(device, marker, back::click);
+                    return Unit.INSTANCE;
+                });
+    }
+
+    /** Use the same committed photo in all rounds, even when earlier journeys added text-only cards. */
+    private static String seedPhotoCard() {
+        UiDevice device = UiDevice.getInstance(InstrumentationRegistry.getInstrumentation());
+        awaitLaunchSurface(true);
+        return createMemo(device, photo(0));
+    }
+
+    private static List<Metric> feedImageMetrics(ImageScrollMetric.Entry entry) {
+        List<Metric> metrics = journeyMetrics();
+        metrics.add(new TraceSectionMetric(ImageScrollMetric.FEED_OPEN, TraceSectionMetric.Mode.First.INSTANCE,
+                "feedFirstImage", false));
+        metrics.add(new ImageScrollMetric(entry));
+        return metrics;
+    }
+
+    private static void exercisePhotoFeed(UiDevice device, String marker, Runnable enter) {
+        Trace.beginSection(ImageScrollMetric.FEED_OPEN);
+        try {
+            enter.run();
+            firstPhotoOnCard(device, marker, MEDIA_HYDRATE_WAIT_MS);
+        } finally {
+            Trace.endSection();
+        }
+        Trace.beginSection(ImageScrollMetric.FEED_SCROLL);
+        try {
+            scrollMemoList(device);
+            firstPhotoOnCard(device, marker, MEDIA_HYDRATE_WAIT_MS);
+        } finally {
+            Trace.endSection();
+        }
+    }
+
+    /** Cold disk and process caches. No prewarm is allowed before the measured first image. */
+    @Test
+    public void galleryColdScroll() {
+        String workspaceId = benchmarkWorkspaceId();
+        List<Metric> metrics = galleryMetrics();
+        metrics.add(coldCacheClearMetric("thumbs"));
+        metrics.add(new TraceSectionMetric("lomoGalleryLaunchToFeed",
+                TraceSectionMetric.Mode.First.INSTANCE, "galleryLaunchToFeed", false));
+        benchmarkRule.measureRepeated(
+                TARGET_PACKAGE, metrics, compilationMode(), StartupMode.COLD, 3,
+                LomoMacrobenchmark::prepareColdProcess,
+                scope -> {
+                    clearDerivedCache(scope, workspaceId, "thumbs");
+                    Trace.beginSection("lomoGalleryLaunchToFeed");
+                    try {
+                        launchTarget(scope, StartupMode.COLD, LaunchSurface.MAIN);
+                        awaitLaunchSurface(true);
+                    } finally {
+                        Trace.endSection();
+                    }
+                    exerciseGallery(scope.getDevice());
+                    return Unit.INSTANCE;
+                });
+    }
+
+    /** Keep the minute of inactivity out of the displayed frame and rendering measurements. */
+    @Test
+    public void galleryRevisit() {
+        benchmarkRule.measureRepeated(
+                TARGET_PACKAGE, galleryMetrics(), compilationMode(), StartupMode.WARM, 3,
+                scope -> {
+                    launchTarget(scope, StartupMode.WARM, LaunchSurface.MAIN);
+                    UiDevice device = scope.getDevice();
+                    openGalleryWithImages(device);
+                    device.pressBack();
+                    waitMain(device);
+                    SystemClock.sleep(TimeUnit.SECONDS.toMillis(61));
+                    return Unit.INSTANCE;
+                },
+                scope -> {
+                    exerciseGallery(scope.getDevice());
+                    return Unit.INSTANCE;
+                });
+    }
+
+    private static List<Metric> galleryMetrics() {
+        List<Metric> metrics = journeyMetrics();
+        metrics.add(new TraceSectionMetric(ImageScrollMetric.GALLERY_OPEN,
+                TraceSectionMetric.Mode.First.INSTANCE, "galleryFirstImage", false));
+        metrics.add(new ImageScrollMetric(ImageScrollMetric.Entry.GALLERY));
+        return metrics;
+    }
+
+    /** Resolve the mounted corpus before compilation. Never glob over inactive workspaces. */
+    private static String benchmarkWorkspaceId() {
+        String root = arg("workspaceRoot", DEFAULT_WORKSPACE_ROOT);
+        String direct = "/data/user/0/" + TARGET_PACKAGE + "/files/lomo-perf-direct";
+        if (!root.equals(DEFAULT_WORKSPACE_ROOT) && !root.equals(direct)) {
+            throw new IllegalArgumentException("Unrecognized benchmark workspace " + root);
+        }
+        String expected = root.equals(direct) ? root
+                : "content://com.android.externalstorage.documents/tree/primary%3ADocuments%2F"
+                        + DEFAULT_WORKSPACE_NAME;
+        try {
+            String marker = benchmarkMarkerCheck(root);
+            if (root.equals(direct)) runAsTarget(marker);
+            else shellText(marker);
+            shellText("am start -S -W -n " + TARGET_PACKAGE + "/.MainActivity");
+            org.json.JSONObject facts = new DeviceProbe("workspace_identity", run -> "")
+                    .await().getJSONObject("facts");
+            String id = facts.getString("workspaceId");
+            if (!expected.equals(facts.getString("location")) || !id.matches("ws-[0-9a-f]{64}")) {
+                throw new IllegalStateException("Unexpected workspace for the benchmark corpus");
+            }
+            return id;
+        } catch (IOException | org.json.JSONException error) {
+            throw new IllegalStateException("Cannot identify benchmark workspace", error);
+        }
+    }
+
+    private static String benchmarkMarkerCheck(String root) {
+        String marker = root + "/.lomo-benchmark";
+        return "set -e; test -d " + root + "; test ! -L " + root + "; "
+                + "test -f " + marker + "; test ! -L " + marker + "; "
+                + "test \"$(cat " + marker + ")\" = lomo-benchmark-v1; ";
+    }
+
+    private static Metric coldCacheClearMetric(String kind) {
+        return new TraceSectionMetric("lomoClearDerived_" + kind,
+                TraceSectionMetric.Mode.First.INSTANCE, "coldCacheClear", false);
+    }
+
+    // On Android 15+, the first broadcast after compilation un-stops the package
+    // and can dispatch BOOT_COMPLETED. Let that broadcast and its asynchronously
+    // enqueued jobs settle before AndroidX drops shaders, force-stops and checks
+    // for a cold process. Later iterations already have a running target.
+    private static Unit prepareColdProcess(MacrobenchmarkScope scope) {
+        if (Build.VERSION.SDK_INT >= 35 && Integer.valueOf(0).equals(scope.getIteration())) {
+            scope.dropShaderCache();
+            try {
+                String result = shellText("cmd activity wait-for-broadcast-barrier");
+                if (!result.contains("Test barrier passed")) {
+                    throw new IllegalStateException("Could not drain initial broadcasts: " + result);
+                }
+            } catch (IOException error) {
+                throw new IllegalStateException("Cannot prepare cold process", error);
+            }
+            SystemClock.sleep(INTERACTION_SETTLE_MS);
+        }
+        return Unit.INSTANCE;
+    }
+
+    // AndroidX 1.5 can start its tracing receiver after the COLD process check. Its trace
+    // file must be flushed before stopping that process. A zero-byte entry in the combined
+    // archive prevents the frame timeline from being imported by the trace processor.
+    private static void finishColdTraceSetup(MacrobenchmarkScope scope) {
+        try {
+            String pid = shellText("pidof " + TARGET_PACKAGE + " || test $? -eq 1").trim();
+            if (pid.isEmpty()) return;
+            String response = shellText("am broadcast -a androidx.tracing.profiler.action.FLUSH_TRACES_GET_PATH"
+                    + " -n " + TARGET_PACKAGE + "/androidx.tracing.profiler.ConnectedProfilerTracingReceiver");
+            if (!response.contains("Broadcast completed: result=2, data=")) {
+                throw new IllegalStateException("Unexpected live target before cold launch: " + response);
+            }
+            scope.killProcess();
+        } catch (IOException error) {
+            throw new IllegalStateException("Cannot finish cold tracing setup", error);
+        }
+    }
+
+    private static void clearDerivedCache(MacrobenchmarkScope scope, String workspaceId, String kind) {
+        if (!kind.equals("thumbs") && !kind.equals("search")) {
+            throw new IllegalArgumentException("not a derived cache: " + kind);
+        }
+        finishColdTraceSetup(scope);
+        String stopped = "if pidof " + TARGET_PACKAGE + "; then exit 1; else test $? -eq 1; fi; ";
+        String script = "set -e; " + stopped + "root=files/lomo-engine/v1/control/session/" + workspaceId + "; "
+                + "d=$root/cache/.lomo-sqlite; test ! -L \"$root\"; test ! -L \"$root/cache\"; "
+                + "test ! -L \"$d\"; test -f \"$d/store.db\"; "
+                + "rm -rf \"$d/" + kind + "\"; test ! -e \"$d/" + kind + "\"; "
+                + (kind.equals("thumbs") ? "rm -rf cache/image_cache; test ! -e cache/image_cache;" : "")
+                + stopped + "echo cleared";
+        Trace.beginSection("lomoClearDerived_" + kind);
+        try {
+            String proof = runAsTarget(script).trim();
+            if (!proof.equals("cleared")) {
+                throw new IllegalStateException("No verified projection cache for " + kind + ": " + proof);
+            }
+        } finally {
+            Trace.endSection();
+        }
+    }
+
+    private static void openGalleryWithImages(UiDevice device) {
+        UiObject2 entry = settledDrawerEntry(device, DRAWER_GALLERY);
+        Trace.beginSection(ImageScrollMetric.GALLERY_OPEN);
+        try {
+            entry.click();
+            awaitVisibleSurface(GALLERY_ROOT, GALLERY_IMAGE_READY, MEDIA_HYDRATE_WAIT_MS);
+        } finally {
+            Trace.endSection();
+        }
+    }
+
+    private static void exerciseGallery(UiDevice device) {
+        openGalleryWithImages(device);
+        String first = Objects.requireNonNull(snapshotMatch(device, GALLERY_CELL_ID), "missing gallery cell").id;
+        Trace.beginSection(ImageScrollMetric.GALLERY_SCROLL);
+        try {
+            for (int i = 0; i < 3; i++) scrollGallery(device, Direction.DOWN, 0.85f);
+            BenchmarkWaits.requireSatisfied(device.wait(Until.gone(By.res(first)), WAIT_MS),
+                    "gallery did not move beyond its first cell");
+            awaitVisibleSurface(GALLERY_ROOT, GALLERY_IMAGE_READY, MEDIA_HYDRATE_WAIT_MS);
+            for (int i = 0; i < 2; i++) scrollGallery(device, Direction.UP, 0.85f);
+            awaitVisibleSurface(GALLERY_ROOT, GALLERY_IMAGE_READY, MEDIA_HYDRATE_WAIT_MS);
+        } finally {
+            Trace.endSection();
+        }
+        device.pressBack();
+        waitMain(device);
+    }
+
+    private static void scrollGallery(UiDevice device, Direction direction, float distance) {
+        UiObject2 root = Objects.requireNonNull(device.wait(
+                Until.findObject(By.res(GALLERY_ROOT)), WAIT_MS), "gallery root lost");
+        // A tile can itself be a horizontal pager. The grid contains whole tiles.
+        UiObject2 grid = Objects.requireNonNull(root.findObject(
+                By.scrollable(true).hasDescendant(By.res(GALLERY_CELL_ID))), "no scrollable gallery");
+        // The full-height LazyColumn extends behind the app bar. Starting the
+        // return swipe there dispatches input without moving any image.
+        grid.setGestureMarginPercentage(0.22f);
+        int height = grid.getVisibleBounds().height();
+        List<AnchorMatch> before = activeAnchors(GALLERY_CELL_ID);
+        if (before.isEmpty() || height <= 0) throw new IllegalStateException("Empty gallery before swipe");
+        Trace.beginSection(direction == Direction.DOWN ? ImageScrollMetric.GALLERY_FORWARD : ImageScrollMetric.GALLERY_BACK);
+        try {
+            grid.scroll(direction, distance);
+        } finally {
+            Trace.endSection();
+        }
+        // A swipe traverses nearly half the viewport. Track a common image in
+        // the overlap, allowing clipping but excluding small layout corrections.
+        BenchmarkWaits.requireSatisfied(device.wait(ignored ->
+                anchorsMoved(GALLERY_CELL_ID, before, direction, height), WAIT_MS), "No gallery progress " + direction);
+    }
+
+    private static List<AnchorMatch> activeAnchors(Pattern selector) {
+        AccessibilityNodeInfo window = InstrumentationRegistry.getInstrumentation()
+                .getUiAutomation().getRootInActiveWindow();
+        List<AnchorMatch> cells = new ArrayList<>();
+        if (window != null && TARGET_PACKAGE.equals(window.getPackageName())) {
+            collectResMatches(window, selector, cells);
+            cells.removeIf(cell -> cell.bounds.isEmpty());
+        }
+        return cells;
+    }
+
+    private static boolean anchorsMoved(
+            Pattern selector, List<AnchorMatch> before, Direction direction, int height) {
+        for (AnchorMatch now : activeAnchors(selector)) {
+            for (AnchorMatch previous : before) {
+                if (!previous.id.equals(now.id)) continue;
+                int delta = previous.bounds.centerY() - now.bounds.centerY();
+                if ((direction == Direction.DOWN ? delta : -delta) > height / 8) return true;
+            }
+        }
+        return false;
+    }
+
+    @Test
+    public void scrollUnderBackgroundLoad() {
+        measureBackgroundScroll(BackgroundProbe.RECONCILE);
+    }
+
+    @Test
+    public void scrollDuringSync() {
+        measureBackgroundScroll(BackgroundProbe.SYNC);
+    }
+
+    @Test
+    public void scrollDuringMediaSweep() {
+        measureBackgroundScroll(BackgroundProbe.SWEEP);
+    }
+
+    private void measureBackgroundScroll(BackgroundProbe probe) {
+        List<Metric> metrics = journeyMetrics();
+        metrics.add(probe.metric());
+        benchmarkRule.measureRepeated(
+                TARGET_PACKAGE, metrics, compilationMode(), StartupMode.WARM, 3,
+                scope -> {
+                    launchTarget(scope, StartupMode.WARM, LaunchSurface.MAIN);
+                    returnToListStart(scope.getDevice());
+                    if (probe == BackgroundProbe.RECONCILE) makeWorkspaceDirty();
+                    return Unit.INSTANCE;
+                },
+                scope -> {
+                    UiDevice device = scope.getDevice();
+                    int start = visibleMemoRank(device);
+                    // Resolve accessibility bounds before work starts. Idle waits are not gestures.
+                    probe.scroll(device, feedSwipeLane(device));
+                    if (visibleMemoRank(device) <= start) {
+                        throw new IllegalStateException("background-load scroll did not advance");
+                    }
+                    return Unit.INSTANCE;
+                });
+    }
+
+    /** Measure the upper bound from the last input event through observable durable storage. */
+    @Test
+    public void editorTypingAutosave() {
+        measureDraft(DraftLatencyMetric.Source.APP_KEYS);
+    }
+
+    /** Explicitly selected on installations with a visible US English AOSP keyboard. */
+    @Test
+    public void editorImeAutosave() {
+        benchmarkWorkspaceId();
+        measureDraft(DraftLatencyMetric.Source.IME_TOUCHES);
+    }
+
+    private void measureDraft(DraftLatencyMetric.Source source) {
+        List<Metric> metrics = journeyMetrics();
+        metrics.add(new DraftLatencyMetric(source));
+        benchmarkRule.measureRepeated(
+                TARGET_PACKAGE, metrics, compilationMode(), StartupMode.WARM, 5,
+                scope -> {
+                    launchTarget(scope, StartupMode.WARM, LaunchSurface.MAIN);
+                    dismissInputMethod(scope.getDevice());
+                    return Unit.INSTANCE;
+                },
+                scope -> {
+                    UiDevice device = scope.getDevice();
+                    clickWhenVisible(device, By.res(MAIN_CREATE_FAB), "create memo");
+                    clickWhenVisible(device, By.res(INPUT_EDITOR), "draft editor");
+                    waitForFocusedInput(device);
+                    emptyDraftEditor(device);
+                    // Both sources keep the marker width fixed across iterations.
+                    boolean ime = source == DraftLatencyMetric.Source.IME_TOUCHES;
+                    Consumer<Character> send = ime
+                            ? new LatinImeKeyboard(device, WAIT_MS)::tap : LomoMacrobenchmark::typeCharacter;
+                    String marker = ime ? alphabeticMarker() : "draft" + ThreadLocalRandom.current().nextLong(
+                            1_000_000_000_000L, 10_000_000_000_000L);
+                    String draft = (ime ? "hello\nworld\n" : "typing line one\nsecond line\n") + marker;
+                    Trace.beginSection(DraftLatencyMetric.TYPE_PREFIX + draft.length());
+                    try {
+                        typeSequence(draft.substring(0, draft.length() - 1), send);
+                        Trace.beginSection(DraftLatencyMetric.PERSIST);
+                        try {
+                            send.accept(draft.charAt(draft.length() - 1));
+                            awaitDraft(draft);
+                        } finally {
+                            Trace.endSection();
+                        }
+                    } finally {
+                        Trace.endSection();
+                    }
+                    typeSequence("\ndone", send);
+                    clickWhenVisible(device, By.res(INPUT_SUBMIT), "submit draft");
+                    BenchmarkWaits.requireSatisfied(device.wait(Until.gone(By.res(INPUT_SHEET_ROOT)), WAIT_MS),
+                            "input sheet stayed open after submit");
+                    UiObject2 card = requireCommittedText(device, marker);
+                    for (String line : (draft + "\ndone").split("\n")) {
+                        if (!card.hasObject(By.textContains(line))) {
+                            throw new IllegalStateException("saved card is missing a line from the typed draft");
+                        }
+                    }
+                    dismissInputMethod(device);
+                    return Unit.INSTANCE;
+                });
+    }
+
+    private static String alphabeticMarker() {
+        StringBuilder text = new StringBuilder(12);
+        for (int i = 0; i < 12; i++) text.append((char) ThreadLocalRandom.current().nextInt('a', 'z' + 1));
+        return text.toString();
+    }
+
+    private static void awaitDraft(String draft) {
+        if (!draft.matches("[a-z0-9 \\n-]+")) throw new IllegalArgumentException("unexpected draft characters");
+        // The preference stores a JSON string. Assert the complete text, including both line breaks.
+        String expected = ("\"content\":" + org.json.JSONObject.quote(draft)).replace("\"", "\\\"");
+        long deadline = SystemClock.uptimeMillis() + WAIT_MS;
+        while (SystemClock.uptimeMillis() < deadline) {
+            String status = runAsTarget("if grep -aFq \"" + expected
+                    + "\" files/datastore/lomo_prefs.preferences_pb; then echo persisted; fi");
+            if (status.trim().equals("persisted")) return;
+            SystemClock.sleep(50);
+        }
+        throw new IllegalStateException("the new draft was not persisted");
+    }
+
+    static String runAsTarget(String script) {
+        if (script.indexOf('\'') >= 0) throw new IllegalArgumentException("unsafe shell argument");
+        try {
+            // AndroidX uses TCP sockets for stdio. The debug app UID can return output to
+            // the invoking shell through a pipe, but cannot write to the shell's socket.
+            // Keep the assignment separate from printf so set -e observes command failures.
+            return shellText("result=$(run-as " + TARGET_PACKAGE + " sh -c 'set -e; " + script
+                    + "')\nprintf '%s' \"$result\"");
+        } catch (IOException error) {
+            throw new IllegalStateException("instrumentation command failed", error);
+        }
+    }
+
+    /** Cold index, settled 1–4 character fuzzy prefixes, Pinyin initials and a distinct CJK hit. */
+    @Test
+    public void searchPrefixFuzzy() {
+        String workspaceId = benchmarkWorkspaceId();
+        String[] markers = new String[3];
+        List<Metric> metrics = journeyMetrics();
+        metrics.add(coldCacheClearMetric("search"));
+        metrics.add(new SearchLatencyMetric());
+        metrics.add(new TraceSectionMetric("lomoSearchWarmup",
+                TraceSectionMetric.Mode.First.INSTANCE, "searchWarmup", true));
+        benchmarkRule.measureRepeated(
+                TARGET_PACKAGE, metrics, compilationMode(), StartupMode.COLD, 3,
+                scope -> {
+                    launchTarget(scope, StartupMode.WARM, LaunchSurface.MAIN);
+                    UiDevice device = scope.getDevice();
+                    markers[2] = createMemo(device, "桂林山水");
+                    markers[1] = createMemo(device, "八达岭长城游记");
+                    markers[0] = createMemo(device, "quartz crystal");
+                    return Unit.INSTANCE;
+                },
+                scope -> {
+                    clearDerivedCache(scope, workspaceId, "search");
+                    launchTarget(scope, StartupMode.COLD, LaunchSurface.MAIN);
+                    UiDevice device = scope.getDevice();
+                    clickWhenVisible(device, By.res(MAIN_SEARCH_BUTTON), "search");
+                    clickWhenVisible(device, By.res(SEARCH_INPUT), "search input");
+                    // The mode capsule only exists with an empty query and the keyboard open.
+                    clickWhenVisible(device, By.res(SEARCH_MODE_TOGGLE), "fuzzy search");
+                    String prefix = "quar";
+                    waitForFocusedInput(device);
+                    Trace.beginSection("lomoFirstFuzzyHit");
+                    try {
+                        typeCharacter(prefix.charAt(0));
+                        waitForSearch(device, 1, markers[0]);
+                    } finally {
+                        Trace.endSection();
+                    }
+                    for (int length = 2; length <= prefix.length(); length++) {
+                        typeCharacter(prefix.charAt(length - 1));
+                        waitForSearch(device, length, markers[0]);
+                    }
+                    setSearchText(device, "bdlcc");
+                    waitForSearch(device, 5, markers[1]);
+                    setSearchText(device, "桂林");
+                    waitForSearch(device, 2, markers[2]);
+                    backToMain(device);
+                    return Unit.INSTANCE;
+                });
+    }
+
+    private static void setSearchText(UiDevice device, String text) {
+        UiObject2 input = Objects.requireNonNull(device.wait(
+                Until.findObject(By.clazz("android.widget.EditText")), WAIT_MS), "missing query editor");
+        input.setText(text);
+    }
+
+    private static void waitForSearch(UiDevice device, int length, String marker) {
+        Objects.requireNonNull(device.wait(Until.findObject(
+                By.res("benchmark_search_fuzzy_ready_" + length)), MEDIA_HYDRATE_WAIT_MS),
+                "fuzzy results for prefix length " + length + " did not settle");
+        requireCommittedText(device, marker);
+    }
+
+    private static UiObject2 requireCommittedText(UiDevice device, String marker) {
+        return Objects.requireNonNull(device.wait(Until.findObject(
+                By.res(MEMO_CARD_ID).hasDescendant(By.textContains(marker))), WAIT_MS),
+                "expected committed card absent: " + marker);
     }
 
     /**
@@ -1617,7 +2030,7 @@ public class LomoMacrobenchmark {
         String workspaceName =
                 InstrumentationRegistry.getArguments()
                         .getString("workspaceName", DEFAULT_WORKSPACE_NAME);
-        Intent intent = launchIntent().addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        Intent intent = launchIntent().addFlags(Intent.FLAG_ACTIVITY_CLEAR_TASK);
         InstrumentationRegistry.getInstrumentation().getContext().startActivity(intent);
         UiObject2 cta = device.wait(Until.findObject(By.text("Go to Settings")), WAIT_MS);
         if (cta == null) {
@@ -1628,26 +2041,15 @@ public class LomoMacrobenchmark {
             // resolves to the pushed folder name through the production Settings screen, switching
             // explicitly when this request targets a different root.
             //
-            // First wait for a materialized card: that is the reconcile-complete signal.
-            // While the engine session is still Loading the splash condition holds every
-            // frame (and the navigation tree does not accept input), so a drawer click in
-            // that window dead-ends and the settings row never resolves — observed as a
-            // run of zero-frame launches after a fresh corpus push.
+            // A prior BDD or Direct workspace may be empty. Verify the root before
+            // requiring corpus content, or a stale selection can consume the entire index wait.
             waitMain(device);
-            UiObject2 card = device.wait(
-                    Until.findObject(By.res(MEMO_CARD_ID)), INDEX_WAIT_MS);
-            Objects.requireNonNull(
-                    card,
-                    "workspace is configured but no memo card materialized after "
-                            + "the pushed corpus reconcile");
             openDrawerTo(device, DRAWER_SETTINGS);
             Objects.requireNonNull(
                     device.wait(Until.findObject(By.res(SETTINGS_ROOT)), WAIT_MS),
                     "settings root anchor missing while verifying the active workspace");
             UiObject2 configuredRoot = device.wait(
-                    Until.findObject(By.text(Pattern.compile(
-                            ".*" + Pattern.quote(workspaceName) + ".*"))),
-                    NAV_SETTLE_MS);
+                    Until.findObject(memoDirectoryRow(workspaceName)), NAV_SETTLE_MS);
             if (configuredRoot == null) {
                 // --backend saf explicitly requests this corpus. A prior Direct/other-root
                 // run must switch through the same Settings + DocumentsUI workflow as
@@ -1659,10 +2061,57 @@ public class LomoMacrobenchmark {
                     Until.findObject(By.res(SETTINGS_BACK_BUTTON)), WAIT_MS);
             Objects.requireNonNull(back, "settings back anchor missing");
             back.click();
-            waitMain(device);
+            awaitLaunchSurface(true);
             return;
         }
         driveWorkspaceGrant(device, workspaceName);
+    }
+
+    private static BySelector memoDirectoryRow(String workspaceName) {
+        // The photo and audio directories can still name a previously selected corpus.
+        return By.clickable(true).hasDescendant(By.text("Memo Directory"))
+                .hasDescendant(By.text(workspaceName));
+    }
+
+    private static void awaitLaunchSurface(boolean requiresCard) {
+        // A root-only match can end the trace during the frame that reports full display.
+        // An unseeded launch can legitimately show setup or an empty list.
+        awaitVisibleSurface(MAIN_ROOT, requiresCard ? MEMO_CARD_ID : MAIN_CONTENT_ID, INDEX_WAIT_MS);
+    }
+
+    // Never repair the stack or wait for all animations to become idle while
+    // observing readiness. Require the visible child and root in one app window.
+    private static void awaitVisibleSurface(String rootId, Pattern childId, long timeout) {
+        UiAutomation automation = InstrumentationRegistry.getInstrumentation().getUiAutomation();
+        long deadline = SystemClock.uptimeMillis() + timeout;
+        while (SystemClock.uptimeMillis() < deadline) {
+            AccessibilityNodeInfo root = automation.getRootInActiveWindow();
+            if (root != null && TARGET_PACKAGE.equals(root.getPackageName())
+                    && visibleContent(root, false, rootId, childId)) return;
+            SystemClock.sleep(32);
+        }
+        throw new IllegalStateException("Surface not ready: " + rootId + ", expected child: " + childId);
+    }
+
+    private static boolean visibleContent(
+            AccessibilityNodeInfo node, boolean insideRoot, String rootId, Pattern childId) {
+        String id = node.getViewIdResourceName();
+        if (id != null && node.isVisibleToUser()) {
+            Rect bounds = new Rect();
+            node.getBoundsInScreen(bounds);
+            if (!bounds.isEmpty()) {
+                if (rootId.equals(id)) {
+                    insideRoot = true;
+                } else if (insideRoot && childId.matcher(id).matches()) {
+                    return true;
+                }
+            }
+        }
+        for (int i = 0; i < node.getChildCount(); i++) {
+            AccessibilityNodeInfo child = node.getChild(i);
+            if (child != null && visibleContent(child, insideRoot, rootId, childId)) return true;
+        }
+        return false;
     }
 
     /**
@@ -1706,16 +2155,10 @@ public class LomoMacrobenchmark {
             // Wait for the committed root before publishing activation duration. The
             // independent workspace_empty flow covers leaving before this commit.
             Objects.requireNonNull(
-                    device.wait(
-                            Until.findObject(By.text(Pattern.compile(
-                                    ".*" + Pattern.quote(workspaceName) + ".*"))),
-                            INDEX_WAIT_MS),
-                    "workspace root never committed after SAF grant of " + workspaceName);
+                    device.wait(Until.findObject(memoDirectoryRow(workspaceName)), INDEX_WAIT_MS),
+                    "memo directory never committed after SAF grant of " + workspaceName);
             device.pressBack();
-            waitMain(device);
-            UiObject2 card = device.wait(Until.findObject(By.res(MEMO_CARD_ID)), INDEX_WAIT_MS);
-            Objects.requireNonNull(
-                    card, "pushed corpus never indexed — no memo card appeared after the grant");
+            awaitLaunchSurface(true);
         } finally {
             Trace.endSection();
         }
@@ -1729,7 +2172,11 @@ public class LomoMacrobenchmark {
     private static void resetToFirstInstall() {
         String root = InstrumentationRegistry.getArguments()
                 .getString("workspaceRoot", DEFAULT_WORKSPACE_ROOT);
+        if (!DEFAULT_WORKSPACE_ROOT.equals(root)) {
+            throw new IllegalArgumentException("Unrecognized first-install workspace " + root);
+        }
         try {
+            shellText(benchmarkMarkerCheck(root));
             String cleared = shellText("pm clear " + TARGET_PACKAGE);
             if (!"Success".equals(cleared.trim())) {
                 throw new IOException("first-install app reset did not succeed: " + cleared);
@@ -1741,25 +2188,9 @@ public class LomoMacrobenchmark {
     }
 
     /**
-     * Measured baseline-profile collection journey (P7a) — a collection entry point, not a
-     * metric scenario: `just perf device profile` is the only caller that knows how to read
-     * its `*-baseline-prof.txt`/`*-startup-prof.txt` output files. `BaselineProfileRule`
-     * emits exactly one artifact per collect and `includeInStartupProfile` only chooses the
-     * filename — so this test collects twice:
-     *
-     * <ol>
-     *   <li>`includeInStartupProfile=true` over a launch-only journey → `lomo-startup-prof
-     *       .txt`, the startup-path subset AGP feeds R8 for DEX layout. The journey stays
-     *       deliberately short: CUJ rules in a startup profile would overflow the primary
-     *       dex instead of tightening startup.
-     *   <li>`includeInStartupProfile=false` over the full journey → `lomo-baseline-prof
-     *       .txt`, the measured `baseline.prof` input — a superset of the startup rules by
-     *       construction since it re-covers the cold launch.
-     * </ol>
-     *
-     * Each collect re-runs its block until the extracted rules stabilize. The workspace
-     * must already be granted — on an unconfigured app the anchor waits fail closed
-     * instead of profiling onboarding.
+     * Collect indexed startup and the full journey independently. AndroidX stops at
+     * the stability target or the iteration limit. A file alone proves neither
+     * convergence nor that one collection contains all rules from the other.
      */
     @Test
     public void profileGen() {
@@ -1772,7 +2203,7 @@ public class LomoMacrobenchmark {
                 scope -> {
                     scope.pressHome();
                     launchTarget(scope, StartupMode.COLD, LaunchSurface.MAIN);
-                    waitMain(scope.getDevice());
+                    awaitLaunchSurface(true);
                     return Unit.INSTANCE;
                 });
         baselineProfileRule.collectWithResults(
@@ -1783,6 +2214,7 @@ public class LomoMacrobenchmark {
                 /* includeInStartupProfile */ false,
                 scope -> {
                     launchTarget(scope, StartupMode.COLD, LaunchSurface.MAIN);
+                    awaitLaunchSurface(true);
                     UiDevice device = scope.getDevice();
                     scrollMemoList(device);
 
@@ -1815,6 +2247,9 @@ public class LomoMacrobenchmark {
                                     Until.gone(By.res(FILTER_SHEET_ROOT)), WAIT_MS),
                             "filter sheet stayed open after back press");
 
+                    // Search for this iteration's acknowledged write. Older copies of the
+                    // same text must not satisfy the check while the query is being refreshed.
+                    String marker = createMemo(device, "benchmark profile journey");
                     // Search surface + real keystrokes through the debounced pipeline. With
                     // the input focused, one back press may only dismiss the IME — press
                     // again until the search surface is actually gone so the main screen
@@ -1830,7 +2265,11 @@ public class LomoMacrobenchmark {
                             Until.findObject(By.res(SEARCH_INPUT)), WAIT_MS);
                     Objects.requireNonNull(input, "search input anchor missing");
                     input.click();
-                    typeText(device, "profile journey");
+                    typeIntoEditor(device, "profile journey");
+                    Objects.requireNonNull(device.wait(Until.findObject(
+                            By.res(SEARCH_ROOT).hasDescendant(
+                                    committedCard(marker))),
+                            MEDIA_HYDRATE_WAIT_MS), "newly submitted memo missing from search results");
                     device.pressBack();
                     if (!Boolean.TRUE.equals(
                             device.wait(Until.gone(By.res(SEARCH_ROOT)), 2_000))) {
@@ -1840,12 +2279,9 @@ public class LomoMacrobenchmark {
                                 "search surface stayed open after back presses");
                     }
 
-                    // Create one memo through the production input sheet, then leave.
-                    createMemo(device, "benchmark profile journey");
                     for (String[] destination : new String[][] {
                             {DRAWER_DAILY_REVIEW, DAILY_REVIEW_ROOT},
-                            {DRAWER_STATISTICS, STATISTICS_ROOT},
-                            {DRAWER_GALLERY, GALLERY_ROOT}}) {
+                            {DRAWER_STATISTICS, STATISTICS_ROOT}}) {
                         openDrawerTo(device, destination[0]);
                         Objects.requireNonNull(device.wait(
                                 Until.findObject(By.res(destination[1])), WAIT_MS),
@@ -1853,6 +2289,9 @@ public class LomoMacrobenchmark {
                         backToMain(device);
                         waitMain(device);
                     }
+                    openGalleryWithImages(device);
+                    backToMain(device);
+                    waitMain(device);
                     return Unit.INSTANCE;
                 });
     }
@@ -1865,7 +2304,7 @@ public class LomoMacrobenchmark {
         // target or Documents entry is visible; never press Back from the picker root.
         while (device.wait(Until.findObject(By.text(workspaceName)), NAV_SETTLE_MS) == null) {
             Objects.requireNonNull(
-                    device.findObject(By.pkg("com.android.documentsui")),
+                    device.findObject(By.pkg(DOCUMENTS_UI)),
                     "workspace navigation left DocumentsUI before selecting " + workspaceName);
             UiObject2 documents = device.findObject(By.text("Documents"));
             if (documents != null) {
@@ -1879,7 +2318,7 @@ public class LomoMacrobenchmark {
                 break;
             }
             List<UiObject2> breadcrumbs = device.findObjects(
-                    By.res("com.android.documentsui", "breadcrumb_text"));
+                    By.res(DOCUMENTS_UI, "breadcrumb_text"));
             if (breadcrumbs.size() < 2) {
                 throw new IllegalStateException(
                         "DocumentsUI has no parent or root navigation for " + workspaceName);
@@ -1887,7 +2326,7 @@ public class LomoMacrobenchmark {
             String directory = breadcrumbs.get(breadcrumbs.size() - 1).getText();
             device.pressBack();
             BenchmarkWaits.requireSatisfied(
-                    device.wait(Until.gone(By.res("com.android.documentsui", "breadcrumb_text")
+                    device.wait(Until.gone(By.res(DOCUMENTS_UI, "breadcrumb_text")
                             .text(directory)), WAIT_MS),
                     "DocumentsUI did not leave parent-navigation directory " + directory);
         }
@@ -1969,24 +2408,46 @@ public class LomoMacrobenchmark {
     }
 
     private static void scrollMemoList(UiDevice device) {
-        UiObject2 mainRoot = waitMain(device);
-        UiObject2 firstCard = Objects.requireNonNull(device.wait(
-                Until.findObject(By.res(MEMO_CARD_ID)), INDEX_WAIT_MS), "no indexed memo card");
-        String firstCardId = firstCard.getResourceName();
-        UiObject2 scrollable = Objects.requireNonNull(
-                mainRoot.findObject(By.scrollable(true)), "memo list is not scrollable");
-        android.graphics.Rect bounds = scrollable.getVisibleBounds();
-        // Keep the swipe in the list's left lane, clear of the centered gesture FAB.
-        scrollable.setGestureMargins(
-                bounds.width() / 10, bounds.height() / 10,
-                bounds.width() / 2, bounds.height() / 10);
-        scrollable.scroll(Direction.DOWN, 1.0f);
+        awaitLaunchSurface(true);
+        String firstCardId = Objects.requireNonNull(
+                snapshotMatch(device, MEMO_CARD_ID), "no indexed memo card").id;
+        int start = visibleMemoRank(device);
+        // A single gesture can leave the bottom of a tall photo on screen. Keep a fixed
+        // workload and enough overlap to verify a common row on every individual swipe.
+        scrollFeed(device, Direction.DOWN);
+        scrollFeed(device, Direction.DOWN);
         BenchmarkWaits.requireSatisfied(device.wait(
                 Until.gone(By.res(firstCardId)), WAIT_MS), "scroll did not move the first memo offscreen");
-        scrollable.scroll(Direction.UP, 1.0f);
+        int advanced = visibleMemoRank(device);
+        if (advanced <= start) throw new IllegalStateException("Feed position did not advance");
+        scrollFeed(device, Direction.UP);
+        scrollFeed(device, Direction.UP);
+        if (visibleMemoRank(device) >= advanced) {
+            throw new IllegalStateException("Feed position did not move back");
+        }
+    }
+
+    private static void scrollFeed(UiDevice device, Direction direction) {
+        UiObject2 list = feedList(device);
+        Rect viewport = setFeedGestureMargins(device, list);
+        List<AnchorMatch> before = activeAnchors(MEMO_POSITION_ID);
+        if (before.isEmpty()) throw new IllegalStateException("Empty feed before swipe");
+        Trace.beginSection(direction == Direction.DOWN ? ImageScrollMetric.FEED_FORWARD : ImageScrollMetric.FEED_BACK);
+        try {
+            list.scroll(direction, 0.9f);
+        } finally {
+            Trace.endSection();
+        }
+        BenchmarkWaits.requireSatisfied(device.wait(ignored ->
+                anchorsMoved(MEMO_POSITION_ID, before, direction, viewport.height()), WAIT_MS),
+                "No feed progress " + direction);
     }
 
     private static void openDrawerTo(UiDevice device, String drawerEntryAnchor) {
+        settledDrawerEntry(device, drawerEntryAnchor).click();
+    }
+
+    private static UiObject2 settledDrawerEntry(UiDevice device, String drawerEntryAnchor) {
         ensureMain(device);
         UiObject2 drawerButton = device.wait(
                 Until.findObject(By.res(MAIN_DRAWER_BUTTON)), WAIT_MS);
@@ -1998,7 +2459,7 @@ public class LomoMacrobenchmark {
         // Entries enter the semantics tree while the drawer is still sliding in; a click on
         // a mid-animation position can hit the scrim and dismiss the drawer instead.
         SystemClock.sleep(INTERACTION_SETTLE_MS);
-        entry.click();
+        return entry;
     }
 
     /**
@@ -2099,253 +2560,96 @@ public class LomoMacrobenchmark {
         return description.toString();
     }
 
-    /**
-     * A `selector` match only after the same node reports identical bounds in two snapshots
-     * SETTLE_POLL_MS apart — memo rows animate in, out and across positions, so a
-     * bounds-moving target is not yet hittable and a tap at snapshot coordinates would land
-     * on whatever occupies that point when the gesture arrives (a sibling card, the list
-     * scrim). Returns null while no settled match exists.
-     */
+    private static AnchorMatch tapTarget(UiDevice device, Pattern selector) {
+        // UiObject2 refreshes the node and clips its bounds to the current visible region.
+        UiObject2 target = device.findObject(By.res(selector).enabled(true));
+        if (target == null) return null;
+        try {
+            Rect bounds = target.getVisibleBounds();
+            return bounds.isEmpty() ? null : new AnchorMatch(target.getResourceName(), bounds);
+        } catch (StaleObjectException replaced) {
+            // No gesture has been sent. Sample the replacement on the next poll.
+            return null;
+        }
+    }
+
     private static AnchorMatch snapshotSettled(UiDevice device, Pattern selector) {
-        AnchorMatch first = snapshotMatch(device, selector);
+        AnchorMatch first = tapTarget(device, selector);
         if (first == null) {
             return null;
         }
         SystemClock.sleep(SETTLE_POLL_MS);
-        AnchorMatch second = snapshotMatch(device, selector);
+        AnchorMatch second = tapTarget(device, selector);
         if (second != null && second.id.equals(first.id) && second.bounds.equals(first.bounds)) {
             return second;
         }
         return null;
     }
 
-    /**
-     * Taps the first `selector` match once its bounds settle — a raw `UiDevice.click`
-     * gesture at stable snapshot coordinates cannot go stale. Fails closed when no match
-     * settles before the scenario wait window.
-     */
+    /** A single gesture after two matching snapshots. Only the observation can repeat. */
     private static void tapFresh(UiDevice device, Pattern selector, String label) {
-        if (!tryTapFresh(device, selector, WAIT_MS)) {
-            throw new IllegalStateException(
-                    label
-                            + " anchor never settled in the accessibility snapshot; "
-                            + describeMatches(device, selector));
-        }
-    }
-
-    /**
-     * Bounded, non-fatal variant of {@link #tapFresh}: returns false when no settled match
-     * appears within `boundMs` so a caller's retry cycle can re-open a sheet that dismissed
-     * itself between the root probe and the row tap.
-     */
-    private static boolean tryTapFresh(UiDevice device, Pattern selector, long boundMs) {
-        long deadline = SystemClock.uptimeMillis() + boundMs;
+        long deadline = SystemClock.uptimeMillis() + WAIT_MS;
         while (SystemClock.uptimeMillis() < deadline) {
             AnchorMatch settled = snapshotSettled(device, selector);
             if (settled != null) {
-                device.click(settled.bounds.centerX(), settled.bounds.centerY());
-                return true;
+                BenchmarkWaits.requireSatisfied(
+                        device.click(settled.bounds.centerX(), settled.bounds.centerY()),
+                        "tap injection failed for " + label);
+                return;
             }
             SystemClock.sleep(SETTLE_POLL_MS);
         }
-        return false;
+        throw new IllegalStateException(label + " did not settle: " + describeMatches(device, selector));
     }
 
-    /**
-     * Opens the top visible card's memo menu and returns only once the sheet root is
-     * observable — the real invariant callers need. A single tap cannot prove it landed:
-     * enter/exit animations keep stale bounds alive for a while (a restored or deleted row
-     * stays composed until its exit settles, and a fresh row enters below the fold), so the
-     * loop re-resolves the settled button and re-taps until the sheet actually appears or
-     * the scenario wait window forces a closed failure.
-     */
-    private static void openTopMemoMenu(UiDevice device) {
-        openTopMemoMenu(device, true);
+    private static BySelector committedCard(String marker) {
+        return By.res(MEMO_CARD_ID).hasDescendant(By.textContains(marker));
     }
 
-    /**
-     * `repairToMain` is only for callers driving the MAIN list's memo menu — the trash
-     * screen reuses the same `benchmark_memo_menu_*` button ids and `MEMO_MENU_ROOT` sheet
-     * tag on purpose, and a back-to-main repair there would leave the surface the caller
-     * actually needs.
-     */
-    private static void openTopMemoMenu(UiDevice device, boolean repairToMain) {
-        // Menu buttons only exist on materialized memo cards; a WARM relaunch can resume
-        // onto a route a previous scenario left pushed, so reach the main surface first,
-        // then give the engine session + first page their real bound on a cold SAF
-        // workspace.
-        if (repairToMain) {
-            ensureMain(device);
+    private static UiObject2 requireCard(UiDevice device, String marker) {
+        return Objects.requireNonNull(device.wait(Until.findObject(committedCard(marker)), SEED_DEADLINE_MS),
+                "missing committed card for " + marker);
+    }
+
+    private static String cardToken(UiDevice device, String marker) {
+        return requireCard(device, marker).getResourceName().substring(MEMO_CARD_PREFIX.length());
+    }
+
+    /** The newest card need not be first. Bind every operation to a unique, confirmed write. */
+    private static void memoAction(UiDevice device, String marker, String... actions) {
+        BenchmarkWaits.requireSatisfied(device.wait(Until.gone(By.res(MEMO_MENU_ROOT)), WAIT_MS),
+                "a previous memo menu is still visible");
+        String button = MEMO_MENU_PREFIX + cardToken(device, marker);
+        tapFresh(device, Pattern.compile(Pattern.quote(button)), "menu for " + marker);
+        BenchmarkWaits.requireSatisfied(device.wait(Until.hasObject(By.res(MEMO_MENU_ROOT)), WAIT_MS),
+                "memo menu did not open");
+        for (String action : actions) {
+            tapFresh(device, Pattern.compile(Pattern.quote(action)), action);
         }
-        long deadline = SystemClock.uptimeMillis() + SEED_DEADLINE_MS;
-        while (true) {
-            UiObject2 menuRoot = device.wait(
-                    Until.findObject(By.res(MEMO_MENU_ROOT)), MENU_OPEN_VERIFY_MS);
-            if (menuRoot != null) {
-                return;
-            }
-            if (SystemClock.uptimeMillis() >= deadline) {
-                throw new IllegalStateException(
-                        "memo menu root anchor missing; "
-                                + describeMatches(device, MEMO_MENU_BUTTON_ID));
-            }
-            AnchorMatch settled = snapshotSettled(device, MEMO_MENU_BUTTON_ID);
-            if (settled != null) {
-                device.click(settled.bounds.centerX(), settled.bounds.centerY());
-            }
-        }
+        BenchmarkWaits.requireSatisfied(device.wait(Until.gone(By.res(MEMO_MENU_ROOT)), WAIT_MS),
+                "memo menu did not close after " + String.join(" / ", actions));
     }
 
-    /**
-     * Taps a memo-menu action row once its bounds settle — bounded and non-fatal: the sheet
-     * can dismiss itself between the root probe and the row tap (a stale anchor tap landed
-     * on the scrim, or the active menu state was consumed by an intervening recompose), in
-     * which case the row never exists and the caller's open→tap→verify cycle must retry
-     * rather than die on a phantom anchor.
-     */
-    private static boolean clickMenuAction(UiDevice device, String actionAnchor) {
-        return tryTapFresh(
-                device,
-                Pattern.compile("^" + Pattern.quote(actionAnchor) + "$"),
-                ACTION_TAP_BOUND_MS);
-    }
-
-    /**
-     * Memo-menu action with an outcome check: a tap can dead-end silently — the staggered
-     * `AnimatedVisibility` rows can shift under the settled-bounds tap, `consumeState`
-     * drops the handler when the menu's active state was cleared by an intervening
-     * recompose, and the sheet itself can close before the row ever settles. All of these
-     * look identical from outside (no outcome), so the open→tap→verify cycle retries until
-     * `outcomePresent` appears or the bound expires.
-     */
-    private static void menuActionExpecting(
-            UiDevice device, String actionAnchor, BySelector outcomePresent, String label) {
-        long deadline = SystemClock.uptimeMillis() + SEED_DEADLINE_MS;
-        while (true) {
-            openTopMemoMenu(device, true);
-            // The outcome wait is the full anchor bound, not a short poll — share-card
-            // render or the LAN page legitimately take seconds on a cold start, and a
-            // mid-flight retry would double-dispatch the action.
-            if (clickMenuAction(device, actionAnchor)
-                    && device.wait(Until.findObject(outcomePresent), WAIT_MS) != null) {
-                return;
-            }
-            if (SystemClock.uptimeMillis() >= deadline) {
-                throw new IllegalStateException(
-                        label + " never appeared after " + actionAnchor
-                                + "; " + describeMatches(device, MEMO_MENU_BUTTON_ID));
-            }
-            // A residual open sheet would mask the retry's fresh open — dismiss it.
-            if (device.findObject(By.res(MEMO_MENU_ROOT)) != null) {
-                device.pressBack();
-            }
-        }
-    }
-
-    /** Same retry contract for grouped radial sub-actions opened from a parent menu tile. */
-    private static void menuSubActionExpecting(
-            UiDevice device,
-            String parentActionAnchor,
-            String subActionAnchor,
-            BySelector outcomePresent,
-            String label) {
-        long deadline = SystemClock.uptimeMillis() + SEED_DEADLINE_MS;
-        while (true) {
-            openTopMemoMenu(device, true);
-            if (clickMenuAction(device, parentActionAnchor)
-                    && clickMenuAction(device, subActionAnchor)
-                    && device.wait(Until.findObject(outcomePresent), WAIT_MS) != null) {
-                return;
-            }
-            if (SystemClock.uptimeMillis() >= deadline) {
-                throw new IllegalStateException(
-                        label + " never appeared after " + parentActionAnchor + " -> " + subActionAnchor
-                                + "; " + describeMatches(device, MEMO_MENU_BUTTON_ID));
-            }
-            // Dismiss radial popup first if still open, then dismiss residual sheet.
-            if (device.findObject(By.res(subActionAnchor)) != null) {
-                device.pressBack();
-            }
-            if (device.findObject(By.res(MEMO_MENU_ROOT)) != null) {
-                device.pressBack();
-            }
-        }
-    }
-
-    /** Same retry contract for actions whose honest outcome is the sheet dismissing. */
-    private static void menuActionClosing(
-            UiDevice device, String actionAnchor, String label) {
-        menuActionClosing(device, actionAnchor, label, true);
-    }
-
-    private static void menuActionClosing(
-            UiDevice device, String actionAnchor, String label, boolean repairToMain) {
-        long deadline = SystemClock.uptimeMillis() + SEED_DEADLINE_MS;
-        while (true) {
-            openTopMemoMenu(device, repairToMain);
-            if (clickMenuAction(device, actionAnchor)) {
-                Object gone =
-                        device.wait(Until.gone(By.res(MEMO_MENU_ROOT)), MENU_DISMISS_WAIT_MS);
-                if (Boolean.TRUE.equals(gone)) {
-                    return;
-                }
-            }
-            if (SystemClock.uptimeMillis() >= deadline) {
-                throw new IllegalStateException(
-                        label + ": memo menu never dismissed after " + actionAnchor
-                                + "; " + describeMatches(device, MEMO_MENU_BUTTON_ID));
-            }
-            if (device.findObject(By.res(MEMO_MENU_ROOT)) != null) {
-                device.pressBack();
-            }
-            SystemClock.sleep(SETTLE_POLL_MS);
-        }
-    }
-
-    private static void clickTrashCardAction(UiDevice device, String actionAnchor) {
-        // The trash surface reuses the memo-menu button ids and sheet-root tag but its cards
-        // are not on the main list — repairing to main would walk back out of Trash.
-        menuActionClosing(device, actionAnchor, "trash action " + actionAnchor, false);
-    }
-
-    private static void deleteTopMemo(UiDevice device) {
-        menuActionClosing(device, MEMO_ACTION_DELETE, "memo delete action");
-        SystemClock.sleep(INTERACTION_SETTLE_MS);
-    }
-
-    /**
-     * Shell-side mutation that leaves the workspace dirty for the next cold start: rewrite an
-     * existing corpus doc (indexed change) and add a fresh document (unindexed add), both with
-     * a per-iteration stamp so repeated iterations never degenerate into a clean start.
-     *
-     * Every `.md` filename in a workspace is parsed as a `yyyy_MM_dd` date key during
-     * reconcile, so the fresh document's name must itself be a valid date — a decorative
-     * name like `zz_bench_dirty_*.md` would fail the cold start it is meant to dirty. The
-     * reserved `8xxx` year range keeps dirty docs distinct from corpus dates and lets the
-     * mutation first remove the previous iteration's leftovers, so exactly one unindexed
-     * add exists per iteration without accumulating files across runs.
-     */
+    /** Only the injected benchmark corpus may receive this reserved, self-identifying note. */
     private static void makeWorkspaceDirty() {
-        String root = InstrumentationRegistry.getArguments()
-                .getString("workspaceRoot", DEFAULT_WORKSPACE_ROOT);
-        long stamp = System.currentTimeMillis();
-        String dirtyDoc = String.format(
-                java.util.Locale.US,
-                "%04d_%02d_%02d.md",
-                8_000 + (int) (stamp % 1_500),
-                1 + (int) ((stamp / 1_500_000) % 12),
-                1 + (int) ((stamp / 86_400_000) % 28));
+        String root = arg("workspaceRoot", DEFAULT_WORKSPACE_ROOT);
+        String direct = "/data/user/0/" + TARGET_PACKAGE + "/files/lomo-perf-direct";
+        if (!root.equals(DEFAULT_WORKSPACE_ROOT) && !root.equals(direct)) {
+            throw new IllegalArgumentException("Unrecognized benchmark workspace " + root);
+        }
+        String marker = "lomo-bench-dirty-" + SystemClock.elapsedRealtimeNanos();
+        // Sort before the corpus so the first visible memo and new saves keep their ranks.
+        String file = root + "/1998_12_28.md";
+        // Reject collisions. Never glob-delete dates or grow a real memo by appending to it.
+        String script = benchmarkMarkerCheck(root) + "test ! -L " + file + "; "
+                + "if [ -e " + file + " ]; then grep -Eq \"^- 23:59:59 lomo-bench-dirty-[0-9]+$\" "
+                + file + "; test $(wc -l < " + file + ") -eq 1; fi; "
+                + "echo \"- 23:59:59 " + marker + "\" > " + file + "; "
+                + "grep -Fq " + marker + " " + file;
         try {
-            shellText(
-                    "printf -- '- 23:59:58 dirty-append-" + stamp + "\\n' >> \""
-                            + root + "/2020_01_01.md\"");
-            shellText(
-                    "rm -f \"" + root + "\"/8???_??_??.md && printf -- '- 23:59:59\\n"
-                            + "bench-dirty-" + stamp + "\\n' > \"" + root + "/" + dirtyDoc
-                            + "\"");
+            if (direct.equals(root)) runAsTarget(script);
+            else shellText(script);
         } catch (IOException error) {
-            // The MacrobenchmarkScope SAM cannot throw checked exceptions; the setup block
-            // must still fail closed when the mutation never reached the workspace.
             throw new IllegalStateException("workspace dirty mutation failed", error);
         }
     }
@@ -2400,14 +2704,12 @@ public class LomoMacrobenchmark {
      * left, right→left finger motion). Centered vertically with a 1/6 horizontal margin
      * so the gesture lands inside the surface, not on its edge gestures.
      */
-    private static void swipeHorizontal(UiObject2 surface, boolean forward) {
-        android.graphics.Rect bounds = surface.getVisibleBounds();
-        int y = bounds.centerY();
+    private static void swipeHorizontal(Rect bounds, int y, boolean forward) {
         int margin = Math.max(1, bounds.width() / 6);
         int fromX = forward ? bounds.right - margin : bounds.left + margin;
         int toX = forward ? bounds.left + margin : bounds.right - margin;
-        UiDevice.getInstance(InstrumentationRegistry.getInstrumentation())
-                .swipe(fromX, y, toX, y, 25);
+        BenchmarkWaits.requireSatisfied(UiDevice.getInstance(InstrumentationRegistry.getInstrumentation())
+                .swipe(fromX, y, toX, y, 25), "horizontal swipe injection failed");
     }
 
     /**
@@ -2420,8 +2722,8 @@ public class LomoMacrobenchmark {
         int margin = Math.max(1, bounds.height() / 6);
         int fromY = forward ? bounds.bottom - margin : bounds.top + margin;
         int toY = forward ? bounds.top + margin : bounds.bottom - margin;
-        UiDevice.getInstance(InstrumentationRegistry.getInstrumentation())
-                .swipe(x, fromY, x, toY, 25);
+        BenchmarkWaits.requireSatisfied(UiDevice.getInstance(InstrumentationRegistry.getInstrumentation())
+                .swipe(x, fromY, x, toY, 25), "vertical swipe injection failed");
     }
 
     /** Walks up the accessibility tree to the first clickable ancestor of an anchored icon. */
@@ -2450,6 +2752,10 @@ public class LomoMacrobenchmark {
         switch (mode) {
             case "none":
                 return new CompilationMode.None();
+            case "partialWarmup":
+                // Amper's debug APK has no packaged baseline profile. Compile the actual
+                // journey from one untimed training run and keep release A/B strict.
+                return new CompilationMode.Partial(BaselineProfileMode.Disable, 1);
             case "partialRequire":
                 return new CompilationMode.Partial(BaselineProfileMode.Require);
             case "full":
@@ -2457,11 +2763,11 @@ public class LomoMacrobenchmark {
             default:
                 throw new IllegalArgumentException(
                         "unknown compilationMode arg: " + mode
-                                + " (expected none|partialRequire|full)");
+                                + " (expected none|partialWarmup|partialRequire|full)");
         }
     }
 
-    private static String arg(String key, String fallback) {
+    static String arg(String key, String fallback) {
         Bundle arguments = InstrumentationRegistry.getArguments();
         String value = arguments.getString(key);
         return value == null ? fallback : value;
@@ -2489,7 +2795,7 @@ public class LomoMacrobenchmark {
      * committed card acknowledges the write; a pending card cannot satisfy the selector.
      * Missing acknowledgement fails the journey without resubmitting the mutation.
      */
-    private static void createMemo(UiDevice device, String body) {
+    private static String createMemo(UiDevice device, String body) {
         ensureMain(device);
         dismissInputMethod(device);
         String marker = "benchmark-commit-" + UUID.randomUUID();
@@ -2498,9 +2804,7 @@ public class LomoMacrobenchmark {
         fab.click();
         Objects.requireNonNull(device.wait(
                 Until.findObject(By.res(INPUT_SHEET_ROOT)), WAIT_MS), "input sheet anchor missing");
-        UiObject2 editor = Objects.requireNonNull(device.wait(
-                Until.findObject(By.res(INPUT_EDITOR)), WAIT_MS), "input editor anchor missing");
-        editor.setText(marker + "\n" + body);
+        emptyDraftEditor(device).setText(marker + "\n" + body);
         UiObject2 submit = Objects.requireNonNull(device.wait(
                 Until.findObject(By.res(INPUT_SUBMIT)), WAIT_MS), "input submit anchor missing");
         submit.click();
@@ -2508,25 +2812,54 @@ public class LomoMacrobenchmark {
                 Until.gone(By.res(INPUT_SHEET_ROOT)), WAIT_MS), "input sheet stayed open after submit");
         // Pending cards have a distinct resource id. Only the Rust-confirmed committed
         // projection can acknowledge this unique submission; no snackbar or resubmit race.
-        Objects.requireNonNull(device.wait(
-                Until.findObject(By.res(MEMO_CARD_ID).hasDescendant(By.textContains(marker))),
-                SEED_DEADLINE_MS), "submitted memo never reached a committed card: " + marker);
+        requireCard(device, marker);
         dismissInputMethod(device);
+        return marker;
     }
 
-    // The expand/collapse chip is the clickable accessibility parent of its TextView label.
-    private static void clickAffordance(UiObject2 card, String label) {
-        UiObject2 text = card.findObject(By.text(label));
-        Objects.requireNonNull(text, label + " affordance label missing inside card");
-        UiObject2 chip = text.getParent();
-        Objects.requireNonNull(chip, label + " affordance chip missing inside card");
-        chip.click();
+    private static UiObject2 emptyDraftEditor(UiDevice device) {
+        UiObject2 editor = Objects.requireNonNull(
+                device.wait(Until.findObject(By.res(INPUT_EDITOR)), WAIT_MS), "input editor anchor missing");
+        if (!android.text.TextUtils.isEmpty(editor.getText())) {
+            throw new IllegalStateException("Refusing to overwrite an existing draft in the test installation");
+        }
+        return editor;
     }
 
-    private static void typeText(UiDevice device, String text) {
+    private static void typeIntoEditor(UiDevice device, String text) {
+        waitForFocusedInput(device);
+        typeText(text);
+    }
+
+    private static void waitForFocusedInput(UiDevice device) {
+        BenchmarkWaits.requireSatisfied(device.wait(
+                Until.hasObject(By.clazz("android.widget.EditText").focused(true)), WAIT_MS),
+                "text input did not receive focus");
+    }
+
+    private static void typeText(String text) {
+        typeSequence(text, LomoMacrobenchmark::typeCharacter);
+    }
+
+    private static void typeSequence(String text, Consumer<Character> send) {
         for (int index = 0; index < text.length(); index++) {
-            device.pressKeyCode(keyCodeFor(text.charAt(index)));
+            send.accept(text.charAt(index));
             SystemClock.sleep(TYPE_INTERVAL_MS);
+        }
+    }
+
+    // UiDevice.pressKeyCode waits for accessibility idle before every character. Its pauses
+    // can exceed the entire draft debounce and turn one typing burst into separate saves.
+    private static void typeCharacter(char character) {
+        int code = keyCodeFor(character);
+        UiAutomation automation = InstrumentationRegistry.getInstrumentation().getUiAutomation();
+        long down = SystemClock.uptimeMillis();
+        for (int action : new int[]{KeyEvent.ACTION_DOWN, KeyEvent.ACTION_UP}) {
+            KeyEvent event = new KeyEvent(down, SystemClock.uptimeMillis(), action, code, 0, 0,
+                    KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0, InputDevice.SOURCE_KEYBOARD);
+            if (!automation.injectInputEvent(event, true)) {
+                throw new IllegalStateException("synchronous key injection was rejected");
+            }
         }
     }
 
@@ -2540,6 +2873,15 @@ public class LomoMacrobenchmark {
         if (c == ' ') {
             return KeyEvent.KEYCODE_SPACE;
         }
+        if (c == '\n') {
+            return KeyEvent.KEYCODE_ENTER;
+        }
+        if (c == '-') {
+            return KeyEvent.KEYCODE_MINUS;
+        }
+        if (c == '#') {
+            return KeyEvent.KEYCODE_POUND;
+        }
         throw new IllegalArgumentException("no keycode for '" + c + "'");
     }
 
@@ -2549,6 +2891,6 @@ public class LomoMacrobenchmark {
                 .getPackageManager()
                 .getLaunchIntentForPackage(TARGET_PACKAGE);
         Objects.requireNonNull(intent, "no launcher intent for " + TARGET_PACKAGE);
-        return intent.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TASK);
+        return intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
     }
 }

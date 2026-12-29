@@ -16,21 +16,14 @@ import java.util.regex.Pattern;
 import org.junit.Test;
 
 /**
- * Behavior Contract:
- * Capability: body expansion/collapse and double-tap editing; owner: Android UI; P1.
+ * * Capability: body expansion/collapse and double-tap editing; owner: Android UI; P1.
  * Given a committed long memo, when its body is tapped, then it expands; a later footer
  * action collapses it. Given two quick body taps across expansion, then its editor opens.
  * Observable outcomes: committed card affordances and editor visibility after real touches.
- * TDD proof: the original memo-tap-red.log records the legacy delayed expansion;
  * MemoCardTapSequenceTest protects immediate first-release state transitions and non-conflicting
  * editing. This device spec verifies the complete integration after snapshot loading settles.
  * Excludes: physical frame timing and storage latency bounds.
- * Test Change Justification:
- * Reason category: measurement endpoint correction.
- * Old behavior/assertion being replaced: a tight absolute or paired Collapse visibility deadline.
- * Why old assertion is no longer correct: Collapse requires asynchronous full-snapshot loading,
  * rendering, and an accessibility round trip; those are outside gesture recognition.
- * Coverage preserved by: real expansion/collapse and edit outcomes, plus deterministic
  * tap-sequence tests for immediate first-release handling.
  * Why this is not fitting the test to the implementation: recognition and presentation are
  * measured at their actual boundaries; the UI outcome deadline includes storage and rendering.
