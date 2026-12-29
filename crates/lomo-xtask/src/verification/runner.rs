@@ -4,7 +4,7 @@ use std::{
     io::Read as _,
     path::{Path, PathBuf},
     process::Command,
-    sync::mpsc,
+    sync::{OnceLock, mpsc},
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -16,7 +16,7 @@ use super::{
     ARCHITECTURE_PACKAGE, ArchitectureScope, Artifact, Resource, Task, TaskAction,
     VerificationPlan, git_paths,
 };
-use crate::{native, quality, tools, util, workspace::Workspace};
+use crate::{bdd, native, quality, tools, tui, util, workspace::Workspace};
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum TaskStatus {
@@ -195,6 +195,8 @@ fn execute_task(task: &Task, expected: &str, runner: &impl CommandRunner) -> Tas
             if matches!(
                 task.action,
                 TaskAction::RustTests { .. }
+                    | TaskAction::BddCore
+                    | TaskAction::BddTui
                     | TaskAction::KotlinTests { .. }
                     | TaskAction::Architecture { .. }
                     | TaskAction::FfiContract
@@ -215,7 +217,16 @@ fn execute_task(task: &Task, expected: &str, runner: &impl CommandRunner) -> Tas
     let (status, detail) = match result {
         Ok(TaskOutcome::Success { tests }) => (
             TaskStatus::Passed,
-            tests.map_or_else(|| "completed".to_owned(), |count| format!("{count} tests")),
+            tests.map_or_else(
+                || "completed".to_owned(),
+                |count| {
+                    if matches!(task.action, TaskAction::BddCore | TaskAction::BddTui) {
+                        format!("{count} scenarios")
+                    } else {
+                        format!("{count} tests")
+                    }
+                },
+            ),
         ),
         Ok(TaskOutcome::Failure(reason)) => (TaskStatus::Failed, reason),
         Ok(TaskOutcome::Cancelled(reason)) => (TaskStatus::Cancelled, reason),
@@ -286,10 +297,19 @@ fn parse_verification_run_id(name: &str) -> Option<(u128, u32)> {
 pub(super) struct RepositoryRunner<'a> {
     workspace: &'a Workspace,
     report_dir: PathBuf,
+    spec_lock_base: String,
+    allow_spec_change: bool,
+    committed: bool,
+    spec_report: OnceLock<crate::spec_lock::SpecLockReport>,
 }
 
 impl<'a> RepositoryRunner<'a> {
-    pub(super) fn new(workspace: &'a Workspace) -> Result<Self> {
+    pub(super) fn new(
+        workspace: &'a Workspace,
+        spec_lock_base: String,
+        allow_spec_change: bool,
+        committed: bool,
+    ) -> Result<Self> {
         let run_id = format!(
             "{}-{}",
             SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos(),
@@ -302,6 +322,10 @@ impl<'a> RepositoryRunner<'a> {
         Ok(Self {
             workspace,
             report_dir,
+            spec_lock_base,
+            allow_spec_change,
+            committed,
+            spec_report: OnceLock::new(),
         })
     }
 
@@ -321,10 +345,90 @@ impl<'a> RepositoryRunner<'a> {
             }
         }
         let evidence = serde_json::json!({
+            "spec_lock": self.spec_report.get(),
             "plan": plan, "results": reports, "report_path": path, "logs": logs,
         });
         fs::write(&path, serde_json::to_vec_pretty(&evidence)?)?;
         Ok(evidence)
+    }
+
+    fn check_specs(&self) -> Result<()> {
+        let report = if self.committed {
+            crate::spec_lock::check_commit(
+                &self.workspace.root,
+                &self.spec_lock_base,
+                "HEAD",
+                self.allow_spec_change,
+            )?
+        } else {
+            crate::spec_lock::check_workspace(
+                &self.workspace.root,
+                &self.spec_lock_base,
+                self.allow_spec_change,
+            )?
+        };
+        self.spec_report
+            .set(report)
+            .map_err(|_already_set| anyhow::anyhow!("Spec-Lock ran more than once"))?;
+        Ok(())
+    }
+
+    fn run_command(&self, task: &Task) -> Result<TaskOutcome> {
+        let mut command = self.command(task)?;
+        let bdd_target = if matches!(task.action, TaskAction::BddCore) {
+            Some("core")
+        } else if matches!(task.action, TaskAction::BddTui) {
+            Some("tui")
+        } else {
+            None
+        };
+        let bdd_run = bdd_target.map(|target| {
+            let path = self.report_dir.join(format!("bdd-{target}.json"));
+            command.env("LOMO_BDD_SUMMARY", &path);
+            (target, path)
+        });
+        let description = format!(
+            "{} {}",
+            command.get_program().to_string_lossy(),
+            command
+                .get_args()
+                .map(|arg| arg.to_string_lossy())
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
+        util::emit_stderr(format_args!("xtask: {description}"));
+        let output = command.output().context("start verification command")?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let log = format!("{description}\n{stdout}\n{stderr}");
+        let log_path = self
+            .report_dir
+            .join(format!("{}.log", task.id.replace(':', "_")));
+        fs::write(&log_path, &log)?;
+        if output.status.code().is_none() {
+            return Ok(TaskOutcome::Cancelled(format!(
+                "{description}: terminated; {}",
+                log_path.display()
+            )));
+        }
+        if !output.status.success() {
+            return Ok(TaskOutcome::Failure(format!(
+                "{description}: {}; {}\n{stderr}",
+                output.status,
+                log_path.display()
+            )));
+        }
+        let tests = if let Some((target, path)) = bdd_run {
+            let execution = bdd::read_summary(&path, target)?;
+            util::emit_stderr(format_args!(
+                "xtask: {} ran {} scenarios and {} steps",
+                task.id, execution.passed_scenarios, execution.passed_steps
+            ));
+            Some(execution.passed_scenarios)
+        } else {
+            parse_test_count(&log)?
+        };
+        Ok(TaskOutcome::Success { tests })
     }
 
     fn command(&self, task: &Task) -> Result<Command> {
@@ -341,12 +445,15 @@ impl<'a> RepositoryRunner<'a> {
             | TaskAction::RustFmt
             | TaskAction::RustClippy { .. }
             | TaskAction::RustTests { .. }
+            | TaskAction::BddCore
+            | TaskAction::BddTui
             | TaskAction::RustDocs
             | TaskAction::Machete => self.rust_command(task),
             TaskAction::AndroidLint
             | TaskAction::Bindings
             | TaskAction::ShellContracts
             | TaskAction::QuickContracts
+            | TaskAction::SpecLock
             | TaskAction::KotlinToolchainCheck
             | TaskAction::BaselineProfile => {
                 anyhow::bail!("task uses an owned executor")
@@ -400,6 +507,13 @@ impl<'a> RepositoryRunner<'a> {
                     "warnings",
                 ]);
             }
+            TaskAction::BddCore => return Ok(bdd::test_command(workspace, "core", "@core", None)),
+            TaskAction::BddTui => {
+                let binary = tui::compile(workspace, tui::TuiProfile::Debug)?;
+                let mut test = bdd::test_command(workspace, "tui", "@tui", None);
+                test.env("LOMO_BDD_TUI_BINARY", binary);
+                return Ok(test);
+            }
             TaskAction::RustTests { package } => {
                 cargo.args([
                     "nextest",
@@ -439,6 +553,7 @@ impl<'a> RepositoryRunner<'a> {
             | TaskAction::Bindings
             | TaskAction::ShellContracts
             | TaskAction::QuickContracts
+            | TaskAction::SpecLock
             | TaskAction::KotlinToolchainCheck
             | TaskAction::BaselineProfile => {
                 anyhow::bail!("task uses an owned executor")
@@ -516,12 +631,15 @@ impl<'a> RepositoryRunner<'a> {
             | TaskAction::RustFmt
             | TaskAction::RustClippy { .. }
             | TaskAction::RustTests { .. }
+            | TaskAction::BddCore
+            | TaskAction::BddTui
             | TaskAction::RustDocs
             | TaskAction::Machete
             | TaskAction::Bindings
             | TaskAction::AndroidLint
             | TaskAction::ShellContracts
             | TaskAction::QuickContracts
+            | TaskAction::SpecLock
             | TaskAction::KotlinToolchainCheck
             | TaskAction::BaselineProfile => {
                 anyhow::bail!("task does not use the Kotlin command executor")
@@ -616,6 +734,10 @@ impl CommandRunner for RepositoryRunner<'_> {
                 quality::run_quick_contracts(self.workspace)?;
                 return Ok(TaskOutcome::Success { tests: None });
             }
+            TaskAction::SpecLock => {
+                self.check_specs()?;
+                return Ok(TaskOutcome::Success { tests: None });
+            }
             TaskAction::KotlinToolchainCheck => {
                 crate::toolchain_parity::check_kotlin_toolchain_parity(&self.workspace.root)?;
                 return Ok(TaskOutcome::Success { tests: None });
@@ -625,6 +747,8 @@ impl CommandRunner for RepositoryRunner<'_> {
             | TaskAction::RustFmt
             | TaskAction::RustClippy { .. }
             | TaskAction::RustTests { .. }
+            | TaskAction::BddCore
+            | TaskAction::BddTui
             | TaskAction::RustDocs
             | TaskAction::Machete
             | TaskAction::KotlinRules
@@ -635,40 +759,7 @@ impl CommandRunner for RepositoryRunner<'_> {
             | TaskAction::KotlinFull { .. }
             | TaskAction::KotlinTests { .. } => {}
         }
-        let mut command = self.command(task)?;
-        let description = format!(
-            "{} {}",
-            command.get_program().to_string_lossy(),
-            command
-                .get_args()
-                .map(|arg| arg.to_string_lossy())
-                .collect::<Vec<_>>()
-                .join(" ")
-        );
-        util::emit_stderr(format_args!("xtask: {description}"));
-        let output = command.output().context("start verification command")?;
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let log = format!("{description}\n{stdout}\n{stderr}");
-        let log_path = self
-            .report_dir
-            .join(format!("{}.log", task.id.replace(':', "_")));
-        fs::write(&log_path, &log)?;
-        if output.status.code().is_none() {
-            return Ok(TaskOutcome::Cancelled(format!(
-                "{description}: terminated; {}",
-                log_path.display()
-            )));
-        }
-        if !output.status.success() {
-            return Ok(TaskOutcome::Failure(format!(
-                "{description}: {}; {}\n{stderr}",
-                output.status,
-                log_path.display()
-            )));
-        }
-        let tests = parse_test_count(&log)?;
-        Ok(TaskOutcome::Success { tests })
+        self.run_command(task)
     }
 
     fn verify_outputs(&self, task: &Task) -> Result<()> {

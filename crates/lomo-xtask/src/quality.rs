@@ -1,6 +1,7 @@
 use anyhow::{Context, Result, bail};
 
 use crate::{
+    bdd,
     native::{self, NativeProfile},
     tools,
     util::{cargo, kotlin, policy_script, repository_command, run},
@@ -21,7 +22,7 @@ pub enum FormatMode {
 pub enum CoverageMode {
     /// Run production tests without instrumented coverage collection.
     Off,
-    /// Run llvm-cov / `JaCoCo` fail-under gates.
+    /// Enforce Rust coverage and generate the diagnostic `JaCoCo` report.
     On,
 }
 
@@ -242,10 +243,23 @@ fn rust_delivery_gate(workspace: &Workspace, coverage: CoverageMode) -> Result<(
         return Ok(());
     }
 
-    let coverage_minimum = RUST_COVERAGE_MINIMUM.to_string();
-    let mut coverage_cmd = cargo(workspace);
-    coverage_cmd.args([
-        "llvm-cov",
+    rust_coverage(workspace)
+}
+
+fn rust_coverage(workspace: &Workspace) -> Result<()> {
+    let directory = workspace.rust_target().join("llvm-cov-target");
+    let llvm_cov = || {
+        let mut command = cargo(workspace);
+        command
+            .env("CARGO_LLVM_COV_TARGET_DIR", &directory)
+            .env_remove("CARGO_LLVM_COV_BUILD_DIR")
+            .env_remove("LLVM_PROFILE_FILE_NAME")
+            .arg("llvm-cov");
+        command
+    };
+    // --no-report implies --no-clean. Start the two passes with fresh profiles.
+    run(llvm_cov().args(["clean", "--workspace", "--locked"]))?;
+    let scope = [
         "--workspace",
         "--all-features",
         "--locked",
@@ -253,10 +267,29 @@ fn rust_delivery_gate(workspace: &Workspace, coverage: CoverageMode) -> Result<(
         "lomo-xtask",
         "--exclude",
         "lomo-architecture-tests",
+    ];
+    let mut core = llvm_cov();
+    core.args(scope).arg("--no-report");
+    bdd::configure_test(workspace, &mut core, "core", "@core", None);
+    bdd::execute(workspace, "core", &mut core)?;
+
+    // The workspace integration tests build the instrumented TUI. Its PTY children
+    // inherit LLVM_PROFILE_FILE from the BDD runner and contribute to the same report.
+    let binary = directory
+        .join("debug")
+        .join(format!("lomo{}", std::env::consts::EXE_SUFFIX));
+    let mut tui = llvm_cov();
+    tui.args(scope).args([
+        "--no-clean",
+        "--test",
+        "bdd",
         "--fail-under-lines",
-        &coverage_minimum,
+        &RUST_COVERAGE_MINIMUM.to_string(),
     ]);
-    run(&mut coverage_cmd)
+    bdd::configure_test(workspace, &mut tui, "tui", "@tui", None);
+    tui.env("LOMO_BDD_TUI_BINARY", binary);
+    bdd::execute(workspace, "tui", &mut tui)?;
+    Ok(())
 }
 
 /// Prepares the full Kotlin workspace build used by CI.

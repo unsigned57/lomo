@@ -17,7 +17,7 @@ fail() {
 # Query the public recipe list. Private recipes and implementation layout may change.
 if command -v just >/dev/null 2>&1; then
   recipes=" $(just --summary) "
-  for command in commands bootstrap fmt dev check bindings native build ci deps perf cache rust-toolchain-bump; do
+  for command in commands bootstrap fmt dev bdd check bindings native build ci deps perf cache rust-toolchain-bump; do
     [[ "$recipes" == *" $command "* ]] || fail "missing command: $command"
   done
   for retired in install-tui test tui package-linux mutants check-linux usecase-reachability \
@@ -49,6 +49,42 @@ for script in \
   .githooks/pre-push; do
   bash -n "$script"
 done
+
+# Exercise the public JaCoCo report command independently of the Android build and network.
+(
+  fixture="$(mktemp -d)"
+  trap 'rm -rf -- "$fixture"' EXIT
+  xml="$fixture/coverage.xml"
+  write_coverage_sample() {
+    printf '%s\n' '<report>' '<sessioninfo id="host" start="100" dump="150"/>' \
+      '<package name="sample"><class name="sample/Invoice">' \
+      "<counter type=\"LINE\" covered=\"$1\" missed=\"$2\"/>" \
+      "</class></package><counter type=\"LINE\" covered=\"$1\" missed=\"$2\"/></report>" >"$xml"
+  }
+  write_coverage_sample 1 9
+  output="$(python3 quality/scripts/kotlin_coverage_report.py "$xml" 70)" || fail "low coverage blocked"
+  [[ "$output" == *'filtered line coverage 10.00% covered=1 missed=9'* ]] || fail "missing coverage diagnostic"
+  write_coverage_sample 0 10
+  python3 quality/scripts/kotlin_coverage_report.py "$xml" 70 >"$fixture/out" || fail "zero percent blocked"
+  sed '/<sessioninfo /d' "$xml" >"$fixture/unmeasured.xml"
+  if python3 quality/scripts/kotlin_coverage_report.py "$fixture/unmeasured.xml" 70 >"$fixture/out" 2>"$fixture/err"; then
+    fail "accepted class counters without a JaCoCo execution session"
+  fi
+  sed 's/dump="150"/dump="NaN"/' "$xml" >"$fixture/bad-session.xml"
+  if python3 quality/scripts/kotlin_coverage_report.py "$fixture/bad-session.xml" 70 >"$fixture/out" 2>"$fixture/err"; then
+    fail "accepted invalid JaCoCo session metadata"
+  fi
+  for invalid in nan -5 3.5 ""; do
+    write_coverage_sample "$invalid" 9
+    if python3 quality/scripts/kotlin_coverage_report.py "$xml" 70 >"$fixture/out" 2>"$fixture/err"; then
+      fail "accepted invalid coverage count '$invalid'"
+    fi
+  done
+  write_coverage_sample 0 0
+  if python3 quality/scripts/kotlin_coverage_report.py "$xml" 70 >"$fixture/out" 2>"$fixture/err"; then
+    fail "accepted an empty coverage total"
+  fi
+)
 
 # Exercise the wrapper through its command-line boundary without building the Android project.
 (

@@ -221,6 +221,8 @@ pub enum TaskAction {
     RustTests {
         package: String,
     },
+    BddCore,
+    BddTui,
     RustDocs,
     Machete,
     Bindings,
@@ -248,6 +250,7 @@ pub enum TaskAction {
     AndroidLint,
     ShellContracts,
     QuickContracts,
+    SpecLock,
     KotlinToolchainCheck,
     BaselineProfile,
 }
@@ -399,6 +402,7 @@ impl VerificationPlan {
         plan.add_kotlin_tasks(graph, &kotlin, &analysis, changes, ffi_changed, mode)?;
         // Bindings need Cargo and unblock the Kotlin build. Queue them before independent
         // package checks so slow native tests cannot keep the entire Android suite idle.
+        plan.add_bdd_tasks(graph, &rust, mode);
         plan.add_rust_tasks(rust, mode);
         // The toolchain parity check reads module.yaml manifests (Kotlin owners), the xtask
         // workspace.rs pins, and workflow files — schedule it exactly when one of its inputs
@@ -421,6 +425,11 @@ impl VerificationPlan {
             "quick-contracts",
             TaskAction::QuickContracts,
             "compiler-free policy self-tests and resource parity",
+        ));
+        self.tasks.push(Task::new(
+            "spec-lock",
+            TaskAction::SpecLock,
+            "locked Gherkin scenarios under specs/ cannot be modified or deleted without authorization",
         ));
         if !rust.is_empty() {
             self.tasks.push(
@@ -481,6 +490,9 @@ impl VerificationPlan {
             for task in &mut self.tasks {
                 if task.id != "quick-contracts" {
                     task.dependencies.insert("quick-contracts".to_owned());
+                    if task.id != "spec-lock" {
+                        task.dependencies.insert("spec-lock".to_owned());
+                    }
                 }
             }
         }
@@ -736,6 +748,8 @@ impl VerificationPlan {
                 | TaskAction::RustFmt
                 | TaskAction::RustClippy { .. }
                 | TaskAction::RustTests { .. }
+                | TaskAction::BddCore
+                | TaskAction::BddTui
                 | TaskAction::RustDocs
                 | TaskAction::Machete
                 | TaskAction::KotlinFormat { .. }
@@ -745,7 +759,42 @@ impl VerificationPlan {
                 | TaskAction::AndroidLint
                 | TaskAction::ShellContracts
                 | TaskAction::QuickContracts
+                | TaskAction::SpecLock
                 | TaskAction::KotlinToolchainCheck => {}
+            }
+        }
+    }
+
+    fn add_bdd_tasks(&mut self, graph: &ImpactGraph, rust: &BTreeSet<String>, mode: PlanMode) {
+        if !graph.owners.contains_key("lomo-bdd") {
+            return;
+        }
+        let tui = rust.contains("lomo-bdd")
+            || rust.contains("lomo-pty-harness")
+            || graph.depends_on_any("lomo-tui", rust);
+        let core = (self.scope.is_none() && mode != PlanMode::Tests)
+            || graph.depends_on_any("lomo-bdd", rust);
+        for (required, id, action, reason) in [
+            (
+                core,
+                "bdd-core",
+                TaskAction::BddCore,
+                "workspace behavior through public Rust facades",
+            ),
+            (
+                tui,
+                "bdd-tui",
+                TaskAction::BddTui,
+                "real terminal binary and isolated PTY scenarios",
+            ),
+        ] {
+            if required {
+                let mut task =
+                    Task::new(id, action, reason).using(RequiredTool::Rust, Resource::Cargo);
+                if mode != PlanMode::Tests {
+                    task = task.after("architecture");
+                }
+                self.tasks.push(task);
             }
         }
     }
@@ -768,6 +817,10 @@ impl VerificationPlan {
                     continue;
                 }
             }
+            if package == "lomo-bdd" {
+                // The target-specific tasks above run this package's scenario suite.
+                continue;
+            }
             let mut tests = Task::new(
                 format!("rust-tests:{package}"),
                 TaskAction::RustTests {
@@ -778,6 +831,21 @@ impl VerificationPlan {
             .using(RequiredTool::Nextest, Resource::Cargo);
             if mode != PlanMode::Tests {
                 tests = tests.after(&format!("rust-clippy:{package}"));
+            }
+            if package == "lomo-tui" {
+                // Nextest isolates the frame budgets from sibling Rust tests only. Finish
+                // the selected JVM workloads first, while other packages can still run.
+                let jvm = BTreeSet::from([
+                    RequiredTool::Java,
+                    RequiredTool::Kotlin,
+                    RequiredTool::AndroidSdk,
+                ]);
+                tests.dependencies.extend(
+                    self.tasks
+                        .iter()
+                        .filter(|task| !task.tools.is_disjoint(&jvm))
+                        .map(|task| task.id.clone()),
+                );
             }
             self.tasks.push(tests);
         }
@@ -829,6 +897,24 @@ pub(crate) fn run(
     mode: PlanMode,
     print_only: bool,
 ) -> Result<serde_json::Value> {
+    run_with_spec_lock(
+        workspace,
+        source,
+        scope,
+        mode,
+        print_only,
+        crate::spec_lock::env_allows_spec_change(),
+    )
+}
+
+pub(crate) fn run_with_spec_lock(
+    workspace: &Workspace,
+    source: &ChangeSource,
+    scope: Option<&str>,
+    mode: PlanMode,
+    print_only: bool,
+    allow_spec_change: bool,
+) -> Result<serde_json::Value> {
     let graph = ImpactGraph::load(&workspace.root)?;
     let inventory = ChangeInventory::read(&workspace.root, source)?;
     let plan = VerificationPlan::build(&graph, &inventory, scope, mode)?;
@@ -841,7 +927,23 @@ pub(crate) fn run(
         plan.complete_worktree,
         plan.excluded_owners
     ));
-    let runner = runner::RepositoryRunner::new(workspace)?;
+    let spec_base = match source {
+        ChangeSource::Worktree => "HEAD".to_owned(),
+        ChangeSource::Push { remote } => push_base(&workspace.root, remote)?
+            .with_context(|| format!("cannot resolve Spec-Lock base for remote `{remote}`"))?,
+        ChangeSource::All => match std::env::var("LOMO_CI_SPEC_BASE") {
+            Ok(reference) => reference,
+            Err(std::env::VarError::NotPresent) => push_base(&workspace.root, "origin")?
+                .context("cannot resolve origin's default branch for Spec-Lock")?,
+            Err(error) => return Err(error.into()),
+        },
+    };
+    let runner = runner::RepositoryRunner::new(
+        workspace,
+        spec_base,
+        allow_spec_change,
+        mode == PlanMode::Preflight,
+    )?;
     let results = execute(&plan, &runner)?;
     let evidence = runner.write_report(&plan, &results)?;
     if mode != PlanMode::Preflight {

@@ -1,20 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Behavior Contract
-# Capability: validate Android default and zh-rCN string resource key parity for release resources.
-# Scenarios:
-# - Given app and ui-components resource pairs contain the same string/plural/string-array keys,
-#   When the resource parity check runs, Then it exits successfully and reports checked modules.
-# - Given a zh-rCN strings.xml omits a key present in the default values strings.xml,
-#   When the resource parity check runs, Then it fails with the module path and missing key.
-# - Given a key declared in another values XML file (plurals.xml) without a zh-rCN counterpart,
-#   When the check runs, Then it fails: parity covers every values file, not only strings.xml.
-# - Given a listed module without its values-zh-rCN directory, When the check runs, Then it
-#   fails instead of silently skipping the module.
-# Observable outcomes: shell exit status and diagnostic text name the affected module/key.
-# Excludes: translation quality, placeholder semantics, unused strings, and Android resource merge behavior.
-
 repo_root="$(git rev-parse --show-toplevel)"
 script_path="$repo_root/quality/scripts/check_string_resource_parity.sh"
 

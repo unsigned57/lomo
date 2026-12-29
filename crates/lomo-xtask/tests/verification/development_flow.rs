@@ -26,7 +26,7 @@ mod tests {
         let plan = plan(PlanMode::Preflight)?;
         let ids: BTreeSet<_> = plan.tasks.iter().map(|task| task.id.as_str()).collect();
         ensure!(
-            ids == BTreeSet::from(["quick-contracts", "rust-fmt", "kotlin-format"]),
+            ids == BTreeSet::from(["quick-contracts", "rust-fmt", "kotlin-format", "spec-lock"]),
             "pre-push must be a bounded policy check: {ids:?}"
         );
         Ok(())

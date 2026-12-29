@@ -233,6 +233,12 @@ impl ImpactGraph {
         }
         let mut affected = BTreeSet::new();
         for path in &changes.paths {
+            if path.starts_with("specs") {
+                if self.owners.contains_key("lomo-bdd") {
+                    affected.insert("lomo-bdd".to_owned());
+                }
+                continue;
+            }
             if path.starts_with("fixtures") {
                 affected.extend(
                     self.owners
@@ -326,6 +332,12 @@ impl ImpactGraph {
             || path == Path::new("crates/lomo-native/boltffi.toml")
     }
 
+    pub(super) fn depends_on_any(&self, root: &str, selected: &BTreeSet<String>) -> bool {
+        let mut affected = selected.clone();
+        self.reverse_closure(&mut affected);
+        affected.contains(root)
+    }
+
     pub(super) fn task_inputs(&self, action: &TaskAction) -> BTreeSet<PathBuf> {
         let owners: BTreeSet<String> = match action {
             TaskAction::RustClippy { package } | TaskAction::RustTests { package } => {
@@ -348,6 +360,9 @@ impl ImpactGraph {
             TaskAction::KotlinLight { modules }
             | TaskAction::KotlinFull { modules }
             | TaskAction::AnalysisInput { modules } => modules.clone(),
+            TaskAction::BddCore => BTreeSet::from(["lomo-bdd".to_owned()]),
+            TaskAction::BddTui => BTreeSet::from(["lomo-bdd".to_owned(), "lomo-tui".to_owned()]),
+            TaskAction::SpecLock => BTreeSet::new(),
             TaskAction::Architecture { .. }
             | TaskAction::FfiContract
             | TaskAction::RustFmt
@@ -392,6 +407,7 @@ impl ImpactGraph {
                 "apps/android/project.yaml",
                 "quality",
                 "fixtures",
+                "specs",
                 "crates/lomo-xtask",
             ]
             .map(PathBuf::from),

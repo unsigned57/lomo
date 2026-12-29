@@ -640,6 +640,35 @@ mod tests {
     }
 
     #[test]
+    fn tui_frame_budgets_run_after_jvm_work_in_mixed_plans() -> Result<()> {
+        let changes = [
+            "apps/tui/src/app.rs",
+            "apps/android/app/src/MainActivity.kt",
+        ];
+        for plan in [plan(&changes)?, check_plan(&changes)?] {
+            let tests = plan
+                .tasks
+                .iter()
+                .find(|task| task.id == "rust-tests:lomo-tui")
+                .context("missing TUI test suite")?;
+            for id in [
+                "kotlin-full",
+                "android-lint",
+                "kotlin-format",
+                "kotlin-tests:app",
+            ] {
+                if ids(&plan).contains(id) {
+                    ensure!(
+                        tests.dependencies.contains(id),
+                        "TUI timings can overlap {id}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn app_tests_can_finish_while_native_tests_hold_cargo() -> Result<()> {
         verify_parallel(
             &plan(&["crates/lomo-native/src/session_ffi.rs"])?,
@@ -657,5 +686,35 @@ mod tests {
     fn android_lint_and_full_detekt_can_both_read_the_compiled_model() -> Result<()> {
         let plan = check_plan(&["apps/android/app/src/feature/search/SearchViewModel.kt"])?;
         verify_parallel(&plan, ["android-lint", "kotlin-full"])
+    }
+
+    #[test]
+    fn bdd_runs_on_unexported_storage_changes_and_tui_changes_without_android_setup() -> Result<()>
+    {
+        for changed in [
+            "crates/lomo-store/src/query.rs",
+            "apps/tui/src/app.rs",
+            "specs/memo/new.feature",
+        ] {
+            let plan = plan(&[changed])?;
+            for id in ["bdd-core", "bdd-tui"] {
+                let task = plan
+                    .tasks
+                    .iter()
+                    .find(|t| t.id == id)
+                    .context("missing BDD suite")?;
+                ensure!(task.dependencies.contains("spec-lock"));
+                ensure!(task.inputs.contains(Path::new("specs")));
+                ensure!(task.inputs.contains(Path::new("crates/lomo-bdd")));
+                ensure!(task.inputs.contains(Path::new("crates/lomo-store")));
+                if id == "bdd-tui" {
+                    ensure!(task.inputs.contains(Path::new("apps/tui")));
+                }
+            }
+            ensure!(!ids(&plan).contains("rust-tests:lomo-bdd"));
+        }
+        let app = plan(&["apps/android/app/src/MainActivity.kt"])?;
+        ensure!(ids(&app).contains("bdd-core") && !ids(&app).contains("bdd-tui"));
+        Ok(())
     }
 }

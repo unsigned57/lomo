@@ -1,17 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Behavior Contract
-# Capability: keep Android runtime dependencies disjoint from APIs supplied by the Android platform.
-# Scenarios:
-# - Given remote sync cutover owns WebDAV in Rust, when data dependencies are declared, then no JVM
-#   XML parser implementation or dav4jvm dependency enters the Android runtime graph.
-# - Given the dependency boundary is correct, when R8 rules are inspected, then no xmlpull warning
-#   suppression or keep workaround remains.
-# Observable outcomes: invalid dependency coordinates and R8 workarounds fail with specific
-# diagnostics.
-# Excludes: WebDAV protocol behavior and Kotlin Toolchain execution.
-
 repo_root="$(git rev-parse --show-toplevel)"
 data_module="$repo_root/apps/android/data/module.yaml"
 proguard_rules="$repo_root/apps/android/app/proguard-rules.pro"

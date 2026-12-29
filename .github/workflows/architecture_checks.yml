@@ -47,6 +47,7 @@ jobs:
             all:
               - '**'
             rust:
+              - 'specs/**'
               - 'crates/**'
               - 'apps/tui/**'
               - 'Cargo.toml'
@@ -222,6 +223,9 @@ jobs:
           path: ~/.cache/lomo/cargo-tools
           key: ${{ steps.tools-cache.outputs.cache-primary-key }}
       - name: Run verification graph (just check)
+        env:
+          # A default-branch push has already moved origin/main to the new tip.
+          LOMO_CI_SPEC_BASE: ${{ github.event.pull_request.base.sha || (github.ref_name == github.event.repository.default_branch && github.event.before) || format('refs/remotes/origin/{0}', github.event.repository.default_branch) }}
         run: cargo run --manifest-path Cargo.toml --locked -p lomo-xtask -- check
       - name: Save Cargo downloads
         if: ${{ !cancelled() && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && steps.cargo-downloads.outputs.cache-hit != 'true' }}

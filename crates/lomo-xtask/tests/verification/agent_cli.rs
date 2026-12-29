@@ -38,6 +38,26 @@ mod tests {
             ensure!(commands.iter().any(|command| command["name"] == "dev"));
             ensure!(commands.iter().any(|command| command["name"] == "check"));
             ensure!(commands.iter().any(|command| command["name"] == "build"));
+            let usage = |name: &str| {
+                commands
+                    .iter()
+                    .find(|entry| entry["name"] == name)
+                    .and_then(|entry| entry["arguments"].as_str())
+                    .with_context(|| format!("missing usage for {name}"))
+            };
+            for name in ["bdd", "uitest", "tuitest"] {
+                let options = usage(name)?;
+                ensure!(options.contains("--feature") && options.contains("--tags"));
+                for retired in ["--peer=", "flow ..."] {
+                    ensure!(
+                        !options.contains(retired),
+                        "{name} still advertises {retired}"
+                    );
+                }
+                ensure!(options.contains("--peer <serial> --clear-data") == (name != "tuitest"));
+            }
+            let perf = usage("perf")?;
+            ensure!(perf.contains("--scenario") && perf.contains("--write"));
             for retired in ["install-tui", "android", "tui"] {
                 ensure!(
                     !commands.iter().any(|command| command["name"] == retired),
@@ -49,12 +69,125 @@ mod tests {
     }
 
     #[test]
+    fn bdd_selector_errors_precede_device_or_feature_access() -> Result<()> {
+        for (args, expected) in [
+            (
+                &["uitest", "missing", "--peer", "test-device"][..],
+                "require both --peer",
+            ),
+            (
+                &["uitest", "missing", "--clear-data"],
+                "require both --peer",
+            ),
+            (
+                &[
+                    "tuitest",
+                    "missing",
+                    "--peer",
+                    "test-device",
+                    "--clear-data",
+                ],
+                "require an Android target",
+            ),
+            (
+                &[
+                    "bdd",
+                    "--target",
+                    "tui",
+                    "--target",
+                    "core",
+                    "--feature",
+                    "missing",
+                ][..],
+                "duplicate --target",
+            ),
+            (
+                &["bdd", "--feature", "missing-a", "--feature", "missing-b"],
+                "duplicate feature",
+            ),
+            (
+                &["uitest", "missing-a", "--feature", "missing-b"],
+                "duplicate feature",
+            ),
+            (
+                &["tuitest", "--feature", "missing-a", "missing-b"],
+                "duplicate feature",
+            ),
+            (
+                &[
+                    "tuitest",
+                    "--tags",
+                    "@memo",
+                    "--tags",
+                    "@archive",
+                    "--feature",
+                    "missing",
+                ],
+                "duplicate --tags",
+            ),
+            (
+                &["uitest", "--feature", "--no-install"],
+                "--feature requires a value",
+            ),
+            (
+                &["bdd", "--tags", "  ", "--feature", "missing"],
+                "--tags requires a value",
+            ),
+            (
+                &["tuitest", "--no-install", "--feature", "missing"],
+                "require an Android target",
+            ),
+            (
+                &[
+                    "bdd",
+                    "--target",
+                    "core",
+                    "--redroid",
+                    "--feature",
+                    "missing",
+                ],
+                "require an Android target",
+            ),
+        ] {
+            let output = invoke(args)?;
+            ensure!(
+                !output.status.success(),
+                "accepted ambiguous selection {args:?}"
+            );
+            let response = document(&output)?;
+            ensure!(response.pointer("/status").context("BDD status")? == "failed");
+            let message = response
+                .pointer("/error/message")
+                .and_then(Value::as_str)
+                .context("BDD error")?;
+            ensure!(message.contains(expected), "{args:?} returned {message}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn invalid_arguments_return_json_and_fail_closed() -> Result<()> {
         for arguments in [
             &["missing-command"][..],
             &["cache", "missing-mode"][..],
             &["commands", "unexpected"][..],
             &["dev", "--scope"][..],
+            &[
+                "dev",
+                "--scope",
+                "domain",
+                "--scope",
+                "ui-components",
+                "--plan",
+            ][..],
+            &[
+                "dev",
+                "--scope",
+                "missing-owner",
+                "--scope",
+                "lomo-xtask",
+                "--plan",
+            ][..],
             &["build"][..],
             &["build", "missing-target"][..],
             &["build", "tui", "missing-profile"][..],
