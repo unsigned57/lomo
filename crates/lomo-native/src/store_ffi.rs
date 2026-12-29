@@ -1,10 +1,11 @@
 //! Conversions between the `BoltFFI` schema and the Rust store.
 
 use boltffi::data;
-use lomo_core::{ErrorCategory, LomoError, RetryDisposition};
-use lomo_store::{
-    self as store, MemoFilters, MemoQuery, MemoQueryBoundary, MemoQueryStart, PageCursor,
+use lomo_application::{
+    MemoFilters, MemoQuery, MemoQueryStart, MemoSort, MemoSortField, PageCursor, SortDirection,
 };
+use lomo_core::{ErrorCategory, LomoError, RetryDisposition};
+use lomo_store::{self as store, MemoQueryBoundary};
 
 use crate::EngineError;
 
@@ -546,19 +547,19 @@ pub fn memo_query_from_ffi(query: StoreMemoQuery) -> (MemoQuery, Option<MemoQuer
     )
 }
 
-pub fn memo_sort_from_ffi(sort: StoreMemoSort) -> store::MemoSort {
-    store::MemoSort {
+pub fn memo_sort_from_ffi(sort: StoreMemoSort) -> MemoSort {
+    MemoSort {
         seed: sort.seed,
         time_zone: sort.time_zone,
         field: match sort.field {
-            StoreMemoSortField::CreatedAt => store::MemoSortField::CreatedAt,
-            StoreMemoSortField::UpdatedAt => store::MemoSortField::UpdatedAt,
-            StoreMemoSortField::ReviewMonth => store::MemoSortField::ReviewMonth,
-            StoreMemoSortField::ReviewRandom => store::MemoSortField::ReviewRandom,
+            StoreMemoSortField::CreatedAt => MemoSortField::CreatedAt,
+            StoreMemoSortField::UpdatedAt => MemoSortField::UpdatedAt,
+            StoreMemoSortField::ReviewMonth => MemoSortField::ReviewMonth,
+            StoreMemoSortField::ReviewRandom => MemoSortField::ReviewRandom,
         },
         direction: match sort.direction {
-            StoreSortDirection::Ascending => store::SortDirection::Ascending,
-            StoreSortDirection::Descending => store::SortDirection::Descending,
+            StoreSortDirection::Ascending => SortDirection::Ascending,
+            StoreSortDirection::Descending => SortDirection::Descending,
         },
     }
 }

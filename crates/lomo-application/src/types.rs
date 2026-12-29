@@ -297,7 +297,7 @@ const RESERVED_DOCUMENT_ROOTS: [&str; 5] = [
     lomo_media::MEDIA_DELETE_INTENT_DIR_NAME,
 ];
 
-pub(crate) fn is_attachment_namespace(path: &str) -> bool {
+pub fn is_attachment_namespace(path: &str) -> bool {
     lomo_workspace::layout::is_year_media(path)
         || path.split('/').next().is_some_and(|root| {
             matches!(
@@ -315,7 +315,7 @@ pub(crate) fn is_attachment_namespace(path: &str) -> bool {
 /// root segment alone identifies the namespace. The error code matches the established
 /// document-path contract enforced by `document_plan` downstream — validation here just
 /// rejects the same class before any mutation or I/O.
-pub(crate) fn validate_document_path(path: &RelativeWorkspacePath) -> Result<(), LomoError> {
+pub fn validate_document_path(path: &RelativeWorkspacePath) -> Result<(), LomoError> {
     let reserved = path
         .as_str()
         .split('/')

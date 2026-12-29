@@ -678,6 +678,9 @@ fn configure_connection(connection: &Connection) -> Result<(), lomo_core::LomoEr
         .pragma_update(None, "synchronous", "NORMAL")
         .map_err(|err| from_sqlite(&err))?;
     connection
+        .pragma_update(None, "wal_autocheckpoint", 4000_i32)
+        .map_err(|err| from_sqlite(&err))?;
+    connection
         .pragma_update(None, "temp_store", "MEMORY")
         .map_err(|err| from_sqlite(&err))?;
     connection

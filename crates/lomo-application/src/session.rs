@@ -8,9 +8,10 @@ use std::sync::{
 use lomo_core::{LomoError, OperationId, PageSize, PlatformActionExecutor, RelativeWorkspacePath};
 use lomo_store::{
     ControlStore, DocumentPublication, MemoPage, MemoQuery, MemoQueryBoundary, MemoQueryStart,
-    MemoSnapshot, MemoWindowSides, PageCursor, ProjectionClock, ReaderPoolOptions, RebuildResult,
-    SafProjectionMutation, SafProjectionMutationKind, SearchCoordinator, SearchIndexStats,
-    SidebarProjection, Store, StoreReader, StoreReaderPool, StoreSearchMode,
+    MemoSnapshot, MemoWindowSides, PageCursor, ProjectionClock, ProjectionWriter,
+    ReaderPoolOptions, RebuildResult, SafProjectionMutation, SafProjectionMutationKind,
+    SearchCoordinator, SearchIndexStats, SidebarProjection, Store, StoreReader, StoreReaderPool,
+    StoreSearchMode,
 };
 use lomo_workspace::{
     DocumentPatchCommand, MemoId, MemoIdentityChange, encode_trash_record,
@@ -43,12 +44,13 @@ pub struct WorkspaceSession {
     pub(crate) intent_journal: Arc<IntentJournal>,
     pub(crate) write_behind: crate::write_behind::WriteBehind,
     pub(crate) control: Mutex<ControlStore>,
-    pub(crate) image_preview_lock: Mutex<()>,
+    pub(crate) thumbnail_cache: Mutex<Option<Arc<lomo_store::ThumbnailCache>>>,
     pub(crate) legacy_migration: crate::legacy_migration::LegacyMigrationWorker,
     device_id: String,
     pub(crate) projection_verified: AtomicBool,
-    store: Mutex<Option<Store>>,
+    pub(crate) store: Arc<ProjectionWriter>,
     readers: StoreReaderPool,
+    search_readers: StoreReaderPool,
     presentation_binding: Option<String>,
     read_gate: RwLock<()>,
     mount: Mutex<Option<RebuildResult>>,
@@ -60,7 +62,7 @@ pub struct WorkspaceSession {
     /// pending-record, draft-evidence, and stage-ledger file tokens decide
     /// whether a read rebuilds or serves the retained index.
     pub(crate) attachment_index_cache: Mutex<crate::media_index::AttachmentIndexCache>,
-    pub(crate) search_epoch: AtomicU64,
+    pub(crate) search_epoch: Arc<AtomicU64>,
     /// Revision-keyed query projection shared by search, tasks, review and
     /// reminder planning — collected walks and the derived views cut from
     /// them are functions of one committed revision and invalidate by key.
@@ -70,7 +72,7 @@ pub struct WorkspaceSession {
 
 /// A source-local edit attached to one verified durable memo. Only replacements
 /// may introduce new attachments.
-pub(crate) struct MemoEdit {
+pub struct MemoEdit {
     pub operation_id: OperationId,
     pub digest: String,
     pub version: MemoVersion,
@@ -143,28 +145,29 @@ impl WorkspaceSession {
         }
         let _lock = TransactionLock::acquire(&config.runtime_dir)?;
         let state_layout = lomo_workspace::SessionStateLayout::for_state_dir(&config.state_dir);
-        let identity_path = state_layout.device_id.clone();
-        let device_id = if let Some(bytes) = read_optional(&identity_path)? {
-            let value = String::from_utf8(bytes)
-                .map_err(|error| validation("invalid_device_identity", error.to_string()))?;
-            lomo_core::CapabilityToken::parse(&value)?;
-            value
-        } else {
-            let value = generate_device_id()?;
-            write_atomic(&identity_path, value.as_bytes())?;
-            value
-        };
-        let store = Store::open_projection(&config.cache_dir)?;
-        let stored_binding = store.presentation_workspace()?;
-        let bound = stored_binding == presentation_binding;
-        if stored_binding.is_some() && !bound {
-            store.clear_presentation_workspace()?;
-        }
+        let device_id = load_or_create_device_id(&state_layout.device_id)?;
+        let store = ProjectionWriter::open(&config.cache_dir)?;
+        let bound = store.read(|store| {
+            let stored_binding = store.presentation_workspace()?;
+            let matches = stored_binding == presentation_binding;
+            if stored_binding.is_some() && !matches {
+                store.clear_presentation_workspace()?;
+            }
+            Ok(matches)
+        })?;
         let readers = StoreReaderPool::new(config.cache_dir.clone(), ReaderPoolOptions::default());
+        // Search warmup and foreground typing may overlap without displacing a page reader.
+        let search_readers = StoreReaderPool::new(
+            config.cache_dir.clone(),
+            ReaderPoolOptions::new(2, std::time::Duration::from_secs(5))?,
+        );
         let intent_journal = Arc::new(IntentJournal::new(&state_layout)?);
         let mut control = ControlStore::open(&config.state_dir)?;
         let archive_restore =
             crate::archive_handoff::ArchiveRestore::resume(&config.state_dir, &mut control)?;
+        if let Some(restore) = &archive_restore {
+            executor.refresh_workspace_root(&config.capability, restore.workspace())?;
+        }
         let mut session = Self {
             write_behind: crate::write_behind::WriteBehind::new(
                 config.clone(),
@@ -173,9 +176,10 @@ impl WorkspaceSession {
             ),
             intent_journal,
             control: Mutex::new(control),
-            image_preview_lock: Mutex::new(()),
+            thumbnail_cache: Mutex::new(None),
             legacy_migration: crate::legacy_migration::LegacyMigrationWorker::idle(),
             readers,
+            search_readers,
             presentation_binding,
             read_gate: RwLock::new(()),
             draft_store: DraftStore::new(&state_layout)?,
@@ -185,9 +189,9 @@ impl WorkspaceSession {
             executor,
             device_id,
             projection_verified: AtomicBool::new(true),
-            store: Mutex::new(Some(store)),
+            store,
             mount: Mutex::new(None),
-            search_epoch: AtomicU64::new(0),
+            search_epoch: Arc::new(AtomicU64::new(0)),
             query_projection: Mutex::new(crate::paging::QueryProjection::new()),
             layout_migration_progress: crate::workspace_layout::LayoutMigrationProgressTracker::new(
             ),
@@ -200,20 +204,22 @@ impl WorkspaceSession {
         // Decide before restoring the clock: a migration can intentionally invalidate a
         // projection by resetting its revision or leaving incomplete rows, and a journal floor
         // cannot certify them.
-        let projection_incomplete = session.with_store(|store| {
-            Ok(store.high_water_revision() == 0 || store.has_empty_time_part()?)
-        })?;
+        let projection_incomplete = session
+            .store
+            .read(|store| Ok(store.high_water_revision() == 0 || store.has_empty_time_part()?))?;
         let retained = retain_projection
             && bound
             && archive_restore.is_none()
             && !layout_migrated
             && pending.is_empty()
             && !projection_incomplete
-            && session.with_store(|store| {
+            && session.store.read(|store| {
                 Ok(store.high_water_revision() >= floor.core_revision
                     && store.workspace_listing_digest()?.is_some())
             })?;
-        session.with_store_mut(|store| store.restore_clock_floor(floor))?;
+        session
+            .store
+            .write(|store| store.restore_clock_floor(floor))?;
         session.finish_open_migration(
             &pending,
             retained,
@@ -414,11 +420,11 @@ impl WorkspaceSession {
         }
         let now = u64::try_from(epoch_millis()?)
             .map_err(|error| validation("integrity_check_clock", error.to_string()))?;
-        let last = self.with_store(Store::last_integrity_check_ms)?;
+        let last = self.store.read(Store::last_integrity_check_ms)?;
         if now.checked_sub(last).is_some_and(|age| age < INTERVAL_MS) {
             return Ok(false);
         }
-        let revision = match self.with_reader(StoreReader::verify_projection_integrity) {
+        let revision = match self.with_standalone_reader(StoreReader::verify_projection_integrity) {
             Ok(revision) => revision,
             Err(error) => {
                 if error.category() == lomo_core::ErrorCategory::Corruption {
@@ -427,7 +433,8 @@ impl WorkspaceSession {
                 return Err(error);
             }
         };
-        self.with_store(|store| store.record_integrity_check(revision, now))
+        self.store
+            .read(|store| store.record_integrity_check(revision, now))
     }
 
     pub(crate) fn require_verified_projection(&self) -> Result<(), LomoError> {
@@ -484,28 +491,14 @@ impl WorkspaceSession {
     /// # Errors
     /// Propagates projection or Tantivy build/sync errors.
     pub fn warmup_search_index(&self) -> Result<SearchIndexStats, LomoError> {
-        let stats = self.with_reader(StoreReader::warmup_search_index)?;
-        self.maybe_compact_search_changelog()?;
-        Ok(stats)
+        self.with_search_reader(StoreReader::warmup_search_index)
     }
 
-    pub(crate) fn maybe_compact_search_changelog(&self) -> Result<(), LomoError> {
+    fn maybe_compact_search_changelog(&self) -> Result<(), LomoError> {
         if !SearchCoordinator::for_root(&self.config.cache_dir).has_pending_changelog_compaction() {
             return Ok(());
         }
-        let guard = match self.store.try_lock() {
-            Ok(guard) => guard,
-            Err(std::sync::TryLockError::WouldBlock) => return Ok(()),
-            Err(std::sync::TryLockError::Poisoned(error)) => {
-                return Err(storage("store_lock_poisoned", error.to_string()));
-            }
-        };
-        let Some(store) = guard.as_ref() else {
-            return Ok(());
-        };
-        let _compacted = store.compact_synced_search_changelog()?;
-        drop(guard);
-        Ok(())
+        self.store.try_compact_search_changelog()
     }
 
     /// Lock-free search index readiness and sync diagnostics (never triggers disk initialization).
@@ -579,8 +572,8 @@ impl WorkspaceSession {
         request.validate()?;
         self.require_verified_projection()?;
         require_new_memo_content(&request.content)?;
-        let lock = self.write_behind.exclusive()?;
         let digest = payload_digest(&request)?;
+        let lock = self.write_behind.exclusive()?;
         let replay = self.replay(&lock, &request.operation_id, &digest)?;
         if let Some(receipt) = replay {
             drop(lock);
@@ -618,7 +611,7 @@ impl WorkspaceSession {
         // document, including its second precision. The event timestamp belongs to history only.
         let projected_chronology =
             crate::calendar::memo_chronology(&date_key, &time_part, &self.config.time_zone)?;
-        let begun = self.with_store_mut(|store| {
+        let begun = self.store.write(|store| {
             store.begin_saf_memo_create(&lomo_store::SafMemoCreateBegin {
                 operation_id: request.operation_id.as_str().to_owned(),
                 date_key,
@@ -692,7 +685,7 @@ impl WorkspaceSession {
             if !memo_removes.is_empty() {
                 // These rows just lost their source attestation. Preserve the admitted pending
                 // create and use the normal incremental fact publisher to retire stale siblings.
-                self.with_store_mut(|store| {
+                self.store.write(|store| {
                     store.apply_scanned_incremental(&lomo_store::ScannedIncrementalFacts {
                         listing_removes: vec![path.as_str().to_owned()],
                         memo_removes,
@@ -807,8 +800,8 @@ impl WorkspaceSession {
         mut request: UpdateMemoRequest,
     ) -> Result<UpdateMemoResult, LomoError> {
         request.validate()?;
-        let held = self.lock_edit(&request.version.id, !request.pending_promotes.is_empty())?;
         let digest = payload_digest(&request)?;
+        let held = self.lock_edit(&request.version.id, !request.pending_promotes.is_empty())?;
         if let Some(receipt) = self.replay(&held, &request.operation_id, &digest)? {
             return Ok(update_result(receipt));
         }
@@ -1002,8 +995,8 @@ impl WorkspaceSession {
     pub fn delete_memo(&self, request: DeleteMemoRequest) -> Result<DeleteMemoResult, LomoError> {
         request.version.validate()?;
         self.require_verified_projection()?;
-        let held = self.write_behind.exclusive()?;
         let digest = payload_digest(&request)?;
+        let held = self.write_behind.exclusive()?;
         if let Some(receipt) = self.replay(&held, &request.operation_id, &digest)? {
             return Ok(delete_result(receipt));
         }
@@ -1103,8 +1096,8 @@ impl WorkspaceSession {
     pub fn pin_memo(&self, request: PinMemoRequest) -> Result<PinMemoResult, LomoError> {
         request.validate()?;
         self.require_verified_projection()?;
-        let held = self.write_behind.exclusive()?;
         let digest = payload_digest(&request)?;
+        let held = self.write_behind.exclusive()?;
         let (operation_id, memo_id, pin) = request.into_parts();
         if let Some(receipt) = self.replay(&held, &operation_id, &digest)? {
             return Ok(PinMemoResult {
@@ -1164,7 +1157,9 @@ impl WorkspaceSession {
     /// # Errors
     /// Projection, source-read and stale-source failures are surfaced before remote publication.
     pub fn snapshot_sync_documents(&self) -> Result<crate::SessionSyncSnapshot, LomoError> {
-        let _held = self.write_behind.exclusive()?;
+        // A document snapshot has no external visitor. We can discard it atomically if a
+        // concurrent publication wins while we read and hash the physical files.
+        let before = self.settled_sync_clock()?;
         let documents = self
             .with_reader(StoreReader::sync_document_fingerprints)?
             .into_iter()
@@ -1175,9 +1170,10 @@ impl WorkspaceSession {
                 })
             })
             .collect::<Result<Vec<_>, LomoError>>()?;
+        let io = WorkspaceIo::physical(&self.config, &self.executor);
         for chunk in documents.chunks(crate::workspace_io::MAX_WORKSPACE_READ_BATCH) {
             let paths: Vec<_> = chunk.iter().map(|document| document.path.clone()).collect();
-            for (document, source) in chunk.iter().zip(self.io().require_batch(&paths)?) {
+            for (document, source) in chunk.iter().zip(io.require_batch(&paths)?) {
                 let digest = lomo_workspace::SourceFingerprint::of_bytes(&source.bytes);
                 if document.fingerprint != digest {
                     return Err(crate::error::conflict(
@@ -1187,10 +1183,23 @@ impl WorkspaceSession {
                 }
             }
         }
+        if self.settled_sync_clock()? != before {
+            return Err(crate::error::conflict(
+                "sync_snapshot_fingerprint_mismatch",
+                "workspace changed while verifying sync sources",
+            ));
+        }
         Ok(crate::SessionSyncSnapshot {
             generation: self.config.workspace_generation.clone(),
             documents,
         })
+    }
+
+    fn settled_sync_clock(&self) -> Result<ProjectionClock, LomoError> {
+        let held = self.write_behind.exclusive()?;
+        self.require_verified_projection()?;
+        self.recover_pending(&held)?;
+        self.projection_clock()
     }
 
     /// Takes a generation-fenced inventory of admitted physical workspace files for sync.
@@ -1312,7 +1321,9 @@ impl WorkspaceSession {
             .iter()
             .map(|(path, _, observation)| (path.as_str(), observation.as_str()))
             .collect();
-        let cached = self.with_store(|store| store.cached_sync_file_digests(&observations))?;
+        let cached = self
+            .store
+            .read(|store| store.cached_sync_file_digests(&observations))?;
         let mut changed = Vec::new();
         for ((path, item, token), cached) in admitted.iter().zip(cached) {
             let digest = if let Some(digest) = item.evidence().verified_digest().cloned().or(cached)
@@ -1329,7 +1340,8 @@ impl WorkspaceSession {
             })?;
         }
         if !changed.is_empty() {
-            self.with_store_mut(|store| store.record_sync_file_digests(&changed))?;
+            self.store
+                .write(|store| store.record_sync_file_digests(&changed))?;
         }
         Ok(())
     }
@@ -1349,7 +1361,7 @@ impl WorkspaceSession {
     /// # Errors
     /// Propagates projection access failures.
     pub fn projection_clock(&self) -> Result<ProjectionClock, LomoError> {
-        self.with_store(|store| Ok(store.projection_clock()))
+        self.with_reader(StoreReader::projection_clock)
     }
 
     /// Queries a bounded projection page.
@@ -1357,7 +1369,7 @@ impl WorkspaceSession {
     /// # Errors
     /// Propagates query validation and storage failures.
     pub fn list_memos(&self, query: &MemoQuery) -> Result<MemoPage, LomoError> {
-        self.with_reader(|store| store.query_memos(query, None, PageSize::new(256)?))
+        self.query_memos_page(query, None, None, PageSize::new(256)?)
     }
 
     /// Queries one page from the session projection, including an optional sort boundary.
@@ -1372,11 +1384,9 @@ impl WorkspaceSession {
         page_size: PageSize,
     ) -> Result<MemoPage, LomoError> {
         crate::search::validate_filters(&query.filters)?;
-        let page = self.with_reader(|store| {
+        self.with_query_reader(query, |store| {
             store.query_memos_with_boundary(query, boundary, cursor, page_size)
-        })?;
-        self.maybe_compact_search_changelog()?;
-        Ok(page)
+        })
     }
 
     /// Queries one page from an explicit start in the current query order.
@@ -1391,11 +1401,9 @@ impl WorkspaceSession {
         page_size: PageSize,
     ) -> Result<MemoPage, LomoError> {
         crate::search::validate_filters(&query.filters)?;
-        let page = self.with_reader(|store| {
+        self.with_query_reader(query, |store| {
             store.query_memos_starting_at(query, boundary, start, page_size)
-        })?;
-        self.maybe_compact_search_changelog()?;
-        Ok(page)
+        })
     }
 
     /// Queries one lightweight gallery page from `idx_memo_gallery`.
@@ -1422,9 +1430,7 @@ impl WorkspaceSession {
     /// Propagates query validation and storage failures.
     pub fn query_count(&self, query: &MemoQuery) -> Result<u64, LomoError> {
         crate::search::validate_filters(&query.filters)?;
-        let count = self.with_reader(|store| store.query_count(query))?;
-        self.maybe_compact_search_changelog()?;
-        Ok(count)
+        self.with_query_reader(query, |store| store.query_count(query))
     }
 
     /// Which of `memo_ids` still satisfy `query`, split by where they sort
@@ -1445,10 +1451,9 @@ impl WorkspaceSession {
         tail: Option<&PageCursor>,
     ) -> Result<MemoWindowSides, LomoError> {
         crate::search::validate_filters(&query.filters)?;
-        let sides =
-            self.with_reader(|store| store.matching_memo_window(query, memo_ids, head, tail))?;
-        self.maybe_compact_search_changelog()?;
-        Ok(sides)
+        self.with_query_reader(query, |store| {
+            store.matching_memo_window(query, memo_ids, head, tail)
+        })
     }
 
     /// Which of `memo_ids` satisfy `query` and `mode`, split above `head` and below `tail`.
@@ -1465,11 +1470,9 @@ impl WorkspaceSession {
     ) -> Result<MemoWindowSides, LomoError> {
         crate::search::validate_filters(&query.filters)?;
         let store_mode = StoreSearchMode::from(mode);
-        let sides = self.with_reader(|reader| {
+        self.with_search_reader(|reader| {
             reader.search_window_sides(query, store_mode, memo_ids, head, tail)
-        })?;
-        self.maybe_compact_search_changelog()?;
-        Ok(sides)
+        })
     }
 
     /// Reads the sidebar aggregate from the session projection.
@@ -1647,12 +1650,12 @@ impl WorkspaceSession {
         let skipped_sync = evidence.skipped_sync_subtrees();
         let listing = evidence.admitted_listing()?;
         self.observe_workspace_layout(listing)?;
-        let incomplete_projection = self.with_store(|store| {
-            Ok(store.high_water_revision() == 0 || store.has_empty_time_part()?)
-        })?;
+        let incomplete_projection = self
+            .store
+            .read(|store| Ok(store.high_water_revision() == 0 || store.has_empty_time_part()?))?;
         if !force_scan && !incomplete_projection {
             if let Some(digest) = evidence.listing_digest() {
-                let matched = self.with_store(|store| {
+                let matched = self.store.read(|store| {
                     Ok(
                         store.workspace_listing_digest()?.as_deref() == Some(digest.as_str())
                             && !crate::rebuild_incremental::control_state_diverged(
@@ -1664,29 +1667,21 @@ impl WorkspaceSession {
                 if matched {
                     // Digest-matched reconciles stay write-free: telemetry counters
                     // persist only on passes that committed a projection write.
-                    let result = self.with_store(Store::reconciled_live_result)?;
+                    let result = self.store.read(Store::reconciled_live_result)?;
                     return self.record_mount(result);
                 }
             }
-            let scoped = {
-                let mut guard = self
-                    .store
-                    .lock()
-                    .map_err(|error| storage("store_lock_poisoned", error.to_string()))?;
-                match guard.as_mut() {
-                    Some(store) => crate::rebuild_incremental::reconcile_scoped(
-                        &self.config,
-                        &self.executor,
-                        &self.control,
-                        store,
-                        listing,
-                        observed,
-                    )?,
-                    None => None,
-                }
-            };
+            let scoped = crate::rebuild_incremental::reconcile_scoped(
+                &self.config,
+                &self.executor,
+                &self.control,
+                &self.store,
+                listing,
+                observed,
+            )?;
             if let Some(result) = scoped {
-                self.with_store_mut(|store| store.record_reconcile_telemetry(false, skipped_sync))?;
+                self.store
+                    .write(|store| store.record_reconcile_telemetry(false, skipped_sync))?;
                 return self.record_mount(result);
             }
         }
@@ -1699,39 +1694,24 @@ impl WorkspaceSession {
         let (staged, reconciled) = self.compare_staged_projection(staged)?;
         if let Some(result) = reconciled {
             let listing_rows = staged.discard()?;
-            self.with_store_mut(|store| {
+            self.store.write(|store| {
                 crate::rebuild_incremental::align_listing_snapshot(store, &listing_rows)?;
                 store.record_reconcile_telemetry(false, skipped_sync)
             })?;
             return self.record_mount(result);
         }
+        // Build, index, verify, and COMMIT the temp DB before taking read_gate.write() so
+        // foreground queries stay unblocked except during the atomic file swap and reopen.
+        let prepared = staged.prepare_for_replace()?;
         let _read_exclusion = self
             .read_gate
             .write()
             .map_err(|error| storage("projection_gate_poisoned", error.to_string()))?;
         self.readers.clear_idle()?;
-        {
-            let mut guard = self
-                .store
-                .lock()
-                .map_err(|error| storage("store_lock_poisoned", error.to_string()))?;
-            *guard = None;
-        }
-        let result = staged.finish();
-        let reopened = Store::open_projection(&self.config.cache_dir).map_err(|error| {
-            storage(
-                "projection_reopen_failed",
-                format!("{error}; rebuild result: {result:?}"),
-            )
-        })?;
-        let mut guard = self
-            .store
-            .lock()
-            .map_err(|error| storage("store_lock_poisoned", error.to_string()))?;
-        *guard = Some(reopened);
-        drop(guard);
-        let result = result?;
-        self.with_store_mut(|store| store.record_reconcile_telemetry(true, skipped_sync))?;
+        self.search_readers.clear_idle()?;
+        let result = self.store.replace(prepared)?;
+        self.store
+            .write(|store| store.record_reconcile_telemetry(true, skipped_sync))?;
         // The build commit already carried `workspace_listing_digest` derived from the exact
         // `file_listing` rows it wrote — no post-promote write exists to lose to a crash.
         self.record_mount(result)
@@ -1750,16 +1730,14 @@ impl WorkspaceSession {
         if self.with_control(ControlStore::workspace_layout_rebuild_pending)? {
             return Ok(None);
         }
-        self.with_store_mut(|store| {
-            crate::rebuild_incremental::reconcile_observed_journals(
-                &self.config,
-                &self.executor,
-                &self.control,
-                store,
-                mode,
-                paths,
-            )
-        })
+        crate::rebuild_incremental::reconcile_observed_journals(
+            &self.config,
+            &self.executor,
+            &self.control,
+            &self.store,
+            mode,
+            paths,
+        )
     }
 
     fn compare_staged_projection(
@@ -1770,7 +1748,7 @@ impl WorkspaceSession {
         let reconciled = if rebuilt_layout {
             None
         } else {
-            match self.with_store(|store| staged.try_reconcile(store)) {
+            match self.store.read(|store| staged.try_reconcile(store)) {
                 Ok(reconciled) => reconciled,
                 Err(error) => return Err(staged.abort_after(error)),
             }
@@ -1780,7 +1758,8 @@ impl WorkspaceSession {
 
     fn record_mount(&self, result: RebuildResult) -> Result<RebuildResult, LomoError> {
         if let Some(binding) = &self.presentation_binding {
-            self.with_store(|store| store.bind_presentation_workspace(binding))?;
+            self.store
+                .read(|store| store.bind_presentation_workspace(binding))?;
         }
         *self
             .mount
@@ -1849,7 +1828,7 @@ impl WorkspaceSession {
     /// is never a stale snapshot.
     fn evict_stale_baselines(&self) -> Result<(), LomoError> {
         let mut keep = self.draft_store.referenced_fingerprints()?;
-        keep.extend(self.with_store(Store::live_document_fingerprints)?);
+        keep.extend(self.store.read(Store::live_document_fingerprints)?);
         crate::private_io::evict_unreferenced_baselines(
             &lomo_workspace::SessionStateLayout::for_state_dir(&self.config.state_dir).baselines,
             &keep,
@@ -1865,44 +1844,54 @@ impl WorkspaceSession {
         &self,
         read: impl FnOnce(&StoreReader) -> Result<R, LomoError>,
     ) -> Result<R, LomoError> {
+        self.read_from_pool(&self.readers, read)
+    }
+
+    pub(crate) fn with_query_reader<R>(
+        &self,
+        query: &MemoQuery,
+        read: impl FnOnce(&StoreReader) -> Result<R, LomoError>,
+    ) -> Result<R, LomoError> {
+        if query.has_search_text() {
+            self.with_search_reader(read)
+        } else {
+            self.with_reader(read)
+        }
+    }
+
+    pub(crate) fn with_search_reader<R>(
+        &self,
+        read: impl FnOnce(&StoreReader) -> Result<R, LomoError>,
+    ) -> Result<R, LomoError> {
+        let result = self.read_from_pool(&self.search_readers, read)?;
+        self.maybe_compact_search_changelog()?;
+        Ok(result)
+    }
+
+    fn read_from_pool<R>(
+        &self,
+        pool: &StoreReaderPool,
+        read: impl FnOnce(&StoreReader) -> Result<R, LomoError>,
+    ) -> Result<R, LomoError> {
         let _admission = self
             .read_gate
             .try_read()
             .map_err(|error| storage("projection_read_unavailable", error.to_string()))?;
-        let lease = self.readers.checkout()?;
+        let lease = pool.checkout()?;
         read(lease.reader()?)
     }
 
-    pub(crate) fn with_store<R>(
+    /// Maintenance checks have their own connection, independent of query and search leases.
+    pub(crate) fn with_standalone_reader<R>(
         &self,
-        read: impl FnOnce(&Store) -> Result<R, LomoError>,
+        read: impl FnOnce(&StoreReader) -> Result<R, LomoError>,
     ) -> Result<R, LomoError> {
-        let guard = self
-            .store
-            .lock()
-            .map_err(|error| storage("store_lock_poisoned", error.to_string()))?;
-        let store = guard
-            .as_ref()
-            .ok_or_else(|| storage("store_rebuilding", "projection is being rebuilt"))?;
-        let result = read(store);
-        drop(guard);
-        result
-    }
-
-    pub(crate) fn with_store_mut<R>(
-        &self,
-        write: impl FnOnce(&mut Store) -> Result<R, LomoError>,
-    ) -> Result<R, LomoError> {
-        let mut guard = self
-            .store
-            .lock()
-            .map_err(|error| storage("store_lock_poisoned", error.to_string()))?;
-        let store = guard
-            .as_mut()
-            .ok_or_else(|| storage("store_rebuilding", "projection is being rebuilt"))?;
-        let result = write(store);
-        drop(guard);
-        result
+        let _admission = self
+            .read_gate
+            .try_read()
+            .map_err(|error| storage("projection_read_unavailable", error.to_string()))?;
+        let reader = StoreReader::open(&self.config.cache_dir)?;
+        read(&reader)
     }
 
     pub(crate) fn with_control<R>(
@@ -2068,7 +2057,7 @@ impl WorkspaceSession {
         &self,
         publication: &lomo_store::SafProjectionCommitResult,
     ) -> Result<Option<lomo_store::SafMemoPublication>, LomoError> {
-        self.with_store_mut(|store| {
+        self.store.write(|store| {
             store.rollback_saf_memo_create(&publication.operation_id, &publication.memo_id)
         })
     }
@@ -2097,7 +2086,7 @@ fn pin_mutation(
     }
 }
 
-pub(crate) fn update_result(receipt: lomo_store::SafProjectionCommitResult) -> UpdateMemoResult {
+pub fn update_result(receipt: lomo_store::SafProjectionCommitResult) -> UpdateMemoResult {
     UpdateMemoResult {
         file_fingerprint: receipt.file_fingerprint.clone(),
         event_sequence: receipt.event_sequence,
@@ -2111,6 +2100,18 @@ fn delete_result(receipt: lomo_store::SafProjectionCommitResult) -> DeleteMemoRe
         event_sequence: receipt.event_sequence,
         commit_result: receipt,
     }
+}
+
+fn load_or_create_device_id(path: &std::path::Path) -> Result<String, LomoError> {
+    if let Some(bytes) = read_optional(path)? {
+        let value = String::from_utf8(bytes)
+            .map_err(|error| validation("invalid_device_identity", error.to_string()))?;
+        lomo_core::CapabilityToken::parse(&value)?;
+        return Ok(value);
+    }
+    let value = generate_device_id()?;
+    write_atomic(path, value.as_bytes())?;
+    Ok(value)
 }
 
 fn stat_sync_file(

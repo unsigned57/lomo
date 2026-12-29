@@ -13,9 +13,9 @@ use lomo_core::{
     WorkspaceTarget,
 };
 use lomo_store::{
-    ControlStore, RebuildResult, ScannedHistoryProjection, ScannedIncrementalFacts,
-    ScannedListingRow, ScannedMemoHistoryReplace, ScannedPinProjection, ScannedTrashProjection,
-    Store,
+    ControlStore, ProjectionWriter, RebuildResult, ScannedHistoryProjection,
+    ScannedIncrementalFacts, ScannedListingRow, ScannedMemoHistoryReplace, ScannedPinProjection,
+    ScannedTrashProjection, Store,
 };
 use lomo_workspace::{MemoId, WorkspaceLayoutMode, trash_record_path_matches_identity};
 
@@ -50,7 +50,7 @@ pub fn reconcile_observed_journals(
     config: &WorkspaceSessionConfig,
     executor: &Arc<dyn PlatformActionExecutor>,
     control: &Mutex<ControlStore>,
-    store: &mut Store,
+    store_lock: &ProjectionWriter,
     mode: WorkspaceLayoutMode,
     paths: &[RelativeWorkspacePath],
 ) -> Result<Option<RebuildResult>, LomoError> {
@@ -64,10 +64,15 @@ pub fn reconcile_observed_journals(
                 }
             })
         })
-        || store.workspace_listing_digest()?.is_none()
-        || !store.can_reconcile_observed_journals(paths)?
-        || control_state_diverged(control, store)?
     {
+        return Ok(None);
+    }
+    let ready = store_lock.read(|store| {
+        Ok(store.workspace_listing_digest()?.is_some()
+            && store.can_reconcile_observed_journals(paths)?
+            && !control_state_diverged(control, store)?)
+    })?;
+    if !ready {
         return Ok(None);
     }
     let io = WorkspaceIo::physical(config, executor);
@@ -94,10 +99,10 @@ pub fn reconcile_observed_journals(
         upsert_tokens: predicted,
         removed_paths: Vec::new(),
     };
-    let Some(facts) = gather_facts(config, executor, control, store, delta)? else {
+    let Some(facts) = gather_facts(config, executor, control, store_lock, delta)? else {
         return Ok(None);
     };
-    Ok(Some(store.apply_scanned_incremental(&facts)?))
+    store_lock.write(|store| Ok(Some(store.apply_scanned_incremental(&facts)?)))
 }
 
 /// One reconcile attempt over the current listing against the committed `file_listing` snapshot.
@@ -109,20 +114,26 @@ pub fn reconcile_scoped(
     config: &WorkspaceSessionConfig,
     executor: &Arc<dyn PlatformActionExecutor>,
     control: &Mutex<ControlStore>,
-    store: &mut Store,
+    store_lock: &ProjectionWriter,
     listing: &[DocumentMetadata],
     observed: Option<&[RelativeWorkspacePath]>,
 ) -> Result<Option<RebuildResult>, LomoError> {
-    if store.high_water_revision() == 0 || store.has_empty_time_part()? {
-        return Ok(None);
-    }
-    let control_diverged = control_state_diverged(control, store)?;
     let current = listing_token_map(listing);
-    let changes = store.diff_workspace_listing(
-        current
-            .iter()
-            .map(|(path, token)| (path.as_str(), token.as_str())),
-    )?;
+    let preflight = store_lock.read(|store| {
+        if store.high_water_revision() == 0 || store.has_empty_time_part()? {
+            return Ok(None);
+        }
+        let control_diverged = control_state_diverged(control, store)?;
+        let changes = store.diff_workspace_listing(
+            current
+                .iter()
+                .map(|(path, token)| (path.as_str(), token.as_str())),
+        )?;
+        Ok(Some((control_diverged, changes)))
+    })?;
+    let Some((control_diverged, changes)) = preflight else {
+        return Ok(None);
+    };
     let covered = observed.map(|paths| {
         paths
             .iter()
@@ -141,9 +152,11 @@ pub fn reconcile_scoped(
         .collect();
     let removed_paths = changes.removed;
     if upsert_tokens.is_empty() && removed_paths.is_empty() && !control_diverged {
-        return Ok(Some(
-            store.apply_scanned_incremental(&ScannedIncrementalFacts::default())?,
-        ));
+        return store_lock.write(|store| {
+            Ok(Some(store.apply_scanned_incremental(
+                &ScannedIncrementalFacts::default(),
+            )?))
+        });
     }
     if !changes.has_baseline {
         return Ok(None);
@@ -166,10 +179,10 @@ pub fn reconcile_scoped(
         upsert_tokens,
         removed_paths,
     };
-    let Some(facts) = gather_facts(config, executor, control, store, delta)? else {
+    let Some(facts) = gather_facts(config, executor, control, store_lock, delta)? else {
         return Ok(None);
     };
-    Ok(Some(store.apply_scanned_incremental(&facts)?))
+    store_lock.write(|store| Ok(Some(store.apply_scanned_incremental(&facts)?)))
 }
 
 /// Realigns the committed `file_listing` rows after a non-rewriting reconcile.
@@ -267,7 +280,7 @@ fn trash_owner(committed_ids: &BTreeSet<String>, path: &str) -> Option<String> {
 struct Gather<'a> {
     io: &'a WorkspaceIo<'a>,
     control: &'a Mutex<ControlStore>,
-    store: &'a Store,
+    store_lock: &'a ProjectionWriter,
     current: &'a BTreeMap<String, String>,
     scope: &'a mut PathScope,
     facts: ScannedIncrementalFacts,
@@ -282,11 +295,15 @@ struct Gather<'a> {
 }
 
 impl Gather<'_> {
+    fn store<R>(&self, read: impl FnOnce(&Store) -> Result<R, LomoError>) -> Result<R, LomoError> {
+        self.store_lock.read(read)
+    }
+
     fn committed_trashed(&mut self) -> Result<BTreeSet<String>, LomoError> {
         if let Some(cached) = &self.committed_trashed {
             return Ok(cached.clone());
         }
-        let loaded = self.store.trashed_memo_ids()?;
+        let loaded = self.store(Store::trashed_memo_ids)?;
         self.committed_trashed = Some(loaded.clone());
         Ok(loaded)
     }
@@ -316,7 +333,7 @@ impl Gather<'_> {
     }
 
     fn sync_purges(&mut self) -> Result<(), LomoError> {
-        let committed = self.store.purged_memo_ids()?;
+        let committed = self.store(Store::purged_memo_ids)?;
         let desired = {
             let guard = self
                 .control
@@ -360,7 +377,7 @@ impl Gather<'_> {
     }
 
     fn widen_document_lane(&mut self, memo_id: &str) -> Result<(), LomoError> {
-        let Some(source_path) = self.store.memo_source_path(memo_id)? else {
+        let Some(source_path) = self.store(|store| store.memo_source_path(memo_id))? else {
             return Ok(());
         };
         if self.current.contains_key(&source_path)
@@ -405,11 +422,11 @@ impl Gather<'_> {
                     .push(memo);
             }
             for (path, memos) in documents {
-                if self.store.matches_active_document(path, &memos)? {
+                if self.store(|store| store.matches_active_document(path, &memos))? {
                     continue;
                 }
                 let ids: BTreeSet<_> = memos.iter().map(|memo| memo.memo_id.as_str()).collect();
-                for old_id in self.store.memo_ids_for_source_path(path)? {
+                for old_id in self.store(|store| store.memo_ids_for_source_path(path))? {
                     if !ids.contains(old_id.as_str()) {
                         self.retire_memo(&old_id);
                     }
@@ -421,7 +438,7 @@ impl Gather<'_> {
             Ok(())
         })?;
         for path in self.scope.docs_removed.clone() {
-            for old_id in self.store.memo_ids_for_source_path(path.as_str())? {
+            for old_id in self.store(|store| store.memo_ids_for_source_path(path.as_str()))? {
                 self.retire_memo(&old_id);
             }
         }
@@ -445,7 +462,9 @@ impl Gather<'_> {
             if self.emitted_ids.contains(&memo_id)
                 || (!committed_trashed.contains(&memo_id)
                     && !self.memo_removes.contains(&memo_id)
-                    && self.store.memo_source_path(&memo_id)?.is_some())
+                    && self
+                        .store(|store| store.memo_source_path(&memo_id))?
+                        .is_some())
             {
                 self.facts.doc_attested_ids.insert(memo_id);
             }
@@ -486,8 +505,7 @@ impl Gather<'_> {
         {
             return Ok(false);
         }
-        self.store
-            .memo_source_path(memo_id)
+        self.store(|store| store.memo_source_path(memo_id))
             .map(|path| path.is_some())
     }
 
@@ -521,7 +539,7 @@ impl Gather<'_> {
 
     fn rewalk_pins(&mut self) -> Result<(), LomoError> {
         let committed_trashed = self.committed_trashed()?;
-        let committed_pins = self.store.pinned_memo_timestamps()?;
+        let committed_pins = self.store(Store::pinned_memo_timestamps)?;
         for memo_id in committed_pins.keys() {
             if MemoId::parse(memo_id).is_ok() {
                 self.state_memos.insert(memo_id.clone());
@@ -559,7 +577,10 @@ impl Gather<'_> {
             .cloned()
             .collect::<Vec<_>>();
         for memo_id in recreated_ids {
-            if self.store.memo_source_path(&memo_id)?.is_none() {
+            if self
+                .store(|store| store.memo_source_path(&memo_id))?
+                .is_none()
+            {
                 self.state_memos.insert(memo_id);
             }
         }
@@ -628,14 +649,14 @@ fn gather_facts(
     config: &WorkspaceSessionConfig,
     executor: &Arc<dyn PlatformActionExecutor>,
     control: &Mutex<ControlStore>,
-    store: &Store,
+    store_lock: &ProjectionWriter,
     mut delta: ListingDelta,
 ) -> Result<Option<ScannedIncrementalFacts>, LomoError> {
     let io = WorkspaceIo::physical(config, executor);
     let mut gather = Gather {
         io: &io,
         control,
-        store,
+        store_lock,
         current: &delta.current,
         scope: &mut delta.scope,
         facts: ScannedIncrementalFacts::default(),

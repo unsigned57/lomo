@@ -1,6 +1,6 @@
 use std::{
     fs::{File, TryLockError, create_dir_all},
-    path::{Path, PathBuf},
+    path::Path,
 };
 
 use lomo_core::LomoError;
@@ -14,7 +14,6 @@ use crate::{
 #[derive(Debug)]
 pub struct TransactionLock {
     _file: File,
-    path: PathBuf,
 }
 
 impl TransactionLock {
@@ -34,7 +33,7 @@ impl TransactionLock {
         let path = runtime_dir.join("lomo_transaction.lock");
         let file = open_lock_file(&path)?;
         match file.try_lock() {
-            Ok(()) => Ok(Self { _file: file, path }),
+            Ok(()) => Ok(Self { _file: file }),
             Err(TryLockError::WouldBlock) => Err(conflict(
                 "transaction_lock_held",
                 format!("transaction lock '{}' is currently held", path.display()),
@@ -44,10 +43,5 @@ impl TransactionLock {
                 format!("lock failed on '{}': {err}", path.display()),
             )),
         }
-    }
-
-    #[must_use]
-    pub fn path(&self) -> &Path {
-        &self.path
     }
 }

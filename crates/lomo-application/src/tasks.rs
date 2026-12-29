@@ -32,7 +32,7 @@ pub struct TaskItem {
 
 /// One memo's task rows, reused only while its complete source/version key matches.
 /// The projection stores rows once; the public list is materialized in current query order.
-pub(crate) struct TaskMemoProjection {
+pub struct TaskMemoProjection {
     summary: MemoSummary,
     pub items: Vec<TaskItem>,
 }
@@ -65,7 +65,7 @@ impl WorkspaceSession {
     /// Projection access failures; `stale_projection` when a commit lands
     /// between the walk and body hydration.
     pub fn list_tasks(&self) -> Result<Vec<TaskItem>, LomoError> {
-        let revision = self.with_store(|store| Ok(store.high_water_revision()))?;
+        let revision = self.with_reader(lomo_store::StoreReader::high_water_revision)?;
         let cached = self
             .query_projection
             .lock()
@@ -127,7 +127,7 @@ impl WorkspaceSession {
         }
         // Reused rows are still bound to this walk. Refuse a commit during either hydration
         // or reuse rather than publishing a mixed revision under the new cache key.
-        let current_revision = self.with_store(|store| Ok(store.high_water_revision()))?;
+        let current_revision = self.with_reader(lomo_store::StoreReader::high_water_revision)?;
         if current_revision != walk.revision {
             return Err(validation(
                 "stale_projection",
@@ -186,7 +186,7 @@ impl WorkspaceSession {
                 "task limit must be at least 1",
             ));
         }
-        let revision = self.with_store(|store| Ok(store.high_water_revision()))?;
+        let revision = self.with_reader(lomo_store::StoreReader::high_water_revision)?;
         collect_limited_tasks(self, revision, limit)
     }
 
@@ -200,8 +200,8 @@ impl WorkspaceSession {
         target: TaskTarget,
     ) -> Result<UpdateMemoResult, LomoError> {
         target.version.validate()?;
-        let held = self.lock_edit(&target.version.id, false)?;
         let digest = payload_digest(&("toggle_task", &operation_id, &target))?;
+        let held = self.lock_edit(&target.version.id, false)?;
         if let Some(receipt) = self.replay(&held, &operation_id, &digest)? {
             return Ok(update_result(receipt));
         }
@@ -294,7 +294,7 @@ fn collect_limited_tasks(
         result.extend(completed);
     }
 
-    let current_revision = session.with_store(|store| Ok(store.high_water_revision()))?;
+    let current_revision = session.with_reader(lomo_store::StoreReader::high_water_revision)?;
     if current_revision != revision {
         return Err(validation(
             "stale_projection",

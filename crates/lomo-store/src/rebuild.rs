@@ -1287,12 +1287,15 @@ impl SafProjectionRebuild {
     }
 
     /// Verifies and atomically publishes the completed projection.
+    /// Prepares the verified temporary projection database without blocking live readers.
+    /// Call [`PreparedSafRebuildReplace::commit_replace`] under read exclusion to swap it into place.
     ///
     /// # Errors
     ///
-    /// Returns corruption/storage errors when input evidence diverges, integrity fails, or the
-    /// verified temporary database cannot replace the live projection.
-    pub fn finish(mut self) -> Result<RebuildResult, lomo_core::LomoError> {
+    /// Returns corruption/storage errors when input evidence diverges or integrity fails.
+    pub fn prepare_for_replace(
+        mut self,
+    ) -> Result<PreparedSafRebuildReplace, lomo_core::LomoError> {
         require_projection_base_revision(&self.live_db, self.base_high_water_revision)?;
         let connection = self.connection.take().ok_or_else(|| {
             validation(
@@ -1324,17 +1327,32 @@ impl SafProjectionRebuild {
             .execute_batch("COMMIT")
             .map_err(|error| from_sqlite(&error))?;
         drop(connection);
-        finish_atomic_replace(&self.live_db, &self.temp_db, &self.live_bak)?;
-        Ok(RebuildResult {
-            memos_indexed,
-            file_count: evidence.file_count,
-            attachment_count: evidence.attachment_count,
-            workspace_digest: evidence.workspace_digest,
-            store_digest: evidence.store_digest,
-            corrupt_lomo_isolated: 0,
-            high_water_revision: self.high_water_revision,
-            rewritten: true,
+        Ok(PreparedSafRebuildReplace {
+            live_db: self.live_db,
+            base_revision: self.base_high_water_revision,
+            temp_db: self.temp_db,
+            live_bak: self.live_bak,
+            result: RebuildResult {
+                memos_indexed,
+                file_count: evidence.file_count,
+                attachment_count: evidence.attachment_count,
+                workspace_digest: evidence.workspace_digest,
+                store_digest: evidence.store_digest,
+                corrupt_lomo_isolated: 0,
+                high_water_revision: self.high_water_revision,
+                rewritten: true,
+            },
         })
+    }
+
+    /// Completes the temporary build and atomically replaces the live projection.
+    ///
+    /// # Errors
+    ///
+    /// Returns corruption/storage errors when input evidence diverges, integrity fails, or the
+    /// verified temporary database cannot replace the live projection.
+    pub fn finish(self) -> Result<RebuildResult, lomo_core::LomoError> {
+        self.prepare_for_replace()?.commit_replace()
     }
 
     /// Aborts the temporary rebuild without modifying the live projection.
@@ -2985,13 +3003,17 @@ fn copy_saf_operation_rows(
                 ))
             })
             .map_err(|error| from_sqlite(&error))?;
+        let mut insert = target
+            .prepare(
+                "INSERT INTO saf_mutation_operation(operation_id,mutation_digest,memo_id,core_revision,event_sequence,content_revision,file_fingerprint,reminder_ids_json) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+            )
+            .map_err(|error| from_sqlite(&error))?;
         for row in rows {
             let values = row.map_err(|error| from_sqlite(&error))?;
-            target
-                .execute(
-                    "INSERT INTO saf_mutation_operation(operation_id,mutation_digest,memo_id,core_revision,event_sequence,content_revision,file_fingerprint,reminder_ids_json) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
-                    params![values.0, values.1, values.2, values.3, values.4, values.5, values.6, values.7],
-                )
+            insert
+                .execute(params![
+                    values.0, values.1, values.2, values.3, values.4, values.5, values.6, values.7
+                ])
                 .map_err(|error| from_sqlite(&error))?;
         }
     } else {
@@ -3014,13 +3036,17 @@ fn copy_saf_operation_rows(
                 ))
             })
             .map_err(|error| from_sqlite(&error))?;
+        let mut insert = target
+            .prepare(
+                "INSERT INTO saf_mutation_operation(operation_id,mutation_digest,memo_id,core_revision,event_sequence,content_revision,file_fingerprint) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+            )
+            .map_err(|error| from_sqlite(&error))?;
         for row in rows {
             let values = row.map_err(|error| from_sqlite(&error))?;
-            target
-                .execute(
-                    "INSERT INTO saf_mutation_operation(operation_id,mutation_digest,memo_id,core_revision,event_sequence,content_revision,file_fingerprint) VALUES(?1,?2,?3,?4,?5,?6,?7)",
-                    params![values.0, values.1, values.2, values.3, values.4, values.5, values.6],
-                )
+            insert
+                .execute(params![
+                    values.0, values.1, values.2, values.3, values.4, values.5, values.6
+                ])
                 .map_err(|error| from_sqlite(&error))?;
         }
     }
@@ -3068,6 +3094,65 @@ fn remove_file_if_exists(path: &Path, context: &str) -> Result<(), lomo_core::Lo
     }
 }
 
+/// Verified temporary SAF projection database ready to be swapped over the live DB under
+/// short read exclusion.
+pub struct PreparedSafRebuildReplace {
+    live_db: PathBuf,
+    base_revision: u64,
+    temp_db: PathBuf,
+    live_bak: PathBuf,
+    result: RebuildResult,
+}
+
+impl PreparedSafRebuildReplace {
+    pub(crate) fn require_target(&self, root: &Path) -> Result<(), lomo_core::LomoError> {
+        let expected = database_path(root);
+        if self.live_db != expected
+            && self
+                .live_db
+                .canonicalize()
+                .map_err(|error| storage("projection_root_unavailable", &error.to_string()))?
+                != expected
+                    .canonicalize()
+                    .map_err(|error| storage("projection_root_unavailable", &error.to_string()))?
+        {
+            return Err(validation(
+                "projection_target_mismatch",
+                "prepared rebuild belongs to another workspace",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Atomically promotes the already-verified temporary database over the live projection.
+    ///
+    /// # Errors
+    ///
+    /// Returns storage errors when the atomic file swap fails.
+    pub fn commit_replace(self) -> Result<RebuildResult, lomo_core::LomoError> {
+        // Preparation deliberately leaves readers and the live database available.
+        // Recheck the publication baseline under the final exclusion before either rename.
+        require_projection_base_revision(&self.live_db, self.base_revision)?;
+        finish_atomic_replace_with_verification(
+            &self.live_db,
+            &self.temp_db,
+            &self.live_bak,
+            true,
+        )?;
+        Ok(self.result)
+    }
+
+    /// Discards the prepared temporary database without replacing the live projection.
+    ///
+    /// # Errors
+    ///
+    /// Returns storage errors when the temporary artifact cannot be removed.
+    pub fn abort(self) -> Result<(), lomo_core::LomoError> {
+        remove_wal_shm(&self.temp_db);
+        remove_file_if_exists(&self.temp_db, "aborted prepared SAF projection rebuild")
+    }
+}
+
 /// Crash-safe live DB replace.
 ///
 /// Strategy:
@@ -3083,6 +3168,15 @@ fn finish_atomic_replace(
     temp_db: &Path,
     live_bak: &Path,
 ) -> Result<(), lomo_core::LomoError> {
+    finish_atomic_replace_with_verification(live_db, temp_db, live_bak, false)
+}
+
+fn finish_atomic_replace_with_verification(
+    live_db: &Path,
+    temp_db: &Path,
+    live_bak: &Path,
+    temp_preverified: bool,
+) -> Result<(), lomo_core::LomoError> {
     if let Some(parent) = live_db.parent() {
         fs::create_dir_all(parent).map_err(|err| {
             storage(
@@ -3096,7 +3190,7 @@ fn finish_atomic_replace(
     remove_wal_shm(temp_db);
     remove_wal_shm(live_bak);
 
-    let temp_ok = temp_db.exists() && db_quick_check_ok(temp_db)?;
+    let temp_ok = temp_db.exists() && (temp_preverified || db_quick_check_ok(temp_db)?);
 
     if !temp_ok {
         let live_ok = live_db.exists() && db_quick_check_ok(live_db)?;

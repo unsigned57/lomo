@@ -6,19 +6,19 @@ pub use archive_cmd::restore_archive_volumes_with_control;
 pub use lomo_archive::restore_volumes as restore_archive_volumes;
 pub mod attachment_lookup;
 pub mod calendar;
-pub mod config;
+mod config;
 pub mod csprng;
 mod document_plan;
-pub mod draft;
+mod draft;
 pub mod error;
-pub mod exchange_io;
+mod exchange_io;
 mod image_preview;
 mod intent;
 mod intent_payload;
 mod legacy_migration;
 pub mod library_transfer;
-pub mod lifecycle;
-pub mod lock;
+mod lifecycle;
+mod lock;
 pub mod media_index;
 mod media_plan;
 pub mod media_sweep;
@@ -28,19 +28,19 @@ pub mod rebuild;
 mod rebuild_incremental;
 mod record_plan;
 pub mod reminder_cmd;
-pub mod resource;
-pub mod review;
+mod resource;
+mod review;
 pub mod search;
 pub mod search_excerpt;
-pub mod session;
-pub mod statistics;
+mod session;
+mod statistics;
 mod stats_query;
 mod storage_executor;
 mod sync_media;
 mod sysfs;
-pub mod tasks;
+mod tasks;
 mod transaction;
-pub mod types;
+mod types;
 mod workspace_io;
 mod workspace_layout;
 pub use workspace_layout::{
@@ -58,10 +58,18 @@ pub use lifecycle::{
     PermanentDeleteManyResult, PermanentDeleteManyTarget, RestoreRevisionRequest, TrashAction,
     TrashMemoRequest,
 };
+pub use lomo_core::{
+    CapabilityToken, ErrorCategory, LomoError, OperationId, PageSize, RelativeWorkspacePath,
+};
+pub use lomo_media::{ImagePreview, ImagePreviewTier};
 pub use lomo_store::{
-    CachedImagePreview, GalleryPage, GalleryRow, ImagePreviewTier, MemoFilters, MemoPage,
-    MemoQuery, MemoQueryStart, MemoSnapshot, MemoSort, MemoSummary, MemoWindowSides, PageCursor,
-    PlannedAlarm, ReminderPlan, SearchIndexStats, TagSelectionMode,
+    GalleryPage, GalleryRow, MemoFilters, MemoPage, MemoQuery, MemoQueryStart, MemoSnapshot,
+    MemoSort, MemoSortField, MemoSummary, MemoWindowSides, PageCursor, PlannedAlarm, ReminderPlan,
+    SearchIndexStats, SortDirection, TagSelectionMode,
+};
+pub use lomo_workspace::{
+    MemoId, WorkspaceGenerationId, WorkspaceRootId, load_or_mint_workspace_generation,
+    load_workspace_generation,
 };
 pub use media_index::{AttachmentIndexStats, AttachmentObservation, DraftEvidenceStats};
 pub use media_plan::ReceivedAttachment;

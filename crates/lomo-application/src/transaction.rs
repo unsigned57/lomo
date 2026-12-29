@@ -255,7 +255,10 @@ impl WorkspaceSession {
                 // tail have both evicted this id: the operation was consumed and must
                 // expire here — before any planning or file mutation — instead of
                 // re-entering as a fresh command.
-                if self.with_store(|store| store.operation_was_committed(operation_id.as_str()))? {
+                if self
+                    .store
+                    .read(|store| store.operation_was_committed(operation_id.as_str()))?
+                {
                     return Err(expired(
                         "operation_expired",
                         "operation was committed before the retained witness window and is not re-executed",
@@ -306,9 +309,11 @@ impl WorkspaceSession {
     ) -> Result<SafProjectionCommitResult, LomoError> {
         self.require_verified_projection()?;
         let clock_before = self
-            .with_store(|store| Ok(store.projection_clock()))?
+            .store
+            .read(|store| Ok(store.projection_clock()))?
             .max(self.intent_journal.clock_floor()?);
-        self.with_store_mut(|store| store.restore_clock_floor(clock_before))?;
+        self.store
+            .write(|store| store.restore_clock_floor(clock_before))?;
         let record = OperationIntentRecord {
             operation_id: input.operation_id,
             memo_id: input.memo_id,
@@ -367,9 +372,9 @@ impl WorkspaceSession {
                 "transaction has no projection publication",
             )
         })?;
-        let mut receipt = self.with_store_mut(|store| store.publish_document(first))?;
+        let mut receipt = self.store.write(|store| store.publish_document(first))?;
         for mutation in rest {
-            receipt = self.with_store_mut(|store| store.publish_document(mutation))?;
+            receipt = self.store.write(|store| store.publish_document(mutation))?;
         }
         Ok(receipt)
     }
@@ -506,7 +511,7 @@ impl WorkspaceSession {
                 } else {
                     lomo_store::RebuiltPublicationEvidence::Current
                 };
-                receipt = Some(self.with_store_mut(|store| {
+                receipt = Some(self.store.write(|store| {
                     store.acknowledge_rebuilt_publication(publication, clock, evidence)
                 })?);
             }

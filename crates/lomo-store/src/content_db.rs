@@ -48,7 +48,7 @@ impl ContentDb {
                 ));
             }
             connection
-                .pragma_update(None, "synchronous", "FULL")
+                .pragma_update(None, "synchronous", "NORMAL")
                 .map_err(|error| from_sqlite(&error))?;
         }
         if flags.contains(OpenFlags::SQLITE_OPEN_CREATE) {
@@ -62,13 +62,7 @@ impl ContentDb {
         Ok(Self { connection })
     }
 
-    fn read(&self, digest: &[u8]) -> Result<String, LomoError> {
-        let digest = blake3::Hash::from_bytes(digest.try_into().map_err(|_length_error| {
-            corruption(
-                "invalid_projection_body_key",
-                "expected a 32 byte body digest",
-            )
-        })?);
+    fn read_compressed(&self, digest: blake3::Hash) -> Result<(usize, Vec<u8>), LomoError> {
         let Some((len, payload)): Option<(i64, Vec<u8>)> = self
             .connection
             .prepare_cached(
@@ -97,16 +91,7 @@ impl ContentDb {
                 "body exceeds content byte limit",
             ));
         }
-        let bytes = zstd::bulk::decompress(&payload, size)
-            .map_err(|error| corruption("invalid_projection_body", &error.to_string()))?;
-        if bytes.len() != size || blake3::hash(&bytes) != digest {
-            return Err(corruption(
-                "invalid_projection_body",
-                "body length or digest disagrees with its reference",
-            ));
-        }
-        String::from_utf8(bytes)
-            .map_err(|error| corruption("invalid_projection_body", &error.to_string()))
+        Ok((size, payload))
     }
 
     fn stage(&self, body: &str) -> Result<Vec<u8>, LomoError> {
@@ -231,6 +216,34 @@ pub fn verify_integrity(hot_path: &Path) -> Result<(), LomoError> {
     Ok(())
 }
 
+fn parse_digest(digest: &[u8]) -> Result<blake3::Hash, LomoError> {
+    Ok(blake3::Hash::from_bytes(digest.try_into().map_err(
+        |_length_error| {
+            corruption(
+                "invalid_projection_body_key",
+                "expected a 32 byte body digest",
+            )
+        },
+    )?))
+}
+
+fn decompress_and_verify(
+    digest: blake3::Hash,
+    size: usize,
+    payload: &[u8],
+) -> Result<String, LomoError> {
+    let bytes = zstd::bulk::decompress(payload, size)
+        .map_err(|error| corruption("invalid_projection_body", &error.to_string()))?;
+    if bytes.len() != size || blake3::hash(&bytes) != digest {
+        return Err(corruption(
+            "invalid_projection_body",
+            "body length or digest disagrees with its reference",
+        ));
+    }
+    String::from_utf8(bytes)
+        .map_err(|error| corruption("invalid_projection_body", &error.to_string()))
+}
+
 fn register_read_function(
     hot: &Connection,
     content: Arc<Mutex<ContentDb>>,
@@ -244,9 +257,11 @@ fn register_read_function(
             digest
                 .as_deref()
                 .map(|digest| {
-                    lock(&content)
-                        .and_then(|state| state.read(digest))
-                        .map_err(sql_error)
+                    let parsed = parse_digest(digest).map_err(sql_error)?;
+                    let (size, payload) = lock(&content)
+                        .and_then(|state| state.read_compressed(parsed))
+                        .map_err(sql_error)?;
+                    decompress_and_verify(parsed, size, &payload).map_err(sql_error)
                 })
                 .transpose()
         },

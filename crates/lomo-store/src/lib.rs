@@ -25,6 +25,7 @@ mod publication;
 mod purge;
 mod query;
 pub use memo_reference::MemoReferencePage;
+mod projection_writer;
 mod reader;
 mod rebuild;
 mod reconcile;
@@ -89,15 +90,16 @@ pub use query::{
 pub use reader::StoreReader;
 use std::collections::{BTreeMap, BTreeSet};
 mod reader_pool;
+pub use projection_writer::ProjectionWriter;
 pub use reader_pool::{ReaderPoolOptions, StoreReaderLease, StoreReaderPool};
 pub use rebuild::{
-    RebuildCheckpoint, RebuildPhase, RebuildResult, SafMemoCreateBegin, SafMemoCreateBeginResult,
-    SafMemoPublication, SafPermanentDeleteMemoResult, SafPermanentDeleteTarget,
-    SafProjectionCommitResult, SafProjectionMutation, SafProjectionMutationKind,
-    SafProjectionRebuild, ScannedHistoryProjection, ScannedIncrementalFacts, ScannedListingRow,
-    ScannedMemoHistoryReplace, ScannedMemoProjection, ScannedPinProjection, ScannedRowImage,
-    ScannedTrashProjection, WorkspaceListingDelta, ensure_writable, run_rebuild,
-    write_gate_for_checkpoint,
+    PreparedSafRebuildReplace, RebuildCheckpoint, RebuildPhase, RebuildResult, SafMemoCreateBegin,
+    SafMemoCreateBeginResult, SafMemoPublication, SafPermanentDeleteMemoResult,
+    SafPermanentDeleteTarget, SafProjectionCommitResult, SafProjectionMutation,
+    SafProjectionMutationKind, SafProjectionRebuild, ScannedHistoryProjection,
+    ScannedIncrementalFacts, ScannedListingRow, ScannedMemoHistoryReplace, ScannedMemoProjection,
+    ScannedPinProjection, ScannedRowImage, ScannedTrashProjection, WorkspaceListingDelta,
+    ensure_writable, run_rebuild, write_gate_for_checkpoint,
 };
 pub use reminder::{
     PlannedAlarm, REMINDER_ROLLING_WINDOW, ReminderPlan, ReminderQuery, ReminderWindow,
@@ -110,11 +112,12 @@ pub use saf_doc_cache::{
 };
 pub use schema::{BUSY_TIMEOUT_MS, STORE_SCHEMA_VERSION, TOKENIZER_VERSION, tables};
 pub use search::{
-    AnalyzedToken, MAX_PINYIN_QUERY_LEN, MAX_SEARCH_QUERY_BYTES, SearchChunkPlan,
-    SearchCoordinator, SearchIndexStats, SearchPageRequest, SearchQueryPlan, SearchSpanPlan,
-    StoreSearchMode, analyze_charabia_tokens, analyze_cjk_bigrams, extract_pinyin_full_tokens,
-    extract_pinyin_initial_tokens, fuzzy_edit_distance, is_cjk, is_emoji_char,
-    is_pinyin_query_token, normalize_cjk_char, source_path_raw_spans, tokenizer_version,
+    AnalyzedToken, MAX_PINYIN_QUERY_LEN, MAX_SEARCH_QUERY_BYTES, SearchCancelToken,
+    SearchChunkPlan, SearchCoordinator, SearchIndexStats, SearchPageRequest, SearchQueryPlan,
+    SearchSpanPlan, StoreSearchMode, analyze_charabia_tokens, analyze_cjk_bigrams,
+    extract_pinyin_full_tokens, extract_pinyin_initial_tokens, fuzzy_edit_distance, is_cjk,
+    is_emoji_char, is_pinyin_query_token, normalize_cjk_char, source_path_raw_spans,
+    tokenizer_version,
 };
 pub use statistics_projection::StatisticsBucket;
 pub use sync_db::{
@@ -147,7 +150,6 @@ pub struct Store {
     opened: OpenedStore,
     clock: ProjectionClock,
     search: Arc<SearchCoordinator>,
-    thumbnail_cache: Option<thumbnail_cache::ThumbnailCache>,
     reconcile: reconcile::ReconcileCache,
 }
 
@@ -191,7 +193,6 @@ impl Store {
             opened,
             clock,
             search,
-            thumbnail_cache: None,
             reconcile: reconcile::ReconcileCache::default(),
         })
     }
@@ -565,7 +566,7 @@ impl Store {
         start: MemoQueryStart<'_>,
         page_size: PageSize,
     ) -> Result<MemoPage, LomoError> {
-        if has_search_text(query) {
+        if query.has_search_text() {
             return self.search.search_memos(
                 &self.opened.connection,
                 true,
@@ -577,6 +578,7 @@ impl Store {
                     boundary,
                     start,
                     page_size,
+                    cancel: None,
                 },
             );
         }
@@ -722,7 +724,7 @@ impl Store {
     ///
     /// See [`query_count`].
     pub fn query_count(&self, query: &MemoQuery) -> Result<u64, LomoError> {
-        if has_search_text(query) {
+        if query.has_search_text() {
             return self.search.search_count(
                 &self.opened.connection,
                 true,
@@ -1059,13 +1061,6 @@ fn read_meta_optional(
     }
 }
 
-fn has_search_text(query: &MemoQuery) -> bool {
-    query
-        .search_text
-        .as_deref()
-        .is_some_and(|text| !text.trim().is_empty())
-}
-
 fn store_validation(code: &str, diagnostic: &str) -> LomoError {
     match LomoError::from_platform_boundary(
         ErrorCategory::Validation,
@@ -1079,4 +1074,5 @@ fn store_validation(code: &str, diagnostic: &str) -> LomoError {
     }
 }
 
-pub use media_index::{CachedImagePreview, ImagePreviewTier, MediaLocation};
+pub use media_index::MediaLocation;
+pub use thumbnail_cache::ThumbnailCache;

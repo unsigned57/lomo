@@ -305,7 +305,7 @@ impl LibraryFileStage {
     ///
     /// # Errors
     /// Invalid offset or storage failure.
-    pub fn checkpoint(&mut self) -> Result<(), LomoError> {
+    pub fn checkpoint(&self) -> Result<(), LomoError> {
         let length = self.file.metadata().map_err(file_error)?.len();
         if length > self.length {
             return Err(validation(

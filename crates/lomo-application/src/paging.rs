@@ -230,7 +230,7 @@ pub fn collect_summaries(
     query: &MemoQuery,
     cancel: &dyn Fn() -> bool,
 ) -> Result<SummaryWalk, LomoError> {
-    let revision = session.with_store(|store| Ok(store.high_water_revision()))?;
+    let revision = session.with_reader(lomo_store::StoreReader::high_water_revision)?;
     let key = (walk_fingerprint(query), revision);
     let cached = projection_lock(session)?.summaries(&key);
     if let Some(items) = cached {
@@ -248,7 +248,7 @@ pub fn collect_summaries(
                 "the paged projection walk was superseded before it completed",
             ));
         }
-        let (page, next_cursor) = session.with_reader(|store| {
+        let (page, next_cursor) = session.with_query_reader(query, |store| {
             store.query_memo_walk_page(query, cursor.as_ref(), page_size, revision)
         })?;
         items.extend(page);
@@ -259,7 +259,7 @@ pub fn collect_summaries(
     }
     // A commit landing mid-walk makes the collected set describe no single
     // revision — reject it rather than cache a torn read.
-    if revision != session.with_store(|store| Ok(store.high_water_revision()))? {
+    if revision != session.with_reader(lomo_store::StoreReader::high_water_revision)? {
         return Err(validation(
             "stale_projection",
             "projection changed while collecting; retry the query",

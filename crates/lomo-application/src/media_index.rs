@@ -302,7 +302,7 @@ impl WorkspaceSession {
     /// Samples the unified invalidation stamp — the committed revision plus one
     /// `(name, size, mtime)` file token per evidence source a build consumes.
     fn current_index_stamp(&self) -> Result<IndexStamp, LomoError> {
-        let revision = self.with_store(|store| Ok(store.high_water_revision()))?;
+        let revision = self.store.read(|store| Ok(store.high_water_revision()))?;
         Ok(IndexStamp {
             revision,
             pending: self.intent_journal.pending_evidence()?,

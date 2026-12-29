@@ -77,8 +77,8 @@ impl WorkspaceSession {
                 "missing reminder identity",
             ));
         }
-        let held = self.lock_edit(memo_id, false)?;
         let digest = payload_digest(&("reminder", &operation_id, memo_id, reminder_id, action))?;
+        let held = self.lock_edit(memo_id, false)?;
         if let Some(receipt) = self.replay(&held, &operation_id, &digest)? {
             return Ok(Some(update_result(receipt)));
         }
@@ -146,7 +146,7 @@ impl WorkspaceSession {
             None => epoch_millis()?,
         };
         let snooze = SnoozeStore::open_app_private(&self.config.state_dir)?;
-        let revision = self.with_store(|store| Ok(store.high_water_revision()))?;
+        let revision = self.store.read(|store| Ok(store.high_water_revision()))?;
         let cached = self
             .query_projection
             .lock()

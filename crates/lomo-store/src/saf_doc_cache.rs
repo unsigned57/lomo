@@ -3,15 +3,13 @@
 //! Stores `(tree_uri, parent_doc_id, display_name) -> document_id` and metadata hints inside
 //! the rebuildable projection database, surviving process restarts and atomic store rebuilds.
 
-#[cfg(unix)]
-use std::os::unix::fs::MetadataExt;
-use std::path::{Path, PathBuf};
+use std::{path::Path, sync::Arc};
 
 use lomo_core::LomoError;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
-use crate::error::{corruption, from_sqlite, storage, validation};
-use crate::open::{OpenedStore, open_store};
+use crate::ProjectionWriter;
+use crate::error::{corruption, from_sqlite, validation};
 
 /// Cached SAF child handle metadata stored in `store.db::saf_doc_cache`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,26 +32,13 @@ pub struct SafDocCacheEntry {
     pub updated_at_ms: i64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct DbFileIdentity {
-    #[cfg(unix)]
-    dev: u64,
-    #[cfg(unix)]
-    ino: u64,
-    #[cfg(not(unix))]
-    len: u64,
-}
-
 /// Process-local handle to `saf_doc_cache` inside `<projection_root>/.lomo-sqlite/store.db`.
 ///
 /// Automatically detects atomic `store.db` replacement after `Store::rebuild` via file identity
-/// and reopens the active database so cached lookups never read a unlinked stale inode.
+/// and reopens the active database so cached lookups never read an unlinked stale inode.
 #[derive(Debug)]
 pub struct SafDocCacheStore {
-    projection_root: PathBuf,
-    db_path: PathBuf,
-    opened: OpenedStore,
-    db_identity: Option<DbFileIdentity>,
+    writer: Arc<ProjectionWriter>,
 }
 
 impl SafDocCacheStore {
@@ -62,8 +47,8 @@ impl SafDocCacheStore {
     /// # Errors
     /// Surfaces projection open or SQLite failures.
     pub fn begin_media_location_scan(&mut self) -> Result<(), LomoError> {
-        self.refresh_if_replaced()?;
-        crate::media_index::begin_location_scan(&self.opened.connection)
+        self.writer
+            .with_saf_connection(|db| crate::media_index::begin_location_scan(db))
     }
 
     /// Stages image path observations without changing the published inventory.
@@ -75,8 +60,8 @@ impl SafDocCacheStore {
         scan: &str,
         rows: &[crate::MediaLocation],
     ) -> Result<(), LomoError> {
-        self.refresh_if_replaced()?;
-        crate::media_index::insert_location_page(&mut self.opened.connection, scan, rows)
+        self.writer
+            .with_saf_connection(|db| crate::media_index::insert_location_page(db, scan, rows))
     }
 
     /// Publishes the complete inventory if all observed rows reached the current database.
@@ -84,8 +69,8 @@ impl SafDocCacheStore {
     /// # Errors
     /// Rejects an incomplete scan or surfaces SQLite failures.
     pub fn publish_media_location_scan(&mut self, scan: &str, count: u64) -> Result<(), LomoError> {
-        self.refresh_if_replaced()?;
-        crate::media_index::publish_location_scan(&mut self.opened.connection, scan, count)
+        self.writer
+            .with_saf_connection(|db| crate::media_index::publish_location_scan(db, scan, count))
     }
 
     /// Returns exact claims or up to two claims per basename, with their request positions.
@@ -97,8 +82,8 @@ impl SafDocCacheStore {
         scan: &str,
         paths: &[(&str, bool)],
     ) -> Result<Vec<(u32, crate::MediaLocation)>, LomoError> {
-        self.refresh_if_replaced()?;
-        crate::media_index::lookup_locations(&self.opened.connection, scan, paths)
+        self.writer
+            .with_saf_connection(|db| crate::media_index::lookup_locations(db, scan, paths))
     }
 
     /// Opens `saf_doc_cache` against `projection_root` (creating/upgrading `store.db` if needed).
@@ -106,20 +91,8 @@ impl SafDocCacheStore {
     /// # Errors
     /// Returns [`LomoError`] if `projection_root` is empty or opening `store.db` fails.
     pub fn open(projection_root: &Path) -> Result<Self, LomoError> {
-        if projection_root.as_os_str().is_empty() {
-            return Err(validation(
-                "invalid_projection_root",
-                "projection root path is empty",
-            ));
-        }
-        let opened = open_store(projection_root)?;
-        let db_path = opened.database_path.clone();
-        let db_identity = capture_db_identity(&db_path)?;
         Ok(Self {
-            projection_root: projection_root.to_path_buf(),
-            db_path,
-            opened,
-            db_identity,
+            writer: ProjectionWriter::open(projection_root)?,
         })
     }
 
@@ -133,13 +106,8 @@ impl SafDocCacheStore {
         parent_doc_id: &str,
         display_name: &str,
     ) -> Result<Option<SafDocCacheEntry>, LomoError> {
-        self.refresh_if_replaced()?;
-        get_saf_doc_cache(
-            &self.opened.connection,
-            tree_uri,
-            parent_doc_id,
-            display_name,
-        )
+        self.writer
+            .with_saf_connection(|db| get_saf_doc_cache(db, tree_uri, parent_doc_id, display_name))
     }
 
     /// Looks up one cached entry by `(tree_uri, relative_path)`.
@@ -151,8 +119,8 @@ impl SafDocCacheStore {
         tree_uri: &str,
         relative_path: &str,
     ) -> Result<Option<SafDocCacheEntry>, LomoError> {
-        self.refresh_if_replaced()?;
-        get_saf_doc_cache_by_rel_path(&self.opened.connection, tree_uri, relative_path)
+        self.writer
+            .with_saf_connection(|db| get_saf_doc_cache_by_rel_path(db, tree_uri, relative_path))
     }
 
     /// Lists all cached children under `(tree_uri, parent_doc_id)` sorted by `display_name`.
@@ -164,8 +132,8 @@ impl SafDocCacheStore {
         tree_uri: &str,
         parent_doc_id: &str,
     ) -> Result<Vec<SafDocCacheEntry>, LomoError> {
-        self.refresh_if_replaced()?;
-        list_saf_doc_cache_children(&self.opened.connection, tree_uri, parent_doc_id)
+        self.writer
+            .with_saf_connection(|db| list_saf_doc_cache_children(db, tree_uri, parent_doc_id))
     }
 
     /// Inserts or updates a batch of SAF cache entries in one immediate transaction.
@@ -173,8 +141,8 @@ impl SafDocCacheStore {
     /// # Errors
     /// Returns [`LomoError`] on validation or SQLite error.
     pub fn upsert_batch(&mut self, entries: &[SafDocCacheEntry]) -> Result<(), LomoError> {
-        self.refresh_if_replaced()?;
-        upsert_saf_doc_cache_batch(&mut self.opened.connection, entries)
+        self.writer
+            .with_saf_connection(|db| upsert_saf_doc_cache_batch(db, entries))
     }
 
     /// Deletes one entry keyed by `(tree_uri, parent_doc_id, display_name)`.
@@ -187,13 +155,9 @@ impl SafDocCacheStore {
         parent_doc_id: &str,
         display_name: &str,
     ) -> Result<(), LomoError> {
-        self.refresh_if_replaced()?;
-        delete_saf_doc_cache_entry(
-            &self.opened.connection,
-            tree_uri,
-            parent_doc_id,
-            display_name,
-        )
+        self.writer.with_saf_connection(|db| {
+            delete_saf_doc_cache_entry(db, tree_uri, parent_doc_id, display_name)
+        })
     }
 
     /// Deletes any entry matching `document_id` or having `parent_doc_id == document_id`.
@@ -201,8 +165,8 @@ impl SafDocCacheStore {
     /// # Errors
     /// Returns [`LomoError`] on validation or SQLite error.
     pub fn delete_subtree(&mut self, tree_uri: &str, document_id: &str) -> Result<(), LomoError> {
-        self.refresh_if_replaced()?;
-        delete_saf_doc_cache_subtree(&self.opened.connection, tree_uri, document_id)
+        self.writer
+            .with_saf_connection(|db| delete_saf_doc_cache_subtree(db, tree_uri, document_id))
     }
 
     /// Removes all cached handles belonging to `tree_uri`.
@@ -210,19 +174,8 @@ impl SafDocCacheStore {
     /// # Errors
     /// Returns [`LomoError`] on validation or SQLite error.
     pub fn clear_tree(&mut self, tree_uri: &str) -> Result<(), LomoError> {
-        self.refresh_if_replaced()?;
-        clear_saf_doc_cache_for_tree(&self.opened.connection, tree_uri)
-    }
-
-    fn refresh_if_replaced(&mut self) -> Result<(), LomoError> {
-        let current = capture_db_identity(&self.db_path)?;
-        if current != self.db_identity {
-            let reopened = open_store(&self.projection_root)?;
-            self.db_path.clone_from(&reopened.database_path);
-            self.db_identity = capture_db_identity(&self.db_path)?;
-            self.opened = reopened;
-        }
-        Ok(())
+        self.writer
+            .with_saf_connection(|db| clear_saf_doc_cache_for_tree(db, tree_uri))
     }
 }
 
@@ -488,27 +441,4 @@ fn validate_cache_key_part(value: &str, code: &str) -> Result<(), LomoError> {
         ));
     }
     Ok(())
-}
-
-fn capture_db_identity(db_path: &Path) -> Result<Option<DbFileIdentity>, LomoError> {
-    match std::fs::metadata(db_path) {
-        Ok(meta) => {
-            #[cfg(unix)]
-            {
-                Ok(Some(DbFileIdentity {
-                    dev: meta.dev(),
-                    ino: meta.ino(),
-                }))
-            }
-            #[cfg(not(unix))]
-            {
-                Ok(Some(DbFileIdentity { len: meta.len() }))
-            }
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(storage(
-            "saf_doc_cache_stat_failed",
-            &format!("stat {}: {error}", db_path.display()),
-        )),
-    }
 }

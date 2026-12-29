@@ -155,8 +155,8 @@ impl WorkspaceSession {
         request: &TrashMemoRequest,
     ) -> Result<SafProjectionCommitResult, LomoError> {
         request.version.validate()?;
-        let held = self.write_behind.exclusive()?;
         let digest = payload_digest(request)?;
+        let held = self.write_behind.exclusive()?;
         if let Some(receipt) = self.replay(&held, &request.operation_id, &digest)? {
             return Ok(receipt);
         }

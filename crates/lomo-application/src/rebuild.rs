@@ -51,8 +51,10 @@ impl StagedProjection {
         rebuild_abort_error(self.build, error)
     }
 
-    pub(crate) fn finish(self) -> Result<RebuildResult, LomoError> {
-        self.build.finish()
+    pub(crate) fn prepare_for_replace(
+        self,
+    ) -> Result<lomo_store::PreparedSafRebuildReplace, LomoError> {
+        self.build.prepare_for_replace()
     }
 }
 
@@ -153,7 +155,8 @@ pub fn rebuild_projection(
     let control = Mutex::new(control);
     let evidence = list_workspace_listing(config, executor)?;
     stage_projection_from_listing(config, executor, &control, evidence.admitted_listing()?)?
-        .finish()
+        .prepare_for_replace()?
+        .commit_replace()
 }
 
 /// Lists workspace files with platform evidence. Content digests are present on Direct listings.
@@ -347,71 +350,78 @@ fn scan_batch<T: Send, R: Send>(
     }
     let count = items.len();
     let worker_count = std::thread::available_parallelism()
-        .map_or(1, std::num::NonZeroUsize::get)
-        .clamp(1, count.min(8));
-    let slots: Vec<Mutex<Option<T>>> = items
-        .into_iter()
-        .map(|item| Mutex::new(Some(item)))
-        .collect();
-    let outputs: Vec<Mutex<Option<Result<R, LomoError>>>> =
-        (0..count).map(|_| Mutex::new(None)).collect();
-    let next_index = std::sync::atomic::AtomicUsize::new(0);
-    std::thread::scope(|scope| {
+        .map_or(1, |cpus| (cpus.get() / 2).max(1))
+        .clamp(1, count.min(4));
+    let jobs = Mutex::new(items.into_iter().enumerate());
+    let workers = std::thread::scope(|scope| {
         let scan = &scan;
-        let slots = &slots;
-        let outputs = &outputs;
-        let next_index = &next_index;
+        let jobs = &jobs;
         let mut handles = Vec::with_capacity(worker_count);
         for _ in 0..worker_count {
-            let handle = std::thread::Builder::new().spawn_scoped(scope, move || {
-                loop {
-                    let index = next_index.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let Some(slot) = slots.get(index) else {
-                        break;
-                    };
-                    let item = match slot.lock() {
-                        Ok(mut guard) => guard.take(),
-                        Err(poisoned) => poisoned.into_inner().take(),
-                    };
-                    let Some(item) = item else {
-                        continue;
-                    };
-                    let result = scan(item);
-                    if let Some(output_slot) = outputs.get(index) {
-                        let mut guard = match output_slot.lock() {
-                            Ok(guard) => guard,
-                            Err(poisoned) => poisoned.into_inner(),
-                        };
-                        *guard = Some(result);
+            let handle = std::thread::Builder::new()
+                .name("lomo-scan".to_owned())
+                .spawn_scoped(scope, move || {
+                    // Linux nice values are per thread. Do not change a shared Kotlin executor
+                    // or lower the priority of the whole process on other Unix platforms.
+                    #[cfg(any(target_os = "linux", target_os = "android"))]
+                    if let Err(error) = rustix::process::nice(5) {
+                        use std::io::Write as _;
+                        // This scheduling hint has no bearing on the validity of a document.
+                        let _logged = writeln!(
+                            std::io::stderr(),
+                            "lomo: scan worker priority unchanged: {error}"
+                        );
                     }
-                }
-            });
+                    let mut completed = Vec::with_capacity(count.div_ceil(worker_count));
+                    loop {
+                        let job = jobs
+                            .lock()
+                            .map_err(|error| {
+                                storage("document_scan_queue_poisoned", error.to_string())
+                            })?
+                            .next();
+                        let Some((index, item)) = job else {
+                            break;
+                        };
+                        completed.push((index, scan(item)));
+                    }
+                    Ok::<_, LomoError>(completed)
+                });
             handles.push(handle);
         }
-        for handle in handles {
-            match handle {
-                Ok(worker) => worker.join().map_err(|panic| {
+        // Observe every spawn and join result before returning the first failure. The
+        // per-worker batches retain ordering indices, with no mutex per input or result.
+        handles
+            .into_iter()
+            .map(|handle| {
+                let worker = handle
+                    .map_err(|error| storage("document_scan_spawn_failed", error.to_string()))?;
+                worker.join().map_err(|panic| {
                     storage("document_scan_panicked", format!("scan worker: {panic:?}"))
-                })?,
-                Err(error) => return Err(storage("document_scan_spawn_failed", error.to_string())),
-            }
-        }
-        outputs
-            .iter()
-            .map(|slot| {
-                let outcome = match slot.lock() {
-                    Ok(mut guard) => guard.take(),
-                    Err(poisoned) => poisoned.into_inner().take(),
-                };
-                outcome.unwrap_or_else(|| {
-                    Err(storage(
-                        "document_scan_missing_result",
-                        "scan worker produced no output",
-                    ))
-                })
+                })?
             })
-            .collect()
-    })
+            .collect::<Vec<_>>()
+    });
+    let mut outputs: Vec<_> = (0..count).map(|_| None).collect();
+    for worker in workers {
+        for (index, result) in worker? {
+            let slot = outputs
+                .get_mut(index)
+                .ok_or_else(|| corruption("document_scan_index", "unexpected document index"))?;
+            *slot = Some(result);
+        }
+    }
+    outputs
+        .into_iter()
+        .map(|outcome| {
+            outcome.ok_or_else(|| {
+                storage(
+                    "document_scan_missing_result",
+                    "scan worker produced no output",
+                )
+            })?
+        })
+        .collect()
 }
 
 pub(crate) struct ScannedBatch {

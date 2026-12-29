@@ -13,7 +13,7 @@ pub const MAX_TRANSACTION_BYTES: u64 = 128 * 1024 * 1024;
 /// Bound both transaction metadata and recovery I/O fanout.
 pub const MAX_TRANSACTION_FILES: usize = 128;
 
-pub(crate) fn read_bounded(file: File, limit: u64) -> Result<Vec<u8>, LomoError> {
+pub fn read_bounded(file: File, limit: u64) -> Result<Vec<u8>, LomoError> {
     let metadata = file
         .metadata()
         .map_err(|error| storage("file_metadata_failed", error.to_string()))?;

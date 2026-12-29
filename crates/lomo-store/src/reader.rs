@@ -129,6 +129,39 @@ impl StoreReader {
         })
     }
 
+    /// Reads cached image metadata on a concurrent WAL reader without locking the writer.
+    ///
+    /// # Errors
+    /// Propagates SQLite read errors.
+    pub fn lookup_media_index(
+        &self,
+        source_key: &str,
+        size: u64,
+        source_stamp: &str,
+    ) -> Result<Option<lomo_media::ImageMetadata>, LomoError> {
+        self.snapshot(|connection, _revision| {
+            crate::media_index::lookup_media_index(connection, source_key, size, source_stamp)
+        })
+    }
+
+    /// Reads the projection publication clock from `store_meta` without locking the writer.
+    ///
+    /// # Errors
+    /// Propagates SQLite read errors.
+    pub fn projection_clock(&self) -> Result<crate::ProjectionClock, LomoError> {
+        self.snapshot(|connection, _revision| crate::read_projection_clock(connection))
+    }
+
+    /// Reads `high_water_revision` from `store_meta` on a concurrent WAL reader.
+    ///
+    /// # Errors
+    /// Propagates SQLite read errors.
+    pub fn high_water_revision(&self) -> Result<u64, LomoError> {
+        self.snapshot(|connection, _revision| {
+            crate::read_meta_u64(connection, "high_water_revision")
+        })
+    }
+
     fn snapshot_at<R>(
         &self,
         expected_revision: u64,
@@ -156,7 +189,7 @@ impl StoreReader {
         page_size: PageSize,
         revision: u64,
     ) -> Result<(Vec<MemoSummary>, Option<PageCursor>), LomoError> {
-        if crate::has_search_text(query) {
+        if query.has_search_text() {
             return self.search.search_walk_page_at(
                 &self.connection,
                 false,
@@ -230,7 +263,7 @@ impl StoreReader {
         start: MemoQueryStart<'_>,
         page_size: PageSize,
     ) -> Result<MemoPage, LomoError> {
-        if crate::has_search_text(query) {
+        if query.has_search_text() {
             return self.search.search_memos(
                 &self.connection,
                 false,
@@ -242,6 +275,7 @@ impl StoreReader {
                     boundary,
                     start,
                     page_size,
+                    cancel: None,
                 },
             );
         }
@@ -405,7 +439,7 @@ impl StoreReader {
     ///
     /// Returns query validation or projection storage errors.
     pub fn query_count(&self, query: &MemoQuery) -> Result<u64, LomoError> {
-        if crate::has_search_text(query) {
+        if query.has_search_text() {
             return self.search.search_count(
                 &self.connection,
                 false,
@@ -430,7 +464,7 @@ impl StoreReader {
         head: Option<&PageCursor>,
         tail: Option<&PageCursor>,
     ) -> Result<MemoWindowSides, LomoError> {
-        if crate::has_search_text(query) {
+        if query.has_search_text() {
             return self.search.search_window_sides(
                 &self.connection,
                 false,
